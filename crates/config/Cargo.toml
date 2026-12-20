@@ -34,7 +34,7 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 # The per-route WAF policy and its validation (serde only, ADR G0009).
 ployrix-gateway-waf = { path = "../waf" }
 # JSON Schema of the document for editors (admin panel); off in the gateway.
-schemars = { version = "=0.8.22", optional = true }
+schemars = { version = "=1.2.3", optional = true }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
