@@ -1,0 +1,80 @@
+# Ployrix Gateway as a standalone reverse proxy (docs/STANDALONE.md).
+#
+# 1. Install the binary: install -m 0755 ployrix-gateway-linux-<arch> /usr/local/bin/ployrix-gateway
+# 2. Configuration: /etc/ployrix-gateway/gateway.json (examples in deploy/examples/);
+#    check it first: ployrix-gateway --check-config /etc/ployrix-gateway/gateway.json
+# 3. Optional admin token (>= 32 characters) for /status and /config:
+#    (umask 077; openssl rand -hex 32 > /etc/ployrix-gateway/admin-token)
+#    and add it with `systemctl edit ployrix-gateway`:
+#      [Service]
+#      LoadCredential=admin-token:/etc/ployrix-gateway/admin-token
+#      ExecStart=
+#      ExecStart=/usr/local/bin/ployrix-gateway --config /etc/ployrix-gateway/gateway.json \
+#          --state-dir /var/lib/ployrix-gateway --admin 127.0.0.1:9901 --drain-seconds 30 \
+#          --log-format json --admin-token-file ${CREDENTIALS_DIRECTORY}/admin-token
+# 4. cp ployrix-gateway.service /etc/systemd/system/ && systemctl enable --now ployrix-gateway
+#
+# `systemctl reload` re-reads the configuration (SIGHUP; a broken file keeps
+# the running one). A start with a broken file serves the last known good
+# document from the state directory, so the check is not a start condition:
+# run --check-config before reload or restart instead. `systemctl stop` drains open connections for up to 30 s.
+# ACME storage, the last known good document and Kubernetes certificates live
+# in /var/lib/ployrix-gateway (put "storage_dir": "/var/lib/ployrix-gateway/acme").
+
+[Unit]
+Description=Ployrix Gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/ployrix-gateway \
+    --config /etc/ployrix-gateway/gateway.json \
+    --state-dir /var/lib/ployrix-gateway \
+    --admin 127.0.0.1:9901 \
+    --drain-seconds 30 \
+    --log-format json
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=2
+# 2: bad command line. Restarting would not help.
+RestartPreventExitStatus=2
+
+DynamicUser=yes
+StateDirectory=ployrix-gateway
+StateDirectoryMode=0700
+ConfigurationDirectory=ployrix-gateway
+UMask=0077
+LimitNOFILE=1048576
+# Ports below 1024, and nothing else.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Sites served from /home (static files, PHP) need read-only instead.
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# AF_UNIX for PHP-FPM sockets and the journal; AF_NETLINK for interface lookups.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

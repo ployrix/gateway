@@ -1,0 +1,38 @@
+# Renews a remote gateway node's admin certificate with the panel
+# (docs/admin/MANAGE.md → Remote nodes). Started weekly by
+# ployrix-gateway-node-renew.timer; the gateway picks up the new pair for new
+# admin connections without a restart. Certificates last 90 days, so a few
+# failed weeks in a row are harmless; the panel warns 30 days before expiry.
+#
+# 1. Enroll once: ployrix-gateway-admin node enroll --panel https://panel.example.net/ \
+#      --dir /etc/ployrix-gateway/node [--panel-ca <pem>]
+# 2. If the panel's certificate is from a private CA, add --panel-ca with
+#    `systemctl edit ployrix-gateway-node-renew.service`.
+# 3. cp ployrix-gateway-node-renew.{service,timer} /etc/systemd/system/ &&
+#    systemctl enable --now ployrix-gateway-node-renew.timer
+
+[Unit]
+Description=Renew this Ployrix Gateway node's admin certificate
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/ployrix-gateway/node
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ployrix-gateway-admin node renew --dir /etc/ployrix-gateway/node
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/ployrix-gateway/node
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

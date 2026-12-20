@@ -1,0 +1,144 @@
+[workspace]
+resolver = "3"
+members = ["crates/config", "crates/waf", "crates/gateway", "crates/kubernetes", "crates/admin", "crates/installer", "crates/security", "crates/smtp", "crates/mmdb-test", "crates/doctor", "tools/bench"]
+
+[workspace.package]
+version = "0.1.0-beta.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+publish = false
+repository = "https://github.com/ployrix/gateway"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+ployrix-gateway-config = { path = "crates/config" }
+ployrix-gateway = { path = "crates/gateway", default-features = false }
+ployrix-gateway-admin = { path = "crates/admin" }
+ployrix-gateway-kubernetes = { path = "crates/kubernetes" }
+# Ployrix Doctor: read-only diagnostics, run by the admin binary (never the
+# data plane).
+ployrix-gateway-doctor = { path = "crates/doctor" }
+# Shared foundation crates included in this standalone distribution.
+ployrix-gateway-waf = { path = "crates/waf" }
+ployrix-security = { path = "crates/security" }
+ployrix-smtp = { path = "crates/smtp" }
+ployrix-mmdb-test = { path = "crates/mmdb-test" }
+
+# Every dependency is declared without default features: binary size and
+# startup speed are first-class product goals.
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
+hyper = { version = "1.13", default-features = false, features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server-auto", "server-graceful", "client-legacy", "http1", "http2"] }
+tower-service = "0.3"
+http = { version = "1", default-features = false, features = ["std"] }
+http-body = "1"
+http-body-util = "0.1.5"
+bytes = { version = "1", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
+arc-swap = "1.9"
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "json", "env-filter", "ansi"] }
+prometheus-client = "0.26"
+thiserror = { version = "2", default-features = false }
+# Basic auth: bcrypt verification (same crate and version as Ployrix).
+bcrypt = { version = "0.19.3", default-features = false, features = ["std"] }
+# ACME client (HTTP-01); ring like the rest of the TLS stack.
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+# DNS-01 hook calls: the HTTPS client and base64 instant-acme already links.
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "rustls-platform-verifier"] }
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+# Reads the expiry of issued certificates (Ployrix uses the same crate).
+x509-parser = { version = "0.18", default-features = false }
+# SHA-256 for the cache of verified credentials (already linked by rustls).
+ring = { version = "0.17", default-features = false }
+
+# Country lookup for `countries` (MaxMind DB format; no mmap, the file is read
+# into memory at apply time, so there is no unsafe and no file-truncation risk).
+maxminddb = { version = "0.33", default-features = false }
+
+# Static files resolved beneath a directory handle (no `..` or symlink
+# escape), with `openat2(RESOLVE_BENEATH)` where the kernel has it.
+cap-std = { version = "4.0.3", default-features = false }
+# Response compression (pure Rust; Ployrix already links brotli 9).
+brotli = { version = "9", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Zstandard (feature `zstd`): links the C library, about 0.3 MiB.
+zstd = { version = "0.14", default-features = false }
+# HTTP dates (already linked by hyper).
+httpdate = "1"
+httparse = "1.10"
+libc = { version = "0.2", default-features = false }
+
+# OpenTelemetry trace export (feature `otel`): the SDK with traces only and
+# the OTLP/HTTP protobuf exporter, sent through the gateway's own hyper
+# client (no reqwest).
+# DNS messages for the DNS-01 propagation check (feature `dns-check`).
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "trace"] }
+opentelemetry-http = { version = "0.33.1", default-features = false }
+# Tests decode what the exporter sends with the official OTLP types.
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost = { version = "0.14", default-features = false, features = ["std"] }
+
+# HTTP/3 (feature `http3`): QUIC from quinn on the same rustls/ring stack,
+# HTTP/3 framing and QPACK from hyperium's h3 (ADR-G0005).
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = { version = "0.0.8", default-features = false }
+h3-quinn = { version = "0.0.10", default-features = false }
+
+# Kubernetes Gateway API controller (feature `kubernetes`): the same kube
+# and k8s-openapi versions as Ployrix, rustls on ring.
+kube = { version = "5.2", default-features = false, features = ["client", "rustls-tls", "ring", "runtime"] }
+k8s-openapi = { version = "0.29", default-features = false, features = ["std", "v1_33"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+
+# Crypto primitives of crates/security (same versions as the Ployrix platform).
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash", "getrandom"] }
+sha2 = { version = "0.11", default-features = false }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", default-features = false, features = ["std"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+hmac = { version = "0.13", default-features = false }
+
+# Tests only.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+incremental = false
+
+# scripts/profile.sh: the release build with line tables and symbols kept,
+# so `perf` can name functions (frame pointers come from RUSTFLAGS there).
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false

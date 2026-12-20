@@ -1,0 +1,30 @@
+diff --git a/crates/gateway/src/http1_flat.rs b/crates/gateway/src/http1_flat.rs
+index 627e00eb..c2f10973 100644
+--- a/crates/gateway/src/http1_flat.rs
++++ b/crates/gateway/src/http1_flat.rs
+@@ -63,6 +63,11 @@ pub(crate) fn enabled() -> bool {
+     })
+ }
+ 
++fn ceiling() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GATEWAY_CEILING").is_some())
++}
++
+ /// [`enabled`] for a loop that is on or off and a value of
+ /// `GATEWAY_HTTP1_FLAT`.
+ fn switched_on(own_loop: bool, var: Option<&str>) -> bool {
+@@ -541,6 +546,13 @@ where
+             match result {
+                 Ok(Ok(upstream_head)) => {
+                     let resp = lease.into_response(upstream_head);
++                    // MEASUREMENT ONLY (never shipped): the answer with no
++                    // response-side step at all, to bound what that side costs.
++                    if ceiling() {
++                        let (p, b) = resp.into_parts();
++                        let resp = Response::from_parts(p, crate::client::Body::wrap(b));
++                        return Some((ctx.answer)(resp, busy, ctx.alt_svc));
++                    }
+                     attempt.count(resp.status());
+                     (
+                         proxy::accepted(resp, parts.version, attempt, up, place),

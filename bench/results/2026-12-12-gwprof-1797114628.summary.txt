@@ -1,0 +1,22 @@
+target nginx, 64 connections, 15s; perf -F 999 -g on pids 38206,38269,38270
+load {"connections":64,"errors":0,"max_us":14719,"p50_us":1354,"p90_us":2199,"p999_us":5759,"p99_us":3377,"requests":648687,"rps":43246.0,"seconds":15}
+# per request over 3 s at 43246.0 req/s (perf stat; task-clock in µs)
+    43.774  task-clock
+     2.271  syscalls:sys_enter_writev
+     2.266  syscalls:sys_enter_recvfrom
+     1.133  syscalls:sys_enter_getsockopt
+     0.217  syscalls:sys_enter_mmap
+     0.216  syscalls:sys_enter_munmap
+     0.139  syscalls:sys_enter_epoll_pwait
+     0.032  context-switches
+     0.001  syscalls:sys_enter_socket
+     0.001  syscalls:sys_enter_ioctl
+     0.001  syscalls:sys_enter_epoll_ctl
+     0.001  syscalls:sys_enter_connect
+     0.001  syscalls:sys_enter_close
+     0.000  cpu-migrations
+# share by binary or library (dso)
+    84.03%  [kernel.kallsyms]  
+    10.94%  nginx              
+     5.00%  ld-musl-x86_64.so.1
+     0.04%  [vdso]             

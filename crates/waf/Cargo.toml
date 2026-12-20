@@ -1,0 +1,29 @@
+[package]
+name = "ployrix-gateway-waf"
+description = "Web application firewall control code shared by Ployrix Platform and Ployrix Gateway: typed settings, Coraza directives, Caddy configuration, log parser and OWASP CRS rule table (serde only, no I/O)"
+version.workspace = true
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "deny"
+unimplemented = "deny"
+
+[features]
+# JSON Schema of the gateway document's WAF policy (admin panel editors).
+schema = ["dep:schemars"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# Exclusion ids in Ployrix's store (already in the tree of both workspaces).
+uuid = { version = "1", default-features = false, features = ["serde"] }
+schemars = { version = "=0.8.22", optional = true }

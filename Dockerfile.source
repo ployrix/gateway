@@ -1,0 +1,54 @@
+# Ployrix Gateway from source, for standalone users: needs only Docker.
+#   docker build -f Dockerfile.source -t ployrix-gateway .            (from the repository root)
+#   docker build -f Dockerfile.source --build-arg FEATURES=docker,kubernetes -t ployrix-gateway .
+# The same pinned toolchain as the signed releases (rust on musl, static
+# binary) and the same scratch runtime image as Dockerfile, with the public
+# CA bundle for ACME. FEATURES are added to the default ones.
+ARG RUST_IMAGE=rust:1.99.1-alpine@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383
+
+FROM ${RUST_IMAGE} AS build
+ARG FEATURES=docker
+WORKDIR /src
+COPY . .
+# No pipes in this step: the shell of the build image has no pipefail by
+# default, and a pipe would report only its last command's status.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/target \
+    set -eu; \
+    f=""; old_ifs="$IFS"; IFS=','; \
+    for x in $FEATURES; do \
+      case "$x" in ""|*[!a-z0-9-]*) echo "bad feature \"$x\"" >&2; exit 1 ;; esac; \
+      f="${f:+$f,}ployrix-gateway/$x"; \
+    done; \
+    IFS="$old_ifs"; \
+    CARGO_TARGET_DIR=/target CARGO_INCREMENTAL=0 \
+      cargo build --release --locked -p ployrix-gateway ${f:+--features "$f"}; \
+    cp /target/release/ployrix-gateway /ployrix-gateway; \
+    dynamic="$(readelf -d /ployrix-gateway)"; \
+    case "$dynamic" in *NEEDED*) echo "not static" >&2; exit 1 ;; esac; \
+    /ployrix-gateway --version; \
+    mkdir -p /state
+
+FROM scratch
+COPY --from=build /ployrix-gateway /ployrix-gateway
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+# The state directory, owned by the gateway's user: a volume mounted here
+# starts with that owner.
+COPY --from=build --chown=65532:65532 --chmod=0700 /state /var/lib/ployrix-gateway
+# Unprivileged; give the container NET_BIND_SERVICE for ports below 1024.
+USER 65532:65532
+ENV MIMALLOC_PURGE_DELAY=50
+# The user has no home: quick mode (`--proxy`) keeps its ACME account and
+# certificates in the state directory without `--state-dir`.
+ENV HOME=/var/lib/ployrix-gateway STATE_DIRECTORY=/var/lib/ployrix-gateway
+EXPOSE 80 443
+# The image holds the gateway and nothing else (no shell, no HTTP client),
+# so the gateway probes itself: `--healthcheck` asks the admin API of the
+# running gateway for /healthz (default 127.0.0.1:9901, the address of the
+# CMD below) and exits 0 or 1. A container started with another --admin
+# address, --admin-socket only or --admin off needs its own healthcheck
+# (docs/DOCKER.md, "Health checks").
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/ployrix-gateway", "--healthcheck"]
+ENTRYPOINT ["/ployrix-gateway"]
+CMD ["--config", "/etc/ployrix-gateway/gateway.json", "--state-dir", "/var/lib/ployrix-gateway", "--admin", "127.0.0.1:9901"]

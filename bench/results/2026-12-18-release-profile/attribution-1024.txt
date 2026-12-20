@@ -1,0 +1,88 @@
+samples 29598 scaled to user us/req 12.36
+client loop (http1_server)                      48.8%  6.03 us | own/other 3.76, mem* 0.72, alloc/drop 0.65, syscall stub 0.51, http crate 0.20, bytes 0.19
+policy steps (proxy/router/limits/metrics...)   17.9%  2.21 us | own/other 1.38, http crate 0.26, alloc/drop 0.25, syscall stub 0.17, bytes 0.11
+upstream exchange (client/http1_upstream)       10.2%  1.26 us | own/other 0.82, syscall stub 0.23, http crate 0.12, alloc/drop 0.08
+other                                            8.3%  1.03 us | own/other 0.99
+runtime (tokio/mio)                              7.5%  0.93 us | tokio 0.61, own/other 0.29
+flat path (http1_flat)                           7.3%  0.90 us | own/other 0.74, syscall stub 0.09
+BY LEAF KIND: own/other 7.97, alloc/drop 1.03, syscall stub 1.02, mem* 0.77, http crate 0.63, tokio 0.61, bytes 0.32
+TOP LEAVES
+  1.02 ployrix_gateway::http1_server::serve::::{closure#0}
+  0.93 [unknown]
+  0.68 __memcpy_fwd
+  0.56 ::poll_ready
+  0.52 {async_fn#0}
+  0.28 core::ptr::drop_glue::
+  0.27 ::poll
+  0.22 ployrix_gateway::http1_flat::claim
+  0.20 ::poll_fill
+  0.20 ployrix_gateway::proxy::await_response::::{closure#0}
+  0.18 tokio::runtime::task::raw::poll::
+  0.17 ::round_trip::{closure#0}
+  0.17 ::serve::::{closure#0}
+  0.16 std::sys::backtrace::__rust_begin_short_backtrace::
+  0.15 ployrix_gateway::server::serve_plain::{closure#0}
+  0.14 tokio::runtime::task::waker::drop_waker
+  0.13 mi_page_malloc_zero
+  0.13 ::reserve_inner
+  0.13 bytes::bytes_mut::shared_v_drop
+  0.13 tokio::runtime::task::waker::clone_waker
+  0.13 http::header::map::hash_elem_using::
+  0.13 {closure#0}
+  0.12 ::give_back
+  0.12 ployrix_gateway::http1_server::encode_head
+  0.12 ployrix_gateway::proxy::prepare_upstream_headers
+  0.11 ::encode::
+  0.11 ::poll_frame
+  0.10 ::put_timer
+-- flat path (http1_flat)
+   0.22 ployrix_gateway::http1_flat::claim
+   0.06 ::poll_ready
+   0.06 ployrix_gateway::http1_flat::first_attempt
+   0.04 ::try_admit
+   0.03 make_hash
+   0.03 ::find::
+   0.02 http::header::map::hash_elem_using::
+   0.02 contains_key
+   0.02 /repo/gateway/crates/gateway/src/http1_flat.rs:?
+-- policy steps (proxy/router/limits/metrics...)
+   0.20 ployrix_gateway::proxy::await_response::::{closure#0}
+   0.18 {async_fn#0}
+   0.12 ployrix_gateway::proxy::prepare_upstream_headers
+   0.10 ::put_timer
+   0.09 ployrix_gateway::proxy::accepted
+   0.08 ployrix_gateway::proxy::conclude
+   0.08 mi_page_malloc_zero
+   0.07 ::poll
+   0.07 http::header::map::hash_elem_using::
+-- upstream exchange (client/http1_upstream)
+   0.17 ::round_trip::{closure#0}
+   0.17 ::poll_fill
+   0.17 ::poll_ready
+   0.15 [unknown]
+   0.05 httparse::parse_headers_iter_uninit
+   0.03 ployrix_gateway::http1_upstream::content_length
+   0.03 poll_read
+   0.02 ::reserve_inner
+   0.02 expect
+-- conn watch / ConnBody
+-- client loop (http1_server)
+   1.02 ployrix_gateway::http1_server::serve::::{closure#0}
+   0.65 __memcpy_fwd
+   0.35 {async_fn#0}
+   0.32 ::poll_ready
+   0.25 core::ptr::drop_glue::
+   0.18 ::poll
+   0.15 ployrix_gateway::server::serve_plain::{closure#0}
+   0.12 ployrix_gateway::http1_server::encode_head
+   0.12 ::give_back
+-- runtime (tokio/mio)
+   0.18 tokio::runtime::task::raw::poll::
+   0.17 ::serve::::{closure#0}
+   0.14 tokio::runtime::task::waker::drop_waker
+   0.13 tokio::runtime::task::waker::clone_waker
+   0.10 tokio::runtime::task::waker::wake_by_val
+   0.04 /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/future/fut
+   0.04 /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1
+   0.02 tokio::runtime::task::raw::schedule::
+   0.02 /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/option.rs:

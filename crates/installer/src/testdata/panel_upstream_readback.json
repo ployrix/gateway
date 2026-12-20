@@ -1,0 +1,31 @@
+{
+  "generation": 3,
+  "revision": "installer",
+  "id": "ployrix-admin-panel",
+  "targets": [
+    {
+      "address": "unix:/run/ployrix-gateway-admin/panel.sock",
+      "healthy": true,
+      "health": "healthy",
+      "responses": {"1xx": 0, "2xx": 12, "3xx": 0, "4xx": 0, "5xx": 0}
+    },
+    {
+      "address": "127.0.0.1:9443",
+      "healthy": true,
+      "health": "unchecked",
+      "responses": {"1xx": 0, "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
+    },
+    {
+      "address": "127.0.0.1:9444",
+      "healthy": true,
+      "health": "failing",
+      "responses": {"1xx": 0, "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 7}
+    },
+    {
+      "address": "127.0.0.1:9445",
+      "healthy": false,
+      "health": "unhealthy",
+      "responses": {"1xx": 0, "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
+    }
+  ]
+}

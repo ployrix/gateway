@@ -1,0 +1,2 @@
+{"phase":"start","run":"gwmgmt-1797420895","rounds":1,"secs":3,"modes":"H I"}
+{"mode":"H","round":1,"ok_rps":78216.0,"errors":0,"timeouts":0,"p50_us":709,"p99_us":2553,"p999_us":3857,"cpu_us_per_req":15.92,"mem_peak_mib":21.42,"mem_current_mib":18.06,"anon_mib":8.15}

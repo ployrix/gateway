@@ -1,0 +1,102 @@
+# Migration end-to-end fixture (scripts/migrate-e2e.sh): served by the real
+# NGINX as /etc/nginx/conf.d/default.conf and imported as it is.
+# @PORT_A@, @PORT_B@ and @PORT_C@ are the run's backends on 127.0.0.1.
+#
+# Not converted on purpose (each must be in the import's report):
+#   limit_req_zone / limit_req   rate limit
+#   if (...) { return 403; }     a refusing condition
+#   auth_basic_user_file         password file (auth_basic fails closed)
+#   ssl_certificate(_key)        certificate files
+
+limit_req_zone $binary_remote_addr zone=mig:1m rate=1r/m;
+
+upstream app_pool {
+    server 127.0.0.1:@PORT_A@;
+    server 127.0.0.1:@PORT_B@;
+    keepalive 8;
+}
+
+upstream svc {
+    server 127.0.0.1:@PORT_C@;
+}
+
+# HTTP to HTTPS.
+server {
+    listen 80;
+    server_name app.mig.test;
+    return 301 https://$host$request_uri;
+}
+
+# www to the apex, over HTTP and HTTPS, in one hop.
+server {
+    listen 80;
+    listen 443 ssl;
+    server_name www.app.mig.test;
+    ssl_certificate /etc/nginx/tls/site.crt;
+    ssl_certificate_key /etc/nginx/tls/site.key;
+    return 301 https://app.mig.test$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name app.mig.test;
+    ssl_certificate /etc/nginx/tls/site.crt;
+    ssl_certificate_key /etc/nginx/tls/site.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    gzip on;
+    gzip_types text/plain;
+    add_header X-Mig-Site app always;
+
+    location / {
+        proxy_pass http://app_pool;
+        proxy_set_header Host $host;
+        proxy_set_header X-Env prod;
+    }
+    # Prefix stripped.
+    location /api/ {
+        proxy_pass http://svc/;
+    }
+    # Prefix rewritten.
+    location /v1/ {
+        proxy_pass http://svc/v2/;
+    }
+    location /admin/ {
+        auth_basic "Restricted";
+        auth_basic_user_file /etc/nginx/htpasswd;
+        proxy_pass http://svc;
+    }
+    # Allows only an address no client here has.
+    location /internal/ {
+        allow 203.0.113.0/24;
+        deny all;
+        proxy_pass http://svc;
+    }
+    # Allows loopback and private networks (where the test client is).
+    location /lan/ {
+        allow 127.0.0.0/8;
+        allow 10.0.0.0/8;
+        allow 172.16.0.0/12;
+        allow 192.168.0.0/16;
+        deny all;
+        proxy_pass http://svc;
+    }
+    location /limited/ {
+        limit_req zone=mig burst=1 nodelay;
+        proxy_pass http://svc;
+    }
+    location /bots/ {
+        if ($http_user_agent ~* badbot) {
+            return 403;
+        }
+        proxy_pass http://svc;
+    }
+}
+
+# Plain HTTP only.
+server {
+    listen 80;
+    server_name plain.mig.test;
+    location / {
+        proxy_pass http://svc;
+    }
+}

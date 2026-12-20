@@ -1,0 +1,4 @@
+{"version":1,"listeners":[{"name":"web","address":"0.0.0.0:8000","protocol":"http"}],
+ "upstreams":[{"id":"u","tenant":"bench","targets":[{"address":"192.168.163.2:8080"}]}],
+ "routes":[{"id":"r","tenant":"bench","listeners":["web"],"hosts":["bench.test"],
+            "action":{"type":"forward","upstream":"u"}}]}

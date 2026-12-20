@@ -1,0 +1,41 @@
+---
+title: Ployrix Gateway
+description: A small reverse proxy with automatic HTTPS, an admin panel, a command line and a terminal UI.
+template: splash
+hero:
+  tagline: A reverse proxy and web host in one static Rust binary. Apache-2.0.
+  actions:
+    - text: Quick start
+      link: /start/quick-start/
+      icon: right-arrow
+    - text: Install
+      link: /install/
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+## Pick your path
+
+<CardGrid>
+  <Card title="I run the gateway" icon="rocket">
+    Start with the [quick start](/start/quick-start/), then [install](/install/) it on a server and read the [production checklist](/operate/production/).
+  </Card>
+  <Card title="I build or contribute" icon="seti:rust">
+    Read the [repository layout](/develop/repository/) and the [build and test commands](/develop/build-and-test/).
+  </Card>
+  <Card title="I configure sites" icon="setting">
+    The [config file](/configure/config-file/), [routing](/configure/routing/) and [TLS](/configure/tls-acme/) pages cover most needs.
+  </Card>
+  <Card title="I help translate" icon="translate">
+    See [Translating the documentation](/develop/translating/).
+  </Card>
+</CardGrid>
+
+## What it does
+
+- Forwards HTTP requests to your backends, with load balancing and health checks.
+- Gets and renews HTTPS certificates by itself (ACME).
+- Serves static files and PHP sites.
+- Applies every configuration change whole or not at all.
+- Comes with an admin panel, a command line, a terminal UI and an installer.

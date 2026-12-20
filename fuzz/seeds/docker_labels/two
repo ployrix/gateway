@@ -1,0 +1,10 @@
+ployrix.gateway.enable=true
+ployrix.gateway.hosts=a.example.com,b.lan
+ployrix.gateway.path=/api
+ployrix.gateway.strip_path=true
+ployrix.gateway.rate_limit=5/10
+
+ployrix.gateway.enable=true
+ployrix.gateway.hosts=a.example.com
+ployrix.gateway.tls=off
+ployrix.gateway.request_headers.X-A=1

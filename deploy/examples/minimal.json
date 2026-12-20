@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}],
+  "upstreams": [{"id": "app", "tenant": "me", "targets": [{"address": "127.0.0.1:8080"}]}],
+  "routes": [{"id": "site", "tenant": "me", "listeners": ["web"], "hosts": ["*"],
+              "action": {"type": "forward", "upstream": "app"}}]
+}

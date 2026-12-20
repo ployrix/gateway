@@ -1,0 +1,25 @@
+[package]
+name = "ployrix-smtp"
+description = "Shared minimal RFC 5321 SMTP notification client (implicit TLS, STARTTLS, AUTH PLAIN/LOGIN)"
+version.workspace = true
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "deny"
+unimplemented = "deny"
+
+[dependencies]
+ployrix-security = { path = "../security" }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+httpdate = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"

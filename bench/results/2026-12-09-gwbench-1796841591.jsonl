@@ -1,0 +1,3 @@
+{"round":1,"proxy":"ployrix-gateway","cpu_pct":139,"mem_peak_mib":8.0,"result":{"connections":64,"errors":0,"max_us":9319,"p50_us":567,"p90_us":884,"p999_us":2161,"p99_us":1362,"requests":1595305,"rps":106354.0,"seconds":15}}
+{"round":2,"proxy":"ployrix-gateway","cpu_pct":138,"mem_peak_mib":7.2,"result":{"connections":64,"errors":0,"max_us":5935,"p50_us":585,"p90_us":934,"p999_us":2285,"p99_us":1464,"requests":1537811,"rps":102521.0,"seconds":15}}
+{"round":3,"proxy":"ployrix-gateway","cpu_pct":140,"mem_peak_mib":7.2,"result":{"connections":64,"errors":0,"max_us":7487,"p50_us":562,"p90_us":887,"p999_us":2331,"p99_us":1367,"requests":1603088,"rps":106873.0,"seconds":15}}

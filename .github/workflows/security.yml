@@ -1,0 +1,128 @@
+name: Security
+
+# Dependency advisories on every change of the lockfile and once a week
+# (an advisory can appear without a commit); a secret scan of every pull
+# request, of the default branch and, once a week, of the whole history; a
+# short fuzz pass once a week. Licences, bans and sources are checked on
+# every pull request by CI's `deny` job.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Which files of a pull request changed: the advisory check runs for the
+  # dependency files only (and always on the schedule or by hand).
+  advisories:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # On a pull request: only when the dependency files changed.
+      - id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ] || ! git diff --quiet "$BASE"...HEAD -- \
+              Cargo.lock deny.toml .cargo/audit.toml .github/workflows/security.yml; then
+            echo "run=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=no" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        if: steps.changed.outputs.run == 'yes'
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.changed.outputs.run == 'yes'
+        with:
+          key: audit
+      - run: cargo install --locked cargo-audit --version 0.23.0
+        if: steps.changed.outputs.run == 'yes'
+      # Exceptions, each with its reason, are in .cargo/audit.toml. Warnings
+      # (unmaintained, yanked) fail too: they are decided, not scrolled past.
+      - run: cargo audit --deny warnings
+        if: steps.changed.outputs.run == 'yes'
+
+  # Secrets committed by mistake. gitleaks runs from its own image, named
+  # by digest (ghcr.io/gitleaks/gitleaks v8.30.1; to move to a newer one:
+  # `docker pull ghcr.io/gitleaks/gitleaks:<tag>`, then `docker buildx
+  # imagetools inspect` for the index digest), without network access and
+  # with the repository mounted read-only. Rules and the few exceptions
+  # (keys made for tests) are in .github/gitleaks.toml.
+  secrets:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Whole history: a secret removed by a later commit is still out.
+          fetch-depth: 0
+      - name: Files as they are
+        run: |
+          docker run --rm --network none --read-only -v "$PWD":/repo:ro -w /repo "$GITLEAKS_IMAGE" \
+            dir /repo --config /repo/.github/gitleaks.toml --redact --no-banner --exit-code 1
+      - name: Every commit
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp -v "$PWD":/repo:ro -w /repo \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            "$GITLEAKS_IMAGE" \
+            git /repo --config /repo/.github/gitleaks.toml --redact --no-banner --exit-code 1
+
+  fuzz:
+    # Not on pull requests or pushes: a minute for every target.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A dated nightly (cargo-fuzz needs one), so that a run can be
+      # repeated; move the date forward from time to time. scripts/fuzz.sh
+      # asks rustup for the toolchain named `nightly`, hence the link.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-12-05
+      - run: rustup toolchain link nightly "$(rustc +nightly-2026-12-05 --print sysroot)"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fuzz
+          workspaces: fuzz
+      - run: cargo install --locked cargo-fuzz --version 0.13.2
+      # Every [[bin]] of fuzz/Cargo.toml. The script goes on to the next
+      # target after a crash and fails at the end if any target crashed or
+      # left an input under fuzz/artifacts.
+      - name: Fuzz every target for a minute
+        run: scripts/fuzz.sh 60
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          retention-days: 14

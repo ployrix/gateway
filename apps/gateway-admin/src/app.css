@@ -1,0 +1,1144 @@
+@import 'tailwindcss';
+
+/* Words that appear in code/text but are not used as classes; keep their utilities out of the bundle. */
+@source not inline('{container,filter,visible,static,lowercase}');
+
+/*
+ * Geist, shipped inside the binary (Latin and Latin Extended only, upright; about 90 kB):
+ * the panel opens offline, so no font is fetched from elsewhere.
+ */
+@font-face {
+  font-family: 'Geist';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('../node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Geist';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('../node_modules/@fontsource-variable/geist/files/geist-latin-ext-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('../node_modules/@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('../node_modules/@fontsource-variable/geist-mono/files/geist-mono-latin-ext-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+/*
+ * Design tokens. Components use semantic names (bg-surface, text-muted,
+ * border-line, bg-ok-soft, shadow-card ...), never raw colors, so the light
+ * (default) and dark themes are defined in one place.
+ */
+@theme inline {
+  /* Spacing scale: every spacing step is 1.125x Tailwind's, so a 32 px
+     control is 36 px; xs text is 13 px. */
+  --spacing: 0.28125rem;
+  --color-bg: var(--p-bg);
+  --color-surface: var(--p-surface);
+  --color-raised: var(--p-raised);
+  --color-sunken: var(--p-sunken);
+  --color-hover: var(--p-hover);
+  --color-selected: var(--p-selected);
+  --color-line: var(--p-line);
+  --color-line-strong: var(--p-line-strong);
+  --color-fg: var(--p-fg);
+  --color-muted: var(--p-muted);
+  --color-faint: var(--p-faint);
+  --color-accent: var(--p-accent);
+  --color-accent-hover: var(--p-accent-hover);
+  --color-accent-fg: var(--p-accent-fg);
+  --color-accent-soft: var(--p-accent-soft);
+  --color-link: var(--p-link);
+  --color-link-hover: var(--p-link-hover);
+  --color-brand: var(--p-brand);
+  --color-sidebar: var(--p-sidebar);
+  --text-color-brand: var(--p-brand-ink);
+  --color-brand-deep: var(--p-brand-deep);
+  --color-brand-soft: var(--p-brand-soft);
+  --color-ok: var(--p-ok);
+  --color-ok-soft: var(--p-ok-soft);
+  --color-warn: var(--p-warn);
+  --color-warn-soft: var(--p-warn-soft);
+  --color-bad: var(--p-bad);
+  --color-bad-soft: var(--p-bad-soft);
+  --color-busy: var(--p-busy);
+  --color-busy-soft: var(--p-busy-soft);
+  /*
+   * As text these colours use an "ink" shade: the fills above are the brand and status colours
+   * as specified, and their ink is dark enough for WCAG AA (4.5:1) on the light surfaces.
+   */
+  --text-color-accent: var(--p-accent-ink);
+  --text-color-accent-hover: var(--p-accent-hover-ink);
+  --text-color-ok: var(--p-ok-ink);
+  --text-color-warn: var(--p-warn-ink);
+  --text-color-faint: var(--p-faint-ink);
+  /* Borders carry structure; panels lift a hair, overlays (menus, dialogs) more. */
+  --shadow-xs: var(--p-shadow-xs);
+  --shadow-card: var(--p-shadow-card);
+  --shadow-pop: var(--p-shadow-pop);
+  /* One radius scale, 4 to 8px: chips 4, controls 6, panels, menus and dialogs 8. */
+  --radius-sm: 4px;
+  --radius-md: 5px;
+  --radius-lg: 6px;
+  --radius-xl: 8px;
+  --radius-2xl: 8px;
+  /* The small size is 13px: 12px is kept for chips, table headers and eyebrows only. */
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.125rem;
+  --font-sans: 'Geist', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: 'Geist Mono', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/*
+ * Light is the product default; dark only when chosen (or "system" on a dark OS).
+ * Neutral surfaces in three steps (page, panel, well) with a hairline lift. `accent` is the
+ * Ployrix orange as an action: the primary button, the selected row, tab and option; `brand`
+ * is the logo orange (focus ring, small marks). Status colours (ok, warn, bad, busy) only ever
+ * mean live state, and orange never does.
+ */
+:root {
+  color-scheme: light;
+  /* Chrome (sidebar and the gutter), the inset workspace, objects on it, overlays. */
+  --p-sidebar: #f3f3f5;
+  --p-bg: #fcfcfd;
+  --p-surface: #ffffff;
+  --p-raised: #ffffff;
+  --p-sunken: #f5f5f7;
+  --p-hover: #efeff2;
+  --p-selected: #e9e9ed;
+  --p-line: #e6e6ea;
+  --p-line-strong: #d6d6dd;
+  --p-fg: #15161a;
+  --p-muted: #5e616d;
+  --p-faint: #9a9da8;
+  --p-faint-ink: #6b6e7a;
+  /* Ployrix orange: the primary action (dark text on it, 7.2:1) and the selected outline. */
+  --p-accent: var(--brand-custom, #ff782b);
+  --p-accent-hover: var(--brand-custom, #ff8a47);
+  --p-accent-ink: var(--brand-custom-ink-light, #c2410c);
+  --p-accent-hover-ink: #9a3412;
+  --p-accent-fg: #ffffff;
+  --p-accent-soft: #fff2ea;
+  --p-link: #15161a;
+  --p-link-hover: #000000;
+  --p-brand: var(--brand-custom, #ff782b);
+  --p-brand-ink: var(--brand-custom-ink-light, #c2410c);
+  --p-brand-deep: var(--brand-custom, #c2410c);
+  --p-brand-soft: #fff2ea;
+  --p-ok: #1f9d62;
+  --p-ok-ink: #15803d;
+  --p-ok-soft: #ecf9f2;
+  --p-warn: #d48a10;
+  --p-warn-ink: #b45309;
+  --p-warn-soft: #fdf6e7;
+  --p-bad: #c92a31;
+  --p-bad-soft: #fdf0f0;
+  --p-busy: #2563eb;
+  --p-busy-soft: #edf3fe;
+  --p-shadow-xs: 0 1px 2px rgb(16 17 20 / 0.06);
+  --p-shadow-pop: 0 0 0 1px rgb(16 17 20 / 0.05), 0 12px 32px -12px rgb(16 17 20 / 0.24);
+  --p-shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 8px 24px -8px rgb(16 24 40 / 0.1);
+  --p-glow: transparent;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='system'] {
+    color-scheme: dark;
+    --p-sidebar: #131419;
+    --p-bg: #15161b;
+    --p-surface: #1a1b21;
+    --p-raised: #1e2028;
+    --p-sunken: #101114;
+    --p-hover: #22242c;
+    --p-selected: #24262f;
+    --p-line: #292b33;
+    --p-line-strong: #363842;
+    --p-fg: #f1f2f4;
+    --p-muted: #a0a3ae;
+    --p-faint: #727683;
+    --p-faint-ink: #868a97;
+    --p-accent: var(--brand-custom, #ff782b);
+    --p-accent-hover: var(--brand-custom, #ff8a47);
+    --p-accent-ink: var(--brand-custom-ink-dark, #ff8a47);
+    --p-accent-hover-ink: #ffb183;
+    --p-accent-fg: #ffffff;
+    --p-accent-soft: #2a1a10;
+    --p-link: #f1f2f4;
+    --p-link-hover: #ffffff;
+    --p-brand: var(--brand-custom, #ff782b);
+    --p-brand-ink: var(--brand-custom-ink-dark, #ff8a47);
+    --p-brand-deep: var(--brand-custom, #c2410c);
+    --p-brand-soft: #2a1a10;
+    --p-ok: #36c98f;
+    --p-ok-ink: #4fd6a0;
+    --p-ok-soft: #12271f;
+    --p-warn: #e8b45d;
+    --p-warn-ink: #efc47a;
+    --p-warn-soft: #2a2316;
+    --p-bad: #ef646b;
+    --p-bad-soft: #2d1719;
+    --p-busy: #6ea8fe;
+    --p-busy-soft: #13213a;
+    --p-shadow-xs: 0 1px 2px rgb(0 0 0 / 0.3);
+    --p-shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.04), 0 16px 40px -12px rgb(0 0 0 / 0.7);
+    --p-shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.035), 0 1px 2px rgb(0 0 0 / 0.25);
+    --p-glow: transparent;
+  }
+}
+
+/* `.theme-dark` gives one region the dark palette in any theme (the terminal). */
+:root[data-theme='dark'],
+.theme-dark {
+  color-scheme: dark;
+  --p-sidebar: #131419;
+  --p-bg: #15161b;
+  --p-surface: #1a1b21;
+  --p-raised: #1e2028;
+  --p-sunken: #101114;
+  --p-hover: #22242c;
+  --p-selected: #24262f;
+  --p-line: #292b33;
+  --p-line-strong: #363842;
+  --p-fg: #f1f2f4;
+  --p-muted: #a0a3ae;
+  --p-faint: #727683;
+  --p-faint-ink: #868a97;
+  --p-accent: var(--brand-custom, #ff782b);
+  --p-accent-hover: var(--brand-custom, #ff8a47);
+  --p-accent-ink: var(--brand-custom-ink-dark, #ff8a47);
+  --p-accent-hover-ink: #ffb183;
+  --p-accent-fg: #ffffff;
+  --p-accent-soft: #2a1a10;
+  --p-link: #f1f2f4;
+  --p-link-hover: #ffffff;
+  --p-brand: var(--brand-custom, #ff782b);
+  --p-brand-ink: var(--brand-custom-ink-dark, #ff8a47);
+  --p-brand-deep: var(--brand-custom, #c2410c);
+  --p-brand-soft: #2a1a10;
+  --p-ok: #36c98f;
+  --p-ok-ink: #4fd6a0;
+  --p-ok-soft: #12271f;
+  --p-warn: #e8b45d;
+  --p-warn-ink: #efc47a;
+  --p-warn-soft: #2a2316;
+  --p-bad: #ef646b;
+  --p-bad-soft: #2d1719;
+  --p-busy: #6ea8fe;
+  --p-busy-soft: #13213a;
+  --p-shadow-xs: 0 1px 2px rgb(0 0 0 / 0.3);
+  --p-shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.04), 0 16px 40px -12px rgb(0 0 0 / 0.7);
+  --p-shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.035), 0 1px 2px rgb(0 0 0 / 0.25);
+  --p-glow: transparent;
+}
+
+/*
+ * The sidebar skin: the product's design, the same in both themes. Colours were measured from
+ * the reference: a violet-black that warms toward the bottom, raised cards, near-white text.
+ */
+.sidebar-skin {
+  --p-sidebar: #161421;
+  --p-surface: #211e2b;
+  --p-raised: #24212e;
+  --p-hover: #24202e;
+  --p-line: #2e2a3a;
+  --p-line-strong: #3d3849;
+  --p-fg: #f5f6f8;
+  --p-muted: #b4b0c2;
+  --p-faint: #8a8699;
+  --p-faint-ink: #a29eb1;
+  background: linear-gradient(180deg, #161421 0%, #1a1721 45%, #221a24 75%, #2b1c25 100%);
+}
+.sidebar-skin .nav-on {
+  background: #843a26;
+  box-shadow: inset 0 0 0 1px rgb(255 140 90 / 0.18);
+}
+
+@layer base {
+  /* Browsers keep a fieldset as wide as its longest content, which pushes the page sideways. */
+  fieldset {
+    min-width: 0;
+  }
+  html,
+  body {
+    background: var(--p-sidebar);
+    color: var(--p-fg);
+  }
+  body {
+    @apply font-sans antialiased;
+    font-size: 14px;
+    line-height: 1.5;
+    font-feature-settings: 'ss01', 'cv11';
+    text-rendering: optimizeLegibility;
+    overflow-x: hidden;
+  }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+  p {
+    text-wrap: pretty;
+  }
+  ::selection {
+    background: color-mix(in srgb, var(--p-brand) 22%, transparent);
+  }
+  :focus-visible {
+    outline: 2px solid var(--p-brand);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  /* A select styled as text inside a framed label: the frame shows the focus instead. */
+  .select-wrap:has(select:focus-visible) {
+    outline: 2px solid var(--p-brand);
+    outline-offset: 2px;
+  }
+  button:not(:disabled),
+  [role='button'],
+  summary {
+    cursor: pointer;
+  }
+  code,
+  kbd {
+    @apply font-mono;
+    font-size: 0.92em;
+  }
+  strong {
+    font-weight: 600;
+  }
+  dialog {
+    @apply rounded-xl border border-line bg-raised text-fg shadow-pop;
+  }
+  dialog::backdrop {
+    background: rgb(9 9 11 / 0.5);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--p-line-strong) transparent;
+  }
+}
+
+@layer components {
+  /* Controls: 32px high, 13px/500, 6px radius. */
+  /*
+   * V6 buttons (design reference, 2026-12-06). One shape: 10 px corners, semibold labels.
+   *   .btn              secondary: white, hairline border
+   *   .btn-primary      orange gradient, white label
+   *   .btn-tertiary     soft orange, orange label
+   *   .btn-ghost        no frame until hovered
+   *   .btn-destructive  soft red, red label (.btn-danger is the same)
+   * Sizes: .btn-sm 32 px, .btn 36 px, .btn-lg 44 px; .btn-icon makes any of them square.
+   * States: hover, :active (pressed), :focus-visible (orange ring), :disabled (grey),
+   * aria-busy="true" (loading: keeps its colour, no pointer).
+   */
+  .btn {
+    --btn-fill: var(--brand-custom, #ee6326);
+    @apply inline-flex h-8 items-center justify-center gap-2 rounded-[10px] border border-line-strong bg-surface px-4 text-[14px] leading-5 font-semibold whitespace-nowrap text-fg disabled:cursor-not-allowed;
+    box-shadow: 0 1px 2px rgb(16 24 40 / 0.05);
+    transition:
+      background-color 140ms cubic-bezier(0.23, 1, 0.32, 1),
+      border-color 140ms cubic-bezier(0.23, 1, 0.32, 1),
+      box-shadow 140ms cubic-bezier(0.23, 1, 0.32, 1),
+      color 140ms cubic-bezier(0.23, 1, 0.32, 1),
+      transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .btn :where(svg) {
+    @apply size-4 shrink-0;
+  }
+  .btn:hover:not(:disabled) {
+    background-color: var(--p-hover);
+    border-color: var(--p-faint);
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(0.5px);
+    background-color: var(--p-selected);
+  }
+  .btn:focus-visible {
+    outline: none;
+    border-color: var(--btn-fill);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--btn-fill) 25%, transparent);
+  }
+  .btn:disabled,
+  .btn[aria-disabled='true'] {
+    background: var(--p-sunken) !important;
+    border-color: transparent !important;
+    color: var(--p-faint-ink) !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+  .btn[aria-busy='true'] {
+    cursor: progress;
+  }
+  .btn-sm {
+    @apply h-7 gap-1.5 rounded-[9px] px-3 text-[13px];
+  }
+  .btn-sm :where(svg) {
+    @apply size-3.5;
+  }
+  .btn-lg {
+    @apply h-10 gap-2 rounded-xl px-5 text-[15px];
+  }
+  .btn-icon {
+    @apply aspect-square px-0;
+  }
+
+  /* The label is white, so the fill is the documented action orange (#CC4A0A, 4.6:1 with white)
+     and the gradient only darkens from it: the lighter #EE6326 fill gives 3.3:1. */
+  .btn-primary {
+    --btn-fill: var(--brand-custom, #cc4a0a);
+    @apply text-white;
+    border-color: color-mix(in oklab, var(--btn-fill) 88%, black);
+    background-color: var(--btn-fill);
+    background-image: linear-gradient(180deg, var(--btn-fill), color-mix(in oklab, var(--btn-fill) 88%, black));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.22),
+      0 1px 2px color-mix(in srgb, var(--btn-fill) 30%, transparent),
+      0 4px 12px -4px color-mix(in srgb, var(--btn-fill) 55%, transparent);
+    text-shadow: 0 1px 1px rgb(0 0 0 / 0.12);
+  }
+  .btn-primary:hover:not(:disabled) {
+    border-color: color-mix(in oklab, var(--btn-fill) 80%, black);
+    background-color: color-mix(in oklab, var(--btn-fill) 92%, black);
+    background-image: linear-gradient(180deg, color-mix(in oklab, var(--btn-fill) 94%, black), color-mix(in oklab, var(--btn-fill) 82%, black));
+  }
+  .btn-primary:active:not(:disabled) {
+    background-image: none;
+    background-color: color-mix(in oklab, var(--btn-fill) 82%, black);
+    box-shadow: inset 0 2px 4px rgb(0 0 0 / 0.18);
+  }
+  .btn-primary:focus-visible {
+    border-color: color-mix(in oklab, var(--btn-fill) 80%, black);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.22),
+      0 0 0 3px color-mix(in srgb, var(--btn-fill) 30%, transparent);
+  }
+
+  .btn-tertiary {
+    @apply border-transparent bg-brand-soft text-brand;
+    box-shadow: none;
+  }
+  .btn-tertiary:hover:not(:disabled) {
+    border-color: transparent;
+    background-color: color-mix(in srgb, var(--btn-fill) 16%, var(--p-surface));
+  }
+  .btn-tertiary:active:not(:disabled) {
+    background-color: color-mix(in srgb, var(--btn-fill) 22%, var(--p-surface));
+  }
+
+  .btn-ghost {
+    @apply border-transparent bg-transparent font-medium;
+    box-shadow: none;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    @apply border-transparent bg-hover;
+  }
+
+  .btn-danger,
+  .btn-destructive {
+    @apply border-transparent bg-bad-soft text-bad;
+    box-shadow: none;
+  }
+  .btn-danger:hover:not(:disabled),
+  .btn-destructive:hover:not(:disabled) {
+    border-color: transparent;
+    background-color: color-mix(in srgb, var(--p-bad) 16%, var(--p-surface));
+  }
+  .btn-danger:active:not(:disabled),
+  .btn-destructive:active:not(:disabled) {
+    background-color: color-mix(in srgb, var(--p-bad) 22%, var(--p-surface));
+  }
+  .btn-danger:focus-visible,
+  .btn-destructive:focus-visible {
+    border-color: var(--p-bad);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--p-bad) 22%, transparent);
+  }
+  /* A spinning ring for a loading button: <span class="spinner"></span>. */
+  .spinner {
+    @apply inline-block size-4 shrink-0 animate-spin rounded-full border-2 border-current border-r-transparent;
+  }
+  /* V6 panels: 16 px corners, a whisper of a border and a soft floating shadow. */
+  .card {
+    @apply rounded-2xl border border-line bg-surface shadow-card;
+  }
+  /* A card that can be picked (a service in a list): orange edge and halo when chosen. */
+  .card[data-selected='true'] {
+    border-color: var(--p-brand);
+    box-shadow:
+      0 0 0 3px color-mix(in srgb, var(--p-brand) 14%, transparent),
+      var(--p-shadow-card);
+  }
+  /* A tinted square holding an icon (stat cards, list rows): data-tone picks the colour. */
+  .icon-tile {
+    --tile: var(--p-brand);
+    @apply grid size-12 shrink-0 place-items-center rounded-xl;
+    color: var(--tile);
+    background: color-mix(in srgb, var(--tile) 11%, var(--p-surface));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tile) 10%, transparent);
+  }
+  .icon-tile[data-tone='ok'] {
+    --tile: var(--p-ok);
+  }
+  .icon-tile[data-tone='warn'] {
+    --tile: var(--p-warn);
+  }
+  .icon-tile[data-tone='bad'] {
+    --tile: var(--p-bad);
+  }
+  .icon-tile[data-tone='busy'] {
+    --tile: var(--p-busy);
+  }
+  .icon-tile[data-tone='violet'] {
+    --tile: #7c3aed;
+  }
+  .icon-tile[data-tone='neutral'] {
+    --tile: var(--p-muted);
+  }
+  /* A keyboard shortcut beside an action. */
+  .kbd {
+    @apply inline-flex h-5 items-center rounded-md border border-line bg-sunken px-1.5 font-mono text-[11.5px] text-muted;
+  }
+  /* A panel's title bar: title left, actions right. */
+  .panel-head {
+    @apply flex min-h-14 flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5;
+  }
+  /*
+   * A padded panel whose first child is its title gets the same title bar as `.panel-head`:
+   * the title runs edge to edge with a rule under it.
+   */
+  .card.p-4 > h2.h2:first-child,
+  .card.p-4 > .panel-title:first-child {
+    margin: calc(var(--spacing) * -4) calc(var(--spacing) * -4) calc(var(--spacing) * 4) !important;
+    padding: 0.75rem calc(var(--spacing) * 4);
+    border-bottom: 1px solid var(--p-line);
+  }
+  /* V4: figures are stat cards (real numbers only): bordered, 24 px values. Callers' grid
+     column utilities still apply; without them the cards fill the row. */
+  .statbar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: 1rem;
+  }
+  .statbar > * {
+    @apply rounded-2xl border border-line bg-surface p-5 shadow-card;
+    transition:
+      border-color 140ms ease,
+      transform 140ms ease;
+  }
+  /* Five or more figures in a row are narrow: the icon tile sits above the words. */
+  .statbar:has(> :nth-child(5)) > * {
+    /* over the cards' own flex utilities */
+    flex-direction: column !important;
+    align-items: flex-start !important;
+    gap: 0.75rem !important;
+    padding: 1rem;
+  }
+  /* The words keep the card's width (and their ellipsis) in the stacked layout. */
+  .statbar:has(> :nth-child(5)) > * > div {
+    align-self: stretch;
+  }
+  .statbar:has(> :nth-child(5)) > * p:first-child {
+    /* over the label's own size utility */
+    font-size: 13px !important;
+  }
+  .statbar:has(> :nth-child(5)) .icon-tile {
+    @apply size-10 rounded-[10px];
+  }
+  .statbar > a:hover {
+    border-color: var(--p-line-strong);
+    transform: translateY(-1px);
+  }
+  /* `.rail` once drew a status bar down a card's edge; state is now the dot and the word. */
+  .rail {
+    position: relative;
+  }
+  /* Tables: 14px rows, quiet headers, tabular numbers. */
+  .table {
+    @apply w-full text-left text-[14px];
+    font-variant-numeric: tabular-nums;
+  }
+  .table th {
+    @apply sticky top-0 z-10 h-10 border-b border-line bg-sunken px-3 py-2 text-[12px] first:pl-4 last:pr-4 font-semibold tracking-[0.04em] whitespace-nowrap text-muted uppercase;
+  }
+  /* Sort buttons in a header read like the header. */
+  .table th button {
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+  }
+  .table td {
+    @apply h-13 border-b border-line px-3 py-2.5 align-middle first:pl-4 last:pr-4;
+  }
+  .table tr:last-child td {
+    @apply border-b-0;
+  }
+  .table tbody tr {
+    transition: background-color 80ms ease;
+  }
+  .table tbody tr:hover {
+    background: var(--p-hover);
+  }
+  /* A row that is a message (loading, empty, error, no match) is not something to point at. */
+  .table tbody tr.table-note:hover,
+  .explorer .table tbody tr.table-note:focus-within {
+    background: transparent;
+  }
+  /*
+   * Row actions: the unlabelled last column. Quiet text buttons on one line, no frames (a frame per
+   * action per row reads as a second table); they come forward with the row under the pointer or
+   * the focus, and the destructive one stays red. Always visible, so touch and keyboard see them.
+   */
+  .table td.row-actions {
+    @apply w-px py-1.5 pl-0 whitespace-nowrap;
+  }
+  .table td.row-actions > * {
+    flex-wrap: nowrap !important;
+    gap: 0.125rem !important;
+  }
+  .table td.row-actions .btn:not(.btn-primary) {
+    @apply h-7 border-transparent bg-transparent px-2 text-[13px] font-medium text-muted;
+    box-shadow: none;
+  }
+  .table tbody tr:hover td.row-actions .btn:not(.btn-primary, .btn-danger, .btn-destructive):not(:disabled),
+  .table tbody tr:focus-within td.row-actions .btn:not(.btn-primary, .btn-danger, .btn-destructive):not(:disabled) {
+    color: var(--p-fg);
+  }
+  .table td.row-actions .btn:not(.btn-primary, .btn-danger, .btn-destructive):hover:not(:disabled) {
+    border-color: transparent;
+    background-color: var(--p-selected);
+    color: var(--p-fg);
+  }
+  .table td.row-actions :is(.btn-danger, .btn-destructive):not(:disabled),
+  .table tbody tr:hover td.row-actions :is(.btn-danger, .btn-destructive):not(:disabled),
+  .table tbody tr:focus-within td.row-actions :is(.btn-danger, .btn-destructive):not(:disabled) {
+    color: var(--p-bad);
+  }
+  .table td.row-actions :is(.btn-danger, .btn-destructive):hover:not(:disabled) {
+    background-color: var(--p-bad-soft);
+    color: var(--p-bad);
+  }
+  .table td.row-actions .btn:not(.btn-primary):disabled {
+    background: transparent !important;
+  }
+  /* A row picked for the side inspector. */
+  .table tbody tr[data-selected='true'] {
+    background: var(--p-selected);
+  }
+  /* V4 explorer: toolbar on the page, the table in one framed box. */
+  .explorer .table-frame {
+    @apply overflow-hidden rounded-xl border border-line bg-surface shadow-card;
+  }
+  .explorer .table tr:last-child td {
+    @apply border-b-0;
+  }
+  .explorer .table tbody tr:focus-within {
+    background: var(--p-hover);
+  }
+  /* Key/value facts: label column muted, values in the foreground. */
+  .facts {
+    @apply grid grid-cols-[minmax(7rem,max-content)_1fr] gap-x-5 gap-y-2.5 text-[14px];
+  }
+  .facts dt {
+    @apply text-muted;
+  }
+  .facts dd {
+    @apply min-w-0 break-words;
+  }
+  /* Rows of list cards react to the pointer. */
+  ul.card > li {
+    transition: background-color 0.12s ease;
+  }
+  ul.card > li:hover {
+    background: var(--p-hover);
+  }
+  ul.card > li:first-child {
+    @apply rounded-t-[12px];
+  }
+  ul.card > li:last-child {
+    @apply rounded-b-[12px];
+  }
+  /* V6 form controls (design reference, 2026-12-06): 36 px fields on the surface, a soft
+     shadow, an orange border and halo on focus, red with a red halo when invalid. */
+  .input {
+    @apply h-8 w-full rounded-[10px] border border-line-strong bg-surface px-3.5 text-[14px] leading-5 text-fg shadow-xs transition-[border-color,box-shadow,background-color] placeholder:text-faint;
+    --field-fill: var(--brand-custom, #ee6326);
+  }
+  .input-sm {
+    @apply h-7 rounded-[9px] px-2.5 text-[13px];
+  }
+  .input-lg {
+    @apply h-10 rounded-xl px-4 text-[15px];
+  }
+  textarea.input,
+  select.input[multiple] {
+    @apply h-auto py-2 leading-[1.45];
+  }
+  .input:hover:not(:disabled):not(:focus-visible):not([readonly]) {
+    border-color: var(--p-faint);
+  }
+  .input:focus-visible,
+  .input:focus {
+    outline: none;
+    border-color: var(--field-fill);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--field-fill) 20%, transparent);
+  }
+  .input:disabled {
+    @apply cursor-not-allowed bg-sunken text-faint shadow-none;
+  }
+  .input[readonly] {
+    @apply bg-sunken shadow-none;
+  }
+  .input[aria-invalid='true'] {
+    @apply border-bad;
+    --field-fill: var(--p-bad);
+  }
+  /* Selects draw their own chevron. */
+  select.input:not([multiple]) {
+    @apply cursor-pointer appearance-none pr-9;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238b8d98' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.7rem center;
+    background-size: 16px;
+  }
+  /* A field with a leading icon: <div class="input-wrap"><Icon/><input class="input"/></div>. */
+  .input-wrap {
+    @apply relative flex items-center;
+  }
+  .input-wrap > svg {
+    @apply pointer-events-none absolute left-3 size-4 text-faint;
+  }
+  .input-wrap > .input {
+    @apply pl-9;
+  }
+  .input-wrap:focus-within > svg {
+    @apply text-fg;
+  }
+
+  /* Checkboxes and radios: 18 px, an orange fill with a white mark when chosen. */
+  input[type='checkbox']:not([role='switch']),
+  input[type='radio'] {
+    --field-fill: var(--brand-custom, #ee6326);
+    @apply m-0 inline-grid size-[18px] shrink-0 cursor-pointer appearance-none border-[1.5px] border-line-strong bg-surface align-middle shadow-xs transition-[background-color,border-color,box-shadow];
+  }
+  input[type='checkbox']:not([role='switch']) {
+    border-radius: 5px;
+  }
+  input[type='radio'] {
+    border-radius: 9999px;
+  }
+  input[type='checkbox']:not([role='switch']):hover:not(:disabled):not(:checked),
+  input[type='radio']:hover:not(:disabled):not(:checked) {
+    border-color: var(--field-fill);
+  }
+  input[type='checkbox']:not([role='switch']):checked,
+  input[type='checkbox']:not([role='switch']):indeterminate {
+    border-color: var(--field-fill);
+    background-color: var(--field-fill);
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 12px;
+  }
+  input[type='checkbox']:not([role='switch']):checked {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
+  }
+  input[type='checkbox']:not([role='switch']):indeterminate {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round'%3E%3Cpath d='M6 12h12'/%3E%3C/svg%3E");
+  }
+  input[type='radio']:checked {
+    border-color: var(--field-fill);
+    background: radial-gradient(circle, var(--field-fill) 0 4px, var(--p-surface) 4.5px);
+  }
+  input[type='checkbox']:focus-visible,
+  input[type='radio']:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--field-fill) 25%, transparent);
+  }
+  input[type='checkbox']:disabled,
+  input[type='radio']:disabled {
+    @apply cursor-not-allowed opacity-50;
+  }
+  /* A destructive confirmation ticks red. */
+  input[type='checkbox'].accent-bad {
+    --field-fill: var(--p-bad);
+  }
+
+  /* Switch: <button class="switch" role="switch" aria-checked><span class="switch-thumb"/></button>,
+     or <input type="checkbox" role="switch">. Orange track when on, white thumb. */
+  .switch,
+  input[type='checkbox'][role='switch'] {
+    --field-fill: var(--brand-custom, #ee6326);
+    @apply relative inline-flex shrink-0 cursor-pointer appearance-none items-center rounded-full border-0 transition-colors duration-200;
+    width: 44px;
+    height: 24px;
+    padding: 2px;
+    background-color: color-mix(in srgb, var(--p-faint) 45%, var(--p-sunken));
+  }
+  .switch[aria-checked='true'] {
+    background-color: var(--field-fill);
+  }
+  .switch-thumb {
+    @apply block rounded-full bg-white transition-transform duration-200;
+    width: 20px;
+    height: 20px;
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+  }
+  .switch[aria-checked='true'] .switch-thumb {
+    transform: translateX(20px);
+  }
+  input[type='checkbox'][role='switch'] {
+    background-image: radial-gradient(circle at 12px 50%, white 0 9px, transparent 9.5px);
+    background-repeat: no-repeat;
+    background-position: 0 0;
+    transition: background-color 0.2s, background-position 0.2s;
+  }
+  input[type='checkbox'][role='switch']:checked {
+    background-color: var(--field-fill);
+    background-position: 20px 0;
+  }
+  .switch:focus-visible,
+  input[type='checkbox'][role='switch']:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--field-fill) 25%, transparent);
+  }
+  .switch:disabled,
+  input[type='checkbox'][role='switch']:disabled {
+    @apply cursor-not-allowed opacity-50;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .switch,
+    .switch-thumb,
+    input[type='checkbox'][role='switch'] {
+      transition: none;
+    }
+  }
+  /* Code editor: a transparent textarea over a highlighted copy of its text. */
+  .code {
+    @apply w-full overflow-auto rounded-lg border border-line-strong bg-sunken font-mono text-[13.5px] leading-5 text-fg transition-[border-color,box-shadow];
+    min-height: 4.5rem;
+  }
+  .code:hover:not(:focus-within) {
+    border-color: var(--p-faint);
+  }
+  .code:focus-within {
+    border-color: var(--p-brand);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--p-brand) 18%, transparent);
+  }
+  .code[data-invalid] {
+    @apply border-bad;
+  }
+  .code[data-invalid]:focus-within {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--p-bad) 18%, transparent);
+  }
+  .code-readonly {
+    @apply bg-sunken;
+  }
+  .code-inner {
+    @apply flex min-h-full w-max min-w-full;
+  }
+  .code-gutter {
+    @apply sticky left-0 z-10 flex shrink-0 flex-col border-r border-line bg-sunken px-2 py-2 text-right text-faint select-none;
+    min-width: 2.5rem;
+  }
+  .code-body {
+    @apply relative min-w-0 flex-1;
+  }
+  .code-body > pre,
+  .code-body > textarea {
+    @apply m-0 border-0 px-3 py-2 whitespace-pre;
+    font: inherit;
+    letter-spacing: inherit;
+    tab-size: 2;
+  }
+  .code-body > pre {
+    @apply pointer-events-none min-h-full;
+  }
+  .code-body > pre > div {
+    @apply min-h-5;
+  }
+  .code-body > textarea {
+    @apply absolute inset-0 block h-full w-full resize-none overflow-hidden bg-transparent text-transparent outline-none placeholder:text-faint;
+    caret-color: var(--p-fg);
+  }
+  .code-gutter .gut-bad {
+    @apply font-semibold text-bad;
+  }
+  .code-body > pre > .line-bad {
+    background: color-mix(in srgb, var(--p-bad) 10%, transparent);
+  }
+  .code-pop {
+    @apply absolute z-40 max-h-64 w-80 max-w-[calc(100%-1rem)] overflow-auto rounded-xl border border-line bg-raised p-1 text-left text-[14px] shadow-pop;
+  }
+  .code-pop [role='option'] {
+    @apply flex cursor-pointer items-baseline gap-2 rounded-md px-2 py-1 text-fg;
+  }
+  .code-pop [role='option'][aria-selected='true'] {
+    @apply bg-hover;
+  }
+  .tk-c {
+    @apply text-faint italic;
+  }
+  .tk-k {
+    @apply text-busy;
+  }
+  .tk-s {
+    @apply text-ok;
+  }
+  .tk-n {
+    @apply text-warn;
+  }
+  .tk-v {
+    @apply text-brand;
+  }
+  .tk-p {
+    @apply text-muted;
+  }
+  .label {
+    @apply mb-1.5 block text-[13.5px] font-semibold text-fg;
+  }
+  .field-hint {
+    @apply mt-1.5 text-[12.5px] text-muted;
+  }
+  .field-error {
+    @apply mt-1.5 flex items-center gap-1 text-[12.5px] font-medium text-bad;
+  }
+  .link {
+    @apply font-medium text-link underline decoration-line-strong underline-offset-[3px] hover:decoration-current;
+  }
+  /* Type scale: 11 · 12 · 13 · 14 · 20. Hierarchy from weight and colour first. */
+  /* V4 type: bold page titles, section titles that read as headings. */
+  .h1 {
+    @apply text-[28px] leading-9 font-bold tracking-[-0.025em];
+  }
+  .h2 {
+    @apply text-[18px] leading-6 font-bold tracking-[-0.015em];
+  }
+  .mono {
+    @apply font-mono text-[13.5px];
+  }
+  /* Small neutral label (kind, role, tag). */
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-lg bg-sunken px-2 py-0.5 text-[12.5px] leading-[18px] font-medium text-muted;
+  }
+  .chip[data-tone='brand'] {
+    @apply bg-brand-soft text-brand;
+  }
+  /* Section title above grouped content. */
+  /* Wordmark variants: dark lettering on light themes, white on dark ones. */
+  .logo-dark {
+    display: none;
+  }
+  :root[data-theme='dark'] .logo-light {
+    display: none;
+  }
+  :root[data-theme='dark'] .logo-dark {
+    display: block;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root[data-theme='system'] .logo-light {
+      display: none;
+    }
+    :root[data-theme='system'] .logo-dark {
+      display: block;
+    }
+  }
+  /* Thin brand line: top of the sign-in card, active navigation item. */
+  /* The selected sidebar item: a deep orange fill, the same in both themes. */
+  .nav-on {
+    background: color-mix(in oklab, var(--p-brand) 50%, black);
+  }
+  /* Compact sidebar: the label appears beside the icon on hover and focus. */
+  .nav-tip::after {
+    content: attr(data-tip);
+    visibility: hidden;
+    @apply pointer-events-none absolute top-1/2 left-full z-50 ml-3 -translate-y-1/2 rounded-md bg-fg px-2 py-1 text-xs font-medium whitespace-nowrap text-surface opacity-0 shadow-pop transition-opacity;
+  }
+  .nav-tip:hover::after,
+  .nav-tip:focus-visible::after {
+    visibility: visible;
+    @apply opacity-100;
+  }
+  .brand-bar {
+    background: var(--p-brand);
+  }
+  /* Breadcrumbs read as location, not as calls to action. */
+  nav[aria-label='Breadcrumb'] {
+    @apply text-faint;
+  }
+  nav[aria-label='Breadcrumb'] .link {
+    @apply font-normal text-faint no-underline;
+  }
+  nav[aria-label='Breadcrumb'] .link:hover {
+    @apply text-fg;
+  }
+  /* Section tabs under a page header: an underline for the current one. */
+  .tabs {
+    @apply mb-5 flex items-center gap-1 border-b border-line;
+  }
+  /* The tab list scrolls sideways on narrow screens; the fade says there is more. */
+  .tabs-scroll {
+    scrollbar-width: none;
+  }
+  .tabs-scroll::-webkit-scrollbar {
+    display: none;
+  }
+  @media (max-width: 639px) {
+    .tabs-scroll {
+      mask-image: linear-gradient(to right, #000 calc(100% - 2rem), transparent);
+    }
+  }
+  .tab {
+    @apply relative -mb-px inline-flex h-10 items-center gap-1.5 border-b-2 border-transparent px-3 text-[14px] font-medium whitespace-nowrap text-muted transition-colors;
+  }
+  .tab:hover {
+    @apply text-fg;
+  }
+  /* In a workspace top bar: no rule under the list, the selected tab a quiet fill. */
+  .tabs-bar {
+    @apply mb-0 border-b-0;
+  }
+  .tabs-bar .tab {
+    @apply mb-0 h-8 rounded-md border-b-0 px-3;
+  }
+  .tabs-bar .tab:hover {
+    @apply bg-hover;
+  }
+  .tabs-bar .tab[aria-selected='true'] {
+    @apply bg-brand-soft text-brand;
+  }
+  .tab[aria-selected='true'],
+  .tab[aria-current='page'] {
+    @apply border-brand text-fg;
+  }
+  /* V6 toggle (view and time-window switches): the chosen option is soft orange with an orange
+     label. <div class="seg" role="group"><button class="seg-item" aria-pressed>…</button></div> */
+  .seg {
+    @apply inline-flex shrink-0 gap-0.5 rounded-[10px] border border-line bg-surface p-[3px] shadow-xs;
+  }
+  .seg-item {
+    @apply inline-flex h-6 items-center justify-center gap-1.5 rounded-[7px] px-2.5 text-[13px] font-semibold whitespace-nowrap text-muted transition-colors;
+  }
+  .seg-item:hover {
+    @apply bg-hover text-fg;
+  }
+  .seg-item[aria-pressed='true'],
+  .seg-item[aria-checked='true'] {
+    @apply bg-brand-soft text-brand;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--p-brand) 25%, transparent);
+  }
+  /* V6 status and tags: a soft rounded tag, a dot and a word (colour never alone). */
+  .pill {
+    @apply inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[13px] leading-5 font-semibold whitespace-nowrap;
+  }
+  .pill[data-tone='ok'] {
+    @apply bg-ok-soft text-ok;
+  }
+  .pill[data-tone='warn'] {
+    @apply bg-warn-soft text-warn;
+  }
+  .pill[data-tone='bad'] {
+    @apply bg-bad-soft text-bad;
+  }
+  .pill[data-tone='busy'] {
+    @apply bg-busy-soft text-busy;
+  }
+  .pill[data-tone='brand'] {
+    @apply bg-brand-soft text-brand;
+  }
+  .pill[data-tone='neutral'] {
+    @apply bg-sunken text-muted;
+  }
+  /* Loading placeholder: a quiet block that breathes. */
+  .skeleton {
+    @apply animate-pulse rounded-md bg-sunken;
+  }
+  /*
+   * Dialogs: a title bar, a body, and the actions in a bar along the bottom. The bar is the
+   * last row of buttons in the body (or in its form), so every dialog gets it without markup.
+   */
+  .modal {
+    @apply overflow-hidden rounded-xl border border-line bg-raised text-fg shadow-pop;
+  }
+  /* A full-height panel from the right edge (details of a row). */
+  .modal.drawer {
+    @apply m-0 ms-auto h-dvh max-h-dvh w-full max-w-xl rounded-none border-y-0 border-e-0;
+  }
+  .modal.drawer .modal-body {
+    max-height: calc(100dvh - 4.25rem);
+  }
+  .modal-head {
+    @apply flex items-start justify-between gap-4 border-b border-line px-4 py-3;
+  }
+  .modal-body {
+    @apply max-h-[75dvh] overflow-y-auto px-4 pt-4 pb-4 text-[14px];
+  }
+  .modal-body > .justify-end:last-child,
+  .modal-body > form:last-child > .justify-end:last-child {
+    @apply sticky -bottom-4 -mx-4 mt-4 -mb-4 border-t border-line bg-sunken px-4 py-2.5;
+  }
+  .modal-body > form:last-child {
+    gap: 0.875rem;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    dialog[open] {
+      animation: dialog-in 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+  }
+  @keyframes dialog-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+  /* Menus that drop from a button. */
+  .menu {
+    @apply z-40 min-w-44 rounded-xl border border-line bg-raised p-1 text-left text-[14px] shadow-pop;
+  }
+  .menu-item {
+    @apply flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-fg;
+  }
+  .menu-item:hover:not(:disabled),
+  .menu-item:focus-visible {
+    @apply bg-hover;
+  }
+  .menu-item:disabled {
+    @apply cursor-not-allowed opacity-50;
+  }
+  .menu-item[data-tone='bad'] {
+    @apply text-bad;
+  }
+  /* A quiet label for a group (sentence case; no tracked capitals). */
+  .eyebrow {
+    @apply text-[13px] font-medium text-faint;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Outside the layers on purpose: these beat a utility colour set on the same element. */
+.tab[aria-selected='true'] svg,
+.tab[aria-current='page'] svg {
+  color: var(--p-accent-ink);
+}

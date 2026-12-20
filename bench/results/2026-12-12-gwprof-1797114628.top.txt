@@ -1,0 +1,224 @@
+# self time by symbol (--no-children)
+     1.56%  [.] 0x000000000006723a                                -      -            
+     1.23%  [k] __raw_callee_save___pv_queued_spin_unlock         -      -            
+     1.21%  [k] tcp_recvmsg_locked                                -      -            
+     1.18%  [k] skb_release_data                                  -      -            
+     1.08%  [k] __nf_conntrack_find_get                           -      -            
+     0.93%  [k] tcp_rcv_established                               -      -            
+     0.80%  [k] __dev_queue_xmit                                  -      -            
+     0.78%  [k] tcp_sendmsg_locked                                -      -            
+     0.77%  [k] tcp_clean_rtx_queue                               -      -            
+     0.74%  [k] tcp_ack                                           -      -            
+     0.74%  [k] aa_inet_msg_perm                                  -      -            
+     0.69%  [k] nf_conntrack_tcp_packet                           -      -            
+     0.68%  [k] __tcp_transmit_skb                                -      -            
+     0.67%  [k] __rcu_read_unlock                                 -      -            
+     0.66%  [k] do_syscall_64                                     -      -            
+     0.66%  [k] __raw_spin_lock_irqsave                           -      -            
+     0.64%  [k] ep_poll_callback                                  -      -            
+     0.63%  [k] aa_dfa_match_len                                  -      -            
+     0.63%  [k] veth_xmit                                         -      -            
+     0.62%  [k] _raw_spin_lock_bh                                 -      -            
+     0.61%  [k] nf_hook_slow                                      -      -            
+     0.61%  [k] tcp_v4_rcv                                        -      -            
+     0.60%  [k] resolve_normal_ct                                 -      -            
+     0.59%  [k] __local_bh_enable_ip                              -      -            
+     0.57%  [k] _raw_spin_unlock_bh                               -      -            
+     0.57%  [k] kfree_skbmem                                      -      -            
+     0.57%  [k] net_rx_action                                     -      -            
+     0.55%  [k] pvclock_clocksource_read_nowd                     -      -            
+     0.53%  [k] x64_sys_call                                      -      -            
+     0.52%  [k] inet_getname                                      -      -            
+     0.52%  [k] __mod_timer                                       -      -            
+     0.52%  [k] vfs_writev                                        -      -            
+     0.52%  [k] fdget                                             -      -            
+     0.51%  [.] ngx_http_parse_header_line                        -      -            
+     0.50%  [k] __skb_datagram_iter                               -      -            
+     0.50%  [k] entry_SYSRETQ_unsafe_stack                        -      -            
+     0.50%  [k] skb_defer_free_flush                              -      -            
+     0.49%  [k] validate_xmit_skb                                 -      -            
+     0.49%  [k] tcp_write_xmit                                    -      -            
+     0.49%  [k] __inet_lookup_established                         -      -            
+     0.48%  [k] _copy_to_iter                                     -      -            
+     0.48%  [k] process_backlog                                   -      -            
+     0.47%  [.] 0x000000000003b28b                                -      -            
+     0.47%  [k] __rcu_read_lock                                   -      -            
+     0.47%  [k] kernel_init_pages                                 -      -            
+     0.46%  [k] do_perms                                          -      -            
+     0.46%  [k] ip_finish_output2                                 -      -            
+     0.46%  [k] entry_SYSCALL_64                                  -      -            
+     0.45%  [k] nf_conntrack_in                                   -      -            
+     0.45%  [k] __handle_mm_fault                                 -      -            
+     0.45%  [k] tcp_queue_rcv                                     -      -            
+     0.44%  [k] sync_regs                                         -      -            
+     0.44%  [k] asm_exc_page_fault                                -      -            
+     0.44%  [k] release_sock                                      -      -            
+     0.44%  [k] __ip_local_out                                    -      -            
+     0.43%  [k] tcp_in_window                                     -      -            
+     0.43%  [k] __alloc_skb                                       -      -            
+     0.43%  [k] __pv_queued_spin_lock_slowpath                    -      -            
+     0.42%  [k] mod_memcg_state                                   -      -            
+     0.42%  [k] kmem_cache_alloc_node_noprof                      -      -            
+     0.42%  [k] tcp_poll                                          -      -            
+     0.42%  [k] __check_object_size                               -      -            
+     0.41%  [k] sock_poll                                         -      -            
+     0.40%  [k] __virt_addr_valid                                 -      -            
+     0.40%  [k] seccomp_run_filters                               -      -            
+     0.40%  [k] ep_deliver_event                                  -      -            
+     0.40%  [k] __pi_memset                                       -      -            
+     0.39%  [k] br_handle_frame                                   -      -            
+     0.39%  [k] __ip_queue_xmit                                   -      -            
+     0.39%  [k] entry_SYSCALL_64_after_hwframe                    -      -            
+     0.37%  [k] lock_sock_nested                                  -      -            
+     0.37%  [.] ngx_pcalloc                                       -      -            
+     0.35%  [k] ip_rcv                                            -      -            
+     0.35%  [k] __netif_receive_skb_core.constprop.0              -      -            
+     0.35%  [k] tcp_current_mss                                   -      -            
+     0.34%  [k] check_heap_object                                 -      -            
+     0.34%  [k] __siphash_unaligned                               -      -            
+     0.34%  [k] kmem_cache_free                                   -      -            
+     0.33%  [k] aa_match_to_prot                                  -      -            
+     0.33%  [k] br_handle_frame_finish                            -      -            
+     0.33%  [k] kfree                                             -      -            
+     0.32%  [k] do_softirq.part.0                                 -      -            
+     0.32%  [k] tcp_schedule_loss_probe                           -      -            
+     0.32%  [k] enqueue_to_backlog                                -      -            
+     0.31%  [k] do_anonymous_page                                 -      -            
+     0.30%  [k] srso_alias_return_thunk                           -      -            
+     0.30%  [k] _raw_spin_unlock_irqrestore                       -      -            
+     0.29%  [k] sk_forced_mem_schedule                            -      -            
+     0.29%  [k] skb_attempt_defer_free                            -      -            
+     0.28%  [k] ip_finish_output                                  -      -            
+     0.28%  [k] syscall_return_via_sysret                         -      -            
+     0.27%  [k] lruvec_stat_mod_folio                             -      -            
+     0.27%  [.] ngx_hash_find                                     -      -            
+     0.26%  [.] ngx_http_write_filter                             -      -            
+     0.26%  [k] tcp_v4_early_demux                                -      -            
+     0.26%  [k] profile_remote_perm                               -      -            
+     0.26%  [.] 0x0000000000067239                                -      -            
+     0.26%  [k] ktime_get_with_offset                             -      -            
+     0.26%  [k] xmit_one.constprop.0                              -      -            
+     0.26%  [k] __sys_recvfrom                                    -      -            
+     0.26%  [k] try_to_wake_up                                    -      -            
+     0.26%  [k] ip_rcv_core                                       -      -            
+     0.25%  [k] __br_forward                                      -      -            
+     0.25%  [k] validate_xmit_xfrm                                -      -            
+     0.25%  [k] ip_send_check                                     -      -            
+     0.25%  [k] arch_exit_to_user_mode_prepare.isra.0             -      -            
+     0.24%  [k] ipv4_dst_check                                    -      -            
+     0.24%  [.] ngx_linux_sendfile_chain                          -      -            
+     0.24%  [k] map_sock_addr                                     -      -            
+     0.24%  [k] __ip_finish_output                                -      -            
+     0.24%  [k] netif_skb_features                                -      -            
+     0.23%  [k] error_entry                                       -      -            
+     0.23%  [k] nf_confirm                                        -      -            
+     0.23%  [k] __netif_receive_skb_one_core                      -      -            
+     0.22%  [k] _copy_from_iter                                   -      -            
+     0.22%  [k] do_user_addr_fault                                -      -            
+     0.22%  [k] ip_rcv_finish_core                                -      -            
+     0.22%  [k] sk_filter_trim_cap                                -      -            
+     0.22%  [k] aa_file_perm                                      -      -            
+     0.22%  [k] _raw_spin_unlock                                  -      -            
+
+# time including callees by symbol (--children)
+    74.92%     0.39%  [.] entry_SYSCALL_64_after_hwframe                    -      -            
+    73.99%     0.66%  [.] do_syscall_64                                     -      -            
+    72.09%     0.53%  [.] x64_sys_call                                      -      -            
+    66.22%     0.00%  [.] 0x0000718af2e6f8ca                                -      -            
+    51.76%     0.14%  [.] __x64_sys_writev                                  -      -            
+    51.58%     0.06%  [.] do_writev                                         -      -            
+    51.20%     0.52%  [.] vfs_writev                                        -      -            
+    49.46%     0.13%  [.] do_iter_readv_writev                              -      -            
+    49.33%     0.20%  [.] sock_write_iter                                   -      -            
+    46.63%     0.20%  [.] inet_sendmsg                                      -      -            
+    46.33%     0.14%  [.] tcp_sendmsg                                       -      -            
+    45.46%     0.78%  [.] tcp_sendmsg_locked                                -      -            
+    40.60%     0.06%  [.] tcp_push                                          -      -            
+    40.56%     0.06%  [.] __tcp_push_pending_frames                         -      -            
+    40.17%     0.49%  [.] tcp_write_xmit                                    -      -            
+    37.91%     0.68%  [.] __tcp_transmit_skb                                -      -            
+    36.80%     0.12%  [.] ip_queue_xmit                                     -      -            
+    36.40%     0.39%  [.] __ip_queue_xmit                                   -      -            
+    35.87%     0.10%  [.] ip_local_out                                      -      -            
+    31.57%     0.20%  [.] ip_output                                         -      -            
+    30.91%     0.28%  [.] ip_finish_output                                  -      -            
+    30.65%     0.24%  [.] __ip_finish_output                                -      -            
+    30.28%     0.46%  [.] ip_finish_output2                                 -      -            
+    29.78%     0.80%  [.] __dev_queue_xmit                                  -      -            
+    28.57%     0.08%  [.] neigh_hh_output                                   -      -            
+    27.29%     0.59%  [.] __local_bh_enable_ip                              -      -            
+    26.90%     0.32%  [.] do_softirq.part.0                                 -      -            
+    26.66%     0.05%  [.] handle_softirqs                                   -      -            
+    26.61%     0.04%  [.] __do_softirq                                      -      -            
+    26.41%     0.57%  [.] net_rx_action                                     -      -            
+    23.87%     0.06%  [.] __napi_poll                                       -      -            
+    23.64%     0.48%  [.] process_backlog                                   -      -            
+    22.79%     0.06%  [.] __netif_receive_skb                               -      -            
+    22.71%     0.23%  [.] __netif_receive_skb_one_core                      -      -            
+    18.18%     0.35%  [.] ip_rcv                                            -      -            
+    13.98%     0.20%  [.] ip_local_deliver                                  -      -            
+    13.50%     0.12%  [.] ip_local_deliver_finish                           -      -            
+    12.89%     0.21%  [.] ip_protocol_deliver_rcu                           -      -            
+    12.22%     0.61%  [.] tcp_v4_rcv                                        -      -            
+    10.99%     0.07%  [.] tcp_v4_do_rcv                                     -      -            
+    10.49%     0.93%  [.] tcp_rcv_established                               -      -            
+     8.55%     0.08%  [.] __x64_sys_recvfrom                                -      -            
+     8.10%     0.26%  [.] __sys_recvfrom                                    -      -            
+     7.72%     0.06%  [.] sock_recvmsg                                      -      -            
+     6.61%     0.44%  [.] asm_exc_page_fault                                -      -            
+     6.18%     0.00%  [.] 0x0000718af2e4128b                                -      -            
+     6.15%     0.15%  [.] exc_page_fault                                    -      -            
+     5.80%     0.61%  [.] nf_hook_slow                                      -      -            
+     5.79%     0.22%  [k] do_user_addr_fault                                -      -            
+     5.36%     0.02%  [.] munmap                                            -      -            
+     5.19%     0.16%  [.] inet_recvmsg                                      -      -            
+     5.16%     0.16%  [k] handle_mm_fault                                   -      -            
+     5.05%     0.04%  [.] __x64_sys_munmap                                  -      -            
+     5.01%     0.02%  [.] __vm_munmap                                       -      -            
+     4.98%     0.45%  [.] __handle_mm_fault                                 -      -            
+     4.96%     0.01%  [.] do_vmi_munmap                                     -      -            
+     4.92%     0.21%  [.] tcp_recvmsg                                       -      -            
+     4.89%     0.03%  [.] do_vmi_align_munmap                               -      -            
+     4.53%     0.45%  [.] nf_conntrack_in                                   -      -            
+     4.45%     0.13%  [.] handle_pte_fault                                  -      -            
+     4.29%     0.74%  [.] aa_inet_msg_perm                                  -      -            
+     4.17%     0.35%  [.] __netif_receive_skb_core.constprop.0              -      -            
+     4.08%     1.21%  [k] tcp_recvmsg_locked                                -      -            
+     4.00%     0.12%  [.] tcp_data_ready                                    -      -            
+     3.94%     0.31%  [.] do_anonymous_page                                 -      -            
+     3.85%     0.39%  [k] br_handle_frame                                   -      -            
+     3.83%     0.44%  [.] __ip_local_out                                    -      -            
+     3.83%     0.13%  [.] sock_def_readable                                 -      -            
+     3.66%     0.08%  [k] __wake_up_sync_key                                -      -            
+     3.47%     0.00%  [k] 0000000000000000                                  -      -            
+     3.33%     0.14%  [.] __wake_up_common                                  -      -            
+     3.27%     0.74%  [.] tcp_ack                                           -      -            
+     3.22%     0.64%  [.] ep_poll_callback                                  -      -            
+     3.22%     0.33%  [.] br_handle_frame_finish                            -      -            
+     2.85%     0.09%  [k] vms_complete_munmap_vmas                          -      -            
+     2.82%     0.10%  [.] getsockopt                                        -      -            
+     2.72%     0.10%  [.] ipv4_conntrack_local                              -      -            
+     2.65%     0.20%  [.] br_forward                                        -      -            
+     2.64%     0.10%  [.] unmap_region                                      -      -            
+     2.56%     0.15%  [.] dev_hard_start_xmit                               -      -            
+     2.49%     0.04%  [.] mmap                                              -      -            
+     2.47%     0.26%  [.] xmit_one.constprop.0                              -      -            
+     2.44%     0.25%  [.] __br_forward                                      -      -            
+     2.40%     0.13%  [.] apparmor_socket_recvmsg                           -      -            
+     2.35%     0.07%  [.] security_socket_recvmsg                           -      -            
+     2.32%     0.60%  [.] resolve_normal_ct                                 -      -            
+     2.32%     0.24%  [.] map_sock_addr                                     -      -            
+     2.26%     0.10%  [.] security_socket_sendmsg                           -      -            
+     2.22%     0.77%  [k] tcp_clean_rtx_queue                               -      -            
+     2.21%     0.12%  [.] apparmor_socket_sendmsg                           -      -            
+     2.19%     0.05%  [.] br_forward_finish                                 -      -            
+     2.18%     0.08%  [.] alloc_anon_folio                                  -      -            
+     2.17%     0.12%  [.] tcp_stream_alloc_skb                              -      -            
+     2.17%     0.52%  [.] inet_getname                                      -      -            
+     2.09%     0.01%  [.] __x64_sys_mmap                                    -      -            
+     2.08%     0.00%  [.] ksys_mmap_pgoff                                   -      -            
+     2.07%     0.08%  [.] br_dev_queue_push_xmit                            -      -            
+     2.06%     0.06%  [.] ipv4_conntrack_in                                 -      -            
+     2.06%     0.01%  [.] __x64_sys_epoll_pwait                             -      -            
+     2.06%     0.03%  [.] vm_mmap_pgoff                                     -      -            
+     2.01%     0.03%  [.] __x64_sys_getsockopt                              -      -            

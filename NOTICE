@@ -1,0 +1,11 @@
+Ployrix Gateway
+Copyright 2026 The Ployrix Gateway contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Foundation crates (`ployrix-security`, `ployrix-gateway-waf`, `ployrix-smtp`, and
+test-only `ployrix-mmdb-test`) originate from the shared Ployrix foundation
+libraries under the Apache License, Version 2.0.
+
+Third-party Rust and npm dependencies keep their own permissive licenses; see
+THIRD_PARTY_NOTICES.md, `cargo deny --all-features check`, and the release SBOMs.

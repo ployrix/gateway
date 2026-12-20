@@ -1,0 +1,3 @@
+{"phase":"start","run":"gwmgmt-1797421549","rounds":1,"secs":3,"modes":"I F"}
+{"mode":"I","round":1,"ok_rps":87361.0,"errors":0,"timeouts":0,"p50_us":652,"p99_us":1972,"p999_us":3173,"cpu_us_per_req":14.54,"mem_peak_mib":13.67,"mem_current_mib":10.81,"anon_mib":7.09}
+{"mode":"F","round":1,"ok_rps":101853.0,"errors":0,"timeouts":0,"p50_us":514,"p99_us":1825,"p999_us":3057,"cpu_us_per_req":14.39,"mem_peak_mib":11.92,"mem_current_mib":9.05,"anon_mib":7.38}

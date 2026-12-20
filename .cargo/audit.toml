@@ -1,0 +1,23 @@
+# Advisories checked and found not to apply to this workspace. Review
+# whenever Cargo.lock changes.
+[advisories]
+ignore = [
+  # cookie 0.16.2: private cookie nonces can repeat after fork. actix-web 4.22
+  # (the admin panel's web server, the latest 4.x) still depends on cookie
+  # 0.16. The panel builds cookie without `private`/`secure` (no PrivateJar
+  # code is compiled; sessions are random tokens looked up in the database)
+  # and never forks. Same finding as deny.toml. Checked 2026-12-12.
+  "RUSTSEC-2026-0594",
+  # chrono 0.4.46 (unmaintained): in Cargo.lock only, never compiled. It is
+  # an optional dependency of serde_with 3.25 (feature `chrono_0_4`), which
+  # webauthn-rs 0.6 (passkeys in the admin panel) uses with the features
+  # alloc, base64, macros and std. Cargo.lock lists optional dependencies
+  # whether they are enabled or not, and cargo audit reads the lock file.
+  # Proof that no build contains it:
+  #   cargo tree -i chrono --workspace --all-features --target all --locked
+  # prints nothing (and `cargo deny check advisories`, which follows the
+  # real dependency graph, does not report it). Remove this entry when that
+  # command prints something (then chrono must be replaced), or when
+  # serde_with or webauthn-rs no longer list it. Checked 2026-12-18.
+  "RUSTSEC-2026-0543",
+]

@@ -1,0 +1,17 @@
+target ployrix-gateway, 64 connections, 15s; perf -F 999 -g on pids 37485
+load {"connections":64,"errors":0,"max_us":11959,"p50_us":1675,"p90_us":2421,"p999_us":4427,"p99_us":3123,"requests":557307,"rps":37154.0,"seconds":15}
+# per request over 3 s at 37154.0 req/s (perf stat; task-clock in µs)
+    52.722  task-clock
+     2.483  syscalls:sys_enter_writev
+     2.478  syscalls:sys_enter_recvfrom
+     0.072  syscalls:sys_enter_epoll_pwait
+     0.036  syscalls:sys_enter_futex
+     0.026  context-switches
+     0.002  syscalls:sys_enter_write
+     0.000  syscalls:sys_enter_nanosleep
+     0.000  syscalls:sys_enter_madvise
+     0.000  cpu-migrations
+# share by binary or library (dso)
+    58.04%  [kernel.kallsyms]
+    40.76%  ployrix-gateway  
+     1.20%  [vdso]           

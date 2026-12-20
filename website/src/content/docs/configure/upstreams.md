@@ -1,0 +1,152 @@
+---
+title: Upstreams and load balancing
+description: Targets, balancing, health checks, timeouts, retries and mirroring, with defaults and what goes wrong when a value is set badly.
+---
+
+An upstream is a group of backends that serve the same requests. A route with a `forward` action names one upstream, and the gateway shares the requests among the upstream's targets.
+
+You need this page when you run more than one copy of an application, when you want the gateway to notice a dead copy, or when your application is slow and you need to tune how long the gateway waits. At the end you will have a complete upstream with a health check, and you will know what each timeout does. For a step-by-step version see [Load-balance two backends](/guides/load-balance/).
+
+The words [upstream, target and health check](/start/concepts/#upstream-and-target) are explained in Concepts.
+
+## A complete example
+
+```json
+{
+  "version": 1,
+  "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}],
+  "upstreams": [
+    {"id": "app", "tenant": "me",
+     "targets": [{"address": "10.0.0.5:8080", "weight": 2}, {"address": "10.0.0.6:8080"}],
+     "balancing": "least_connections",
+     "health_check": {"path": "/health", "interval_ms": 5000, "timeout_ms": 2000},
+     "passive_health": {"max_failures": 5, "ejection_seconds": 30},
+     "timeouts": {"connect_ms": 3000, "response_header_ms": 30000}},
+    {"id": "canary", "tenant": "me", "targets": [{"address": "10.0.0.9:8080"}]}
+  ],
+  "routes": [{
+    "id": "site", "tenant": "me", "listeners": ["web"], "hosts": ["example.com"],
+    "retry": {"attempts": 3, "statuses": [502, 503]},
+    "mirror": {"upstream": "canary", "percent": 10},
+    "action": {"type": "forward", "upstream": "app"}
+  }]
+}
+```
+
+What this does:
+
+- `app` has two targets. The first has weight 2, so it gets about twice the requests of the second. New requests go to the target with the fewest requests in progress, scaled by weight.
+- The gateway asks each target `GET /health` every 5 seconds. A target that fails twice in a row stops getting traffic. After one success it gets traffic again.
+- A target that fails 5 requests in a row (connection refused, no response in time) is left out for 30 seconds.
+- The gateway waits at most 3 seconds to connect and 30 seconds for response headers.
+- A request that gets `502` or `503` from a target may be tried again, up to 3 attempts in all, if it has no body and its method is safe to repeat.
+- 10% of the requests are also copied to `canary`. The visitor only sees the answer of `app`.
+
+## Targets
+
+| Field | Default | Allowed values | If set badly |
+|---|---|---|---|
+| `address` | none, required | `ip:port`, `[ipv6]:port`, `name:port` or `unix:/absolute/path` | A wrong port gives `502` or `503` for every request. A name that does not resolve leaves the target without an address. |
+| `weight` | `1` | 1 to 1,000 | A weight far larger than the others sends almost all traffic to that target. |
+
+Names (`backend:80`) are resolved when a document is applied and again every `resolver.refresh_ms` (default 5000). Requests only see resolved addresses. The `resolver` section also has `timeout_ms` (default 2000).
+
+## Balancing
+
+`balancing` chooses how the gateway picks a target for a new request.
+
+| Value | Behavior | Use it when |
+|---|---|---|
+| `round_robin` (default) | Smooth weighted round robin: each target in turn, in proportion to its weight. | Requests cost about the same. |
+| `least_connections` | The target with the fewest requests in flight, relative to its weight. | Requests vary a lot in time. |
+| `consistent_hash` | A client address stays on one target while it is available. | You need the same visitor on the same copy (a simple form of stickiness). |
+
+`protocol` is `http1` (default) or `h2c` (HTTP/2 without TLS, for gRPC backends). `h2c` does not support WebSocket upgrades.
+
+## Active health checks
+
+```json
+"health_check": {"path": "/health", "interval_ms": 5000, "timeout_ms": 2000,
+                 "healthy_threshold": 1, "unhealthy_threshold": 2}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `path` | none, required | The path asked with `GET`. It must start with `/`. |
+| `interval_ms` | `5000` | Time between checks. |
+| `timeout_ms` | `2000` | A check that takes longer fails. |
+| `healthy_threshold` | `1` | Passes in a row before a target gets traffic. |
+| `unhealthy_threshold` | `2` | Failures in a row before it is left out. |
+| `host` | the target address | The `Host` header sent with the check. |
+| `port` | the target's port | Check a different port, for a separate health listener. |
+
+A check passes when the target answers with a success (`2xx`) or a redirect (`3xx`) status. Checks always use HTTP/1.1.
+
+Without a health check nothing probes the targets: `GET /status`, `ployrix-gateway upstream list`, the panel and the terminal manager show them as `unchecked` (not healthy) until a request to one fails, which makes it `failing` while passive health holds it out. `healthy` in `GET /status` stays `true` for unchecked targets, for older clients; read `health`.
+
+While an upstream has a health check, a target gets traffic only after it passed `healthy_threshold` consecutive checks. If your health path needs a login or answers `404`, every target looks dead and visitors get `503`. Test the path with `curl` first.
+
+## Passive health
+
+```json
+"passive_health": {"max_failures": 5, "ejection_seconds": 30}
+```
+
+A target that fails `max_failures` requests in a row (default 5; connection refused or reset, no response headers in time) gets no traffic for `ejection_seconds` (default 30). Then one trial request goes through. If it works, the target is back. If it fails, it is left out for twice as long. HTTP status codes never count: a `503` from your application is its answer, not a broken target.
+
+## Timeouts
+
+```json
+"timeouts": {"connect_ms": 5000, "response_header_ms": 60000,
+             "response_body_idle_ms": 300000, "total_ms": 0}
+```
+
+| Field | Default | Meaning | If too low |
+|---|---|---|---|
+| `connect_ms` | `5000` | Time to open the connection. | Targets over a slow link look dead. |
+| `response_header_ms` | `60000` | Time from sending the request to receiving the response headers. | Slow pages end in `504`. |
+| `response_body_idle_ms` | `300000` | The longest pause while a body is coming. `0` turns it off. | Long downloads with pauses are cut. |
+| `total_ms` | `0` (off) | A budget for the whole request until the headers, over all attempts. | A tight budget ends in `504`. |
+
+When a budget runs out the visitor gets `504`.
+
+## A fallback upstream
+
+`"fallback": "<upstream id>"` takes the traffic while no target of this upstream can receive it. It must be an upstream of the same tenant and have no fallback of its own. Use it for a "sorry" backend.
+
+## Retries
+
+Without a `retry` policy the gateway makes one more attempt on another target, only for a request without a body whose connection could not be made. For more control, set `retry` on a `forward` route:
+
+```json
+"retry": {"attempts": 3, "statuses": [502, 503]}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `attempts` | `2` | Attempts in all, the first included. 2 to 5. |
+| `statuses` | none | Answers that are retried. Only `429` and `500` to `599`. |
+| `methods` | `GET`, `HEAD`, `OPTIONS` | Methods that may be retried. Idempotent ones only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`). |
+| `budget_percent` | `20` | Retries allowed per 10 seconds as a share of the route's requests. |
+| `on_connect_failure` | `true` | Retry when the target could not be reached. |
+
+A request with a body is never retried, because the body may already be gone. A retry happens only before any of the answer reached the visitor. Do not retry writes: a payment could be made twice.
+
+## Mirroring
+
+Copy a share of requests to a second upstream to test a new version with real traffic:
+
+```json
+"mirror": {"upstream": "canary", "percent": 10}
+```
+
+The visitor sees only the primary answer. By default only `GET` and `HEAD` are copied, without a body and without the query string. Copies never carry `Authorization`, `Cookie` or similar credentials. A route behind the WAF cannot have a mirror.
+
+## Look at the state
+
+Inspect an upstream's targets and health with `ployrix-gateway upstream list` (management API) or `GET /upstreams/<id>` on the admin API.
+
+## Next
+
+- [Load-balance two backends](/guides/load-balance/)
+- [Rate limits and connection limits](/configure/limits/)

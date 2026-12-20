@@ -1,0 +1,91 @@
+samples 29669 scaled to user us/req 7.07
+client loop (http1_server)                      52.0%  3.68 us | own/other 2.12, alloc/drop 0.52, mem* 0.37, http crate 0.28, bytes 0.19, syscall stub 0.19
+policy steps (proxy/router/limits/metrics...)   13.9%  0.98 us | own/other 0.68, http crate 0.10, syscall stub 0.08, alloc/drop 0.08
+flat path (http1_flat)                          10.5%  0.74 us | own/other 0.55, http crate 0.08, syscall stub 0.06
+upstream exchange (client/http1_upstream)       10.2%  0.72 us | own/other 0.67
+runtime (tokio/mio)                              9.3%  0.65 us | own/other 0.29, tokio 0.15, alloc/drop 0.09, http crate 0.08
+other                                            4.2%  0.29 us | own/other 0.28
+conn watch / ConnBody                            0.0%  0.00 us | 
+BY LEAF KIND: own/other 4.59, alloc/drop 0.74, http crate 0.55, mem* 0.39, syscall stub 0.39, bytes 0.26, tokio 0.15
+TOP LEAVES
+  0.43 ployrix_gateway::http1_server::serve::::{closure#0}
+  0.42 [unknown]
+  0.30 __memcpy_fwd
+  0.19 core::ptr::drop_glue::
+  0.17 ::round_trip::{closure#0}
+  0.15 ::poll_ready
+  0.14 ployrix_gateway::http1_flat::claim
+  0.13 ::poll
+  0.11 std::sys::backtrace::__rust_begin_short_backtrace::
+  0.10 httparse::parse_headers_iter_uninit
+  0.10 ployrix_gateway::proxy::conclude
+  0.10 http::header::map::hash_elem_using::
+  0.09 ployrix_gateway::http1_server::parse_simple::{closure#4}
+  0.09 /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/future/future.rs:133
+  0.08 ployrix_gateway::http1_flat::first_attempt
+  0.08 memcpy
+  0.08 ::find::
+  0.08 bytes::bytes::shared_clone
+  0.08 ::poll_frame
+  0.08 ployrix_gateway::proxy::prepare_upstream_headers
+  0.07 ployrix_gateway::host::request_host_parts
+  0.07 ::parse_response_with_uninit_headers
+  0.07 ployrix_gateway::http1_server::encode_head
+  0.07 ployrix_gateway::proxy::await_response::::{closure#0}
+  0.07 ::try_reserve_one
+  0.07 {closure#0}
+  0.06 ::from_bytes
+  0.06 bytes::bytes_mut::shared_v_drop
+-- flat path (http1_flat)
+   0.14 ployrix_gateway::http1_flat::claim
+   0.08 ployrix_gateway::http1_flat::first_attempt
+   0.07 http::header::map::hash_elem_using::
+   0.03 ::poll_ready
+   0.02 ::poll_read_priv
+   0.02 ::try_reserve_one
+   0.02 ::put_timer
+   0.02 mi_malloc_is_naturally_aligned
+   0.02 ::call_once
+-- policy steps (proxy/router/limits/metrics...)
+   0.10 ployrix_gateway::proxy::conclude
+   0.08 ployrix_gateway::proxy::prepare_upstream_headers
+   0.07 ployrix_gateway::host::request_host_parts
+   0.07 ployrix_gateway::proxy::await_response::::{closure#0}
+   0.05 ployrix_gateway::proxy::accepted
+   0.04 ployrix_gateway::proxy::identify::
+   0.04 insert
+   0.03 ployrix_gateway::host::normalize_cow
+   0.03 bytes::bytes::shared_clone
+-- upstream exchange (client/http1_upstream)
+   0.24 [unknown]
+   0.17 ::round_trip::{closure#0}
+   0.03 ::poll
+   0.03 ::poll_fill
+   0.02 ::find::
+   0.02 ployrix_gateway::http1_upstream::sends::
+   0.02 ployrix_gateway::http1_upstream::content_length
+   0.01 ::finish_grow
+   0.01 find
+-- conn watch / ConnBody
+   0.00 clone
+   0.00 /repo/gateway/crates/gateway/src/conn_watch.rs:212
+-- client loop (http1_server)
+   0.43 ployrix_gateway::http1_server::serve::::{closure#0}
+   0.28 __memcpy_fwd
+   0.13 core::ptr::drop_glue::
+   0.09 ployrix_gateway::http1_server::parse_simple::{closure#4}
+   0.08 ::poll
+   0.08 memcpy
+   0.08 ::poll_ready
+   0.07 ployrix_gateway::http1_server::encode_head
+   0.07 ::parse_response_with_uninit_headers
+-- runtime (tokio/mio)
+   0.09 /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/future/fut
+   0.06 core::ptr::drop_glue::
+   0.06 ::serve::::{closure#0}
+   0.06 /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1
+   0.05 httparse::parse_headers_iter_uninit
+   0.05 tokio::runtime::task::raw::poll::
+   0.04 tokio::runtime::task::waker::drop_waker
+   0.03 /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/sync/rw
+   0.01 fetch_add

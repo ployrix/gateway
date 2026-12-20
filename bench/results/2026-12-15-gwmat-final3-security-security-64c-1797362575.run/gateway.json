@@ -1,0 +1,10 @@
+{"version":1,
+ "limits":{"max_connections_per_client":0,"max_request_body_bytes":1048576},
+ "listeners":[{"name":"web","address":"0.0.0.0:8000","protocol":"http"}],
+ "upstreams":[{"id":"u","tenant":"bench","targets":[{"address":"192.168.167.2:8080"}]}],
+ "routes":[{"id":"r","tenant":"bench","listeners":["web"],"hosts":["bench.test"],
+            "middlewares":{
+              "rate_limit":{"average":500000,"burst":500000,"period_seconds":1},
+              "security_headers":{"profile":"standard"}
+            },
+            "action":{"type":"forward","upstream":"u"}}]}

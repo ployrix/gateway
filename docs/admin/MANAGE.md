@@ -1,0 +1,715 @@
+# Terminal management center
+
+`ployrix-gateway manage` opens a full-screen terminal interface for a running
+gateway. It is the same management API as the web panel, reached with an API
+token, so every read and change goes through the panel's authorization,
+validation, guards and audit log. The proxy binary only hands the command to
+`ployrix-gateway-installer manage` installed next to it; it carries none of
+this code.
+
+```bash
+export PLOYRIX_GATEWAY_TOKEN_FILE=~/.config/ployrix/gateway.token   # mode 600
+ployrix-gateway manage                                              # http://127.0.0.1:9443
+ployrix-gateway manage --url https://gw-admin.example.com --ca-file ca.pem
+```
+
+On a server installed in terminal mode (INSTALLER.md, "Modes") nothing
+needs setting up: `sudo ployrix-gateway manage` connects to root's socket,
+`/run/ployrix-gateway-admin/root.sock`, with no token; the panel admits the
+connection because the kernel reports the peer is root. The socket is used
+only when no `--url`, `--token-file`, `$PLOYRIX_GATEWAY_URL`,
+`$PLOYRIX_GATEWAY_TOKEN` or `$PLOYRIX_GATEWAY_TOKEN_FILE` is given. Without
+sudo the socket refuses the connection.
+
+Elsewhere, create the token in the panel under Security → API tokens. Give it only the
+scopes you need: `read` shows the screens, `config_write` allows route edits
+and rollbacks, `audit`, `users` and `settings` add those sections. A token
+changes in the configuration what its scopes allow, whoever made it: the
+changes kept to owners (host paths, targets on this machine, certificate
+files, listener trust, cluster peers) need an owner's token that also
+carries `settings`; without it they are refused like an Operator's, and
+the paths of secret files read `(redacted)`. A section
+the token may not read says so instead of hiding the screen. The token is
+read from `--token-file`, `$PLOYRIX_GATEWAY_TOKEN_FILE` or
+`$PLOYRIX_GATEWAY_TOKEN`, never from arguments; token files follow the rules
+in [INSTALLER.md](INSTALLER.md) (mode 600 or 400, at most 4 KiB). Plain HTTP
+is refused unless the panel address is loopback.
+
+## Screens
+
+| Key | Screen | API (same as the panel) | Refresh |
+|---|---|---|---|
+| 1 | Overview | `GET /gateway/status` | 3 s |
+| 2 | Routes: list, new, edit, delete | `GET /config`; `POST /config/validate`; `PUT /config` with `base` | 30 s |
+| 3 | Upstreams: targets, health, answers by class | `GET /gateway/status` | 5 s |
+| 4 | Certificates served now: source (file or ACME), state, days left, hosts, issuer, problem; import, renew | `GET /certificates`; `POST /certificates/import`; `POST /certificates/{name}/renew` | 15 s |
+| 5 | Middleware per route, WAF mode, middleware sets; apply or delete a set | `GET /config`, `GET /middleware-sets`; `POST /middleware-sets/{name}/plan`; `DELETE /middleware-sets/{name}` | 30 s |
+| 6 | Security: panel posture, WAF state, audit log | `GET /security/posture`, `GET /waf`, `GET /audit` | 15 s |
+| 7 | Cache: statistics; purge | `GET /cache/stats`; `POST /cache/purge` | 15 s |
+| 8 | History, rollback | `GET /config/versions`; `POST /config/versions/{id}/rollback` with `base` | 30 s |
+| 9 | Diagnostics (Doctor): findings; fix one after a preview | `POST /doctor/run`; `POST /doctor/preview`, `POST /doctor/apply` | when shown and on `r` only |
+| 0 | Settings: panel, modules, users, tokens | `GET /system`, `/modules`, `/users`, `/tokens` | 60 s |
+| (Tab) | Containers the gateway's Docker provider sees | `GET /containers` | 5 s |
+| (Tab) | Traffic: requests and 5xx per second per route, p50/p95, totals; the mode in the title (LIVE, POLLING, STALE) | `GET /traffic/stream` while shown; `GET /traffic/routes` when the stream fails | live (2 s); 5 s when polling |
+| (Tab) | Topology: listener → host → route → middlewares → upstream → targets with health | `GET /config`, `GET /gateway/status` | 10 s |
+| (Tab) | Nodes: each further gateway node (kind, address, reachable, in sync, revision, certificate days left for remote nodes, last error and warnings) and pending invites (name, address, expiry; never the code); sync | `GET /nodes`; `POST /nodes/sync` | 15 s |
+| (Tab) | Sites: static sites, their releases, the routes serving each, upload limits; serve a release on a route | `GET /sites`, `GET /config`; `POST /config/validate`; `PUT /config` with `base` | 30 s |
+| (Tab) | Inspector: which route each listener gives a request (host, path, method), what it does and the routes that lost | `POST /inspect` | when asked only |
+
+Overview charts upstream responses per second and 5xx per second over the
+last three minutes while it is open (or while Upstreams is), worked out from
+the gateway's response counters between two readings.
+
+`Z` undoes the last change from any screen: it shows what rolling back to the
+previous applied version would change and applies it only after `y`, the
+same as `R` on the History screen.
+
+The sidebar marks a screen with a problem while you are on another one:
+`Upstreams ●1` in red when a target is down, amber when something needs a
+look soon (a certificate close to expiry, an expired node invite). Upstreams,
+Certificates and Nodes are read in the background for this, one request at a
+time; Diagnostics shows its badge after Doctor has run. On the narrow rail
+the badge is a dot.
+
+Tables size each column to what it holds and cut a value that does not
+fit with `…` (dates are never cut); the selected row stays in view on long
+lists. Status words are coloured: green healthy/`ok`/`yes`, amber warning,
+unknown or expiring, red `DOWN`, critical, expired, `no` and any non-zero
+5xx count; passed Doctor checks are dimmed and listed after the findings
+that need attention. Times are UTC dates (`YYYY-MM-DD HH:MM`). The
+colours are the admin panel's: the logo heads the sidebar on terminals of
+at least 22 rows and 110 columns. Between 60 and 110 columns the sidebar
+narrows to a rail of keys and initials (the main area's title names the
+screen); below 60 the screens are one line at the top. The sidebar has its own ground with white entries; the
+selected screen is a brand-orange row. Tables have a header row on its own
+ground, every other row striped, numbers aligned on the right, and an
+orange mark beside the selected row. The screens paint the panel's
+dark ground themselves, so they read the same on light and dark terminal
+themes; every text colour meets WCAG AA (4.5:1) on it.
+`PLOYRIX_GATEWAY_THEME=light` draws on a light ground instead, with colours
+that meet the same ratio. With `NO_COLOR` set the screens use no colour at all
+and show the selection reversed, failures bold and warnings underlined.
+
+Only the screen in front is refreshed, with one request in flight at a time
+(the Traffic screen's stream is open only while that screen is in front).
+When a refresh fails, the last good data stays on screen, marked
+`STALE, last updated N s ago`, and the error is shown in the status line.
+
+## Keys
+
+`?` (or `F1`) shows every key of the screen in front and the keys that work
+everywhere; any key closes it. The footer lists the screen's most used keys
+that fit, from the same table (`crates/installer/src/manage/keys.rs`).
+
+`Tab`/`←→` or `1`–`0` switch screens, and a screen you come back to keeps
+its selected row. `↑↓` (or `j`/`k`) select, `PgUp`/`PgDn` move a page,
+`Home`/`End` (or `g`/`G`) go to the first or last row. `Enter` acts on the
+selected row where a screen has one obvious action: edit the route or
+upstream, fix the Doctor finding, route a domain to the container, serve
+the site release. `/` filters rows, `:` or `Ctrl-P` opens the command
+palette, `r` refreshes, `q` or `Ctrl-C` quits. An empty screen says what
+to press to fill it.
+
+Tables sort: `>`/`<` pick the next or previous column (left of the first
+is the screen's own order), `S` flips the direction, and a click on a
+header sorts by that column. Numbers sort as numbers, and ▲ or ▼ marks the
+sorted column.
+
+The mouse works too: a click picks a screen in the sidebar or a row, a
+second click on the selected row acts like `Enter`, and the wheel moves
+the selection. While the mouse is read the terminal cannot select text,
+so `M` turns it off and on, and it is off on its own while text meant to
+be copied (labels, an invite code) is shown.
+Routes: `n` new, `a` add a domain, `p` set the selected route up for an
+application, `e` edit, `o` order its middlewares (see
+[MIDDLEWARE_ORDER.md](MIDDLEWARE_ORDER.md)), `d` delete. Certificates: `i`
+imports a PEM pair, `n` renews the selected ACME certificate now (after a
+confirmation). History: `R` rolls back to the selected version. Cache: `p`
+purges (tenant, optional host, then URLs, tags or everything; soft keeps
+serving while pages refresh), after a confirmation. Middleware: `a` applies
+a set to routes (prefilled with the selected route) after the server's plan
+is previewed, `x` deletes a set after a confirmation. Diagnostics: `f` asks
+Doctor for the selected finding's fix and shows each edit (field, before,
+after); `y` applies it as a new version with the preview's digest, so a
+gateway that changed in between refuses it. Findings without an automatic
+fix say what to do by hand. Nodes: `s` syncs drifted nodes after a
+confirmation that lists them, `i` invites a node, `x` removes the selected
+node or withdraws the selected invite (after a confirmation). Sites: `s`
+serves the selected release on a route (prefilled with the route already
+serving the site): the changed document is validated and its differences
+previewed, and only `y` applies it; `c` creates a site, `u` uploads a
+release, `x` deletes the selected release (or a site without releases).
+Upstreams: `n` new, `e` edit, `d` delete, `c` canary rollout. Containers:
+`a` routes a domain to the selected container, `l` builds its labels.
+Topology: `↑↓` scroll, `/` keeps the lines that name a host, route,
+upstream or target.
+Routes and Middleware: `m` adds, changes or removes one middleware. `E`
+opens the selected route, upstream or route middlewares (the whole
+configuration on other screens) in `$EDITOR`. Inspector: `i` (or `Enter`)
+asks a question, `r` asks it again. Screens after the tenth have no digit:
+reach them with `Tab` or the palette.
+
+In forms, `Tab`/`↑↓` move between fields, `←→` cycle a field's choices
+(fields marked `◂▸`; typing a value works too), `Ctrl-O` opens the folder
+picker on fields that take a server folder, `Enter` previews, `Esc`
+cancels. Long forms scroll with the cursor. When `Enter` is refused (a
+check of the form, or the API's answer for the label builder), the reason
+is shown in red inside the form, which keeps what was typed.
+
+## Changing the configuration
+
+Configuration kept in Git and applied from CI: see [GITOPS.md](GITOPS.md)
+(`config validate|diff|apply|export|history|rollback`, exit statuses, an
+example pipeline).
+
+Every change is previewed before it is applied: added values in green
+(`+`), removed ones in red (`-`), changed ones in amber as `old → new`;
+secrets are shown redacted. Arrows scroll a long preview, `y` applies it
+and any other key cancels.
+
+A route form edits a copy of the configuration fetched with its version. It
+shows ID, hosts, path prefix, upstream, tenant and listeners; everything
+else in the route (middlewares, WAF policy, header and method matches, path
+rewrite) is kept. `Enter` sends the changed document to
+`POST /config/validate`; an invalid document is reported and nothing is
+offered to apply. A valid one opens a preview of the differences (secrets
+redacted, as in the panel). Only `y` applies it, with `PUT /config` and the
+version the form started from as `base`: if anyone applied another version
+meanwhile, the API answers 409 and nothing changes; refresh and edit again.
+Rollbacks work the same way. Every change is a new configuration version
+with a note such as `terminal: edit route shop`, listed in History and the
+audit log.
+
+## Certificates
+
+`i` asks for a name, the absolute paths of the certificate and key files
+(read by the terminal, at most 64 KiB each), optional hosts (a subset of
+the certificate's names) and whether it is the default. The pair goes to
+`POST /certificates/import`: the gateway checks that the key matches and the
+certificate is valid now, keeps both owner-only under its state directory
+in a new folder, and the API answers a plan adding (or repointing) the
+`certificates` entry. The preview shows the gateway's notes (self-signed,
+expiring soon) and the differences; `y` applies it with `base` as above.
+`n` on an ACME row sends `POST /certificates/<name>/renew`; the state
+updates on the next refresh. Both need the `certificates` scope.
+
+Imported keys never outlive their use:
+
+- The gateway checks the pair (parsing, key match, validity, the requested
+  hosts) before it writes anything; a refused import writes nothing.
+- A checked pair is written into a staging folder (`.staging-*`, owner-only,
+  fsynced) and published by one rename to `certificates/<name>/<stamp>/`; a
+  failed write removes the staging folder, and a gateway that restarts after
+  a crash removes any staging folder left behind.
+- If the panel cannot use a pair the gateway stored (its plan fails, the
+  audit cannot be written), it removes that folder at once.
+- Pairs that nothing uses (a plan never applied, a configuration the gateway
+  refused) are removed after 24 hours: at panel start, every six hours, after
+  each import, or on demand (`POST /api/v1/certificates/prune`
+  `{"older_than_seconds"}`, `ployrix-gateway certificate prune`; audited as
+  `certificate.imports_pruned`). A pair named by the running configuration
+  or by any applied version (a rollback target) is never removed; links are
+  never followed and nothing outside `<state>/certificates` is touched.
+
+## Application presets
+
+`p` on a route (the panel's **App** button on a route row, `app setup` on the
+command line) asks for the kind of application and what it needs. The
+server's preset engine (`POST /presets/plan`) sets the route up from the
+gateway's own building blocks and keeps its hosts, listeners and other
+middlewares:
+
+| Kind | Action | Added to the route |
+|---|---|---|
+| `wordpress` | `php` (front controller `/index.php`; PHP never runs under `/wp-content/uploads`) | compression, WordPress browser cache, login guard on `/wp-login.php`, page cache with the WordPress rules when the response cache is on |
+| `woocommerce` | as WordPress | as WordPress; the page cache also bypasses carts, checkout and accounts |
+| `laravel` | `php` (front controller `/index.php`; root is the `public/` folder) | compression, static browser cache |
+| `node` | `forward` to the route's upstream or the one named | compression |
+| `spa` | `static` with `/index.html` for paths with no file | compression, static browser cache |
+| `static` | `static` | compression, static browser cache |
+
+A route that redirects to another origin is refused: set up the route it
+redirects to. The preview shows the notes and differences; applying uses
+`base` as above.
+
+## Middleware sets
+
+A middleware set is a named group of route middlewares (address
+allow-list, countries, login guard, rate limit, response cache, request and
+response headers, security headers, browser cache, compression, error
+pages) kept by the panel and copied onto routes. The gateway has no shared
+middleware objects and runs every route's middlewares in its own fixed
+order (access checks first); a set cannot reorder them. Credentials and
+identity (basic auth, API keys, JWT, introspection, OIDC, quotas) and the
+origin redirect stay per route and are refused in a set.
+
+- Panel: **Configuration → Middleware sets**. **New set** starts from a
+  route: tick which of its middlewares to keep, adjust the JSON if needed,
+  save. **Apply…** takes routes, shows the server's plan
+  (`POST /middleware-sets/<name>/plan`) and applies it with `base`. The
+  table shows which routes carry each set unchanged.
+- Terminal: the Middleware screen lists the sets above the routes, with the
+  routes that carry them; `a` applies a set (plan preview first), `x`
+  deletes one.
+- Command line: `middleware list`, `middleware save <set> <file>` (a JSON
+  object with `description` and `middlewares`), `middleware apply <set>
+  <route>… [--dry-run]`, `middleware delete <set> --yes`.
+
+Editing or deleting a set changes no route: routes keep what they got
+until the set is applied again. Saving and deleting are audited
+(`middleware_set.save`, `middleware_set.delete`, field names only); listing
+needs `read` and hides request header values from readers without
+`config_write`, as `GET /config` does; everything else needs
+`config_write`. A panel keeps at most 200 sets.
+
+## Validation errors
+
+`POST /config/validate` answers every broken rule with its path
+(`{"valid": false, "error": …, "errors": [{"path": "routes[0].hosts",
+"message": …}]}`). The panel's JSON tab lists them, each with a link that
+moves the editor to the field; `config validate` prints one per line.
+
+## Response cache
+
+Statistics (`GET /api/v1/cache/stats`, `read`) show what the cache answered
+per tenant and host (HIT, STALE, REVALIDATED, MISS, BYPASS). A purge (`POST /api/v1/cache/purge`, `config_write`)
+names a tenant and exactly one of: every page (`all`, of the tenant or of
+one host), up to 256 URLs (a host is required), or up to 256 tags. `soft`
+marks the named URLs or tags stale, so they are served while they refresh
+in the background; everything cannot be purged softly. A user may purge 30
+times a minute. Each purge is audited (`cache.purged` or
+`cache.purge_failed`) with its kind, never the URLs or tags.
+
+- Panel: **Cache**, purge form; purging everything asks for confirmation.
+- Terminal: Cache screen, `p`.
+- Command line: `cache purge --tenant <t> [--host <h>] (--all --yes |
+  --url <u>… | --tag <t>…) [--soft]`.
+
+## Live traffic by route
+
+`GET /api/v1/traffic/routes` (any signed-in role, `read` for tokens) gives
+each route's counters since the gateway started, read from its own
+Prometheus metrics and summed over listeners: answers by class (`1xx`…`5xx`),
+total, duration sum and count, and p50/p95 estimated from the histogram
+buckets the way Prometheus' `histogram_quantile` does. `none` counts
+requests no route matched. The answer carries `at_ms`; rates are the
+difference between two readings, so a client that polls computes them. A
+counter that went down means the gateway restarted: the panel and the
+terminal then show no rate for that interval rather than a negative one.
+
+`GET /api/v1/traffic/stream` (same authorization: any signed-in role,
+`read` for tokens) is the live form, as Server-Sent Events
+(`text/event-stream`, not cached):
+
+- One sampler per panel process reads the gateway's `/metrics` every 2 s,
+  only while at least one stream is open, and stops when the last one
+  closes. Every stream gets the same pre-serialized event, so ten viewers
+  cost the gateway the same as one. The gateway itself does nothing new:
+  these are the counters `/traffic/routes` reads, and nothing is computed
+  per request.
+- `event: traffic` (with `id:`): `{at_ms, interval_ms, routes: [{route,
+  total, five_xx, rps, by_class, error_share, mean_ms, p50_ms, p95_ms}]}`.
+  Rates and quantiles cover the last interval (p50/p95 from the growth of
+  the histogram buckets). The first reading after the sampler starts has
+  `interval_ms: null` and no rates; a route seen for the first time, or one
+  whose counters went down (the gateway restarted), has `rps: null` for that
+  interval; a route that disappeared is left out; a measured quiet route has
+  `rps: 0`. A stream that joins gets the newest event at once.
+- `event: error` with `{at_ms, error}` when the gateway cannot be read (no
+  answer in 5 s, refused, non-2xx). No zeros are sent in its place.
+- `: keep-alive` comments every 15 s keep proxies from closing an idle
+  stream. At the same moment the stream's session (read only: watching does
+  not keep an idle session alive, so the 30-minute idle limit still applies)
+  or API token is checked again; when it is signed out, revoked, disabled or
+  no longer has `read`, the stream sends `event: end` and closes.
+- Limits: 32 streams for the panel, 4 per account; more answer 429 with
+  the reason. A slow client skips to the newest events (a 4-event buffer);
+  memory does not grow with it.
+
+- Panel: **Traffic → Live traffic by route** opens the stream (a `live`
+  mark beside the title). It closes the stream while the page is hidden or
+  the view is left, and reconnects when it is shown again. After a failed
+  connection it retries after 1, 2 and 4 s; after three failures in a row
+  (or `end`) it polls `/traffic/routes` every 5 s instead (`polling every
+  5 s`, p95 since start) and tries the stream again every minute. Only
+  numbers received are shown: before the first reading the table waits, and
+  when the gateway is unreadable the last reading stays with a banner.
+
+### What the stream costs (measured 2026-12-16)
+
+Release binaries on an Apple Silicon Mac (native, loopback, no
+containers); the gateway serving about 100 requests a second over 5 routes
+throughout; each mode 150 s after 15 s of warm-up; CPU from `ps` cumulative
+CPU time, memory from `ps` RSS. Clients are API tokens (4 accounts, since
+an account may hold 4 streams). Pollers read `/traffic/routes` every 5 s as
+the panel did.
+
+| Clients | Panel CPU | Gateway CPU | Gateway `/metrics` reads | Events received |
+|---|---|---|---|---|
+| none | 0.03 % | 1.51 % | 0 | – |
+| 1 poller | 0.06 % | 1.36 % | 0.2/s | – |
+| 1 stream | 0.07 % | 1.50 % | 0.5/s | 75 (one per 2 s) |
+| 10 pollers | 0.24 % | 1.62 % | 2/s | – |
+| 10 streams | 0.07 % | 0.75 % | 0.5/s | 750 (one per 2 s each) |
+
+- Gateway CPU is the request load; differences between modes (±0.4
+  points) are noise of the load generator and scheduler, not the readings.
+  The gateway's code is unchanged and does nothing per request for the
+  stream.
+- The panel's cost grows with pollers (each poll reads and parses the
+  metrics) and stays flat with streams (one reading for all). One stream
+  reads the gateway 2.5 times as often as one 5 s poller, for 2.5 times
+  fresher data; from 3 viewers on, the stream reads less.
+- Panel RSS was 33–34 MB in the first three modes and 15 MB in the last two
+  for both kinds (macOS compresses idle pages; RSS here is not a useful
+  difference). Per stream the panel keeps a 4-event buffer of shared
+  `Bytes` (a few KiB per event with a handful of routes).
+- Trade-off: one long-lived connection per open Traffic view (bounded to
+  32) and a sampler that runs only while one is open, against a reading per
+  viewer every 5 s. The page closes its stream when hidden.
+- Terminal: see [The terminal's Traffic screen](#the-terminals-traffic-screen).
+
+#### Terminal Traffic screen (measured 2026-12-17)
+
+`ployrix-gateway manage` (release build of the installer, 8.1 MB) in a
+130×10 pseudo-terminal on an Apple Silicon Mac, against a debug build of the
+panel and gateway on loopback; the gateway serving 100 requests a second
+over 4 routes (one unmatched) throughout, and 2 other viewers' streams open
+on the panel. Each window 60 s after 15 s on the screen; CPU from `ps`
+cumulative CPU time (10 ms resolution), RSS from `ps` once a second.
+
+| Terminal screen | `manage` CPU | `manage` RSS | Panel CPU |
+|---|---|---|---|
+| Traffic, `LIVE` (stream) | 0.18 % (0.11 s) | 5.2–5.3 MB | 0.05 % |
+| Traffic, `POLLING` (stream refused: 4 streams already open) | 0.18 % (0.11 s) | 5.5 MB | 0.08 % |
+| Overview (polls every 3 s, no stream) | 0.05 % (0.03 s) | 5.3 MB | 0.08 % |
+
+- The stream costs the terminal no more than polling did, and its memory
+  stays flat: at most 4 queued messages, one parsed reading on screen.
+- Leaving the Traffic screen closes the stream at once (its socket was gone
+  0.5 s after switching to Overview); the panel's sampler stops when the
+  last stream closes.
+- Prometheus: scrape the gateway's `/metrics` directly for history and
+  alerting; the panel keeps no traffic history of its own.
+
+### The terminal's Traffic screen
+
+`ployrix-gateway manage` reads the same stream while the Traffic screen is
+in front, on a thread of its own, and closes it when another screen is
+shown (it reopens on return). It keeps only aggregated per-route numbers,
+never per-request events. Between the reader and the screen sits a queue
+of at most 4 messages; when it is full the oldest reading is dropped, so a
+busy terminal never makes it grow. Lines are limited to 256 KiB and events
+to 1 MiB; a longer one ends the connection.
+
+The title shows the mode:
+
+- `LIVE`: readings arrive (one every 2 s); rates and p50/p95 cover the last
+  interval.
+- `STALE`: the last reading is older than 10 s, the panel reported that
+  the gateway cannot be read (`event: error`, shown in the status line), or
+  the connection dropped and is being reopened. The last numbers stay.
+- `POLLING`: after 3 failed connections in a row (retried after 1 and 2 s)
+  or `event: end`, the screen polls `GET /traffic/routes` every 5 s as
+  before (rates between two readings, p50/p95 since the gateway started)
+  and tries the stream again every minute; a reading switches it back to
+  `LIVE`. A refused stream (for example 429 when the account already has
+  4 open) says why in the status line.
+- `CONNECTING`: before the first reading.
+
+What it costs: [Terminal Traffic screen](#terminal-traffic-screen-measured-2026-12-17).
+
+## Route Inspector
+
+Which route a request gets, asked of the running gateway (its `POST /explain`, the routers' own lookup), so the answer is what traffic gets. Read-only; any token with `read` may ask.
+
+- Panel: Traffic → Route Inspector. Paste a URL (or host and path), pick a method, add headers if routes match on them. Each listener shows the chosen route, what it does (action, target, middlewares) and the other routes for the host with what each needs (prefix, methods, header names, priority).
+- CLI: `ployrix-gateway-admin route explain <host> <path> [--method POST] [--header name=value]…` (`--json` for the raw answer).
+- API: `POST /api/v1/inspect` with `{host, path, method?, listener?, headers?}`.
+
+- Terminal: the Inspector screen (`Tab` or the palette, then `i`): host, path and method, sent as `route explain` sends them. It asks no headers, so routes that match on a header value show as rivals.
+
+Header values are sent only to the inspector and never stored or shown back; route header conditions are shown by name only.
+
+## Topology
+
+Panel: Traffic → Topology. Terminal: the Topology screen (after Traffic),
+the same reads and the same tree, one line per node, coloured by health
+(✓ healthy, ✕ unhealthy, `n/m healthy` beside each upstream), with each
+route's middlewares (switched-off ones marked) and its mirror. The panel's
+Topology view draws how traffic flows: each listener, the hosts it serves, every route for a host (path, methods, header names, priority) and where it goes (upstream with its targets, folder, status or redirect), longest path first. Target health comes from the gateway's status (red ✕ for an unhealthy target, the healthy count beside the upstream); without the gateway the structure is still drawn, without health. On HTTPS listeners a host no certificate names is flagged. Upstreams no route uses are listed at the end. Header values are never shown.
+
+## Gateway nodes
+
+One panel can feed several gateways (ADR G0010, G0013): it stays the only writer, and every version it applies goes to the primary gateway (`--gateway-admin`) first, then to each node in name order, one at a time. The rollout is sequential, not atomic: it stops at the first node that fails, and the nodes after it keep their version and show as drift (each apply's audit entry lists every node's step). Every 30 seconds, and on demand, the panel pushes the running version to drifted nodes: one restarted without its state, or changed by someone else.
+
+Every push carries the version id as a monotonic sequence (`X-Config-Sequence`) and the SHA-256 of the body (`X-Config-Digest`). A gateway refuses a body that does not match its digest (400) and a sequence older than the one it runs (409), also after a restart (the sequence is saved in its `--state-dir`). Drift is a node whose reported digest is not the running version's.
+
+Two kinds of node:
+
+- **Local** (loopback or a Unix socket on the panel's host): added and removed on that host, never over the API, because they name a token file there. `ployrix-gateway-admin node add <name> --address <127.0.0.1:port|unix:/path> --gateway-token-file <file>` checks that the node answers with that token first; `node remove <name>`.
+- **Remote** (another server, mutual TLS 1.3): see [Remote nodes](#remote-nodes) below.
+
+Panel: Overview → **Gateway nodes** lists each node's kind, admin address, state (in sync, drift, not ready, unreachable, with warnings such as a certificate about to expire or a retry waiting), the revision it runs, its site content (releases in sync, missing ones by name, or why they cannot be sent; see [HA.md → Static site content](HA.md#static-site-content)) and, for remote nodes, the days left on its management certificate. **Sync drifted nodes** is offered to configuration writers; **Invite remote node** and **Remove** to accounts with the settings permission (removal asks first).
+
+Terminal: the Nodes screen shows the same list and pending invites (never their codes); `s` syncs after a confirmation.
+
+CLI over the API: `node list` (exit 5 when a node is not in sync), `node sync`. API: `GET /api/v1/nodes` (read; nodes and pending invites, never codes or token paths), `POST /api/v1/nodes/sync` (config_write) answers one step per node (`applied`, `in_sync`, `failed`, `not_tried`, with `attempts`), `POST /api/v1/nodes/invites` and `DELETE /api/v1/nodes/{name}` (settings).
+
+Retries are bounded: a node that cannot be reached is tried twice per rollout, one second apart; a node that refuses a document is not retried. The scheduled reconcile leaves a failing node alone for 1, 2, 4 … up to 10 minutes; an operator's sync always tries every node.
+
+### Remote nodes
+
+1. On the panel: **Invite remote node** (or `ployrix-gateway-admin node invite <name> --address <host:port>` on the panel's host). The name is lowercase letters, digits and `-`; the address is the node's admin API on a private network. The code is shown once and works once, for 30 minutes. Wrong attempts are refused and counted against the address that sends them (five, then growing waits); they do not withdraw the invite, so knowing a node's name is not enough to spoil its enrollment. An account that is not an owner cannot invite a node at an address on the panel's own machine, a link-local or a cloud metadata address (as written, or as a name resolves); an owner can.
+2. On the node: `ployrix-gateway-admin node enroll --panel https://panel.example.net/ [--dir /etc/ployrix-gateway/node] [--panel-ca <pem>]`, then paste the code when it asks (or give `--invite-file <file>`). The code is never an argument, so it never shows in the process list or shell history. The node makes its own P-256 key (it never leaves the node), the panel signs a 90-day certificate for `<name>.nodes.ployrix-gateway.invalid` with `serverAuth` only, and the command writes the key (0600), the certificate, the panel's node CA, the admin token (0600, derived from the invite on both sides) and a renewal secret (0600). The invite never crosses the network: both sides prove they hold it with HMAC-SHA256, so a forged or tampered answer is refused and nothing is written.
+3. Start the node's gateway with the flags `enroll` prints: `--admin <private-address>:9901 --admin-tls-cert … --admin-tls-key … --admin-client-ca … --admin-token-file …`. Its admin API then speaks TLS 1.3 only and accepts only the panel's client certificate (`clientAuth`, from the node CA); the bearer token is still required. It gets the running version within 30 seconds.
+4. Renew before expiry: `ployrix-gateway-admin node renew [--dir …]` on the node, weekly; `deploy/systemd/ployrix-gateway-node-renew.{service,timer}` do it for `--dir /etc/ployrix-gateway/node`. It makes a new key, the panel signs it, and the gateway uses the new pair for new admin connections without a restart. Each renewal request is good once: the panel remembers the request's nonce with the node and refuses the same request again (a recorded renewal cannot be replayed to rotate the node's certificates). The panel shows a warning from 30 days before expiry.
+5. Remove: **Remove** (or `node remove <name>` on the panel's host). The panel records the node's certificates as revoked and no longer accepts them (it pins the serials it issued to each node); renewal is refused; the node keeps serving its last configuration. Enrolling it again needs a new invite.
+
+The node CA is used only for node management, never for websites, and its key and the panel's client key are sealed in the panel's database like other secrets. The panel's client certificate is renewed automatically 30 days before expiry. The WAF sidecar, if managed, follows the primary gateway only.
+
+## Middleware order
+
+A route's access checks (IP allow list, countries, rate limit by address,
+login guard, redirect) can be reordered and any middleware switched off
+without losing its settings; authentication, authorization, the WAF, the
+cache and the upstream keep the gateway's fixed order, so no arrangement can
+let a request past them. Panel: route editor → **Order** (drag, arrows or
+Alt+↑/↓, a live preview from the gateway's own phase model). Terminal: `o` on
+the Routes screen. The Route Inspector shows the effective order. Details:
+[MIDDLEWARE_ORDER.md](MIDDLEWARE_ORDER.md).
+
+## Static sites
+
+Start the panel with `--sites-dir <folder>` (a folder of its own, for example `/srv/ployrix-sites`, readable by the gateway's account; system folders and the panel's own files are refused). Then **Static sites** in the sidebar:
+
+- **Upload release**: a `.tar.gz`, `.tar` or `.zip` of the built site (at most 256 MiB, 1 GiB unpacked, 20,000 entries, 20 releases per site). Each upload becomes a new release that never changes; when everything is in one top-level folder (`dist/`), that folder is the site.
+- **Serve…** points a static route at the release and applies the configuration as a new version, so the switch is atomic on the gateway and **rolling back** is a version rollback (Configuration → Versions) or serving an older release.
+- Terminal: the Sites screen lists sites, releases and the routes serving each; `s` serves the selected release on a route (validated, previewed, applied only after `y`, the same document as `ployrix-gateway-admin site serve`). Uploads and deletes are not offered there.
+- **Delete** removes a release or a site that the running configuration does not serve. A version that names a deleted release can no longer be applied (409), so the site keeps serving what it serves.
+
+An upload has 15 minutes to arrive; one that stalls is answered 408, its partial file is removed and its place among the two uploads in progress is free again. Receiving and writing the archive does not hold up other requests.
+
+Safety: archives are unpacked into a staging folder, confined by file descriptor (`openat` without following links), and become visible only when renamed into place; a staging folder or upload left by a crash is removed when the panel starts. Links, hard links, devices, pipes, absolute names and `..` refuse the whole upload; hidden names (`.env`, `.git`, macOS `._*`, `__MACOSX`) are left out, `.well-known` excepted; files get mode 0640 and folders 0750 (set on the open handle, whatever the umask) with the sites folder's group (the gateway's), set by the panel on each entry's own handle and never through a setgid bit, so the gateway reads them and other accounts do not; zip entries are checked against their CRC-32. Files in the sites folder are only ever served as static files: a PHP route whose root is in it is refused for everyone, owners included. Releases in the sites folder are roots any configuration writer may use (like `/var/www` and `/srv`).
+
+API (config_write to change, read to list): `GET /api/v1/sites` (sites, releases, which ones are served, limits), `POST /api/v1/sites` `{name}`, `POST /api/v1/sites/{site}/releases` (the archive as the request body), `DELETE /api/v1/sites/{site}/releases/{id}`, `DELETE /api/v1/sites/{site}`. Every change is audited (`site.created`, `site.release_uploaded`, `site.release_refused`, `site.release_deleted`, `site.deleted`).
+
+Releases live on the panel's host. Every release has a content manifest (`<id>.files`: SHA-256, size and path of each file) and its content digest (`<id>.digest`, the SHA-256 of the manifest), shown shortened on the Sites page, in `GET /api/v1/sites` (`content_digest`) and in `site list`; releases uploaded before manifests get theirs the first time a node needs them. Further gateway nodes started with `--content-dir` at the same path as `--sites-dir` receive the releases a version serves before the version itself, and refuse a version whose releases they do not hold: see [HA.md → Static site content](HA.md#static-site-content). Deleting a release (or site) in the panel also deletes unused copies on those nodes (best effort; the outcome per node is in the audit entry).
+
+## Retries and traffic mirroring
+
+Configuration → Routes → edit a forward route → **Retries & mirror**. Retries are off unless turned on; only requests without a body and with an idempotent method are retried, before anything reaches the client, within the route's budget (by default at most 20 % of its requests per 10 s, at least 3 per second). A mirror sends a share of the route's requests to a second upstream of the same tenant; credentials and the query string are never copied, writes and bodies only when turned on, and the client never waits for it. The routes table lists both next to the middlewares, and the Route Inspector shows them for the chosen route. Field reference: CONFIGURATION.md → RetryPolicy, MirrorPolicy.
+
+## Import from another proxy
+
+The migration assistant reads an NGINX, Traefik or Caddy configuration and plans the same upstreams and routes, with a report of everything it did not convert and why. It never runs or follows the text: included files, certificate files and password files are not read.
+
+- Panel: Configuration → Routes → **Import…**: choose the source, paste the text or pick a file (at most 256 KiB), Preview, then Apply. The report lists items to review (with where they are and why) and, folded, settings the gateway's own defaults already cover.
+- CLI: `migrate nginx|traefik|caddy <file> [--tenant <t>] [--dry-run]` prints the report and the routes, then applies (or not, with `--dry-run`).
+- API: `POST /api/v1/migrate/plan` with `{source, text, tenant?}` (config_write; certificates as well when HTTPS sites add ACME certificates) answers the plan, its changes and `report: {routes, upstreams, not_converted: [{at, what, reason, harmless}]}`.
+
+What each source gives:
+
+| Source | Input | Converted |
+|---|---|---|
+| NGINX | `http` block or `server` blocks | `upstream` (weights, `least_conn`, `ip_hash`), `server_name` (exact, `*.x`, `.x`), `listen … ssl`, prefix and `=` locations, `proxy_pass` (with a path: prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin with `$request_uri`), `root`/`index`/`try_files … /index.html`, static `proxy_set_header` and `add_header`, `allow …; deny all`, `gzip on`, `limit_req` with a `limit_req_zone` per client address (`rate=` in r/s or r/m; `burst` added to the bucket) |
+| Traefik | dynamic configuration as JSON (YAML: `yq -o=json`), or `/api/rawdata` | `Host`, `PathPrefix`, `Path`, `Method` rules with `&&`, `\|\|` and parentheses; `loadBalancer` services; `redirectScheme`, `redirectRegex` from www to the apex with the path kept (`^https?://www\.example\.com/(.*)` → `https://example.com/${1}`, or `^https?://www\.(.*)` → `https://${1}`), `stripPrefix`, `headers` (custom headers), `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address (whole-second periods up to 1 h), `chain` |
+| Caddy | JSON (`caddy adapt --config Caddyfile`) | host and path matchers, `reverse_proxy` (with `lb_policy`), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt, as `caddy adapt` writes it or base64), also for some paths only (`basic_auth /admin/* {…}`, `header /api/* …`: added to the later routes for those paths); servers on 443 get ACME certificates and Caddy's HTTP → HTTPS redirect |
+
+Not converted, always reported: regular expressions, conditions (`if`), named locations, TLS to backends, variables and placeholders in addresses or headers, password files, forward authentication and other middlewares with no counterpart, TCP/UDP.
+
+An import never serves what the source refused. Where something that may restrict access is not converted, the route it covered answers 403 (or 404 for `internal`) instead of being left out, which would let a broader route serve its paths; a handler with no counterpart answers 503. In detail:
+
+- Access rules, authentication and `internal` are inherited from the `http` level, each kept on its own: `auth_basic off` lifts only `auth_basic`, never `internal` or `limit_except`. Nested locations are converted with what they inherit.
+- A regular-expression location that refuses clients (`deny`, authentication, `return 403`) closes the whole server. One that hands scripts to FastCGI, uWSGI or SCGI (PHP) closes the server's static routes, so sources such as `wp-config.php` are never sent as files. One that refuses only hidden files (`location ~ /\.`) changes nothing for static routes, which refuse hidden files anyway, but closes a server that proxies.
+- NGINX prefixes match inside names (`location /admin` also covers `/admin.php`); the gateway matches whole path segments. A restricted prefix without a trailing slash therefore closes its parent directory too, with a note.
+- An `include` of a file the assistant does not know closes its scope until you paste the file's content in its place; `proxy_params`, `fastcgi_params`, `mime.types` and similar files of settings are only reported.
+- A refusing `if`, an `alias`, an unconverted `proxy_pass`, `fastcgi_pass` or other handler closes or answers 503 for its path rather than falling back to files.
+- A server that listens only on loopback gets an allow list for loopback; one bound to another single address answers 403 (the gateway serves every address). The same applies to Caddy `listen` addresses and to Traefik routers on entry points other than `web` and `websecure`.
+- Traefik: a `basicAuth` user that cannot be read, an empty user list, an empty `ipAllowList` or two different allow lists on one router make the router answer 403. Caddy: a matcher other than host and path (`remote_ip`, `not`, headers), authentication with no readable account, and plugin handlers (rate limits, forward authentication) do the same.
+- Traefik: a `rateLimit` by header, host or forwarded address (`sourceCriterion`), a period under a second, another `redirectRegex`, or a `stripPrefix` that does not match the rule's `PathPrefix` make the router answer 403. NGINX: a `limit_req` whose zone counts something other than the client address, or several `limit_req` in one location, close the location (403).
+- A rate limit the source counted once for several routes (an NGINX zone used by several locations, a Traefik router with several rules) is counted per route by the gateway; the report says so.
+- Caddy runs routes in order and stops at the first that answers; a later route for the same requests (one sorted after a catch-all `handle`, a `handle /admin/public/*` after `handle /admin/*`) is never reached there, so it is reported and not converted (the gateway would prefer its longer path). Two converted routes for the same host and path keep the first, with a note.
+- Traefik's `tls` section (certificate files, options, stores) is reported: HTTPS uses ACME or an imported certificate.
+- A source that would take more than 100,000 conversion steps is refused as a whole, never returned in part.
+
+HTTPS sites need an HTTPS listener and ACME set up first; they get one ACME certificate per site. Ids start with `import-`, so importing the same text again replaces only what the import made (no changes); a host and path that one of your own routes already serves is reported, never taken.
+
+Known differences after an import (none of them opens what the source refused): the gateway forwards the client's `Host` to backends (NGINX sends the upstream's name unless `proxy_set_header Host` is set); over the limit it answers 429 (NGINX's `limit_req` default is 503); response headers of a route are added to the backend's answers, not to the gateway's own refusals (403, 401, 429); it keeps a double slash in a redirected path (Traefik merges it); and it answers 404 to a `Host` no route names, where NGINX's default server or Caddy's HTTP → HTTPS redirect would redirect to that host.
+
+End-to-end check: `scripts/migrate-e2e.sh` runs the real NGINX, Traefik and Caddy (Docker, local images only) with the fixtures in `tests/fixtures/migrate/`, imports the same configurations through the panel's API and the CLI into a debug gateway (HTTPS certificates from Pebble), compares the answers to a fixed set of requests (redirects, load balancing, headers, compression, prefix strip and rewrite, basic auth, allow lists, rate limits, unsupported directives), checks that no refusal becomes an open route, that HTTPS-only routes stay HTTPS and that no redirect leaves the imported hosts, then rolls back and checks the earlier answers return. Each remaining difference is listed in the script with its reason.
+
+## Canary rollout
+
+A canary is one or more targets of an upstream that get a share of its new requests. The panel does it with the gateway's own target weights; nothing new runs in the gateway, and each step is a configuration version you can preview and roll back.
+
+- Panel: Configuration → Upstreams → **Canary…** on a row. Tick the canary targets (or add new addresses), then pick a step: a share (1, 5, 10, 25, 50 % or any whole percent), **Promote** (only the canary targets stay, weight 1) or **Abort** (the canary targets leave; the others keep their weights).
+- CLI: `rollout set <upstream> <percent> --canary <address>…`, `rollout promote <upstream> --canary <address>…`, `rollout abort <upstream> --canary <address>…`; `--dry-run` shows the plan only.
+- API: `POST /api/v1/rollouts/plan` with `{upstream, canary: [addresses], percent}` answers the planned document, its changes and `share` (the share the whole-number weights give); apply it with `PUT /api/v1/config` and its `version` as `base`.
+
+Weights are chosen within the gateway's bounds (1–1000 per target, 65,536 per upstream), so with many targets the share can differ slightly from the one asked; the plan says which. With round robin the share is exact over each cycle; with least connections it is approximate; with consistent hashing it is a share of client addresses. An upstream with no health check gets a note: a failing canary keeps its share until you abort. Route-level canaries by header (for example `x-canary: 1` to a separate upstream with a higher priority) are ordinary routes and need no rollout.
+
+## Security Center
+
+Security → Posture lists the panel's own posture. It names accounts, so it needs the `users` and `audit` permissions (owners and administrators).
+
+| Check | Looks at |
+|---|---|
+| PNL-001 | the panel address: no TCP listener at all (ok, terminal mode), HTTPS (ok), local HTTP (recommendation), plain HTTP on the network (critical) |
+| PNL-002 | whether `--allow` limits who reaches the panel |
+| PNL-003 | folder browsing roots |
+| PNL-004 | the gateway control channel (Unix socket or loopback) |
+| ACC-001 | active accounts without a second factor |
+| ACC-002 | passwords found in breach lists at sign-in |
+| ACC-003 | a single owner (recovery depends on the host); ok when it is the terminal-management account |
+| TOK-001 | tokens with write access unused for 30 days (a token of the terminal account is reported as TRM-001 instead) |
+| TRM-001 | terminal installations only: ok with root's socket and no token; warning when the socket is off or the terminal account has a live API token |
+| TOK-002 | tokens expiring within 7 days |
+| SGN-001 | failed sign-ins in the last 24 hours (warning from 20) |
+
+The gateway's configuration (TLS, HSTS, security headers, cookies, HTTPS redirects, key file permissions) is checked by Doctor's security area; the Posture tab links to it and does not repeat those checks. CLI: `security posture` (exit 7 when a check is critical; `--json`). The terminal manager's Security screen lists the checks that are not ok.
+
+## Containers and folders
+
+The Containers screen (after Settings: `Tab` or the palette) lists what the
+gateway's Docker provider sees; it is empty with a note when the gateway
+runs without `--docker`. Listing exposes nothing: route a domain to a
+container from the Routes screen (`a`, with the container's address as the
+target) or, in the panel, with **Route a domain** on its row. The panel's
+**Labels** button writes the `ployrix.gateway.*` labels as Compose and
+`docker run` text; nothing is changed on the container (see
+`docs/DOCKER.md`).
+
+The panel's document-root fields offer **Browse folders…** when the panel
+runs with `--browse-root <dir>` (repeatable, for example `/var/www`): folder
+and file names only, no link followed, hidden and secret-looking names
+(`.env`, keys, dumps, backups) never shown. The terminal offers the same
+picker (`Ctrl-O`) on the same fields: the route form's document root
+(static and PHP routes) and the application preset's document root. Links
+are listed by name with `(link, not followed)` and cannot be opened or
+chosen; the number of hidden entries and a cut-short list are said, as in
+the panel. Files the panel picks in the browser (a proxy configuration to
+import, a site archive, certificate files) are named in the terminal by
+their absolute path on the terminal's machine.
+A `--browse-root` must not overlap a place the panel refuses as a document
+root (system folders, the panel's data directory, the folder holding the
+gateway's token): the panel refuses to start with one, so the picker never
+offers a folder that cannot be applied. Keep the token outside the sites'
+folder.
+
+A gateway whose routes come from Docker labels (`--docker`) refuses every
+apply from the panel; the panel then says so ("the gateway does not take
+configuration from the panel: …") rather than reporting a version conflict.
+Discovery, the label builder and previews still work.
+
+## Terminal
+
+The terminal is restored on quit, on errors, on a panic, and on SIGTERM,
+SIGINT or SIGHUP. After `kill -9` run `reset`. Text from the API (route ids,
+errors, audit entries) is shown with control characters removed, so it
+cannot move the cursor or change colours.
+
+Every workflow below is in the palette (`:`) and goes through the same
+management API as the panel: the terminal builds a request or edits the
+document, the API plans or validates it, the differences are previewed, and
+only `y` applies them on the version they were read from. A refusal
+(permission, validation, a version that moved on) is shown as the API gave
+it.
+
+| Workflow | Keys / palette | API |
+|---|---|---|
+| Route a container without labels: port (its exposed ports), network, domain, `www`/`apex`/`none`, HTTPS; then the application preset step for the new route | Containers `a`; *Route a domain to the selected container (no labels)* | `POST /domains/plan` with `target` (`address:port` on the chosen network), then `POST /presets/plan` |
+| Docker labels and Compose snippet for a container or a typed service: the panel's fields (hosts, port, path prefix and stripping, TLS, network, compression, browser cache); the API's refusal is shown in the form; the answer (labels, Compose, `docker run`) in a scrollable view, unindented so a selection pastes as it is; closing it returns to the form to change and build again. Nothing is applied | Containers `l` (or anywhere, for a typed service); *Docker labels and Compose snippet for a container* | `POST /containers/labels` |
+| Folder picker for server folders (route document root for static and PHP routes, preset document root): lists only what the API returns; links shown, never followed | `Ctrl-O` in such a field; `↑↓`, `Enter` open, `Backspace` up, `c` choose, `Esc` | `GET /browse/roots`, `GET /browse` |
+| Topology: listener, host, route, middlewares, upstream, targets with health | Topology screen; *Go to Topology* | `GET /config`, `GET /gateway/status` |
+| Live traffic per route (aggregated), with LIVE / POLLING / STALE | Traffic screen | `GET /traffic/stream`, `GET /traffic/routes` |
+| Route form: action (`forward`, `static`, `redirect_https`, `respond`), static root, status, retry attempts and conditions, mirroring (upstream, share), rate limit, WAF mode, response headers; fields the form does not show are kept | Routes `n`, `e` | `POST /config/validate`, `PUT /config` |
+| Middleware builder: rate limit, response or request headers, origin redirect, basic auth, address allow-list, compression, response cache, WAF; or remove one. Then the order editor | Routes or Middleware `m`; *Add, change or remove a middleware of the selected route* | basic auth: `POST /config/basic-auth-hash` |
+| Advanced editor: the selected route, upstream, route middlewares or the whole document as JSON in `$VISUAL`/`$EDITOR` (`vi` if neither is set) | `E`; *Edit the selected route, upstream or middlewares in $EDITOR*, *Edit the whole configuration in $EDITOR* | `GET /config`, `POST /config/validate`, `PUT /config` |
+| Export the configuration to a new file; import one (a document or `{version, document}`) | *Export the configuration to a file*, *Import a configuration file (validated, previewed)* | `GET /config`, `POST /config/validate`, `PUT /config` |
+| Upstreams: id, tenant, targets with weights (`address [weight], …`), balancing, health check (path, interval, timeout, `healthy/unhealthy` thresholds), passive health (`on`, `failures/seconds` or `off`) | Upstreams `n`, `e`, `d`; *New upstream*, *Edit the selected upstream*, *Delete the selected upstream* | `POST /config/validate`, `PUT /config` |
+| Canary rollout: set a share, promote, abort | Upstreams `c`; *Canary rollout on the selected upstream (set, promote, abort)* | `POST /rollouts/plan` |
+| Migration Assistant: nginx, Traefik or Caddy file → converted routes and upstreams, with what was not converted and why | *Migrate from nginx, Traefik or Caddy* | `POST /migrate/plan` |
+| Static sites: create, upload a release (`.tar.gz`, `.tgz`, `.tar`, `.zip`), delete a release or an empty site, serve a release | Sites `c`, `u`, `x`, `s`; *Create a static site*, *Upload a site release from an archive*, *Delete the selected site release* | `POST /sites`, `POST /sites/<site>/releases`, `DELETE …` |
+| Remote nodes: invite (code and enroll command shown once), remove a node or withdraw an invite, sync | Nodes `i`, `x`, `s`; *Invite a remote gateway node*, *Remove the selected node or withdraw its invite* | `POST /nodes/invites`, `DELETE /nodes/<name>`, `POST /nodes/sync` |
+
+What stays safe:
+
+- Passwords for basic auth are typed into a masked field, kept out of the
+  form's other fields and of every debug output, sent only to
+  `/config/basic-auth-hash` (8 to 72 characters), and wiped after; only the
+  hash enters the document.
+- The editor and export never write secrets the API redacts: basic-auth
+  hashes and request header values appear as `(redacted)` and are put back
+  from the running document when the file is read again (a new entry with
+  `(redacted)` is refused). The editor's file is created `0600` in a fresh
+  `0700` folder under the temporary directory and both are removed after;
+  `Ctrl-C` inside the editor does not stop the terminal. An export never
+  overwrites a file and is written `0600`.
+- Files are read only when named with an absolute path, must be regular
+  files (links are refused) and are size-limited: 4 MiB for a configuration,
+  256 KiB for a migration source, the panel's archive limit (256 MiB) for a
+  site release, whose size is shown before `y`.
+- An invite's one-time code is shown once in a view that is wiped when
+  closed; it is never logged. The panel only creates invites for a session
+  that signed in recently, so a terminal using an API token gets the API's
+  refusal ("API tokens cannot do this; sign in"): create the invite in the
+  panel or with `ployrix-gateway-admin node invite` there.
+- Deleting an upstream that a route, a mirror, a TCP route or a fallback
+  still uses is refused with the users' names, before any request.
+- The schema has no CORS middleware or address deny-list, so the builder
+  offers neither; set CORS headers with response headers. Other middlewares
+  (JWT, OIDC, quotas, error pages, …) are edited with `E`.
+
+## Domains from the command line
+
+The same domain engine is available to scripts:
+
+```bash
+ployrix-gateway domain add example.com --upstream app --dry-run      # notes and changes only
+ployrix-gateway domain add example.com --upstream app                # canonical www, HTTPS, 308
+ployrix-gateway domain add api.example.com --target 10.0.0.5:9000 --canonical none --no-https
+```
+
+`--canonical www|apex|none` picks the name the other one redirects to (one
+hop, path and query kept), `--status 301|302|307|308` the HTTP to HTTPS
+redirect. The server plans and validates; the change is applied with the
+planned version as `base` (exit 4 when someone applied another version
+first). Running the same command again changes nothing.
+
+The same for applications and certificates:
+
+```bash
+ployrix-gateway app setup example-com wordpress --root /var/www/wp --fpm unix:/run/php/php-fpm.sock
+ployrix-gateway app setup example-com spa --root /srv/app/dist --dry-run
+ployrix-gateway app setup api node --upstream api
+ployrix-gateway certificate list           # source, state, days left, problems
+ployrix-gateway certificate renew example-com
+ployrix-gateway certificate import shop --cert shop.crt --key shop.key --hosts shop.example,www.shop.example
+ployrix-gateway certificate prune          # imported pairs nothing uses, 24 h old or more
+ployrix-gateway container list             # what the Docker provider sees
+```
+
+`certificate import` sends the pair to the gateway, which checks it (key
+match, validity, the requested hosts) before writing anything; the
+certificate entry is then applied with its version, like `domain add`.
+`--dry-run` stops after the check and the plan (the stored pair waits unused
+and is removed after 24 hours). Both files are read whole, at most 64 KiB;
+the key is never printed. Exit 3 when the gateway refuses the pair.
+
+Static sites from a terminal or CI (the panel started with `--sites-dir`):
+
+```bash
+ployrix-gateway site upload docs dist.tar.gz          # a new release; nothing is served yet
+ployrix-gateway site list                             # releases and which one is served
+ployrix-gateway site serve docs 20261216-064438-7766 docs-route --dry-run
+ployrix-gateway site serve docs 20261216-064438-7766 docs-route
+ployrix-gateway site delete docs 20261201-101500-0001 --yes   # a release nothing serves
+```
+
+`site serve` sets the route's action to a static root at that release and
+applies it as a new version, so `config rollback` undoes it. A served release
+or site is not deleted (exit 4). Uploads go through the same checks as in the
+panel: at most 256 MiB, no links, devices or paths outside the archive,
+hidden files left out, nothing executable.
+

@@ -1,0 +1,28 @@
+{"phase":"start","run":"gwmgmt-1797421591","rounds":3,"secs":15,"modes":"A B C D E F G H I"}
+{"mode":"A","round":1,"ok_rps":89150.0,"errors":0,"timeouts":0,"p50_us":626,"p99_us":1966,"p999_us":3215,"cpu_us_per_req":14.87,"mem_peak_mib":19.2,"mem_current_mib":16.3,"anon_mib":7.29}
+{"mode":"B","round":1,"ok_rps":88682.0,"errors":0,"timeouts":0,"p50_us":645,"p99_us":1904,"p999_us":2949,"cpu_us_per_req":14.89,"mem_peak_mib":16.43,"mem_current_mib":13.28,"anon_mib":7.38}
+{"mode":"C","round":1,"ok_rps":89641.0,"errors":0,"timeouts":0,"p50_us":642,"p99_us":1853,"p999_us":2811,"cpu_us_per_req":14.92,"mem_peak_mib":11.8,"mem_current_mib":9.15,"anon_mib":7.62}
+{"mode":"D","round":1,"ok_rps":87483.0,"errors":0,"timeouts":0,"p50_us":672,"p99_us":1820,"p999_us":2543,"cpu_us_per_req":15.26,"mem_peak_mib":12.25,"mem_current_mib":9.1,"anon_mib":7.65}
+{"mode":"E","round":1,"ok_rps":89420.0,"errors":0,"timeouts":0,"p50_us":653,"p99_us":1798,"p999_us":2537,"cpu_us_per_req":15.07,"mem_peak_mib":11.86,"mem_current_mib":8.6,"anon_mib":7.3}
+{"mode":"F","round":1,"failed":"the gateway never served"}
+{"mode":"G","round":1,"ok_rps":87065.0,"errors":0,"timeouts":0,"p50_us":643,"p99_us":2103,"p999_us":3453,"cpu_us_per_req":14.82,"mem_peak_mib":22.68,"mem_current_mib":19.88,"anon_mib":7.36}
+{"mode":"H","round":1,"ok_rps":88820.0,"errors":0,"timeouts":0,"p50_us":608,"p99_us":2009,"p999_us":3125,"cpu_us_per_req":15.83,"mem_peak_mib":12.97,"mem_current_mib":10.0,"anon_mib":8.71}
+{"mode":"I","round":1,"failed":"the gateway never served"}
+{"mode":"B","round":2,"ok_rps":91466.0,"errors":0,"timeouts":0,"p50_us":599,"p99_us":1922,"p999_us":3275,"cpu_us_per_req":14.6,"mem_peak_mib":22.41,"mem_current_mib":19.15,"anon_mib":7.38}
+{"mode":"C","round":2,"ok_rps":87400.0,"errors":0,"timeouts":0,"p50_us":654,"p99_us":1965,"p999_us":3177,"cpu_us_per_req":14.9,"mem_peak_mib":11.73,"mem_current_mib":8.82,"anon_mib":10.46}
+{"mode":"D","round":2,"ok_rps":93195.0,"errors":0,"timeouts":0,"p50_us":604,"p99_us":1874,"p999_us":3043,"cpu_us_per_req":14.56,"mem_peak_mib":11.5,"mem_current_mib":8.37,"anon_mib":7.5}
+{"mode":"E","round":2,"ok_rps":92329.0,"errors":0,"timeouts":0,"p50_us":594,"p99_us":1896,"p999_us":3143,"cpu_us_per_req":14.71,"mem_peak_mib":12.05,"mem_current_mib":9.05,"anon_mib":7.44}
+{"mode":"F","round":2,"ok_rps":91792.0,"errors":0,"timeouts":0,"p50_us":620,"p99_us":1839,"p999_us":2845,"cpu_us_per_req":14.81,"mem_peak_mib":15.49,"mem_current_mib":12.53,"anon_mib":7.69}
+{"mode":"G","round":2,"ok_rps":93298.0,"errors":0,"timeouts":0,"p50_us":596,"p99_us":1825,"p999_us":2791,"cpu_us_per_req":14.81,"mem_peak_mib":11.89,"mem_current_mib":8.72,"anon_mib":7.16}
+{"mode":"H","round":2,"ok_rps":88442.0,"errors":0,"timeouts":0,"p50_us":637,"p99_us":1866,"p999_us":2551,"cpu_us_per_req":16.07,"mem_peak_mib":14.8,"mem_current_mib":12.19,"anon_mib":9.3}
+{"mode":"I","round":2,"failed":"the gateway never served"}
+{"mode":"A","round":2,"ok_rps":87877.0,"errors":0,"timeouts":0,"p50_us":635,"p99_us":2101,"p999_us":3477,"cpu_us_per_req":14.77,"mem_peak_mib":22.03,"mem_current_mib":18.81,"anon_mib":7.3}
+{"mode":"C","round":3,"ok_rps":85999.0,"errors":0,"timeouts":0,"p50_us":658,"p99_us":2105,"p999_us":3457,"cpu_us_per_req":14.91,"mem_peak_mib":13.1,"mem_current_mib":9.68,"anon_mib":7.09}
+{"mode":"D","round":3,"ok_rps":86252.0,"errors":0,"timeouts":0,"p50_us":661,"p99_us":2034,"p999_us":3267,"cpu_us_per_req":15.12,"mem_peak_mib":11.58,"mem_current_mib":8.79,"anon_mib":7.43}
+{"mode":"E","round":3,"ok_rps":95955.0,"errors":0,"timeouts":0,"p50_us":558,"p99_us":1866,"p999_us":3083,"cpu_us_per_req":14.49,"mem_peak_mib":11.59,"mem_current_mib":8.47,"anon_mib":7.32}
+{"mode":"F","round":3,"ok_rps":91489.0,"errors":0,"timeouts":0,"p50_us":622,"p99_us":1856,"p999_us":2837,"cpu_us_per_req":14.75,"mem_peak_mib":13.92,"mem_current_mib":9.93,"anon_mib":7.57}
+{"mode":"G","round":3,"ok_rps":86498.0,"errors":0,"timeouts":0,"p50_us":675,"p99_us":1894,"p999_us":2817,"cpu_us_per_req":15.29,"mem_peak_mib":14.25,"mem_current_mib":10.98,"anon_mib":7.24}
+{"mode":"H","round":3,"ok_rps":84435.0,"errors":0,"timeouts":0,"p50_us":690,"p99_us":1892,"p999_us":2651,"cpu_us_per_req":16.28,"mem_peak_mib":14.26,"mem_current_mib":10.85,"anon_mib":9.61}
+{"mode":"I","round":3,"failed":"the gateway never served"}
+{"mode":"A","round":3,"ok_rps":95454.0,"errors":0,"timeouts":0,"p50_us":564,"p99_us":1903,"p999_us":3189,"cpu_us_per_req":14.55,"mem_peak_mib":21.71,"mem_current_mib":18.44,"anon_mib":7.46}
+{"mode":"B","round":3,"ok_rps":88931.0,"errors":0,"timeouts":0,"p50_us":634,"p99_us":1962,"p999_us":3213,"cpu_us_per_req":14.79,"mem_peak_mib":12.66,"mem_current_mib":8.98,"anon_mib":7.1}

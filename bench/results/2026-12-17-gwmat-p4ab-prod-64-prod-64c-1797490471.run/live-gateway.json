@@ -1,0 +1,9 @@
+{"version":1,
+ "limits":{"max_connections_per_client":0},
+ "listeners":[{"name":"web","address":"0.0.0.0:8000","protocol":"http"}],
+ "upstreams":[{"id":"u","tenant":"bench","balancing":"round_robin",
+               "timeouts":{"connect_ms":5000,"response_header_ms":30000},
+               "targets":[{"address":"192.168.172.2:8080"},{"address":"192.168.172.3:8080"}]}],
+ "routes":[{"id":"r","tenant":"bench","listeners":["web"],"hosts":["bench.test"],
+            "middlewares":{"security_headers":{"profile":"custom","content_type_options":true,"frame_options":"deny","referrer_policy":"strict-origin-when-cross-origin"}},
+            "action":{"type":"forward","upstream":"u"}}]}

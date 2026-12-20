@@ -1,0 +1,141 @@
+[package]
+name = "ployrix-gateway"
+description = "Ployrix Gateway: reverse proxy data plane with atomic configuration snapshots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ployrix-gateway"
+path = "src/main.rs"
+
+[features]
+default = ["acme", "post-quantum", "hosting", "compression", "cache", "geoip", "api-gateway", "mimalloc"]
+# Certificates from an ACME CA (HTTP-01): about 0.8 MiB of the release
+# binary. Without it, documents with ACME certificates are refused.
+acme = ["dep:instant-acme", "dep:x509-parser", "dep:hyper-rustls", "dep:base64", "dep:rustls-platform-verifier"]
+# Hybrid post-quantum key exchange (X25519MLKEM768, preferred) and ARMv8/x86-64
+# assembly-accelerated TLS crypto via aws-lc-rs instead of ring. Enabled by
+# default; `--no-default-features` keeps pure-Rust ring available (ADR-G0004).
+post-quantum = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+# Docker label provider (`--docker`): routes for containers labelled
+# `ployrix.gateway.*`, read-only through the Engine API (docs/DOCKER.md).
+docker = []
+# mimalloc as the global allocator: musl's own allocator is slow under
+# many threads, which is the static release build (docs/BENCHMARKS.md).
+mimalloc = ["dep:mimalloc"]
+# Static files and PHP through FastCGI (the hosting engine).
+hosting = ["dep:cap-std", "dep:rustix"]
+# Response compression (per route): gzip, plus Brotli with `brotli`
+# (about 1 MB more; see docs/BENCHMARKS.md).
+compression = ["dep:flate2"]
+# The response cache (memory).
+cache = []
+# Country filtering per route (`countries`, top-level `geoip`): reads a
+# MaxMind DB country database (GeoLite2, DB-IP Lite, IPinfo). About 49 KB
+# of the release binary; without it, documents with `geoip` are refused.
+geoip = ["dep:maxminddb"]
+# API Gateway module (`api_gateway`, `middlewares.api_key`, `middlewares.jwt`):
+# consumers and API keys, JWT verification with JWKS. No new crate: ring
+# verifies signatures, base64 and the system roots are those ACME links.
+api-gateway = ["dep:base64", "dep:rustls-platform-verifier", "ring/alloc"]
+# AI Gateway module (`ai_gateway`, the `ai` route action): one OpenAI-compatible
+# endpoint over OpenAI, Anthropic, Gemini, Ollama and compatible servers, with
+# routing, fallback, token accounting and budgets (ADR G0012). No new crate:
+# it uses the API Gateway's consumers and outbound client.
+#
+# A preview: not in the default features, so not in the release binaries and
+# images. Without it the module is reported as not in this build and a
+# document that uses it is refused. A build with it:
+#   cargo build --release --features ployrix-gateway/ai-gateway,ployrix-gateway-admin/ai-gateway
+# To ship it again, add "ai-gateway" to `default` here and in the admin crate.
+ai-gateway = ["api-gateway", "ployrix-gateway-config/ai-gateway"]
+brotli = ["compression", "dep:brotli"]
+# Zstandard responses (`Accept-Encoding: zstd`); links the C library.
+zstd = ["compression", "dep:zstd"]
+# HTTP/3 over QUIC on https listeners with `http3` (ADR-G0005).
+http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
+# Kubernetes Gateway API controller (`--kubernetes-controller`): watches
+# the cluster and serves its Gateways and routes.
+kubernetes = ["dep:ployrix-gateway-kubernetes"]
+# DNS-01 records looked up on the zone's authoritative nameservers before
+# validation (`acme.dns_hook.propagation_check`) instead of a fixed wait.
+dns-check = ["acme", "dep:hickory-proto"]
+# OpenTelemetry trace export over OTLP/HTTP (`--otlp-endpoint`); W3C trace
+# context to upstreams (ADR-G0007).
+otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:opentelemetry-http", "dep:hyper-rustls"]
+
+[dependencies]
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"], optional = true }
+ployrix-gateway-config.workspace = true
+ployrix-gateway-kubernetes = { workspace = true, optional = true, features = ["controller"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower-service.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki.workspace = true
+arc-swap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+prometheus-client.workspace = true
+thiserror.workspace = true
+bcrypt.workspace = true
+ring.workspace = true
+instant-acme = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+# Already in the tree through hyper-rustls: imported certificates are
+# checked against the same roots the ACME client trusts.
+rustls-platform-verifier = { version = "0.7", default-features = false, optional = true }
+hyper-rustls = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+maxminddb = { workspace = true, optional = true }
+cap-std = { workspace = true, optional = true }
+# Certificate files are opened without blocking (O_NONBLOCK); bindings only.
+libc = { workspace = true }
+brotli = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+httpdate.workspace = true
+# Already in the tree through rustls: private-key and credential buffers
+# are overwritten when dropped.
+zeroize = "1"
+httparse.workspace = true
+quinn = { workspace = true, optional = true }
+h3 = { workspace = true, optional = true }
+h3-quinn = { workspace = true, optional = true }
+hickory-proto = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry-http = { workspace = true, optional = true }
+
+# Static files: one `openat2` that refuses a link anywhere in the path
+# (Linux), and the limit on open files raised at start (`process`). Already
+# in the tree through cap-std, on every Unix.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"], optional = true }
+
+[dev-dependencies]
+ployrix-mmdb-test.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
+flate2.workspace = true
+base64.workspace = true
+bcrypt.workspace = true
+rcgen.workspace = true
+time = "0.3"
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

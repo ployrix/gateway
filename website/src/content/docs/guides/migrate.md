@@ -1,0 +1,83 @@
+---
+title: Move from NGINX, Traefik or Caddy
+description: Convert an existing NGINX, Traefik or Caddy configuration into a Ployrix Gateway document with the migration assistant, and check the result before you switch.
+---
+
+The migration assistant reads the configuration of another proxy and writes the same upstreams and routes for Ployrix Gateway. It also prints a report of everything it did not convert and why. In this guide you run it in preview mode, read the report, apply the result and test it next to your old proxy before you move traffic.
+
+You need your current configuration file and a gateway that runs. This is the only guide that names other products, because the assistant reads their files. The assistant never runs or follows the text it reads: `include`d files, certificate files and password files are not read.
+
+## Before you start
+
+- The input is at most 256 KiB.
+- NGINX: a file with an `http` block or `server` blocks.
+- Traefik: the dynamic configuration as JSON. If you have YAML, convert it: `yq -o=json traefik-dynamic.yml > traefik.json`.
+- Caddy: JSON. Make it from a Caddyfile: `caddy adapt --config Caddyfile > caddy.json`.
+- HTTPS sites need an HTTPS listener and the `acme` section on the gateway first ([HTTPS guide](/guides/https-lets-encrypt/)). Each HTTPS site then gets its own ACME certificate.
+
+## 1. Preview
+
+```bash
+ployrix-gateway migrate nginx nginx.conf --dry-run
+```
+
+Replace `nginx` with `traefik` or `caddy` and the file name with yours. `--dry-run` prints the report and the routes it would make, and applies nothing. Add `--tenant me` to name the tenant of the new routes. In the panel use Configuration, Routes, Import: choose the source, paste the text or pick a file, preview, then apply.
+
+## 2. Read the report
+
+The report has two parts: items to review (with where they are and why), and settings that the gateway's own defaults already cover. Always read the first part. What is converted:
+
+| Source | What becomes what |
+|---|---|
+| NGINX | `upstream` blocks (weights, `least_conn`, `ip_hash`), `server_name`, `listen ... ssl`, `location` prefixes and `=` locations, `proxy_pass` (with a path: a prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin), `root` and `index`, `try_files ... /index.html`, fixed `proxy_set_header` and `add_header`, `allow ...; deny all`, `gzip on`, `limit_req` per client address |
+| Traefik | `Host`, `PathPrefix`, `Path` and `Method` rules, load-balancer services, `redirectScheme`, a `redirectRegex` from www to the bare name, `stripPrefix`, custom `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address, `chain` |
+| Caddy | host and path matchers, `reverse_proxy` (with `lb_policy`), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt), and the HTTP to HTTPS redirect for servers on 443 |
+
+Always reported, never converted: regular expressions, conditions (`if`), named locations, TLS to backends, variables and placeholders in addresses or headers, password files, forward authentication, and TCP and UDP.
+
+## 3. Nothing opens by accident
+
+A conversion never serves what the source refused. Where something that may restrict access cannot be converted, the route it covered answers `403` (or `404` for an NGINX `internal` location) instead of being left out. A handler with no counterpart answers `503`. This means a first import can be stricter than your old setup. The report says where. Fix those items by hand, then apply.
+
+## 4. Apply and compare
+
+```bash
+ployrix-gateway migrate nginx nginx.conf
+```
+
+The routes are applied as a new configuration version, so `ployrix-gateway config rollback <version> --yes` undoes the import. Their ids start with `import-`: importing the same file again replaces only what the previous import made. A host and path that one of your own routes already serves is reported, never taken.
+
+Test the new gateway beside the old proxy on other ports before you switch DNS or ports. Send the same requests to both and compare the status codes and headers:
+
+```bash
+curl -si -H 'Host: example.com' http://old-proxy/some/path | head -5
+curl -si -H 'Host: example.com' http://new-gateway/some/path | head -5
+```
+
+## Known differences
+
+None of these opens something the source refused:
+
+| Difference | Details |
+|---|---|
+| `Host` header | The gateway sends the client's `Host` to the backend. NGINX sends the upstream's name unless `proxy_set_header Host` is set. |
+| Over the rate limit | The gateway answers `429`. NGINX's default for `limit_req` is `503`. |
+| Unknown host | The gateway answers `404` to a host no route names. NGINX's default server or Caddy's HTTP to HTTPS redirect would answer differently. |
+| Response headers | Headers of a route are added to the backend's answers, not to the gateway's own refusals (`403`, `401`, `429`). |
+| Prefix matching | NGINX prefixes match inside names (`/admin` also covers `/admin.php`). The gateway matches whole path segments. |
+| Double slash | A double slash in a redirected path is kept. Traefik merges it. |
+| Rate limits | A limit the source counted once for several routes is counted per route. |
+
+## If it does not work
+
+| Symptom | Likely cause |
+|---|---|
+| The input is refused as too large | It is over 256 KiB. Split it per site. |
+| A site answers `403` after the import | A restricting rule could not be converted. Look in the report for the path. |
+| A site answers `503` | A handler had no counterpart (for example `fastcgi_pass` for PHP). Use a `php` action ([Static sites and PHP](/configure/static-php/)). |
+| Nothing is converted for Traefik | The input is YAML. Convert it to JSON. |
+
+## Next
+
+- [Routing](/configure/routing/)
+- [Command line (CLI)](/manage/cli/)

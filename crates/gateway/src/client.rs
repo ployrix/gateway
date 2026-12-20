@@ -1,0 +1,2645 @@
+//! Upstream HTTP client and the body types shared by the proxy.
+
+use crate::endpoint::EndpointAddr;
+use bytes::{Bytes, BytesMut};
+use http::{Request, Response};
+use http_body::Body as _;
+#[cfg(test)]
+use http_body_util::BodyExt;
+use http_body_util::Full;
+use http_body_util::combinators::BoxBody;
+use hyper::body::Incoming;
+use hyper::client::conn::http2::SendRequest;
+use hyper::rt::{Read, ReadBufCursor, Write};
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpStream, UnixStream};
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Body of requests sent upstream and of responses sent to clients.
+///
+/// Kept at 16 bytes (matching `BoxBody`) so `Response<Body>` and async request
+/// futures stay compact, while eliminating trait-object boxing on empty
+/// request/response bodies and collapsing stacked upstream response wrappers
+/// into one concrete `InFlightBody` without dynamic dispatch.
+#[derive(Debug, Default)]
+pub enum Body {
+    #[default]
+    Empty,
+    Full(Box<Full<Bytes>>),
+    Incoming(Box<Incoming>),
+    Returning(Box<Returning>),
+    InFlight(Box<crate::proxy::InFlightBody>),
+    Boxed(Box<BoxBody<Bytes, BoxError>>),
+}
+
+const _: [(); 16] = [(); std::mem::size_of::<Body>()];
+
+/// Unboxed upstream response payload handed directly from [`ProxyClient`] to
+/// [`crate::proxy::InFlightBody`] without an intermediate heap allocation.
+#[derive(Debug)]
+pub enum UpstreamBody {
+    Empty,
+    Incoming(Incoming),
+    Returning(Returning),
+    /// Read by the gateway's own exchange (`crate::http1_upstream`).
+    Fast(FastBody),
+}
+
+impl http_body::Body for UpstreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        match self.get_mut() {
+            Self::Empty => Poll::Ready(None),
+            Self::Incoming(i) => Pin::new(i).poll_frame(cx).map_err(BoxError::from),
+            Self::Returning(r) => Pin::new(r).poll_frame(cx),
+            Self::Fast(f) => Pin::new(f).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Incoming(i) => i.is_end_stream(),
+            Self::Returning(r) => r.is_end_stream(),
+            Self::Fast(f) => f.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self {
+            Self::Empty => http_body::SizeHint::with_exact(0),
+            Self::Incoming(i) => i.size_hint(),
+            Self::Returning(r) => r.size_hint(),
+            Self::Fast(f) => f.size_hint(),
+        }
+    }
+}
+
+impl From<UpstreamBody> for Body {
+    fn from(u: UpstreamBody) -> Self {
+        match u {
+            UpstreamBody::Empty => Self::Empty,
+            UpstreamBody::Incoming(i) => Self::Incoming(Box::new(i)),
+            UpstreamBody::Returning(r) => Self::Returning(Box::new(r)),
+            UpstreamBody::Fast(f) => Self::wrap(f),
+        }
+    }
+}
+
+impl Body {
+    pub fn from_boxed(b: BoxBody<Bytes, BoxError>) -> Self {
+        Self::Boxed(Box::new(b))
+    }
+
+    pub fn wrap<B>(b: B) -> Self
+    where
+        B: http_body::Body<Data = Bytes, Error = BoxError> + Send + Sync + 'static,
+    {
+        Self::Boxed(Box::new(BoxBody::new(b)))
+    }
+}
+
+impl From<BoxBody<Bytes, BoxError>> for Body {
+    fn from(b: BoxBody<Bytes, BoxError>) -> Self {
+        Self::Boxed(Box::new(b))
+    }
+}
+
+impl http_body::Body for Body {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        match self.get_mut() {
+            Self::Empty => Poll::Ready(None),
+            Self::Full(f) => Pin::new(&mut **f)
+                .poll_frame(cx)
+                .map_err(|never: std::convert::Infallible| match never {}),
+            Self::Incoming(i) => Pin::new(&mut **i).poll_frame(cx).map_err(BoxError::from),
+            Self::Returning(r) => Pin::new(&mut **r).poll_frame(cx),
+            Self::InFlight(f) => Pin::new(&mut **f).poll_frame(cx),
+            Self::Boxed(b) => Pin::new(&mut **b).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Full(f) => f.is_end_stream(),
+            Self::Incoming(i) => i.is_end_stream(),
+            Self::Returning(r) => r.is_end_stream(),
+            Self::InFlight(f) => f.is_end_stream(),
+            Self::Boxed(b) => b.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self {
+            Self::Empty => http_body::SizeHint::with_exact(0),
+            Self::Full(f) => f.size_hint(),
+            Self::Incoming(i) => i.size_hint(),
+            Self::Returning(r) => r.size_hint(),
+            Self::InFlight(f) => f.size_hint(),
+            Self::Boxed(b) => b.size_hint(),
+        }
+    }
+}
+
+/// A request body as the proxy handles it: the client's, or an empty one
+/// for requests the gateway makes itself (cache revalidation).
+pub type InBody = Body;
+
+/// An empty request body.
+pub fn no_body() -> InBody {
+    Body::Empty
+}
+/// How the proxy reaches upstream targets: pooled HTTP/1.1 connections,
+/// or HTTP/2 with prior knowledge (h2c) over one multiplexed connection per
+/// target. Cheap to clone; shared by upstreams with the same settings and
+/// across reloads.
+#[derive(Debug, Clone)]
+pub enum ProxyClient {
+    Http1(Arc<H1Pool>),
+    H2c(Arc<H2Pool>),
+}
+
+/// A connection to an upstream endpoint, TCP or Unix.
+#[derive(Debug)]
+pub enum UpstreamIo {
+    Tcp(TokioIo<TcpStream>),
+    Unix(TokioIo<UnixStream>),
+    #[cfg(test)]
+    Duplex(TokioIo<tokio::io::DuplexStream>),
+}
+
+impl Read for UpstreamIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl Write for UpstreamIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(s) => s.is_write_vectored(),
+            Self::Unix(s) => s.is_write_vectored(),
+            #[cfg(test)]
+            Self::Duplex(s) => s.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for UpstreamIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s.inner_mut()).poll_read(cx, buf),
+            Self::Unix(s) => Pin::new(s.inner_mut()).poll_read(cx, buf),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s.inner_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for UpstreamIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s.inner_mut()).poll_write(cx, buf),
+            Self::Unix(s) => Pin::new(s.inner_mut()).poll_write(cx, buf),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s.inner_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s.inner_mut()).poll_flush(cx),
+            Self::Unix(s) => Pin::new(s.inner_mut()).poll_flush(cx),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s.inner_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
+            Self::Unix(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+impl Connection for UpstreamIo {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+/// Opens a connection to `addr`, giving up after `timeout`.
+pub async fn connect_endpoint(
+    addr: &EndpointAddr,
+    timeout: Duration,
+) -> std::io::Result<UpstreamIo> {
+    let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out");
+    match addr {
+        EndpointAddr::Tcp(a) => {
+            let s = tokio::time::timeout(timeout, TcpStream::connect(a))
+                .await
+                .map_err(|_| timed_out())??;
+            let _ = s.set_nodelay(true);
+            Ok(UpstreamIo::Tcp(TokioIo::new(s)))
+        }
+        EndpointAddr::Unix(u) => {
+            let s = tokio::time::timeout(timeout, UnixStream::connect(u.path()))
+                .await
+                .map_err(|_| timed_out())??;
+            Ok(UpstreamIo::Unix(TokioIo::new(s)))
+        }
+    }
+}
+
+/// Connects the pooled clients to the endpoint a URI names (see
+/// [`EndpointAddr::from_uri`]).
+#[derive(Debug, Clone)]
+pub struct UpstreamConnector {
+    timeout: Duration,
+}
+
+impl UpstreamConnector {
+    pub fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
+
+impl tower_service::Service<http::Uri> for UpstreamConnector {
+    type Response = UpstreamIo;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = std::io::Result<UpstreamIo>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let timeout = self.timeout;
+        Box::pin(async move {
+            let addr = EndpointAddr::from_uri(&uri).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an upstream endpoint")
+            })?;
+            connect_endpoint(&addr, timeout).await
+        })
+    }
+}
+
+/// A failed upstream request.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct UpstreamFailure {
+    /// No connection could be made: nothing reached the target.
+    connect: bool,
+    /// Unsent request returned on connect failure so a multi-target retry can
+    /// reuse the already-sanitized headers without cloning upfront.
+    unsent: Option<Box<Request<Body>>>,
+    source: BoxError,
+}
+
+impl UpstreamFailure {
+    pub fn is_connect(&self) -> bool {
+        self.connect
+    }
+
+    pub fn take_unsent(&mut self) -> Option<Request<Body>> {
+        self.unsent.take().map(|b| *b)
+    }
+}
+
+impl ProxyClient {
+    /// Sends `req` to `target`, returning the unboxed [`UpstreamBody`] so the
+    /// proxy can wrap it in one `Box<InFlightBody>` allocation.
+    pub async fn request_upstream(
+        &self,
+        target: &EndpointAddr,
+        req: Request<Body>,
+    ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
+        self.request_upstream_at(target, req, Instant::now()).await
+    }
+
+    pub(crate) async fn request_upstream_at(
+        &self,
+        target: &EndpointAddr,
+        req: Request<Body>,
+        now: Instant,
+    ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
+        match self {
+            Self::Http1(pool) => pool.request_upstream_at(target, req, now).await,
+            // Boxed: its state is several times that of the HTTP/1 path,
+            // which would otherwise carry it in every request's future.
+            Self::H2c(pool) => Box::pin(pool.request(target, req))
+                .await
+                .map(|r| r.map(UpstreamBody::Incoming)),
+        }
+    }
+
+    /// Sends `req` to `target`. The request's URI is
+    /// `http://<target><path>`; for h2c the `:authority` becomes the Host
+    /// header instead (HTTP/2 has no Host header).
+    pub async fn request(
+        &self,
+        target: &EndpointAddr,
+        req: Request<Body>,
+    ) -> Result<Response<Body>, UpstreamFailure> {
+        self.request_upstream(target, req)
+            .await
+            .map(|r| r.map(Body::from))
+    }
+}
+
+/// A client whose connection attempts give up after `connect_timeout`:
+/// HTTP/1.1, or HTTP/2 with prior knowledge (`h2c`).
+pub fn proxy_client(connect_timeout: Duration, h2c: bool) -> ProxyClient {
+    if h2c {
+        return ProxyClient::H2c(Arc::new(H2Pool::new(connect_timeout)));
+    }
+    ProxyClient::Http1(H1Pool::new(connect_timeout))
+}
+
+/// How long an HTTP/1.1 connection is kept unused before it is closed.
+const H1_IDLE: Duration = Duration::from_secs(90);
+/// The sending side of one upstream HTTP/1.1 connection.
+type H1Send = hyper::client::conn::http1::SendRequest<Body>;
+type H1Conn = hyper::client::conn::http1::Connection<UpstreamIo, Body>;
+
+/// An HTTP/1.1 upstream connection driven inline by the active request task
+/// (spawning a background task only on `101 Switching Protocols` upgrades),
+/// eliminating per-request cross-task wakeup hops and cross-worker heap churn.
+#[derive(Debug)]
+struct DrivenConn {
+    send: H1Send,
+    conn: H1Conn,
+    conn_done: bool,
+}
+
+impl DrivenConn {
+    fn poll_conn(&mut self, cx: &mut Context<'_>) -> Poll<hyper::Result<()>> {
+        if self.conn_done {
+            return Poll::Ready(Ok(()));
+        }
+        let polled = Pin::new(&mut self.conn).poll(cx);
+        if polled.is_ready() {
+            self.conn_done = true;
+        }
+        polled
+    }
+
+    /// Non-blocking check that drives hyper's state machine one tick (catching
+    /// idle EOFs from the backend or post-body state resets) and reports
+    /// whether the connection remains open for reuse.
+    fn poll_idle(&mut self) -> bool {
+        if self.conn_done || self.send.is_closed() {
+            return false;
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        if self.poll_conn(&mut cx).is_ready() {
+            return false;
+        }
+        !self.send.is_closed()
+    }
+}
+/// Unused HTTP/1.1 connections kept per target across all shards, until
+/// the pool sees that it closed connections it then had to open again.
+const H1_MAX_IDLE: usize = 512;
+/// The most the bound grows to under such demand.
+const H1_MAX_IDLE_PEAK: usize = 16_384;
+/// Worker-affine shards in [`H1Pool`], avoiding cross-worker lock contention,
+/// `SipHasher13` hashing, and cross-thread allocator page abandonment.
+const H1_SHARDS: usize = 16;
+/// Soft per-shard threshold above which sibling shards are summed to enforce
+/// the global [`H1_MAX_IDLE`] per-target bound.
+const H1_SHARD_FAST_CAP: usize = H1_MAX_IDLE / H1_SHARDS;
+/// How often closed and expired connections are dropped from the pool.
+const H1_REAP_EVERY: Duration = Duration::from_secs(30);
+
+static NEXT_POOL_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static LOCAL_POOL_SHARD: usize =
+        NEXT_POOL_SHARD.fetch_add(1, Ordering::Relaxed) % H1_SHARDS;
+}
+
+#[inline]
+fn current_pool_shard() -> usize {
+    LOCAL_POOL_SHARD.with(|s| *s)
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PoolShard {
+    slots: Mutex<Vec<(EndpointAddr, Vec<IdleConn>)>>,
+}
+
+impl PoolShard {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(EndpointAddr, Vec<IdleConn>)>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Kept-alive HTTP/1.1 connections per target, built on hyper's connection
+/// API: a connection is checked out for one request and given back once
+/// its response body has been read to the end (one that is not, or that
+/// switched protocols, is closed instead). Connections are sharded by worker
+/// thread so each Tokio worker reuses connections affine to its own heap and
+/// scheduler queue before stealing from sibling shards.
+#[derive(Debug)]
+pub struct H1Pool {
+    connect_timeout: Duration,
+    shards: [PoolShard; H1_SHARDS],
+    /// The current bound on unused connections per target: [`H1_MAX_IDLE`],
+    /// raised while requests arrive in waves larger than it (every answer
+    /// of a wave gives its connection back before the next wave asks for
+    /// one: with a fixed bound the excess is closed and opened again, wave
+    /// after wave) and lowered again when that stops.
+    idle_cap: AtomicUsize,
+    /// Connections closed for the bound and not yet missed.
+    closed_for_cap: AtomicUsize,
+    /// The bound grew since the last reap.
+    cap_grew: AtomicBool,
+}
+
+/// An upstream connection held by the gateway's own exchange
+/// (`crate::http1_upstream`): the socket and what was read from it.
+struct RawConn {
+    io: UpstreamIo,
+    buf: bytes::BytesMut,
+    out: Vec<u8>,
+    /// What a read for a response head asks for: sized to the heads this
+    /// upstream has sent.
+    want: usize,
+}
+
+// By hand: `out` holds the request head last sent (cookies, credentials)
+// and `buf` response bytes; only their sizes are shown.
+impl std::fmt::Debug for RawConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawConn")
+            .field("buf_len", &self.buf.len())
+            .field("out_len", &self.out.len())
+            .field("want", &self.want)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RawConn {
+    fn new(io: UpstreamIo) -> Box<Self> {
+        Box::new(Self {
+            io,
+            buf: bytes::BytesMut::new(),
+            out: Vec::new(),
+            want: 1024,
+        })
+    }
+
+    /// Whether an idle connection is still open and silent: a closed one,
+    /// or one that sent bytes nobody asked for, is not used again.
+    fn idle_ok(&mut self) -> bool {
+        if !self.buf.is_empty() {
+            return false;
+        }
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut byte = [0u8; 1];
+        let mut read = tokio::io::ReadBuf::new(&mut byte);
+        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.io), &mut cx, &mut read).is_pending()
+    }
+
+    /// Sends the request head in `out` and reads the response's head.
+    async fn round_trip(
+        &mut self,
+        head_request: bool,
+    ) -> Result<crate::http1_upstream::Head, BoxError> {
+        {
+            let Self { io, out, .. } = self;
+            tokio::io::AsyncWriteExt::write_all(io, out).await?;
+        }
+        loop {
+            let had = self.buf.len();
+            if let Some(head) = crate::http1_upstream::parse_response(&mut self.buf, head_request)?
+            {
+                self.want = crate::http1_server::read_size_after(had - self.buf.len());
+                return Ok(head);
+            }
+            let want = self.want;
+            if std::future::poll_fn(|cx| self.poll_fill(cx, want)).await? == 0 {
+                return Err(crate::http1_upstream::Invalid::Incomplete.into());
+            }
+        }
+    }
+
+    /// Reads more into `buf`; 0 at the end of the stream.
+    fn poll_fill(&mut self, cx: &mut Context<'_>, want: usize) -> Poll<std::io::Result<usize>> {
+        self.buf.reserve(want);
+        let read = std::pin::pin!(tokio::io::AsyncReadExt::read_buf(
+            &mut self.io,
+            &mut self.buf
+        ));
+        read.poll(cx)
+    }
+}
+
+/// A kept upstream connection: hyper's, or the gateway's own.
+#[derive(Debug)]
+enum Pooled {
+    Hyper(Box<DrivenConn>),
+    Raw(Box<RawConn>),
+}
+
+impl Pooled {
+    fn closed(&self) -> bool {
+        match self {
+            Self::Hyper(d) => d.conn_done || d.send.is_closed(),
+            Self::Raw(_) => false,
+        }
+    }
+
+    fn poll_idle(&mut self) -> bool {
+        match self {
+            Self::Hyper(d) => d.poll_idle(),
+            Self::Raw(r) => r.idle_ok(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct IdleConn {
+    driven: Pooled,
+    since: Instant,
+}
+
+impl IdleConn {
+    #[inline]
+    fn usable_fast(&self, now: Instant) -> bool {
+        !self.driven.closed() && now.saturating_duration_since(self.since) < H1_IDLE
+    }
+
+    fn usable_reap(&mut self, now: Instant) -> bool {
+        if !(self.usable_fast(now) && self.driven.poll_idle()) {
+            return false;
+        }
+        // Nothing but the socket is kept for a connection that rests.
+        if let Pooled::Raw(r) = &mut self.driven {
+            r.buf = bytes::BytesMut::new();
+            r.out = Vec::new();
+        }
+        true
+    }
+}
+
+impl H1Pool {
+    fn new(connect_timeout: Duration) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            connect_timeout,
+            shards: std::array::from_fn(|_| PoolShard::default()),
+            idle_cap: AtomicUsize::new(H1_MAX_IDLE),
+            closed_for_cap: AtomicUsize::new(0),
+            cap_grew: AtomicBool::new(false),
+        });
+        // Closes connections nobody asks for again (a target that left the
+        // configuration, say); checkout skips expired ones meanwhile.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&pool);
+            rt.spawn(async move {
+                let mut tick = tokio::time::interval(H1_REAP_EVERY);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let Some(pool) = weak.upgrade() else { return };
+                    pool.reap();
+                }
+            });
+        }
+        pool
+    }
+
+    /// A connection was closed only because of the bound.
+    fn closed_for_cap(&self) {
+        // Bounded: only "some were closed lately" matters.
+        if self.closed_for_cap.load(Ordering::Relaxed) < H1_MAX_IDLE_PEAK {
+            self.closed_for_cap.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// No unused connection was there. If one was closed for the bound
+    /// before, the bound was too low for this load: it grows by one.
+    fn missed(&self) {
+        let took = self
+            .closed_for_cap
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok();
+        if took {
+            let _ = self
+                .idle_cap
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    (c < H1_MAX_IDLE_PEAK).then_some(c + 1)
+                });
+            self.cap_grew.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn reap(&self) {
+        // A bound that did not have to grow since the last reap gives half
+        // of its excess back; the idle timeout closes the connections.
+        if !self.cap_grew.swap(false, Ordering::Relaxed) {
+            self.closed_for_cap.store(0, Ordering::Relaxed);
+            let _ = self
+                .idle_cap
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    (c > H1_MAX_IDLE).then(|| H1_MAX_IDLE + (c - H1_MAX_IDLE) / 2)
+                });
+        }
+        let now = Instant::now();
+        for shard in &self.shards {
+            shard.lock().retain_mut(|(_, list)| {
+                list.retain_mut(|c| c.usable_reap(now));
+                !list.is_empty()
+            });
+        }
+    }
+
+    fn pop_from_slots(
+        slots: &mut [(EndpointAddr, Vec<IdleConn>)],
+        target: &EndpointAddr,
+        now: Instant,
+    ) -> Option<Pooled> {
+        let (_, list) = slots.iter_mut().find(|(k, _)| k == target)?;
+        while let Some(c) = list.pop() {
+            if c.usable_fast(now) {
+                return Some(c.driven);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn checkout(&self, target: &EndpointAddr) -> Option<Pooled> {
+        self.checkout_at(target, Instant::now())
+    }
+
+    /// The most recently used open connection to `target`, preferring the
+    /// current worker thread's shard before stealing from sibling shards.
+    fn checkout_at(&self, target: &EndpointAddr, now: Instant) -> Option<Pooled> {
+        let found = self.pop_idle(target, now);
+        if found.is_none() {
+            self.missed();
+        }
+        found
+    }
+
+    /// [`Self::checkout_at`] without noting a miss.
+    fn pop_idle(&self, target: &EndpointAddr, now: Instant) -> Option<Pooled> {
+        let home = current_pool_shard();
+        if let Some(driven) = Self::pop_from_slots(&mut self.shards[home].lock(), target, now) {
+            return Some(driven);
+        }
+        for offset in 1..H1_SHARDS {
+            let s = &self.shards[(home + offset) % H1_SHARDS];
+            if let Ok(mut slots) = s.slots.try_lock()
+                && let Some(driven) = Self::pop_from_slots(&mut slots, target, now)
+            {
+                return Some(driven);
+            }
+        }
+        None
+    }
+
+    /// A kept connection of the gateway's own exchange to `target`, for a
+    /// caller that runs the exchange itself. `None` when there is none to
+    /// take without connecting: nothing was counted as a miss, and the
+    /// request then goes through [`Self::request_upstream_at`] as if this
+    /// had not been asked.
+    fn lease(self: &Arc<Self>, target: &EndpointAddr, now: Instant) -> Option<RawLease> {
+        let home = current_pool_shard();
+        loop {
+            // The shards in `pop_idle`'s order. The first connection it
+            // would hand out decides: one of hyper's ends the search, left
+            // where and as it is for the request to find.
+            let mut found = Self::pop_raw_from_slots(&mut self.shards[home].lock(), target, now);
+            for offset in 1..H1_SHARDS {
+                if found.is_some() {
+                    break;
+                }
+                let s = &self.shards[(home + offset) % H1_SHARDS];
+                if let Ok(mut slots) = s.slots.try_lock() {
+                    found = Self::pop_raw_from_slots(&mut slots, target, now);
+                }
+            }
+            let mut raw = found??;
+            // Closed meanwhile, as in `request_upstream_at`: the next.
+            if raw.idle_ok() {
+                return Some(RawLease(RawBack {
+                    pool: self.clone(),
+                    target: target.clone(),
+                    raw,
+                }));
+            }
+        }
+    }
+
+    /// [`Self::pop_from_slots`] for a connection of the gateway's own
+    /// exchange only. `None`: no usable connection here. `Some(None)`: the
+    /// one that would be handed out is hyper's; it was not touched (same
+    /// place in the list, same idle age).
+    fn pop_raw_from_slots(
+        slots: &mut [(EndpointAddr, Vec<IdleConn>)],
+        target: &EndpointAddr,
+        now: Instant,
+    ) -> Option<Option<Box<RawConn>>> {
+        let (_, list) = slots.iter_mut().find(|(k, _)| k == target)?;
+        loop {
+            let top = list.last()?;
+            if top.usable_fast(now) && matches!(top.driven, Pooled::Hyper(_)) {
+                return Some(None);
+            }
+            // Unusable ones are dropped, as `pop_from_slots` drops them.
+            if let Some(IdleConn {
+                driven: Pooled::Raw(raw),
+                ..
+            }) = list.pop().filter(|c| c.usable_fast(now))
+            {
+                return Some(Some(raw));
+            }
+        }
+    }
+
+    fn other_shards_count(&self, skip: usize, target: &EndpointAddr) -> usize {
+        let mut total = 0;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            if idx == skip {
+                continue;
+            }
+            let slots = shard.lock();
+            if let Some((_, list)) = slots.iter().find(|(k, _)| k == target) {
+                total += list.len();
+            }
+        }
+        total
+    }
+
+    fn give_back(&self, target: &EndpointAddr, driven: Pooled) {
+        if driven.closed() {
+            return;
+        }
+        let now = Instant::now();
+        let cap = self.idle_cap.load(Ordering::Relaxed);
+        let home = current_pool_shard();
+        let mut slots = self.shards[home].lock();
+        if let Some((_, list)) = slots.iter_mut().find(|(k, _)| k == target) {
+            if list.len() >= cap {
+                drop(slots);
+                self.closed_for_cap();
+                return;
+            }
+            if list.len() >= H1_SHARD_FAST_CAP {
+                let local_len = list.len();
+                drop(slots);
+                let others = self.other_shards_count(home, target);
+                if local_len + others >= cap {
+                    self.closed_for_cap();
+                    return;
+                }
+                let mut slots = self.shards[home].lock();
+                if let Some((_, list)) = slots.iter_mut().find(|(k, _)| k == target) {
+                    if list.len() + others < cap {
+                        list.push(IdleConn { driven, since: now });
+                    } else {
+                        drop(slots);
+                        self.closed_for_cap();
+                    }
+                } else if others < cap {
+                    slots.push((target.clone(), vec![IdleConn { driven, since: now }]));
+                } else {
+                    drop(slots);
+                    self.closed_for_cap();
+                }
+                return;
+            }
+            list.push(IdleConn { driven, since: now });
+        } else {
+            if slots.len() >= 64 {
+                slots.retain(|(_, l)| !l.is_empty());
+            }
+            let mut list = Vec::with_capacity(16);
+            list.push(IdleConn { driven, since: now });
+            slots.push((target.clone(), list));
+        }
+    }
+
+    #[cfg(test)]
+    fn idle_len(&self, target: &EndpointAddr) -> usize {
+        self.shards
+            .iter()
+            .map(|s| {
+                s.lock()
+                    .iter()
+                    .find(|(k, _)| k == target)
+                    .map_or(0, |(_, l)| l.len())
+            })
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn is_all_empty(&self) -> bool {
+        self.shards.iter().all(|s| s.lock().is_empty())
+    }
+
+    #[cfg(test)]
+    fn age_first(&self, target: &EndpointAddr, since: Instant) {
+        for s in &self.shards {
+            let mut slots = s.lock();
+            if let Some((_, list)) = slots.iter_mut().find(|(k, _)| k == target)
+                && let Some(first) = list.first_mut()
+            {
+                first.since = since;
+                return;
+            }
+        }
+        panic!("target not kept in pool");
+    }
+
+    async fn connect_io(&self, target: &EndpointAddr) -> Result<UpstreamIo, UpstreamFailure> {
+        connect_endpoint(target, self.connect_timeout)
+            .await
+            .map_err(|e| UpstreamFailure {
+                connect: true,
+                unsent: None,
+                source: e.into(),
+            })
+    }
+
+    /// A hyper connection on `io`.
+    async fn handshake(io: UpstreamIo) -> Result<Box<DrivenConn>, UpstreamFailure> {
+        let (send, conn) = hyper::client::conn::http1::Builder::new()
+            .handshake(io)
+            .await
+            .map_err(|e| UpstreamFailure {
+                connect: true,
+                unsent: None,
+                source: e.into(),
+            })?;
+        Ok(Box::new(DrivenConn {
+            send,
+            conn,
+            conn_done: false,
+        }))
+    }
+
+    /// The gateway's own exchange (`crate::http1_upstream`) for a request without a
+    /// body on `raw`: the head is written, the response head read.
+    async fn exchange_raw(
+        self: &Arc<Self>,
+        mut raw: Box<RawConn>,
+        target: &EndpointAddr,
+        req: Request<Body>,
+    ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
+        let failed = |source: BoxError| UpstreamFailure {
+            connect: false,
+            unsent: None,
+            source,
+        };
+        let head_request = req.method() == http::Method::HEAD;
+        raw.out.clear();
+        crate::http1_upstream::encode_request(&mut raw.out, &req);
+        drop(req);
+        let head = raw.round_trip(head_request).await.map_err(failed)?;
+        let back = RawBack {
+            pool: self.clone(),
+            target: target.clone(),
+            raw,
+        };
+        Ok(back.into_response(head))
+    }
+
+    /// Sends `req` (URI `http://<target><path>`, sent in origin form) on a
+    /// kept connection or a new one. A request a kept connection could not
+    /// take (it closed meanwhile; nothing was sent) goes to the next one,
+    /// and to a new connection at the end.
+    #[cfg(test)]
+    async fn request(
+        self: &Arc<Self>,
+        target: &EndpointAddr,
+        req: Request<Body>,
+    ) -> Result<Response<Body>, UpstreamFailure> {
+        self.request_upstream_at(target, req, Instant::now())
+            .await
+            .map(|r| r.map(Body::from))
+    }
+
+    async fn request_upgrade(
+        &self,
+        target: &EndpointAddr,
+        req: Request<Body>,
+    ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
+        let io = match connect_endpoint(target, self.connect_timeout).await {
+            Ok(io) => io,
+            Err(e) => {
+                return Err(UpstreamFailure {
+                    connect: true,
+                    unsent: Some(Box::new(req)),
+                    source: e.into(),
+                });
+            }
+        };
+        let (mut send, conn) = match hyper::client::conn::http1::Builder::new()
+            .handshake(io)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                return Err(UpstreamFailure {
+                    connect: true,
+                    unsent: Some(Box::new(req)),
+                    source: e.into(),
+                });
+            }
+        };
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let resp = send
+            .try_send_request(req)
+            .await
+            .map_err(|e| UpstreamFailure {
+                connect: false,
+                unsent: None,
+                source: e.into_error().into(),
+            })?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| send.poll_ready(cx)).await;
+        });
+        Ok(resp.map(UpstreamBody::Incoming))
+    }
+
+    async fn request_upstream_at(
+        self: &Arc<Self>,
+        target: &EndpointAddr,
+        mut req: Request<Body>,
+        now: Instant,
+    ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
+        request_target_form(&mut req);
+        // Upgrade requests (`Upgrade: websocket`, ...) may switch protocols
+        // (101), which requires hyper's `with_upgrades()` driver and turns the
+        // socket into a raw tunnel that is never pooled again.
+        if req.headers().contains_key(http::header::UPGRADE) {
+            return Box::pin(self.request_upgrade(target, req)).await;
+        }
+        // A request body still being sent when the response has ended
+        // keeps the connection busy: it is not given back then.
+        let sent = (!http_body::Body::is_end_stream(req.body())).then(|| {
+            let done = Arc::new(AtomicBool::new(false));
+            let body = std::mem::replace(req.body_mut(), empty());
+            *req.body_mut() = Body::wrap(SendTracked {
+                inner: body,
+                done: done.clone(),
+            });
+            done
+        });
+        // A request without a body, of the plainest shape, goes out by the
+        // gateway's own exchange when that is on.
+        let own = sent.is_none()
+            && crate::http1_server::client_enabled()
+            && crate::http1_upstream::sends(&req);
+        loop {
+            let (pooled, mut reused) = match self.checkout_at(target, now) {
+                Some(p) => (p, true),
+                None => match Box::pin(self.connect_io(target)).await {
+                    Ok(io) => (Pooled::Raw(RawConn::new(io)), false),
+                    Err(mut e) => {
+                        e.unsent = Some(Box::new(req));
+                        return Err(e);
+                    }
+                },
+            };
+            let mut driven = match pooled {
+                Pooled::Hyper(d) => d,
+                Pooled::Raw(mut raw) => {
+                    if reused && !raw.idle_ok() {
+                        continue;
+                    }
+                    if own {
+                        return Box::pin(self.exchange_raw(raw, target, req)).await;
+                    }
+                    // hyper takes the connection over, as a new one.
+                    reused = false;
+                    match Self::handshake(raw.io).await {
+                        Ok(d) => d,
+                        Err(mut e) => {
+                            e.unsent = Some(Box::new(req));
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+            if reused {
+                let ready = std::future::poll_fn(|cx| match driven.poll_conn(cx) {
+                    Poll::Ready(_) => Poll::Ready(Err(())),
+                    Poll::Pending => driven.send.poll_ready(cx).map_err(|_| ()),
+                })
+                .await;
+                if ready.is_err() {
+                    continue;
+                }
+            }
+            let mut fut = std::pin::pin!(driven.send.try_send_request(req));
+            let outcome = std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(res));
+                }
+                match driven.poll_conn(cx) {
+                    Poll::Pending => fut.as_mut().poll(cx).map(Ok),
+                    Poll::Ready(Ok(())) => match fut.as_mut().poll(cx) {
+                        Poll::Ready(res) => Poll::Ready(Ok(res)),
+                        Poll::Pending => Poll::Ready(Err(BoxError::from(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "upstream closed before response",
+                        )))),
+                    },
+                    Poll::Ready(Err(e)) => match fut.as_mut().poll(cx) {
+                        Poll::Ready(res) => Poll::Ready(Ok(res)),
+                        Poll::Pending => Poll::Ready(Err(BoxError::from(e))),
+                    },
+                }
+            })
+            .await;
+            match outcome {
+                Ok(Ok(resp)) => return Ok(self.attach(resp, target, driven, sent)),
+                Ok(Err(mut e)) => match e.take_message() {
+                    Some(unsent) if reused => req = unsent,
+                    _ => {
+                        return Err(UpstreamFailure {
+                            connect: false,
+                            unsent: None,
+                            source: e.into_error().into(),
+                        });
+                    }
+                },
+                Err(source) => {
+                    return Err(UpstreamFailure {
+                        connect: false,
+                        unsent: None,
+                        source,
+                    });
+                }
+            }
+        }
+    }
+
+    fn attach(
+        self: &Arc<Self>,
+        resp: Response<Incoming>,
+        target: &EndpointAddr,
+        driven: Box<DrivenConn>,
+        sent: Option<Arc<AtomicBool>>,
+    ) -> Response<UpstreamBody> {
+        if resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+            // The connection becomes the tunnel: never pooled again. Spawn
+            // the upgrade driver so hyper hands over the raw IO stream.
+            tokio::spawn(async move {
+                let DrivenConn {
+                    mut send,
+                    conn,
+                    mut conn_done,
+                } = *driven;
+                let mut conn = conn.with_upgrades();
+                let _ = std::future::poll_fn(|cx| {
+                    if !conn_done && Pin::new(&mut conn).poll(cx).is_ready() {
+                        conn_done = true;
+                    }
+                    send.poll_ready(cx)
+                })
+                .await;
+                if !conn_done {
+                    let _ = conn.await;
+                }
+            });
+            return resp.map(UpstreamBody::Incoming);
+        }
+        let back = GiveBack {
+            pool: self.clone(),
+            target: target.clone(),
+            driven,
+            sent,
+        };
+        resp.map(|inner| {
+            UpstreamBody::Returning(Returning {
+                inner,
+                back: Some(back),
+                pending_frame: None,
+                pending_err: None,
+                unflushed_data: false,
+                ended: false,
+            })
+        })
+    }
+}
+
+/// The request target hyper-util's client sent: authority form for
+/// CONNECT, origin form (`/path?query`) otherwise.
+fn request_target_form(req: &mut Request<Body>) {
+    if req.method() != http::Method::CONNECT
+        && req.uri().scheme().is_none()
+        && req.uri().authority().is_none()
+    {
+        return;
+    }
+    let mut parts = http::uri::Parts::default();
+    if req.method() == http::Method::CONNECT {
+        parts.authority = req.uri().authority().cloned();
+    } else {
+        match req.uri().path_and_query() {
+            Some(pq) if pq.as_str() != "/" => parts.path_and_query = Some(pq.clone()),
+            _ => {
+                *req.uri_mut() = http::Uri::default();
+                return;
+            }
+        }
+    }
+    if let Ok(uri) = http::Uri::from_parts(parts) {
+        *req.uri_mut() = uri;
+    }
+}
+
+#[derive(Debug)]
+struct GiveBack {
+    pool: Arc<H1Pool>,
+    target: EndpointAddr,
+    driven: Box<DrivenConn>,
+    /// Set once the request body has been sent; `None` for a request
+    /// without one.
+    sent: Option<Arc<AtomicBool>>,
+}
+
+/// A request body that records when it has been sent in full.
+#[derive(Debug)]
+struct SendTracked {
+    inner: Body,
+    done: Arc<AtomicBool>,
+}
+
+impl http_body::Body for SendTracked {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        // hyper stops polling a body that says it has ended, so the end
+        // is seen here as well as at `None`.
+        if matches!(polled, Poll::Ready(None))
+            || (matches!(polled, Poll::Ready(Some(Ok(_)))) && self.inner.is_end_stream())
+        {
+            self.done.store(true, Ordering::Release);
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Maximum coalesced chunk size when multiple small upstream frames are
+/// already buffered in memory from the same socket read.
+const COALESCE_CAP: usize = 32 * 1024;
+
+/// An upstream response body that gives its connection back to the pool
+/// once it has been read to the end. Dropped before that (the client went
+/// away, an error), it closes the connection: the rest of the body would
+/// still be on it.
+#[derive(Debug)]
+pub struct Returning {
+    inner: Incoming,
+    back: Option<GiveBack>,
+    pending_frame: Option<http_body::Frame<Bytes>>,
+    pending_err: Option<BoxError>,
+    unflushed_data: bool,
+    ended: bool,
+}
+
+/// Where a connection of the gateway's own exchange goes back to.
+#[derive(Debug)]
+struct RawBack {
+    pool: Arc<H1Pool>,
+    target: EndpointAddr,
+    raw: Box<RawConn>,
+}
+
+impl RawBack {
+    /// The response whose head was read from the connection: its body
+    /// reads the rest and then gives the connection back.
+    fn into_response(self, head: crate::http1_upstream::Head) -> Response<UpstreamBody> {
+        let mut body = FastBody {
+            decoder: head.body,
+            keep: head.keep,
+            back: Some(self),
+            unflushed: false,
+            pending_err: None,
+        };
+        let done = body.decoder.is_done();
+        if done {
+            body.finish();
+        }
+        head.response.map(|()| {
+            if done {
+                UpstreamBody::Empty
+            } else {
+                UpstreamBody::Fast(body)
+            }
+        })
+    }
+}
+
+/// A kept connection of the gateway's own exchange, taken for one request
+/// by a caller that runs the exchange itself (`crate::http1_flat`). Dropped
+/// before [`Self::into_response`], it closes the connection.
+pub(crate) struct RawLease(RawBack);
+
+// By hand: the connection's buffers hold a request head; see `RawConn`.
+impl std::fmt::Debug for RawLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawLease")
+            .field("target", &self.0.target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RawLease {
+    /// Writes the head of `req` into the connection's buffer.
+    pub(crate) fn encode<B>(&mut self, req: &Request<B>) {
+        self.0.raw.out.clear();
+        crate::http1_upstream::encode_request(&mut self.0.raw.out, req);
+    }
+
+    /// Sends what [`Self::encode`] wrote and reads the response's head.
+    pub(crate) async fn round_trip(
+        &mut self,
+        head_request: bool,
+    ) -> Result<crate::http1_upstream::Head, BoxError> {
+        self.0.raw.round_trip(head_request).await
+    }
+
+    /// The response, as [`H1Pool::request_upstream_at`] returns it.
+    pub(crate) fn into_response(self, head: crate::http1_upstream::Head) -> Response<UpstreamBody> {
+        self.0.into_response(head)
+    }
+}
+
+impl ProxyClient {
+    /// A kept connection to `target` for a request of the shape the
+    /// gateway's own exchange sends, when that exchange is on and such a
+    /// connection is there; see [`H1Pool::lease`].
+    pub(crate) fn lease(&self, target: &EndpointAddr, now: Instant) -> Option<RawLease> {
+        match self {
+            Self::Http1(pool) if crate::http1_server::client_enabled() => pool.lease(target, now),
+            _ => None,
+        }
+    }
+}
+
+/// An upstream response body read by the gateway's own exchange. Read to
+/// its end, it gives the connection back to the pool when the response
+/// allowed that and nothing came after it; dropped before, or broken, it
+/// closes the connection.
+#[derive(Debug)]
+pub struct FastBody {
+    decoder: crate::http1_upstream::Decoder,
+    keep: bool,
+    back: Option<RawBack>,
+    /// A piece was handed out and nothing has waited since: it may not
+    /// have reached the client yet.
+    unflushed: bool,
+    /// A failure held back until the pieces before it were sent.
+    pending_err: Option<BoxError>,
+}
+
+impl FastBody {
+    /// The body is broken: the connection is not used again. Pieces
+    /// already handed out are let through to the client first, as
+    /// [`Returning`] does.
+    fn fail(
+        &mut self,
+        err: BoxError,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        self.back = None;
+        if self.unflushed {
+            self.unflushed = false;
+            self.pending_err = Some(err);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(Some(Err(err)))
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(b) = self.back.take()
+            && self.keep
+            && b.raw.buf.is_empty()
+        {
+            b.pool.give_back(&b.target, Pooled::Raw(b.raw));
+        }
+    }
+}
+
+impl http_body::Body for FastBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        use crate::http1_upstream::Decoded;
+        let this = self.get_mut();
+        if let Some(err) = this.pending_err.take() {
+            return this.fail(err, cx);
+        }
+        loop {
+            let Some(back) = this.back.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match this.decoder.decode(&mut back.raw.buf) {
+                Ok(Decoded::Data(data)) => {
+                    if this.decoder.is_done() {
+                        this.finish();
+                    }
+                    this.unflushed = true;
+                    return Poll::Ready(Some(Ok(http_body::Frame::data(data))));
+                }
+                Ok(Decoded::End) => {
+                    this.finish();
+                    return Poll::Ready(None);
+                }
+                Ok(Decoded::More) => {}
+                Err(e) => return this.fail(e.into(), cx),
+            }
+            let want = match this.decoder.remaining() {
+                Some(n) if n <= 4096 => 4096,
+                _ => 16 * 1024,
+            };
+            let filled = match back.raw.poll_fill(cx, want) {
+                Poll::Ready(r) => r,
+                Poll::Pending => {
+                    this.unflushed = false;
+                    return Poll::Pending;
+                }
+            };
+            match filled {
+                Ok(0) => {
+                    // The end of the connection: the end of a body that
+                    // ran until then, a broken response otherwise.
+                    return match this.decoder.end_of_stream() {
+                        Ok(()) => {
+                            this.back = None;
+                            Poll::Ready(None)
+                        }
+                        Err(e) => this.fail(e.into(), cx),
+                    };
+                }
+                Ok(_) => {}
+                Err(e) => return this.fail(e.into(), cx),
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.back.is_none() && self.pending_err.is_none()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self.decoder.remaining() {
+            Some(n) => http_body::SizeHint::with_exact(n),
+            None => http_body::SizeHint::default(),
+        }
+    }
+}
+
+impl Returning {
+    fn give_back(&mut self) {
+        if let Some(b) = self.back.take()
+            && b.sent.as_ref().is_none_or(|d| d.load(Ordering::Acquire))
+        {
+            b.pool.give_back(&b.target, Pooled::Hyper(b.driven));
+        }
+    }
+
+    fn fail(
+        &mut self,
+        err: BoxError,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        // A broken body leaves the connection in an unknown state.
+        self.back = None;
+        if self.unflushed_data {
+            // Let hyper flush already-yielded status/body bytes before closing
+            // the client socket on the mid-stream error.
+            self.unflushed_data = false;
+            self.pending_err = Some(err);
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(Some(Err(err)))
+        }
+    }
+
+    /// Polls one more frame ONLY if it is already buffered in `inner` or in
+    /// `driven`'s read buffer without blocking.
+    fn poll_next_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        loop {
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Ok(f))) => return Poll::Ready(Some(Ok(f))),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
+                Poll::Pending => {
+                    let Some(b) = self.back.as_mut() else {
+                        return Poll::Pending;
+                    };
+                    if b.driven.conn_done {
+                        return Poll::Pending;
+                    }
+                    match b.driven.poll_conn(cx) {
+                        Poll::Pending => {
+                            return Pin::new(&mut self.inner)
+                                .poll_frame(cx)
+                                .map_err(BoxError::from);
+                        }
+                        Poll::Ready(Ok(())) => continue,
+                        Poll::Ready(Err(e)) => {
+                            if let Poll::Ready(Some(Ok(f))) =
+                                Pin::new(&mut self.inner).poll_frame(cx)
+                            {
+                                self.back = None;
+                                self.pending_err = Some(e.into());
+                                return Poll::Ready(Some(Ok(f)));
+                            }
+                            if let Poll::Ready(Some(Err(ie))) =
+                                Pin::new(&mut self.inner).poll_frame(cx)
+                            {
+                                return Poll::Ready(Some(Err(ie.into())));
+                            }
+                            return Poll::Ready(Some(Err(e.into())));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Coalesces back-to-back small data frames that are already available
+    /// without waiting, turning multi-chunk bursts (e.g. 8 x 1 KiB chunked
+    /// responses) into a single `writev` syscall while flushing immediately as
+    /// soon as the stream pauses (`Poll::Pending`).
+    fn coalesce_ready(
+        &mut self,
+        first: http_body::Frame<Bytes>,
+        cx: &mut Context<'_>,
+    ) -> http_body::Frame<Bytes> {
+        if self.ended
+            || self.pending_err.is_some()
+            || self.inner.is_end_stream()
+            || first.data_ref().is_none_or(|d| d.len() >= COALESCE_CAP)
+        {
+            return first;
+        }
+        let first_bytes = match first.into_data() {
+            Ok(b) => b,
+            Err(other) => return other,
+        };
+        let mut buf: Option<BytesMut> = None;
+        loop {
+            let cur_len = buf.as_ref().map_or(first_bytes.len(), BytesMut::len);
+            if cur_len >= COALESCE_CAP || self.pending_err.is_some() || self.inner.is_end_stream() {
+                break;
+            }
+            match self.poll_next_ready(cx) {
+                Poll::Pending => break,
+                Poll::Ready(None) => {
+                    self.ended = true;
+                    self.give_back();
+                    break;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.back = None;
+                    self.pending_err = Some(e);
+                    break;
+                }
+                Poll::Ready(Some(Ok(next))) => match next.into_data() {
+                    Ok(more) => {
+                        let b = buf.get_or_insert_with(|| {
+                            let mut m = BytesMut::with_capacity(
+                                (first_bytes.len() + more.len()).max(8 * 1024),
+                            );
+                            m.extend_from_slice(&first_bytes);
+                            m
+                        });
+                        b.extend_from_slice(&more);
+                    }
+                    Err(trailers) => {
+                        self.pending_frame = Some(trailers);
+                        break;
+                    }
+                },
+            }
+        }
+        match buf {
+            Some(b) => http_body::Frame::data(b.freeze()),
+            None => http_body::Frame::data(first_bytes),
+        }
+    }
+}
+
+impl http_body::Body for Returning {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = &mut *self;
+        if let Some(frame) = this.pending_frame.take() {
+            this.unflushed_data = true;
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        if let Some(err) = this.pending_err.take() {
+            return this.fail(err, cx);
+        }
+        if this.ended {
+            return Poll::Ready(None);
+        }
+        match this.poll_next_ready(cx) {
+            Poll::Pending => {
+                this.unflushed_data = false;
+                Poll::Pending
+            }
+            Poll::Ready(None) => {
+                this.ended = true;
+                this.give_back();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(e))) => this.fail(e, cx),
+            Poll::Ready(Some(Ok(f))) => {
+                let coalesced = this.coalesce_ready(f, cx);
+                this.unflushed_data = true;
+                Poll::Ready(Some(Ok(coalesced)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.pending_frame.is_none()
+            && self.pending_err.is_none()
+            && (self.ended || self.inner.is_end_stream())
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for Returning {
+    fn drop(&mut self) {
+        // hyper stops polling a body that says it has ended, so a body
+        // read to its length ends here rather than in `poll_frame`.
+        if self.ended || http_body::Body::is_end_stream(&self.inner) {
+            self.give_back();
+        }
+    }
+}
+
+/// One HTTP/2 connection per target, opened on first use and replaced when
+/// it closes. Connections unused for [`H2_IDLE`] are dropped.
+#[derive(Debug)]
+pub struct H2Pool {
+    connect_timeout: Duration,
+    conns: Mutex<HashMap<EndpointAddr, (SendRequest<Body>, Instant)>>,
+}
+
+const H2_IDLE: Duration = Duration::from_secs(90);
+
+impl H2Pool {
+    fn new(connect_timeout: Duration) -> Self {
+        Self {
+            connect_timeout,
+            conns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn cached(&self, target: &EndpointAddr) -> Option<SendRequest<Body>> {
+        let mut conns = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        conns.retain(|_, (s, used)| !s.is_closed() && now.duration_since(*used) < H2_IDLE);
+        let (s, used) = conns.get_mut(target)?;
+        *used = now;
+        Some(s.clone())
+    }
+
+    async fn connect(&self, target: &EndpointAddr) -> Result<SendRequest<Body>, UpstreamFailure> {
+        let failed = |source: BoxError| UpstreamFailure {
+            connect: true,
+            unsent: None,
+            source,
+        };
+        let io = connect_endpoint(target, self.connect_timeout)
+            .await
+            .map_err(|e| failed(e.into()))?;
+        let (send, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(20))
+            .handshake(io)
+            .await
+            .map_err(|e| failed(e.into()))?;
+        let name = target.clone();
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::debug!(target = %name, error = %e, "h2c upstream connection ended");
+            }
+        });
+        self.conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(target.clone(), (send.clone(), Instant::now()));
+        Ok(send)
+    }
+
+    async fn request(
+        &self,
+        target: &EndpointAddr,
+        mut req: Request<Body>,
+    ) -> Result<Response<Incoming>, UpstreamFailure> {
+        let mut send = match self.cached(target) {
+            Some(s) => s,
+            None => match self.connect(target).await {
+                Ok(s) => s,
+                Err(mut e) => {
+                    e.unsent = Some(Box::new(req));
+                    return Err(e);
+                }
+            },
+        };
+        if send.ready().await.is_err() {
+            // The kept connection closed meanwhile: one new one.
+            send = match self.connect(target).await {
+                Ok(s) => s,
+                Err(mut e) => {
+                    e.unsent = Some(Box::new(req));
+                    return Err(e);
+                }
+            };
+            if let Err(e) = send.ready().await {
+                return Err(UpstreamFailure {
+                    connect: true,
+                    unsent: Some(Box::new(req)),
+                    source: e.into(),
+                });
+            }
+        }
+        let authority = req
+            .headers_mut()
+            .remove(http::header::HOST)
+            .and_then(|h| h.to_str().ok().map(str::to_owned));
+        if let Some(a) = authority {
+            let pq = req
+                .uri()
+                .path_and_query()
+                .map_or("/", |pq| pq.as_str())
+                .to_owned();
+            if let Ok(uri) = http::Uri::try_from(format!("http://{a}{pq}")) {
+                *req.uri_mut() = uri;
+            }
+        }
+        send.send_request(req).await.map_err(|e| UpstreamFailure {
+            connect: false,
+            unsent: None,
+            source: e.into(),
+        })
+    }
+}
+
+pub fn full(bytes: impl Into<Bytes>) -> Body {
+    let b = bytes.into();
+    if b.is_empty() {
+        Body::Empty
+    } else {
+        Body::Full(Box::new(Full::new(b)))
+    }
+}
+
+pub fn empty() -> Body {
+    Body::Empty
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    /// A backend that counts its connections; `close` answers with
+    /// `Connection: close`.
+    async fn backend(close: bool) -> (EndpointAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let conns = Arc::new(AtomicUsize::new(0));
+        let count = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |_req| async move {
+                        let mut r = Response::new(Full::new(Bytes::from_static(b"hello")));
+                        if close {
+                            r.headers_mut().insert(
+                                http::header::CONNECTION,
+                                http::HeaderValue::from_static("close"),
+                            );
+                        }
+                        Ok::<_, std::convert::Infallible>(r)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (EndpointAddr::Tcp(addr), conns)
+    }
+
+    fn get(target: &EndpointAddr) -> Request<Body> {
+        let uri = format!("http://{target}/x?y=1");
+        Request::builder()
+            .uri(uri)
+            .header(http::header::HOST, "a.test")
+            .body(empty())
+            .expect("request")
+    }
+
+    async fn read(resp: Response<Body>) -> Bytes {
+        resp.into_body().collect().await.expect("body").to_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_reused_once_its_response_was_read() {
+        let (target, conns) = backend(false).await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        for _ in 0..3 {
+            let resp = pool.request(&target, get(&target)).await.expect("response");
+            assert_eq!(read(resp).await, "hello");
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_dropped_before_its_end_closes_its_connection() {
+        let (target, conns) = backend(false).await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let unread = pool.request(&target, get(&target)).await.expect("response");
+        assert!(!http_body::Body::is_end_stream(unread.body()));
+        drop(unread);
+        for _ in 0..2 {
+            let resp = pool.request(&target, get(&target)).await.expect("response");
+            assert_eq!(read(resp).await, "hello");
+        }
+        // The unread body's connection was closed; the next one is kept.
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_connection_the_backend_closes_is_replaced() {
+        let (target, conns) = backend(true).await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        for _ in 0..3 {
+            let resp = pool.request(&target, get(&target)).await.expect("response");
+            assert_eq!(read(resp).await, "hello");
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 3);
+    }
+
+    /// Reads a response the way hyper's server does: frame by frame until
+    /// the body says it has ended, then drops it without the final poll.
+    async fn read_to_length(resp: Response<Body>) -> Bytes {
+        let mut body = resp.into_body();
+        let mut out = Vec::new();
+        while !http_body::Body::is_end_stream(&body) {
+            match body.frame().await {
+                Some(Ok(f)) => out.extend_from_slice(&f.into_data().unwrap_or_default()),
+                Some(Err(e)) => panic!("body: {e}"),
+                None => break,
+            }
+        }
+        Bytes::from(out)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sequential_requests_on_many_threads_keep_one_connection() {
+        let (target, conns) = backend(false).await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        for _ in 0..500 {
+            let resp = pool.request(&target, get(&target)).await.expect("response");
+            assert_eq!(read_to_length(resp).await, "hello");
+        }
+        let n = conns.load(Ordering::SeqCst);
+        assert!(
+            n <= 2,
+            "{n} upstream connections for 200 sequential requests"
+        );
+    }
+
+    type Handler = Arc<
+        dyn Fn(Request<Incoming>) -> Pin<Box<dyn Future<Output = Response<Body>> + Send>>
+            + Send
+            + Sync,
+    >;
+
+    /// A backend answering with `handler`, counting its connections.
+    async fn serve(handler: Handler) -> (EndpointAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let conns = Arc::new(AtomicUsize::new(0));
+        let count = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req| {
+                        let fut = handler(req);
+                        async move { Ok::<_, std::convert::Infallible>(fut.await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+        });
+        (EndpointAddr::Tcp(addr), conns)
+    }
+
+    fn handler<F, Fut>(f: F) -> Handler
+    where
+        F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Body>> + Send + 'static,
+    {
+        Arc::new(move |req| Box::pin(f(req)))
+    }
+
+    #[tokio::test]
+    async fn a_switched_connection_is_never_pooled() {
+        let (target, conns) = serve(handler(|req: Request<Incoming>| async move {
+            if req.headers().contains_key(http::header::UPGRADE) {
+                Response::builder()
+                    .status(http::StatusCode::SWITCHING_PROTOCOLS)
+                    .header(http::header::CONNECTION, "upgrade")
+                    .header(http::header::UPGRADE, "test")
+                    .body(empty())
+                    .expect("response")
+            } else {
+                Response::new(full("ok"))
+            }
+        }))
+        .await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let mut up = get(&target);
+        up.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("upgrade"),
+        );
+        up.headers_mut().insert(
+            http::header::UPGRADE,
+            http::HeaderValue::from_static("test"),
+        );
+        let resp = pool.request(&target, up).await.expect("response");
+        assert_eq!(resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+        drop(resp);
+        let resp = pool.request(&target, get(&target)).await.expect("response");
+        assert_eq!(read(resp).await, "ok");
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+        assert!(pool.idle_len(&target) <= 1);
+    }
+
+    #[tokio::test]
+    async fn separate_targets_use_separate_connections() {
+        let (a, conns_a) = backend(false).await;
+        let (b, conns_b) = backend(false).await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        for _ in 0..3 {
+            for t in [&a, &b] {
+                let resp = pool.request(t, get(t)).await.expect("response");
+                assert_eq!(read(resp).await, "hello");
+            }
+        }
+        assert_eq!(conns_a.load(Ordering::SeqCst), 1);
+        assert_eq!(conns_b.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.idle_len(&a), 1);
+        assert_eq!(pool.idle_len(&b), 1);
+    }
+
+    #[tokio::test]
+    async fn an_early_response_while_the_body_streams_is_not_reused() {
+        // A raw backend: it answers each request as soon as its head has
+        // arrived and keeps the connection open, never reading the body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = EndpointAddr::Tcp(listener.local_addr().expect("addr"));
+        let conns = Arc::new(AtomicUsize::new(0));
+        let count = conns.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut seen = Vec::new();
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        seen.extend_from_slice(&buf[..n]);
+                        while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            seen.drain(..end + 4);
+                            let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nearly";
+                            if stream.write_all(reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let (tx, rx) = tokio::sync::mpsc::channel::<Frames>(1);
+        tx.send(Ok(http_body::Frame::data(Bytes::from_static(b"part"))))
+            .await
+            .expect("send");
+        let streaming = Body::wrap(ChannelBody(rx));
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("http://{target}/upload"))
+            .header(http::header::HOST, "a.test")
+            .body(streaming)
+            .expect("request");
+        let resp = pool.request(&target, req).await.expect("response");
+        assert_eq!(read(resp).await, "early");
+        let resp =
+            tokio::time::timeout(Duration::from_secs(2), pool.request(&target, get(&target)))
+                .await
+                .expect("not stuck behind the unfinished upload")
+                .expect("response");
+        assert_eq!(read(resp).await, "early");
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+        drop(tx);
+    }
+
+    type Frames = Result<http_body::Frame<Bytes>, BoxError>;
+
+    /// A body made of the frames a channel delivers.
+    struct ChannelBody(tokio::sync::mpsc::Receiver<Frames>);
+
+    impl http_body::Body for ChannelBody {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Frames>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    /// A body of fixed frames, sent as fast as hyper takes them.
+    async fn frames(list: Vec<Frames>) -> Body {
+        let (tx, rx) = tokio::sync::mpsc::channel(list.len().max(1));
+        for f in list {
+            tx.send(f).await.expect("queue");
+        }
+        Body::wrap(ChannelBody(rx))
+    }
+
+    #[tokio::test]
+    async fn a_body_that_fails_midway_is_not_reused() {
+        // Announces 10 bytes, sends 5, then the stream errors.
+        let (target, conns) = serve(handler(|req: Request<Incoming>| async move {
+            if req.uri().path() == "/broken" {
+                // The error comes after the head and the first bytes went out.
+                let (tx, rx) = tokio::sync::mpsc::channel::<Frames>(2);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(http_body::Frame::data(Bytes::from_static(b"12345"))))
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = tx.send(Err("backend failed".into())).await;
+                });
+                let mut r = Response::new(Body::wrap(ChannelBody(rx)));
+                r.headers_mut().insert(
+                    http::header::CONTENT_LENGTH,
+                    http::HeaderValue::from_static("10"),
+                );
+                r
+            } else {
+                Response::new(full("fine"))
+            }
+        }))
+        .await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let req = Request::builder()
+            .uri(format!("http://{target}/broken"))
+            .header(http::header::HOST, "a.test")
+            .body(empty())
+            .expect("request");
+        let resp = pool.request(&target, req).await.expect("response");
+        let mut body = resp.into_body();
+        let first = body.frame().await.expect("frame").expect("data");
+        assert_eq!(first.into_data().ok().as_deref(), Some(&b"12345"[..]));
+        assert!(body.collect().await.is_err());
+        let resp = pool.request(&target, get(&target)).await.expect("response");
+        assert_eq!(read(resp).await, "fine");
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_does_not_return_its_connection() {
+        let (target, conns) = serve(handler(|req: Request<Incoming>| async move {
+            if req.uri().path() == "/slow" {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Response::new(full("done"))
+        }))
+        .await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let slow = Request::builder()
+            .uri(format!("http://{target}/slow"))
+            .header(http::header::HOST, "a.test")
+            .body(empty())
+            .expect("request");
+        let cut =
+            tokio::time::timeout(Duration::from_millis(100), pool.request(&target, slow)).await;
+        assert!(cut.is_err(), "the slow request timed out");
+        assert_eq!(pool.idle_len(&target), 0);
+        let resp = pool.request(&target, get(&target)).await.expect("response");
+        assert_eq!(read(resp).await, "done");
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn chunked_responses_with_trailers_are_read_and_reused() {
+        let (target, conns) = serve(handler(|_req: Request<Incoming>| async {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("x-sum", http::HeaderValue::from_static("abc"));
+            let mut r = Response::new(
+                frames(vec![
+                    Ok(http_body::Frame::data(Bytes::from_static(b"one,"))),
+                    Ok(http_body::Frame::data(Bytes::from_static(b"two"))),
+                    Ok(http_body::Frame::trailers(trailers)),
+                ])
+                .await,
+            );
+            r.headers_mut().insert(
+                http::header::TRAILER,
+                http::HeaderValue::from_static("x-sum"),
+            );
+            r
+        }))
+        .await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        for _ in 0..3 {
+            let mut req = get(&target);
+            req.headers_mut()
+                .insert(http::header::TE, http::HeaderValue::from_static("trailers"));
+            let resp = pool.request(&target, req).await.expect("response");
+            let collected = resp.into_body().collect().await.expect("body");
+            assert_eq!(
+                collected.trailers().and_then(|t| t.get("x-sum")),
+                Some(&http::HeaderValue::from_static("abc"))
+            );
+            assert_eq!(collected.to_bytes(), "one,two");
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+    }
+
+    /// Senders for connections over in-memory pipes, kept open.
+    async fn pipe_senders(n: usize) -> (Vec<Pooled>, Vec<tokio::io::DuplexStream>) {
+        let mut sends = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..n {
+            let (near, far) = tokio::io::duplex(64);
+            let (send, conn) = hyper::client::conn::http1::Builder::new()
+                .handshake(UpstreamIo::Duplex(TokioIo::new(near)))
+                .await
+                .expect("handshake");
+            sends.push(Pooled::Hyper(Box::new(DrivenConn {
+                send,
+                conn,
+                conn_done: false,
+            })));
+            peers.push(far);
+        }
+        (sends, peers)
+    }
+
+    /// A lease takes a connection of the gateway's own exchange only when
+    /// it is the one a request would be handed; one of hyper's on top
+    /// stays where it is, as old as it was.
+    #[tokio::test]
+    async fn a_lease_leaves_hypers_connection_where_it_is() {
+        let target = EndpointAddr::Tcp("127.0.0.1:9".parse().expect("addr"));
+        let now = Instant::now();
+        let mut peers = Vec::new();
+        let mut raw = |since: Instant| {
+            let (near, far) = tokio::io::duplex(64);
+            peers.push(far);
+            IdleConn {
+                driven: Pooled::Raw(RawConn::new(UpstreamIo::Duplex(TokioIo::new(near)))),
+                since,
+            }
+        };
+        let earlier = now.checked_sub(Duration::from_secs(1)).expect("clock");
+        let expired = now
+            .checked_sub(H1_IDLE + Duration::from_secs(1))
+            .expect("clock");
+        let (mut hypers, _hyper_peers) = pipe_senders(1).await;
+        let hyper = IdleConn {
+            driven: hypers.remove(0),
+            since: earlier,
+        };
+        // From the bottom: a raw one, hyper's, an expired raw one, a raw one.
+        let list = vec![raw(now), hyper, raw(expired), raw(now)];
+        let mut slots = vec![(target.clone(), list)];
+        let other = EndpointAddr::Tcp("127.0.0.1:10".parse().expect("addr"));
+        assert!(H1Pool::pop_raw_from_slots(&mut slots, &other, now).is_none());
+        // The one on top is the gateway's own.
+        assert!(matches!(
+            H1Pool::pop_raw_from_slots(&mut slots, &target, now),
+            Some(Some(_))
+        ));
+        assert_eq!(slots[0].1.len(), 3);
+        // The expired one is dropped; hyper's ends the search, untouched.
+        for _ in 0..2 {
+            assert!(matches!(
+                H1Pool::pop_raw_from_slots(&mut slots, &target, now),
+                Some(None)
+            ));
+            assert_eq!(slots[0].1.len(), 2);
+            let top = slots[0].1.last().expect("hyper's");
+            assert!(matches!(top.driven, Pooled::Hyper(_)));
+            assert_eq!(top.since, earlier);
+        }
+        // What a request finds is hyper's; below it, the raw one again.
+        assert!(matches!(
+            H1Pool::pop_from_slots(&mut slots, &target, now),
+            Some(Pooled::Hyper(_))
+        ));
+        assert!(matches!(
+            H1Pool::pop_raw_from_slots(&mut slots, &target, now),
+            Some(Some(_))
+        ));
+        assert!(H1Pool::pop_raw_from_slots(&mut slots, &target, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_pool_keeps_at_most_its_cap_per_target() {
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let target = EndpointAddr::Tcp("127.0.0.1:9".parse().expect("addr"));
+        let (sends, _peers) = pipe_senders(H1_MAX_IDLE + 10).await;
+        for s in sends {
+            pool.give_back(&target, s);
+        }
+        assert_eq!(pool.idle_len(&target), H1_MAX_IDLE);
+    }
+
+    /// Waves of requests larger than the bound: the connections closed for
+    /// the bound are missed by the next wave, and the bound grows until a
+    /// whole wave is kept. It never grows without such a miss, and gives
+    /// the excess back once the waves stop.
+    #[tokio::test]
+    async fn the_cap_follows_waves_larger_than_it() {
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let target = EndpointAddr::Tcp("127.0.0.1:9".parse().expect("addr"));
+        let wave = H1_MAX_IDLE + 40;
+        let (mut conns, _peers) = pipe_senders(wave).await;
+        for _ in 0..3 {
+            for s in conns.drain(..) {
+                pool.give_back(&target, s);
+            }
+            // The next wave: takes what is kept, misses the rest.
+            for _ in 0..wave {
+                match pool.checkout(&target) {
+                    Some(s) => conns.push(s),
+                    None => conns.extend(pipe_senders(1).await.0),
+                }
+            }
+        }
+        assert_eq!(pool.idle_cap.load(Ordering::Relaxed), wave);
+        for s in conns.drain(..) {
+            pool.give_back(&target, s);
+        }
+        assert_eq!(pool.idle_len(&target), wave, "a whole wave is kept");
+
+        // Misses alone (a pool that is simply empty) do not raise it.
+        let other = H1Pool::new(Duration::from_secs(2));
+        for _ in 0..100 {
+            assert!(other.checkout(&target).is_none());
+        }
+        assert_eq!(other.idle_cap.load(Ordering::Relaxed), H1_MAX_IDLE);
+
+        // Quiet reaps: the first one clears the growth mark, the next ones
+        // halve the excess.
+        pool.reap();
+        pool.reap();
+        assert_eq!(pool.idle_cap.load(Ordering::Relaxed), H1_MAX_IDLE + 20);
+        for _ in 0..8 {
+            pool.reap();
+        }
+        assert_eq!(pool.idle_cap.load(Ordering::Relaxed), H1_MAX_IDLE);
+    }
+
+    #[tokio::test]
+    async fn idle_connections_expire() {
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let target = EndpointAddr::Tcp("127.0.0.1:9".parse().expect("addr"));
+        let (sends, _peers) = pipe_senders(2).await;
+        for s in sends {
+            pool.give_back(&target, s);
+        }
+        let long_ago = Instant::now()
+            .checked_sub(H1_IDLE + Duration::from_secs(1))
+            .expect("clock");
+        pool.age_first(&target, long_ago);
+        // The fresh one is handed out; the expired one is skipped.
+        assert!(pool.checkout(&target).is_some());
+        assert!(pool.checkout(&target).is_none());
+        pool.give_back(&target, pipe_senders(1).await.0.remove(0));
+        pool.age_first(&target, long_ago);
+        pool.reap();
+        assert!(pool.is_all_empty());
+    }
+
+    /// A raw backend counting connections and request heads. On each
+    /// connection it answers the first `answer` requests; then, per `then`,
+    /// it closes the idle connection after a moment, or reads the next
+    /// request and closes without answering.
+    async fn raw_backend(
+        answer: usize,
+        then: Then,
+    ) -> (EndpointAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = EndpointAddr::Tcp(listener.local_addr().expect("addr"));
+        let conns = Arc::new(AtomicUsize::new(0));
+        let heads = Arc::new(AtomicUsize::new(0));
+        let (c, h) = (conns.clone(), heads.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                c.fetch_add(1, Ordering::SeqCst);
+                let heads = h.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut seen = Vec::new();
+                    let mut answered = 0;
+                    loop {
+                        if answered == answer && then == Then::CloseIdle {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            return;
+                        }
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        seen.extend_from_slice(&buf[..n]);
+                        while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            seen.drain(..end + 4);
+                            heads.fetch_add(1, Ordering::SeqCst);
+                            if answered == answer {
+                                // Then::DropAfterRequest: the request was
+                                // received; no answer.
+                                return;
+                            }
+                            answered += 1;
+                            let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                            if stream.write_all(reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (target, conns, heads)
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Then {
+        CloseIdle,
+        DropAfterRequest,
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_the_backend_closed_is_not_reused() {
+        let (target, conns, heads) = raw_backend(1, Then::CloseIdle).await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let resp = pool.request(&target, get(&target)).await.expect("response");
+        assert_eq!(read(resp).await, "ok");
+        // The backend closes the kept connection while it is idle.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let post = Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("http://{target}/once"))
+            .header(http::header::HOST, "a.test")
+            .body(full("payload"))
+            .expect("request");
+        let resp = pool.request(&target, post).await.expect("response");
+        assert_eq!(read(resp).await, "ok");
+        // Sent once, on a new connection; nothing went into the closed one.
+        assert_eq!(heads.load(Ordering::SeqCst), 2);
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
+    /// A backend on its own thread (it runs whether or not the test's
+    /// runtime does) that sends each segment at once. It answers every
+    /// request with `answer`; told to through the returned sender, it
+    /// writes a second response nobody asked for on the connection it
+    /// answered last, and reports back once the write returned.
+    fn talkative_backend(
+        answer: &'static [u8],
+    ) -> (
+        EndpointAddr,
+        Arc<AtomicUsize>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        use std::io::{Read as _, Write as _};
+        const UNASKED: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\nunasked";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let target = EndpointAddr::Tcp(listener.local_addr().expect("addr"));
+        let conns = Arc::new(AtomicUsize::new(0));
+        let (tell, told) = std::sync::mpsc::channel::<()>();
+        let (wrote, written) = std::sync::mpsc::channel::<()>();
+        let last = Arc::new(Mutex::new(None::<std::net::TcpStream>));
+        let (c, l) = (conns.clone(), last.clone());
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                c.fetch_add(1, Ordering::SeqCst);
+                stream.set_nodelay(true).expect("nodelay");
+                let last = l.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let mut seen = Vec::new();
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                        while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            // A request body, when there is one, is short
+                            // and comes with its head or right after.
+                            let body = seen[..end].windows(17).any(|w| w == b"content-length: 7");
+                            let whole = end + 4 + if body { 7 } else { 0 };
+                            while seen.len() < whole {
+                                match stream.read(&mut buf) {
+                                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                                    _ => return,
+                                }
+                            }
+                            seen.drain(..whole);
+                            if stream.write_all(answer).is_err() {
+                                return;
+                            }
+                            *last.lock().expect("lock") = stream.try_clone().ok();
+                        }
+                    }
+                });
+            }
+        });
+        std::thread::spawn(move || {
+            while told.recv().is_ok() {
+                if let Some(s) = last.lock().expect("lock").as_mut() {
+                    let _ = s.write_all(UNASKED);
+                }
+                if wrote.send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        (target, conns, tell, written)
+    }
+
+    fn post(target: &EndpointAddr) -> Request<Body> {
+        Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("http://{target}/once"))
+            .header(http::header::HOST, "a.test")
+            .body(full("payload"))
+            .expect("request")
+    }
+
+    /// A second response written on a kept connection while nobody asked
+    /// (after a complete 204, a 304, or a response with a length) is in the
+    /// socket when the next request comes: that connection is closed, by
+    /// the gateway's own exchange (taken through `lease` or through
+    /// `request`) and by hyper's, and the request gets the answer to itself
+    /// on another one.
+    #[tokio::test]
+    async fn a_kept_connection_that_holds_unasked_bytes_is_never_reused() {
+        const ANSWERS: [(&[u8], u16, &str); 3] = [
+            (b"HTTP/1.1 204 No Content\r\n\r\n", 204, ""),
+            (b"HTTP/1.1 304 Not Modified\r\netag: \"a\"\r\n\r\n", 304, ""),
+            (b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", 200, "ok"),
+        ];
+        #[derive(Clone, Copy, Debug)]
+        enum Next {
+            Lease,
+            Own,
+            Hyper,
+        }
+        for (answer, code, body) in ANSWERS {
+            for next in [Next::Lease, Next::Own, Next::Hyper] {
+                let (target, conns, tell, written) = talkative_backend(answer);
+                let pool = H1Pool::new(Duration::from_secs(2));
+                // hyper's connection is the one a request with a body leaves
+                // (and every request, with the gateway's own exchange off).
+                let first = match next {
+                    Next::Hyper => post(&target),
+                    Next::Lease | Next::Own => get(&target),
+                };
+                let resp = pool.request(&target, first).await.expect("response");
+                assert_eq!(read(resp).await, body, "{next:?}");
+                assert_eq!(pool.idle_len(&target), 1, "{next:?}: kept");
+                tell.send(()).expect("backend");
+                written.recv().expect("backend");
+                // Loopback: the bytes are in the socket once the write
+                // returned. The runtime's I/O driver gets its turn.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let resp = match next {
+                    Next::Lease => {
+                        assert!(
+                            pool.lease(&target, Instant::now()).is_none(),
+                            "a connection with unasked bytes was leased"
+                        );
+                        pool.request(&target, get(&target)).await
+                    }
+                    Next::Own => pool.request(&target, get(&target)).await,
+                    Next::Hyper => pool.request(&target, post(&target)).await,
+                }
+                .expect("response");
+                assert_eq!(
+                    (resp.status().as_u16(), read(resp).await.as_ref()),
+                    (code, body.as_bytes()),
+                    "{next:?}: the unasked response answered a request"
+                );
+                assert_eq!(conns.load(Ordering::SeqCst), 2, "{next:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_already_sent_is_never_retried() {
+        let (target, conns, heads) = raw_backend(1, Then::DropAfterRequest).await;
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let resp = pool.request(&target, get(&target)).await.expect("response");
+        assert_eq!(read(resp).await, "ok");
+        // The kept connection takes the POST, then the backend drops it
+        // without an answer: an error, not a second attempt elsewhere.
+        let post = Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("http://{target}/once"))
+            .header(http::header::HOST, "a.test")
+            .body(full("payload"))
+            .expect("request");
+        let err = pool.request(&target, post).await.expect_err("no answer");
+        assert!(!err.is_connect());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(heads.load(Ordering::SeqCst), 2);
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn requests_go_in_origin_form() {
+        let mut req = get(&EndpointAddr::Tcp("127.0.0.1:1".parse().expect("addr")));
+        request_target_form(&mut req);
+        assert_eq!(req.uri(), "/x?y=1");
+        let mut req = Request::builder()
+            .uri("http://127.0.0.1:1/")
+            .body(empty())
+            .expect("request");
+        request_target_form(&mut req);
+        assert_eq!(req.uri(), "/");
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_a_connect_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = EndpointAddr::Tcp(listener.local_addr().expect("addr"));
+        drop(listener);
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let err = pool
+            .request(&target, get(&target))
+            .await
+            .expect_err("nothing listens");
+        assert!(err.is_connect());
+    }
+}

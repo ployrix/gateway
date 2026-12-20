@@ -1,0 +1,32 @@
+[package]
+name = "ployrix-gateway-bench"
+description = "Load generator and test backend for the gateway benchmarks (docs/BENCHMARKS.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum"] }
+tokio-rustls.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+base64.workspace = true
+hdrhistogram = { version = "7.5", default-features = false }
+# The ceiling prototype (`h1-ceiling`): the gateway's own HTTP/1 parsers on
+# a bare Mio loop.
+ployrix-gateway.workspace = true
+mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }

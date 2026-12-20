@@ -1,0 +1,16 @@
+[package]
+name = "ployrix-mmdb-test"
+description = "Synthetic MaxMind DB (MMDB v2) writer for GeoIP integration tests across Ployrix Platform and Ployrix Gateway"
+version.workspace = true
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+todo = "deny"
+unimplemented = "deny"

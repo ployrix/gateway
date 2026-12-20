@@ -1,0 +1,13 @@
+CNT ployrix-gateway:p4rel 64 rps 27682 usr 7.63 | instructions 23387 (100.00%) | cycles 24080 (100.00%) | cache-misses 522 (100.00%) | L1-dcache-load-misses 895 (100.00%) | dTLB-load-misses 8 (100.00%) | branch-misses 0 (100.00%)
+CNT nginx 64 rps 19989 usr 9.05 | instructions 17855 (100.00%) | cycles 25355 (100.00%) | cache-misses 469 (100.00%) | L1-dcache-load-misses 856 (100.00%) | dTLB-load-misses 13 (100.00%) | branch-misses 0 (100.00%)
+CNT ployrix-gateway:p4rel 1024 rps 17707 usr 13.51 | instructions 23641 (100.00%) | cycles 45441 (100.00%) | cache-misses 719 (100.00%) | L1-dcache-load-misses 920 (100.00%) | dTLB-load-misses 24 (100.00%) | branch-misses 0 (100.00%)
+CNT nginx 1024 rps 15128 usr 12.2 | instructions 17493 (100.00%) | cycles 38060 (100.00%) | cache-misses 583 (100.00%) | L1-dcache-load-misses 823 (100.00%) | dTLB-load-misses 22 (100.00%) | branch-misses 0 (100.00%)
+CNT ployrix-gateway:p4rel 4096 rps 18598 usr 15.14 | instructions 24474 (100.00%) | cycles 50840 (100.00%) | cache-misses 765 (100.00%) | L1-dcache-load-misses 968 (100.00%) | dTLB-load-misses 34 (100.00%) | branch-misses 0 (100.00%)
+CNT nginx 4096 rps 19540 usr 12.75 | instructions 17409 (100.00%) | cycles 40338 (100.00%) | cache-misses 571 (100.00%) | L1-dcache-load-misses 790 (100.00%) | dTLB-load-misses 26 (100.00%) | branch-misses 0 (100.00%)
+CNT ployrix-gateway:p4rel 64 rps 27459 usr 7.74 | instructions 20614 (100.00%) | cycles 24284 (100.00%) | cache-misses 534 (100.00%) | L1-dcache-load-misses 844 (100.00%) | dTLB-load-misses 9 (100.00%) | branch-misses 10 (100.00%)
+CNT nginx 64 rps 20649 usr 8.64 | instructions 17535 (100.00%) | cycles 24494 (100.00%) | cache-misses 436 (100.00%) | L1-dcache-load-misses 848 (100.00%) | dTLB-load-misses 13 (100.00%) | branch-misses 0 (100.00%)
+CNT ployrix-gateway:p4rel 1024 rps 17082 usr 13.69 | instructions 24101 (100.00%) | cycles 45463 (100.00%) | cache-misses 687 (100.00%) | L1-dcache-load-misses 930 (100.00%) | dTLB-load-misses 23 (100.00%) | branch-misses 0 (100.00%)
+CNT nginx 1024 rps 15823 usr 11.47 | instructions 17454 (100.00%) | cycles 35897 (100.00%) | cache-misses 540 (100.00%) | L1-dcache-load-misses 818 (100.00%) | dTLB-load-misses 20 (100.00%) | branch-misses 0 (100.00%)
+CNT ployrix-gateway:p4rel 4096 rps 20994 usr 13.52 | instructions 23742 (100.00%) | cycles 45184 (100.00%) | cache-misses 657 (100.00%) | L1-dcache-load-misses 926 (100.00%) | dTLB-load-misses 26 (100.00%) | branch-misses 0 (100.00%)
+CNT nginx 4096 rps 17302 usr 12.65 | instructions 17471 (100.00%) | cycles 40661 (100.00%) | cache-misses 573 (100.00%) | L1-dcache-load-misses 796 (100.00%) | dTLB-load-misses 27 (100.00%) | branch-misses 0 (100.00%)
+CNT_DONE

@@ -1,0 +1,11 @@
+{
+  auto_https off
+  admin off
+  log {
+    level ERROR
+  }
+}
+https://bench.test:8443 {
+  tls /certs/cert.pem /certs/key.pem
+  reverse_proxy 192.168.171.2:8080
+}

@@ -1,0 +1,8 @@
+{"version":1,
+ "cache":{"memory_bytes":268435456},
+ "listeners":[{"name":"web","address":"0.0.0.0:8000","protocol":"http"}],
+ "upstreams":[{"id":"wp","tenant":"bench","targets":[{"address":"192.168.163.3:80"}]}],
+ "routes":[{"id":"wp","tenant":"bench","listeners":["web"],"hosts":["wp.test"],
+   "middlewares":{"compress":true,
+     "cache":{"preset":"wordpress","default_ttl_seconds":3600,"stale_while_revalidate_seconds":60,"private":true}},
+   "action":{"type":"php","root":"/srv/www","fpm":"192.168.163.3:9000","fpm_root":"/var/www/html","front_controller":"/index.php","max_connections":10}}]}

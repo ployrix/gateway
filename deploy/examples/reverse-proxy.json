@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "revision": "example-reverse-proxy",
+  "listeners": [
+    {"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
+    {"name": "websecure", "address": "0.0.0.0:443", "protocol": "https"}
+  ],
+  "upstreams": [
+    {"id": "app", "tenant": "me",
+     "targets": [{"address": "127.0.0.1:8080"}],
+     "health_check": {"path": "/health"}}
+  ],
+  "routes": [
+    {"id": "to-https", "tenant": "me", "listeners": ["web"], "hosts": ["example.com", "www.example.com"],
+     "action": {"type": "redirect_https"}},
+    {"id": "site", "tenant": "me", "listeners": ["websecure"], "hosts": ["example.com", "www.example.com"],
+     "action": {"type": "forward", "upstream": "app"}}
+  ],
+  "acme": {
+    "directory_url": "https://acme-v02.api.letsencrypt.org/directory",
+    "agree_to_terms": true,
+    "contact": ["mailto:ops@example.com"],
+    "storage_dir": "/var/lib/ployrix-gateway/acme",
+    "certificates": [{"name": "site", "hosts": ["example.com", "www.example.com"]}]
+  }
+}

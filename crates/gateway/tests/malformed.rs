@@ -1,0 +1,297 @@
+//! Requests hyper cannot parse get the built-in error page instead of
+//! hyper's empty automatic answer, and nothing else changes: an upstream's
+//! own empty 400 passes through, keep-alive and HTTP/2 are untouched.
+
+mod common;
+
+use bytes::Bytes;
+use common::*;
+use http::{Request, Response};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use ployrix_gateway::Gateway;
+use serde_json::json;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// An upstream whose every answer is 400 with an empty body and no other
+/// header than hyper adds (`content-length: 0`, `date`).
+async fn empty_400() -> SocketAddr {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = l.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = l.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: Request<Incoming>| async {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(400)
+                            .body(Empty::<Bytes>::new())
+                            .expect("resp"),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+async fn start(extra: serde_json::Value) -> (Arc<Gateway>, SocketAddr) {
+    let up = empty_400().await;
+    let mut d = json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [{"id": "u", "tenant": "a", "targets": [{"address": up.to_string()}]}],
+        "routes": [{"id": "r", "tenant": "a", "listeners": ["web"], "hosts": ["app.test"],
+                    "action": {"type": "forward", "upstream": "u"}}]
+    });
+    if let serde_json::Value::Object(m) = extra {
+        for (k, v) in m {
+            d[k] = v;
+        }
+    }
+    let gw = Gateway::new(None);
+    gw.apply(config(d)).await.expect("apply");
+    let a = gw.listener_addr("web").await.expect("addr");
+    (gw, a)
+}
+
+/// One response read from a keep-alive connection: head and body.
+async fn read_response(s: &mut TcpStream) -> (String, String) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), s.read(&mut chunk))
+            .await
+            .expect("read timed out")
+            .expect("read");
+        assert!(
+            n > 0,
+            "closed before a full head: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let len = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length: ")
+                .map(str::to_owned)
+        })
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buf.len() < end + len {
+        let n = s.read(&mut chunk).await.expect("read");
+        assert!(n > 0, "closed inside the body");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    (
+        head,
+        String::from_utf8_lossy(&buf[end..end + len]).into_owned(),
+    )
+}
+
+fn assert_page(head: &str, body: &str, status: &str) {
+    assert!(
+        head.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+        "{head}"
+    );
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("content-type: text/html; charset=utf-8\r\n"),
+        "{head}"
+    );
+    assert!(lower.contains("connection: close\r\n"), "{head}");
+    assert!(lower.contains("cache-control: no-store\r\n"), "{head}");
+    assert!(
+        lower.contains("x-content-type-options: nosniff\r\n"),
+        "{head}"
+    );
+    assert!(
+        lower.contains("content-security-policy: default-src 'none'"),
+        "{head}"
+    );
+    assert!(lower.contains("\r\ndate: "), "{head}");
+    assert!(body.starts_with("<!doctype html>"), "{body}");
+    assert!(body.contains("<dt>Request ID</dt><dd>"), "{body}");
+    assert!(!body.contains("<dt>Host</dt>"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_header_name_gets_the_page() {
+    let (_gw, a) = start(json!({})).await;
+    let mut s = TcpStream::connect(a).await.expect("connect");
+    s.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nBad Header: x\r\n\r\n")
+        .await
+        .expect("write");
+    let (head, body) = read_response(&mut s).await;
+    assert_page(&head, &body, "400 Bad Request");
+    assert!(body.contains("https://ployrix.com"));
+    // The connection is closed after the answer.
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest).await.expect("eof");
+    assert!(rest.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_method_and_version_get_the_page() {
+    let (_gw, a) = start(json!({})).await;
+    let r = raw(
+        a,
+        b"G@T / HTTP/1.1\r\nHost: app.test\r\n\r\n",
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{r}");
+    assert!(r.contains("<!doctype html>"), "{r}");
+    let r = raw(
+        a,
+        b"GET / HTTP/9.9\r\nHost: app.test\r\n\r\n",
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{r}");
+    assert!(r.contains("<!doctype html>"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_many_headers_get_431_with_the_page() {
+    let (_gw, a) = start(json!({})).await;
+    let mut req = String::from("GET / HTTP/1.1\r\nHost: app.test\r\n");
+    for i in 0..300 {
+        req.push_str(&format!("x-h{i}: v\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut s = TcpStream::connect(a).await.expect("connect");
+    s.write_all(req.as_bytes()).await.expect("write");
+    let (head, body) = read_response(&mut s).await;
+    assert_page(&head, &body, "431 Request Header Fields Too Large");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_uri_over_the_limit_gets_414_with_the_page() {
+    let (_gw, a) = start(json!({})).await;
+    let req = format!(
+        "GET /{} HTTP/1.1\r\nHost: app.test\r\n\r\n",
+        "a".repeat(70_000)
+    );
+    let mut s = TcpStream::connect(a).await.expect("connect");
+    s.write_all(req.as_bytes()).await.expect("write");
+    let (head, body) = read_response(&mut s).await;
+    assert_page(&head, &body, "414 URI Too Long");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branding_off_removes_the_logo_and_link() {
+    let (_gw, a) = start(json!({"error_pages": {"branding": false}})).await;
+    let mut s = TcpStream::connect(a).await.expect("connect");
+    s.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nBad Header: x\r\n\r\n")
+        .await
+        .expect("write");
+    let (head, body) = read_response(&mut s).await;
+    assert_page(&head, &body, "400 Bad Request");
+    assert!(!body.contains("ployrix.com"));
+    assert!(!body.contains("Ployrix"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upstreams_own_empty_400_passes_through_even_twice_on_one_connection() {
+    let (_gw, a) = start(json!({})).await;
+    let mut s = TcpStream::connect(a).await.expect("connect");
+    for _ in 0..3 {
+        s.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n")
+            .await
+            .expect("write");
+        let (head, body) = read_response(&mut s).await;
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("content-type"),
+            "{head}"
+        );
+        assert_eq!(body, "");
+    }
+    // The same connection then sends something unparseable: the page.
+    s.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nBad Header: x\r\n\r\n")
+        .await
+        .expect("write");
+    let (head, body) = read_response(&mut s).await;
+    assert_page(&head, &body, "400 Bad Request");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn normal_requests_and_keep_alive_are_unaffected() {
+    let (_gw, a) = start(json!({})).await;
+    let mut s = TcpStream::connect(a).await.expect("connect");
+    for _ in 0..3 {
+        s.write_all(b"GET / HTTP/1.1\r\nHost: nobody.test\r\nAccept: text/html\r\n\r\n")
+            .await
+            .expect("write");
+        let (head, body) = read_response(&mut s).await;
+        assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("connection: close"),
+            "{head}"
+        );
+        assert!(body.contains("No site is configured"), "{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http2_is_unaffected() {
+    let (_gw, a) = start(json!({})).await;
+    let tcp = TcpStream::connect(a).await.expect("connect");
+    let (mut send, conn) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(tcp),
+    )
+    .await
+    .expect("h2 handshake");
+    tokio::spawn(conn);
+    // An upstream 400 with an empty body, and a gateway 404.
+    for (host, code) in [("app.test", 400u16), ("nobody.test", 404)] {
+        let req = Request::get(format!("http://{host}/"))
+            .body(Empty::new())
+            .expect("request");
+        let resp = send.send_request(req).await.expect("response");
+        assert_eq!(resp.status().as_u16(), code);
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(body.is_empty(), code == 400);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upstream_400_that_closes_the_connection_is_not_replaced() {
+    // `Connection: close` makes the answer byte-identical to hyper's
+    // automatic one; the service counted it, so it passes through.
+    let (_gw, a) = start(json!({})).await;
+    for _ in 0..2 {
+        let r = raw(
+            a,
+            b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{r}");
+        assert!(r.to_ascii_lowercase().contains("connection: close"), "{r}");
+        assert!(r.ends_with("\r\n\r\n"), "{r}");
+        assert!(!r.contains("<!doctype"), "{r}");
+    }
+}

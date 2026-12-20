@@ -1,0 +1,114 @@
+[package]
+name = "ployrix-gateway-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Kept out of the gateway workspace: needs nightly and libFuzzer.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+ployrix-gateway = { path = "../crates/gateway", default-features = false, features = ["hosting", "docker", "acme"] }
+bytes = "1"
+ployrix-gateway-config = { path = "../crates/config" }
+serde_json = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+
+[[bin]]
+name = "host"
+path = "fuzz_targets/host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path"
+path = "fuzz_targets/path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_protocol"
+path = "fuzz_targets/proxy_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forwarded_for"
+path = "fuzz_targets/forwarded_for.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upstream_response"
+path = "fuzz_targets/upstream_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fastcgi_response"
+path = "fuzz_targets/fastcgi_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "docker_labels"
+path = "fuzz_targets/docker_labels.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_names"
+path = "fuzz_targets/dns_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http1_request"
+path = "fuzz_targets/http1_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http1_upstream_response"
+path = "fuzz_targets/http1_upstream_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "route_path"
+path = "fuzz_targets/route_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_length"
+path = "fuzz_targets/content_length.rs"
+test = false
+doc = false
+bench = false

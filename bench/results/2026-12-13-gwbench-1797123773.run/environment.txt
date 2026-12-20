@@ -1,0 +1,10 @@
+date 2026-12-13T01:08:13Z
+commit unknown
+arguments 64 15 8 ployrix-gateway:dev ployrix-gateway:r3
+docker_host os=Ubuntu 26.04.1 LTS kernel=7.0.0-48-generic arch=x86_64 cpus=4 memory_bytes=16763555840 docker=29.10.2
+client_os Linux 7.0.0-48-generic x86_64
+image ployrix-gateway:dev ployrix-gateway@sha256:819df6f131268bf57de6c19c9a3bf7bf3fc054c23d97cd14c66258c2d475c766
+image ployrix-gateway-bench:dev ployrix-gateway-bench@sha256:ed6f2bf228ec7112cd103f6aa2bd5cb6e588fda420e1a1d486b5376df88d34b1
+image traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2 traefik@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2
+image nginx:stable-alpine nginx@sha256:f0727776f9401cbf050049551a438f4a5343b007220b14c9432af54a0bb9a849
+image caddy:2-alpine caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0

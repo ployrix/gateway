@@ -1,0 +1,11 @@
+# Vendored CRS application plugins. Each file
+# is copied unchanged from the release archive named here; the SHA-256 sums
+# are of the files as vendored. Update by replacing the files from a new
+# release, updating this list and bumping waf_image::REV.
+
+wordpress-rule-exclusions-plugin v1.2.0 (2025-12-16), Apache-2.0
+  https://github.com/coreruleset/wordpress-rule-exclusions-plugin/archive/refs/tags/v1.2.0.tar.gz
+  archive sha256 8a1fc80dcf6030b13f856dcaa72dcac898b4375fe5a41689ed96d6e895929439
+  d6bb0e6a2848e6d39e73818537b21058c61a2b80a7b9e0de79fe2b3238eb9076  wordpress-rule-exclusions-before.conf
+  cdffad1a5410057a06cc2ce0489c470f77c69af876d79536f5f34e88c00bced2  wordpress-rule-exclusions-config.conf
+  licence: LICENSE.wordpress-rule-exclusions-plugin

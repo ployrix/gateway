@@ -1,0 +1,367 @@
+import { describe, expect, it } from 'vitest';
+import { lifetimeText, warmPathProblem, formToMiddlewares, headersToRows, ipProblem, listToMatchRows, matchFields, matchRowsToList, matchToForm, middlewareSummary, middlewareToForm, originProblem, rowsToHeaders, validateMatch, validateMiddleware } from './middleware';
+
+const HASH = '$2b$12$' + 'a'.repeat(53);
+const mw = {
+  ip_allowlist: ['10.0.0.0/8', '2001:db8::1'],
+  rate_limit: { average: 10, burst: 20, period_seconds: 2 },
+  redirect: { to: 'https://example.com', permanent: true },
+  basic_auth: [{ username: 'ann', hash: HASH }],
+  request_headers: { 'X-A': '1', 'X-Gone': '' },
+  response_headers: { 'X-Frame-Options': 'DENY' },
+  compress: true,
+  cache: { preset: 'wordpress', default_ttl_seconds: 60, max_ttl_seconds: 600, bypass_paths: ['/x'], bypass_cookies: [], future: 1 },
+  login_guard: { preset: 'wordpress', paths: ['/login'], max_failures: 5, window_seconds: 60, ban_seconds: 600 },
+};
+
+describe('header rows', () => {
+  it('converts a map to rows and back', () => {
+    const rows = headersToRows({ 'X-A': '1', 'X-B': '' });
+    expect(rows).toEqual([{ name: 'X-A', value: '1' }, { name: 'X-B', value: '' }]);
+    expect(rowsToHeaders(rows)).toEqual({ 'X-A': '1', 'X-B': '' });
+  });
+  it('skips unnamed rows and gives nothing for no rows', () => {
+    expect(rowsToHeaders([{ name: ' ', value: 'x' }])).toBeUndefined();
+    expect(rowsToHeaders([])).toBeUndefined();
+    expect(headersToRows(null)).toEqual([]);
+    expect(headersToRows([1])).toEqual([]);
+  });
+  it('handles match rows', () => {
+    expect(matchRowsToList([{ name: ' X ', value: 'v' }, { name: '', value: '' }])).toEqual([{ name: 'X', value: 'v' }]);
+    expect(listToMatchRows([{ name: 'a', value: 'b' }, 3])).toEqual([{ name: 'a', value: 'b' }]);
+    expect(listToMatchRows(undefined)).toEqual([]);
+  });
+});
+
+describe('addresses', () => {
+  it('accepts IPs and CIDR ranges', () => {
+    for (const s of ['10.0.0.1', '10.0.0.0/8', '0.0.0.0/0', '2001:db8::1', '2001:db8::/32', '::1', '::ffff:1.2.3.4', 'fe80:0:0:0:0:0:0:1']) expect(ipProblem(s)).toBeNull();
+  });
+  it('rejects the rest', () => {
+    for (const s of ['10.0.0', '10.0.0.256', '10.0.0.0/33', '10.0.0.0/08', 'x', '2001:db8::/129', '1:2:3', ':::', '10.0.0.0/8/8', '']) expect(ipProblem(s), s).not.toBeNull();
+  });
+  it('checks redirect origins', () => {
+    for (const s of ['https://example.com', 'http://example.com:8080', 'https://[::1]:443', 'https://10.0.0.1']) expect(originProblem(s), s).toBeNull();
+    for (const s of ['example.com', 'ftp://x.com', 'https://example.com/path', 'https://Example.com', 'https://x.com:0', 'https://x.com:99999', 'https://[::1]/x', 'https://']) expect(originProblem(s), s).not.toBeNull();
+  });
+});
+
+describe('matching', () => {
+  it('round-trips and omits defaults', () => {
+    const r = { path_exact: true, priority: 5, methods: ['GET'], headers: [{ name: 'X', value: 'y' }] };
+    const f = matchToForm(r);
+    expect(f).toEqual({ path_exact: true, priority: '5', methods: ['GET'], headers: [{ name: 'X', value: 'y' }] });
+    expect(matchFields(f)).toEqual(r);
+    expect(matchFields(matchToForm({}))).toEqual({ path_exact: undefined, priority: undefined, methods: undefined, headers: undefined });
+    expect(matchFields({ ...f, priority: '0' }).priority).toBeUndefined();
+  });
+  it('validates', () => {
+    expect(validateMatch(matchToForm({}))).toEqual({});
+    expect(validateMatch({ ...matchToForm({}), priority: 'x' }).priority).toBeDefined();
+    const e = validateMatch({ ...matchToForm({}), headers: [{ name: 'Host', value: 'a' }, { name: 'X', value: '' }, { name: 'X', value: 'b' }, { name: 'bad name', value: 'a' }] });
+    expect(e['h.0']).toMatch(/cannot be matched/);
+    expect(e['h.1']).toMatch(/value/);
+    expect(e['h.2']).toMatch(/twice/);
+    expect(e['h.3']).toMatch(/header name/);
+    expect(validateMatch({ ...matchToForm({}), headers: [{ name: 'X', value: 'a' }, { name: 'X', value: 'b' }] })['h.1']).toMatch(/twice/);
+  });
+});
+
+describe('middleware form', () => {
+  it('round-trips a full document and keeps unknown fields', () => {
+    const f = middlewareToForm(mw);
+    expect(f).toMatchObject({ ips: '10.0.0.0/8\n2001:db8::1', rl_on: true, rl_average: '10', redirect_status: '301', compress: true, cache_on: true, cache_preset: 'wordpress', guard_on: true, guard_preset: 'wordpress' });
+    expect(f.users).toEqual([{ username: 'ann', hash: HASH, password: '' }]);
+    expect(formToMiddlewares(mw, f)).toEqual(mw);
+  });
+  it('is empty for no middleware', () => {
+    expect(formToMiddlewares(null, middlewareToForm(null))).toBeUndefined();
+    expect(formToMiddlewares({}, middlewareToForm({}))).toBeUndefined();
+  });
+  it('removes what is switched off', () => {
+    const f = { ...middlewareToForm(mw), rl_on: false, redirect_on: false, cache_on: false, guard_on: false, compress: false, users: [], ips: '' };
+    const out = formToMiddlewares(mw, f)!;
+    expect(Object.keys(out).sort()).toEqual(['request_headers', 'response_headers']);
+  });
+  it('never puts a plain password in the output', () => {
+    const f = middlewareToForm(null);
+    f.users = [{ username: 'bob', hash: HASH, password: 'secret-pass' }];
+    expect(JSON.stringify(formToMiddlewares(null, f))).not.toContain('secret-pass');
+    expect(formToMiddlewares(null, f)).toEqual({ basic_auth: [{ username: 'bob', hash: HASH }] });
+  });
+  it('keeps ignored query parameters and the device split, and drops them when emptied', () => {
+    const cache = { default_ttl_seconds: 60, ignore_query: ['utm_*', 'ref'], vary_device: true };
+    const f = middlewareToForm({ cache });
+    expect(f).toMatchObject({ cache_on: true, c_ignore: 'utm_*\nref', c_device: true });
+    expect(formToMiddlewares({ cache }, f)).toEqual({ cache });
+    const off = { ...f, c_ignore: '', c_device: false };
+    expect(formToMiddlewares({ cache }, off)).toEqual({ cache: { default_ttl_seconds: 60 } });
+    expect(middlewareToForm(null)).toMatchObject({ c_ignore: '', c_device: false });
+  });
+  it('keeps the private tier and its lifetime, and drops them when switched off', () => {
+    const cache = { default_ttl_seconds: 60, private: true, private_max_ttl_seconds: 120 };
+    const f = middlewareToForm({ cache });
+    expect(f).toMatchObject({ c_private: true, c_private_ttl: '120' });
+    expect(formToMiddlewares({ cache }, f)).toEqual({ cache });
+    const off = { ...f, c_private: false };
+    expect(formToMiddlewares({ cache }, off)).toEqual({ cache: { default_ttl_seconds: 60 } });
+    expect(middlewareToForm(null)).toMatchObject({ c_private: false, c_private_ttl: '' });
+    const on = (c_private_ttl: string) => ({ ...middlewareToForm({ cache: {} }), c_private: true, c_private_ttl });
+    expect(validateMiddleware(on(''))).toEqual({});
+    expect(validateMiddleware(on('3600'))).toEqual({});
+    for (const bad of ['0', '3601', 'x']) expect(validateMiddleware(on(bad)).c_private_ttl).toBeTruthy();
+  });
+  it('sends soft purge only when it differs from the default and keeps the rest', () => {
+    const base = { default_ttl_seconds: 60 };
+    const f = middlewareToForm({ cache: base });
+    expect(f).toMatchObject({ c_soft: false });
+    expect(formToMiddlewares({ cache: base }, f)).toEqual({ cache: base });
+    expect(formToMiddlewares({ cache: base }, { ...f, c_soft: true })).toEqual({ cache: { ...base, soft_purge: true } });
+    const wp = { ...base, preset: 'wordpress' };
+    expect(middlewareToForm({ cache: wp })).toMatchObject({ c_soft: true });
+    expect(formToMiddlewares({ cache: wp }, middlewareToForm({ cache: wp }))).toEqual({ cache: wp });
+    expect(formToMiddlewares({ cache: wp }, { ...middlewareToForm({ cache: wp }), c_soft: false })).toEqual({ cache: { ...wp, soft_purge: false } });
+    expect(middlewareToForm({ cache: { ...wp, soft_purge: false } })).toMatchObject({ c_soft: false });
+  });
+  it('warms the lists, switches a preset warm-up off and keeps the limits', () => {
+    const base = { default_ttl_seconds: 60 };
+    const warm = { paths: ['/', '/shop'], sitemap: '/s.xml', max_urls: 50, concurrency: 4 };
+    const f = middlewareToForm({ cache: { ...base, warm } });
+    expect(f).toMatchObject({ c_warm: true, c_warm_paths: '/\n/shop', c_warm_sitemap: '/s.xml' });
+    expect(formToMiddlewares({ cache: { ...base, warm } }, f)).toEqual({ cache: { ...base, warm } });
+    expect(formToMiddlewares({ cache: { ...base, warm } }, { ...f, c_warm_paths: '/a' })).toEqual({ cache: { ...base, warm: { ...warm, paths: ['/a'] } } });
+    expect(formToMiddlewares({ cache: { ...base, warm } }, { ...f, c_warm: false })).toEqual({ cache: base });
+    // A preset warms by default; off is an empty list.
+    const wp = { ...base, preset: 'wordpress' };
+    const g = middlewareToForm({ cache: wp });
+    expect(g.c_warm).toBe(true);
+    expect(formToMiddlewares({ cache: wp }, g)).toEqual({ cache: wp });
+    expect(formToMiddlewares({ cache: wp }, { ...g, c_warm: false })).toEqual({ cache: { ...wp, warm: { paths: [] } } });
+    expect(middlewareToForm({ cache: { ...wp, warm: { paths: [] } } }).c_warm).toBe(false);
+    const off = { ...wp, warm: { paths: [] } };
+    expect(formToMiddlewares({ cache: off }, middlewareToForm({ cache: off }))).toEqual({ cache: off });
+    expect(middlewareToForm(null)).toMatchObject({ c_warm: false, c_warm_paths: '', c_warm_sitemap: '' });
+    const on = (over: object) => ({ ...middlewareToForm({ cache: base }), c_warm: true, ...over });
+    expect(validateMiddleware(on({ c_warm_paths: '/a' }))).toEqual({});
+    expect(validateMiddleware(on({})).c_warm_paths).toContain('List a path');
+    for (const bad of ['a', '//x', 'http://x/', '/a b', '/a#b']) {
+      expect(validateMiddleware(on({ c_warm_paths: bad })).c_warm_paths, bad).toBeTruthy();
+      expect(validateMiddleware(on({ c_warm_sitemap: bad })).c_warm_sitemap, bad).toBeTruthy();
+    }
+    expect(validateMiddleware(on({ c_warm_paths: Array.from({ length: 65 }, (_, i) => `/p${i}`).join('\n') })).c_warm_paths).toContain('At most 64');
+  });
+  it('writes new sections', () => {
+    const f = { ...middlewareToForm(null), rl_on: true, rl_average: '5', rl_burst: '10', cache_on: true, cache_preset: 'woocommerce' as const, c_soft: true, c_warm: true, c_cookies: 'a\nb', guard_on: true, g_paths: '/login' };
+    expect(formToMiddlewares(null, f)).toEqual({ rate_limit: { average: 5, burst: 10 }, cache: { preset: 'woocommerce', bypass_cookies: ['a', 'b'] }, login_guard: { paths: ['/login'] } });
+  });
+});
+
+describe('validateMiddleware', () => {
+  it('checks ignored query parameter names like the gateway', () => {
+    const on = (c_ignore: string) => ({ ...middlewareToForm({ cache: {} }), c_ignore });
+    expect(validateMiddleware(on('utm_*\nfbclid\n_ga'))).toEqual({});
+    for (const bad of ['*', 'a*b', 'a=b', 'a&b', 'x'.repeat(65), 'x'.repeat(64) + '*']) {
+      expect(validateMiddleware(on(bad)).c_ignore, bad).toBeTruthy();
+    }
+    expect(validateMiddleware(on('x'.repeat(64))).c_ignore).toBeUndefined();
+    const many = Array.from({ length: 65 }, (_, i) => `p${i}`).join('\n');
+    expect(validateMiddleware(on(many)).c_ignore).toContain('At most 64');
+  });
+  const f = () => middlewareToForm(mw);
+  it('accepts a valid form', () => {
+    expect(validateMiddleware(f())).toEqual({});
+  });
+  it('checks each section', () => {
+    const x = { ...f(), ips: '10.0.0.0/40', rl_average: '0', rl_burst: '', rl_period: '9999', redirect_to: 'nope', c_default: '700', c_swr: '9999999', c_paths: 'x', g_failures: '0', g_ban: 'a' };
+    const e = validateMiddleware(x);
+    expect(Object.keys(e).sort()).toEqual(['c_default', 'c_paths', 'c_swr', 'g_ban', 'g_failures', 'ips', 'redirect_to', 'rl_average', 'rl_burst', 'rl_period']);
+  });
+  it('checks users', () => {
+    const x = f();
+    x.users = [{ username: 'a:b', hash: '', password: 'longenough' }, { username: 'ann', hash: '', password: 'short' }, { username: 'ann', hash: '', password: 'longenough' }, { username: 'cy', hash: '', password: '' }, { username: 'ok', hash: HASH, password: '' }, { username: 'pw', hash: '', password: 'x'.repeat(73) }];
+    const e = validateMiddleware(x);
+    expect(e['user.0']).toMatch(/Username/);
+    expect(e['user.1']).toMatch(/8 to 72/);
+    expect(e['user.2']).toMatch(/twice/);
+    expect(e['user.3']).toMatch(/Set a password/);
+    expect(e['user.4']).toBeUndefined();
+    expect(e['user.5']).toMatch(/8 to 72/);
+  });
+  it('checks headers', () => {
+    const x = f();
+    x.request_headers = [{ name: 'Host', value: 'x' }, { name: 'X-A', value: 'ok' }, { name: 'x-a', value: 'dup' }, { name: 'X B', value: '' }, { name: 'X-C', value: 'é' }];
+    const e = validateMiddleware(x);
+    expect(e['req.0']).toMatch(/cannot be set/);
+    expect(e['req.1']).toBeUndefined();
+    expect(e['req.2']).toMatch(/twice/);
+    expect(e['req.3']).toMatch(/header name/);
+    expect(e['req.4']).toMatch(/printable/);
+  });
+  it('needs a preset or path for the login guard', () => {
+    expect(validateMiddleware({ ...middlewareToForm(null), guard_on: true }).guard).toBeDefined();
+    expect(validateMiddleware({ ...middlewareToForm(null), guard_on: true, guard_preset: 'wordpress' }).guard).toBeUndefined();
+  });
+  it('ignores switched-off sections', () => {
+    expect(validateMiddleware({ ...middlewareToForm(null), rl_average: 'x', redirect_to: 'x', c_max: 'x', g_ban: 'x' })).toEqual({});
+  });
+});
+
+describe('middlewareSummary', () => {
+  it('lists what is set', () => {
+    expect(middlewareSummary(mw)).toBe('IP allow list, rate limit, redirect, auth, request headers, response headers, compress, cache, login guard');
+    expect(middlewareSummary({ basic_auth: [{ username: 'a', hash: 'h' }], rate_limit: {} })).toBe('rate limit, auth');
+    expect(middlewareSummary({})).toBe('');
+    expect(middlewareSummary(null)).toBe('');
+    expect(middlewareSummary({ ip_allowlist: [], compress: false })).toBe('');
+  });
+
+  it('refuses the warm-up paths the gateway would refuse, with the reason', () => {
+    const base = { default_ttl_seconds: 0, max_ttl_seconds: 1, stale_while_revalidate_seconds: 0, stale_if_error_seconds: 0, bypass_paths: [], bypass_query: [] };
+    const on = (over: object) => ({ ...middlewareToForm({ cache: base }), c_warm: true, ...over });
+    for (const [bad, why] of [
+      ['a', 'start with'],
+      ['http://x/', 'start with'],
+      ['//evil.test/x', '//'],
+      ['/a//b', '//'],
+      ['/a#b', '#'],
+      ['/a b', 'space'],
+      ['/a\tb', 'control'],
+      ['/caf\u00e9', 'non-ASCII'],
+      ['/a\\b', 'backslash'],
+      ['/a/../b', 'segment'],
+      ['/..', 'segment'],
+      ['/a/./b', 'segment'],
+      ['/a/%2e%2e/b', 'segment'],
+      ['/a/%2E%2E/b', 'segment'],
+      ['/a/.%2e/b', 'segment'],
+      ['/a/%2e./b', 'segment'],
+      ['/a/%2e/b', 'segment'],
+      ['/a%2fb', 'encoded'],
+      ['/a%2Fb', 'encoded'],
+      ['/a%5cb', 'encoded'],
+      ['/a%5Cb', 'encoded'],
+      ['/a%00b', 'encoded'],
+      ['/' + 'x'.repeat(2048), '2048'],
+    ] as [string, string][]) {
+      expect(warmPathProblem(bad), bad).toContain(why);
+      // The field is a list split on whitespace: such a path is two entries.
+      if (/\s/.test(bad)) continue;
+      expect(validateMiddleware(on({ c_warm_paths: bad })).c_warm_paths, bad).toContain(why);
+      expect(validateMiddleware(on({ c_warm_sitemap: bad })).c_warm_sitemap, bad).toContain(why);
+    }
+    for (const good of ['/', '/a/b?x=1', '/a?next=%2Fb', '/a..b', '/a/.hidden', '/a/b/', '/' + 'x'.repeat(2047)]) {
+      expect(warmPathProblem(good), good).toBeNull();
+      expect(validateMiddleware(on({ c_warm_paths: good })), good).toEqual({});
+    }
+  });
+});
+
+describe('countries', () => {
+  const co = { allow: ['IT', 'TR'], deny: ['IN'], unknown: 'allow' };
+  it('reads and writes the filter, keeping unknown fields', () => {
+    const f = middlewareToForm({ countries: co });
+    expect(f).toMatchObject({ co_on: true, co_mode: 'allow', co_allow: 'IT\nTR', co_deny: 'IN', co_unknown: 'allow' });
+    expect(formToMiddlewares({ countries: co }, f)).toEqual({ countries: co });
+    expect(formToMiddlewares({ countries: { ...co, future: 1 } }, f)).toEqual({ countries: { ...co, future: 1 } });
+    expect(middlewareToForm({ countries: { deny: ['IN'] } })).toMatchObject({ co_mode: 'deny', co_allow: '', co_unknown: '' });
+    expect(middlewareToForm(null)).toMatchObject({ co_on: false, co_mode: 'deny', co_unknown: '' });
+  });
+  it('writes only what the mode uses', () => {
+    const f = { ...middlewareToForm(null), co_on: true, co_mode: 'deny' as const, co_allow: 'IT', co_deny: 'IN\nRU' };
+    expect(formToMiddlewares(null, f)).toEqual({ countries: { deny: ['IN', 'RU'] } });
+    expect(formToMiddlewares(null, { ...f, co_mode: 'allow', co_deny: '', co_unknown: 'deny' })).toEqual({ countries: { allow: ['IT'], unknown: 'deny' } });
+    expect(formToMiddlewares({ countries: co }, { ...middlewareToForm({ countries: co }), co_on: false })).toBeUndefined();
+  });
+  it('is checked like the gateway checks it', () => {
+    const on = { ...middlewareToForm(null), co_on: true };
+    expect(validateMiddleware(on).co_on).toMatch(/block/);
+    expect(validateMiddleware({ ...on, co_mode: 'allow' }).co_on).toMatch(/may reach/);
+    expect(validateMiddleware({ ...on, co_mode: 'allow', co_allow: 'IT', co_deny: 'IN' })).toEqual({});
+    expect(validateMiddleware({ ...on, co_mode: 'allow', co_allow: 'it' }).co_allow).toBeDefined();
+    expect(validateMiddleware({ ...on, co_deny: 'ITA' }).co_deny).toBeDefined();
+    expect(validateMiddleware({ ...on, co_mode: 'allow', co_allow: 'IT\nTR', co_deny: 'TR' }).co_deny).toMatch(/TR is in both/);
+    const many = Array.from({ length: 301 }, (_, i) => `${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`).join('\n');
+    expect(validateMiddleware({ ...on, co_deny: many }).co_deny).toMatch(/At most 300/);
+    // A deny list left over from allow mode does not count when the filter is off.
+    expect(validateMiddleware({ ...middlewareToForm(null), co_deny: 'xx' })).toEqual({});
+  });
+  it('shows in the summary and changes the form snapshot (Modal dirty)', () => {
+    expect(middlewareSummary({ countries: co })).toBe('countries');
+    const a = middlewareToForm(null);
+    expect(JSON.stringify(a)).not.toBe(JSON.stringify({ ...a, co_on: true }));
+    expect(JSON.stringify(a)).not.toBe(JSON.stringify({ ...a, co_deny: 'IN' }));
+  });
+});
+
+describe('browser cache', () => {
+  it('reads off, presets and custom policies', () => {
+    expect(middlewareToForm(null).bc_mode).toBe('off');
+    expect(middlewareToForm({ browser_cache: { preset: 'wordpress', ttl_seconds: 604800 } })).toMatchObject({ bc_mode: 'wordpress', bc_ttl: '604800' });
+    expect(middlewareToForm({ browser_cache: { preset: 'static' } })).toMatchObject({ bc_mode: 'static', bc_ttl: '' });
+    expect(middlewareToForm({ browser_cache: { classes: ['font'] } }).bc_mode).toBe('custom');
+  });
+  it('writes the preset and TTL and keeps the fields the panel does not edit', () => {
+    const original = { browser_cache: { preset: 'static', classes: ['css'], mode: 'override', ttl_seconds: 60 } };
+    const f = { ...middlewareToForm(original), bc_mode: 'wordpress' as const, bc_ttl: '' };
+    expect(formToMiddlewares(original, f)?.browser_cache).toEqual({ preset: 'wordpress', classes: ['css'], mode: 'override' });
+    const custom = { ...f, bc_mode: 'custom' as const, bc_ttl: '0' };
+    expect(formToMiddlewares(original, custom)?.browser_cache).toEqual({ classes: ['css'], mode: 'override', ttl_seconds: 0 });
+    expect(formToMiddlewares(original, { ...f, bc_mode: 'off' as const })).toBeUndefined();
+    expect(formToMiddlewares(null, { ...middlewareToForm(null), bc_mode: 'static' })).toEqual({ browser_cache: { preset: 'static' } });
+  });
+  it('checks the TTL like the gateway', () => {
+    const f = (bc_ttl: string) => validateMiddleware({ ...middlewareToForm(null), bc_mode: 'static', bc_ttl }).bc_ttl;
+    expect(f('')).toBeUndefined();
+    expect(f('0')).toBeUndefined();
+    expect(f('31536000')).toBeUndefined();
+    expect(f('31536001')).toBeDefined();
+    expect(f('1.5')).toBeDefined();
+    expect(f('-1')).toBeDefined();
+    expect(validateMiddleware({ ...middlewareToForm(null), bc_mode: 'off', bc_ttl: 'x' }).bc_ttl).toBeUndefined();
+  });
+  it('names lifetimes and shows in the summary', () => {
+    expect(lifetimeText(2592000)).toBe('30 days');
+    expect(lifetimeText(86400)).toBe('1 day');
+    expect(lifetimeText(7200)).toBe('2 hours');
+    expect(lifetimeText(90)).toBe('90 seconds');
+    expect(lifetimeText(0)).toBe('left alone');
+    expect(middlewareSummary({ browser_cache: { preset: 'static' } })).toBe('browser cache');
+  });
+
+  it('reads and writes the security header profile', () => {
+    expect(middlewareToForm(null).sh_profile).toBe('');
+    expect(middlewareToForm({ security_headers: { profile: 'strict' } }).sh_profile).toBe('strict');
+    expect(formToMiddlewares(null, { ...middlewareToForm(null), sh_profile: 'standard' })).toEqual({ security_headers: { profile: 'standard' } });
+    const custom = { security_headers: { profile: 'custom', cross_origin_opener_policy: 'same-origin' } };
+    expect(formToMiddlewares(custom, middlewareToForm(custom))).toEqual(custom);
+    expect(formToMiddlewares(custom, { ...middlewareToForm(custom), sh_profile: '' })).toBeUndefined();
+    expect(middlewareSummary({ security_headers: { profile: 'standard' } })).toBe('security headers');
+  });
+});
+
+describe('redirect status', () => {
+  const round = (redirect: Record<string, unknown>, status: '301' | '302' | '307' | '308') => {
+    const f = { ...middlewareToForm({ redirect }), redirect_status: status };
+    return (formToMiddlewares({ redirect }, f) as { redirect?: unknown } | undefined)?.redirect;
+  };
+  it('reads status first, then permanent', () => {
+    expect(middlewareToForm({ redirect: { to: 'https://a.test', status: 307 } }).redirect_status).toBe('307');
+    expect(middlewareToForm({ redirect: { to: 'https://a.test', permanent: true } }).redirect_status).toBe('301');
+    expect(middlewareToForm({ redirect: { to: 'https://a.test' } }).redirect_status).toBe('302');
+  });
+  it('writes the form the gateway validates and drops stale keys', () => {
+    expect(round({ to: 'https://a.test', status: 307 }, '301')).toEqual({ to: 'https://a.test', permanent: true });
+    expect(round({ to: 'https://a.test', permanent: true }, '307')).toEqual({ to: 'https://a.test', status: 307 });
+    expect(round({ to: 'https://a.test' }, '308')).toEqual({ to: 'https://a.test', permanent: true, status: 308 });
+    expect(round({ to: 'https://a.test', permanent: true, status: 308 }, '302')).toEqual({ to: 'https://a.test' });
+  });
+});
+
+describe('middlewareSummary marks switched-off middlewares', () => {
+  it('appends (off) to a disabled middleware and keeps the order of the list', () => {
+    expect(
+      middlewareSummary({ ip_allowlist: ['10.0.0.0/8'], compress: true, disabled: ['compress'] }),
+    ).toBe('IP allow list, compress (off)');
+    expect(middlewareSummary({ rate_limit: { average: 1 } })).toBe('rate limit');
+  });
+});

@@ -1,0 +1,10 @@
+.git
+target
+target-*
+dist
+fuzz
+bench/results
+apps/*/node_modules
+apps/*/dist
+apps/*/build-meta
+**/.DS_Store

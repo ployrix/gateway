@@ -1,0 +1,12 @@
+date 2026-12-12T11:16:15Z
+commit (a development build of 2026-12-12) (dirty)
+arguments 15 3 
+docker_host os=OrbStack kernel=7.2.12-orbstack-00394-gbecdd6130068 arch=aarch64 cpus=12 memory_bytes=16818667520 docker=29.8.2
+client_os Darwin 27.0.0 arm64
+image ployrix-gateway:dev ployrix-gateway@sha256:c622b524dbeaf19a9207a82e8acfeebacc60c538819028a5f1d4a5a3a6afb63f
+image ployrix-gateway-bench:dev ployrix-gateway-bench@sha256:0ce482646e9fc656a597543b301d15b073cf0653a083b0b828b1a9a6cbf177aa
+image wordpress:php8.3-apache wordpress@sha256:4970ecc8fd82e1372e52efe925e438ab9dbe53059778a1607954802c07cf4b5b
+image wordpress:php8.3-fpm wordpress@sha256:fcaf82ab23983b7fc35c76a513dcc9fb12bd9cde7a8ce2f1485bbf16169f22a2
+image mariadb:11.4 mariadb@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476
+image litespeedtech/openlitespeed:1.8.3-lsphp83 litespeedtech/openlitespeed@sha256:e5057e6fe16fe61cdb81b56bd9a54f63a602dfd33aa7d0996010dd856766e365
+image traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2 traefik@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2

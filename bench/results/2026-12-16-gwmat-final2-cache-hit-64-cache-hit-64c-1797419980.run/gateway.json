@@ -1,0 +1,8 @@
+{"version":1,
+ "limits":{"max_connections_per_client":0},
+ "cache":{"memory_bytes":67108864},
+ "listeners":[{"name":"web","address":"0.0.0.0:8000","protocol":"http"}],
+ "upstreams":[{"id":"u","tenant":"bench","targets":[{"address":"192.168.171.2:8080"}]}],
+ "routes":[{"id":"r","tenant":"bench","listeners":["web"],"hosts":["bench.test"],
+            "middlewares":{"cache":{"default_ttl_seconds":300}},
+            "action":{"type":"forward","upstream":"u"}}]}

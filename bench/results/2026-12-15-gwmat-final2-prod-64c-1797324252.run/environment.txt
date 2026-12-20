@@ -1,0 +1,9 @@
+date 2026-12-15T08:47:50Z
+commit (a development build of 2026-12-15) (dirty)
+arguments --profile prod --conns 64 --secs 8 --rounds 3 ployrix-gateway:baseline ployrix-gateway:pass1 ployrix-gateway:after nginx traefik
+docker_host os=OrbStack kernel=7.2.12-orbstack-00394-gbecdd6130068 arch=aarch64 cpus=12 memory_bytes=16818667520 docker=29.8.2
+client_os Darwin 27.0.0 arm64
+image ployrix-gateway:dev ployrix-gateway@sha256:30ae448a3b4971e2a01f4988d7bf539d26769357858ed299641e5c5d6b443a19
+image ployrix-gateway-bench:dev ployrix-gateway-bench@sha256:d7e318a058be783d729af3bb0e8fb2d06b65f17c925b7b18fb81739cd7384a36
+image traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2 traefik@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2
+image nginx:stable-alpine nginx@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3

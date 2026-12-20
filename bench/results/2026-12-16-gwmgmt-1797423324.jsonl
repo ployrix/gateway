@@ -1,0 +1,7 @@
+{"phase":"start","run":"gwmgmt-1797423324","rounds":3,"secs":15,"modes":"A I"}
+{"mode":"A","round":1,"ok_rps":90927.0,"errors":0,"timeouts":0,"p50_us":621,"p99_us":1851,"p999_us":2903,"cpu_us_per_req":14.83,"mem_peak_mib":20.28,"mem_current_mib":16.84,"anon_mib":7.46}
+{"mode":"I","round":1,"ok_rps":89386.0,"errors":0,"timeouts":0,"p50_us":646,"p99_us":1829,"p999_us":2621,"cpu_us_per_req":14.91,"mem_peak_mib":13.46,"mem_current_mib":10.6,"anon_mib":7.68}
+{"mode":"I","round":2,"ok_rps":88806.0,"errors":0,"timeouts":0,"p50_us":658,"p99_us":1806,"p999_us":2457,"cpu_us_per_req":15.32,"mem_peak_mib":12.97,"mem_current_mib":10.32,"anon_mib":7.58}
+{"mode":"A","round":2,"ok_rps":91680.0,"errors":0,"timeouts":0,"p50_us":627,"p99_us":1781,"p999_us":2499,"cpu_us_per_req":14.92,"mem_peak_mib":12.02,"mem_current_mib":8.41,"anon_mib":7.36}
+{"mode":"A","round":3,"ok_rps":90451.0,"errors":0,"timeouts":0,"p50_us":644,"p99_us":1774,"p999_us":2389,"cpu_us_per_req":15.21,"mem_peak_mib":14.08,"mem_current_mib":10.8,"anon_mib":7.29}
+{"mode":"I","round":3,"ok_rps":88709.0,"errors":0,"timeouts":0,"p50_us":672,"p99_us":1764,"p999_us":2317,"cpu_us_per_req":15.32,"mem_peak_mib":14.12,"mem_current_mib":10.52,"anon_mib":7.91}

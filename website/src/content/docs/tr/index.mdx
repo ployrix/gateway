@@ -1,0 +1,41 @@
+---
+title: Ployrix Gateway
+description: "Otomatik HTTPS, yönetim paneli, komut satırı ve terminal arayüzü olan küçük bir ters vekil sunucu."
+template: splash
+hero:
+  tagline: Tek bir statik Rust dosyasında ters vekil sunucu ve web sunucusu. Apache-2.0.
+  actions:
+    - text: Hızlı başlangıç
+      link: /tr/start/quick-start/
+      icon: right-arrow
+    - text: Kurulum
+      link: /tr/install/
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+## Yolunu seç
+
+<CardGrid>
+  <Card title="Gateway'i çalıştırıyorum" icon="rocket">
+    [Hızlı başlangıç](/tr/start/quick-start/) ile başla, sonra bir sunucuya [kur](/tr/install/) ve [üretim kontrol listesini](/tr/operate/production/) oku.
+  </Card>
+  <Card title="Hiç ters vekil kullanmadım" icon="open-book">
+    Önce [Kavramlar](/tr/start/concepts/) ve [Bir istek nasıl ilerler](/tr/start/request-flow/) sayfalarını oku. Takıldığında [Sorun giderme](/tr/operate/troubleshooting/) ve [SSS](/tr/reference/faq/) yanında olsun.
+  </Card>
+  <Card title="Site yapılandırıyorum" icon="setting">
+    [Yapılandırma dosyası](/tr/configure/config-file/), [yönlendirme](/tr/configure/routing/) ve [TLS](/tr/configure/tls-acme/) sayfaları çoğu ihtiyacı karşılar. Adım adım rehberler için [HTTPS kurma](/tr/guides/https-lets-encrypt/) ve [ikinci site ekleme](/tr/guides/add-second-site/) sayfalarına bak.
+  </Card>
+  <Card title="Geliştiriyorum veya katkı veriyorum" icon="seti:rust">
+    [Depo yapısını](/tr/develop/repository/) ve [derleme ve test komutlarını](/tr/develop/build-and-test/) oku. Çeviriye yardım etmek için: [Belgeleri çevirme](/tr/develop/translating/).
+  </Card>
+</CardGrid>
+
+## Ne yapar
+
+- HTTP isteklerini arka uçlarına iletir; yük dengeleme ve sağlık kontrolü sunar.
+- HTTPS sertifikalarını (ACME) kendisi alır ve yeniler.
+- Statik dosyaları ve PHP sitelerini sunar.
+- Her yapılandırma değişikliğini ya tamamen ya hiç uygular.
+- Yönetim paneli, komut satırı, terminal arayüzü ve kurulum programıyla gelir.

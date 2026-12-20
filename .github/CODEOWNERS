@@ -1,0 +1,13 @@
+# Code owners of Ployrix Gateway.
+#
+# The team named here must exist in the GitHub organisation, with write
+# access to this repository, before the default branch's ruleset requires
+# code-owner review (CONTRIBUTING.md, "Releases"). GitHub ignores an owner
+# it cannot resolve, so until the team exists these lines protect nothing.
+
+*               @ployrix/maintainers
+
+# The release workflow, the scripts it runs and the signing rules change only
+# with a maintainer's review.
+/.github/       @ployrix/maintainers
+/scripts/       @ployrix/maintainers

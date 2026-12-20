@@ -1,0 +1,211 @@
+# Ployrix Gateway as a Kubernetes Gateway API implementation.
+#
+# Needs the Gateway API CRDs (standard channel; TLSRoute and TCPRoute from
+# the experimental channel are used when installed) and an image built with
+# the `kubernetes` feature:
+#   GATEWAY_FEATURES=kubernetes scripts/build-image.sh <tag>
+#
+# The gateway serves every Gateway whose GatewayClass names the controller
+# `ployrix.dev/gateway`. Each Gateway listener port is opened in the pod;
+# the Service below must list the ports your Gateways use (80 and 443 here).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ployrix-gateway
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ployrix-gateway
+  namespace: ployrix-gateway
+---
+# Read access to Gateway API objects and to what routes point at; status
+# writes only (patch; no create, update or delete anywhere).
+#
+# Secrets: the last rule lets this service account read every Secret of the
+# cluster, which in most clusters is as good as cluster-admin, so treat the
+# account, its token and this namespace accordingly. A Gateway API
+# controller needs the read because a Gateway in any namespace may name a
+# TLS Secret (and, with a ReferenceGrant, one of another namespace), and
+# RBAC cannot grant "Secrets of type kubernetes.io/tls" or "Secrets some
+# Gateway names". What the controller does with it is narrower than the
+# rule: it asks the API server for type kubernetes.io/tls only, and keeps
+# only those named by Gateways of its own GatewayClass (docs/SECURITY.md,
+# Kubernetes Gateway API).
+#
+# The controller watches the whole cluster and has no option to watch
+# chosen namespaces, so the rule cannot be replaced by Roles in single
+# namespaces: its watch would be refused. To limit what the read is worth:
+# - keep this namespace for the gateway alone, with no one else allowed to
+#   create pods or read service account tokens in it;
+# - give `create` on Gateways only to namespaces you trust (a Gateway is
+#   what makes the controller load a Secret);
+# - keep long-lived service account token Secrets and other cluster-wide
+#   credentials out of the cluster's Secrets where you can (bound tokens,
+#   an external secret store);
+# - turn on API audit logging for `secrets` and watch for reads by this
+#   account that are not a list or watch with the type selector.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ployrix-gateway
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: [gatewayclasses, gateways, httproutes, grpcroutes, tlsroutes, tcproutes, referencegrants]
+    verbs: [get, list, watch]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: [gatewayclasses/status, gateways/status, httproutes/status, grpcroutes/status, tlsroutes/status, tcproutes/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [services, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  # See above: sensitive, and as narrow as RBAC can make it for a
+  # cluster-wide watch (no `get` of single Secrets is needed).
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ployrix-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ployrix-gateway
+subjects:
+  - kind: ServiceAccount
+    name: ployrix-gateway
+    namespace: ployrix-gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: ployrix
+spec:
+  controllerName: ployrix.dev/gateway
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ployrix-gateway
+  namespace: ployrix-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app.kubernetes.io/name: ployrix-gateway }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: ployrix-gateway }
+    spec:
+      serviceAccountName: ployrix-gateway
+      # preStop delay (5 s) + the gateway's drain on SIGTERM (--drain-seconds,
+      # default 30), with room to spare.
+      terminationGracePeriodSeconds: 45
+      # Replicas on different nodes where there are several, so losing one
+      # node does not take every replica with it.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: ployrix-gateway }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+        # Gateway listeners below port 1024 without any capability and
+        # without root (a safe, namespaced sysctl: it changes only this
+        # pod's network namespace). The pod binds the port a Gateway
+        # listener names, so listeners on 80 and 443 mean container ports
+        # 80 and 443; policy checks that flag container ports below 1024
+        # as "privileged" assume root or NET_BIND_SERVICE, neither of
+        # which this pod has. Where such ports are not allowed at all:
+        # give your Gateways listeners on 8080 and 8443, list those as
+        # containerPort below, map the Service's 80 and 443 to them
+        # (targetPort) and remove this sysctl.
+        sysctls:
+          - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
+      containers:
+        - name: gateway
+          image: ployrix-gateway:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - --kubernetes-controller
+            - ployrix.dev/gateway
+            - --state-dir
+            - /var/lib/ployrix-gateway
+            - --admin
+            - 127.0.0.1:9901
+            - --log-format
+            - json
+          env:
+            # Endpoints on the pod's own addresses are never targets.
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+          # Nodes keep sending new connections to a pod for a moment after
+          # it starts terminating (until the endpoint removal reaches every
+          # node's proxy). The gateway closes its listeners on SIGTERM, so
+          # it is sent only after this wait: requests meanwhile are served.
+          # The sleep action needs no binary in the image (Kubernetes 1.30+).
+          lifecycle:
+            preStop:
+              sleep: { seconds: 5 }
+          ports:
+            - { name: http, containerPort: 80 }
+            - { name: https, containerPort: 443 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: state, mountPath: /var/lib/ployrix-gateway }
+          # Size both for your traffic and cluster: the watch caches hold
+          # the cluster's Services, EndpointSlices and TLS Secrets, and a
+          # CPU limit that is too low delays requests (throttling) rather
+          # than failing them. The limits keep a runaway or flooded pod
+          # from starving its node.
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: "2", memory: 512Mi }
+      volumes:
+        # Certificates and keys of referenced Secrets, and the last known
+        # good document; memory-backed so keys never reach the node's disk.
+        - name: state
+          emptyDir: { medium: Memory, sizeLimit: 64Mi }
+---
+# Voluntary evictions (node drains) take one replica at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ployrix-gateway
+  namespace: ployrix-gateway
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: ployrix-gateway }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ployrix-gateway
+  namespace: ployrix-gateway
+spec:
+  type: LoadBalancer
+  # Keep the clients' own addresses: with the default (Cluster) policy
+  # nodes rewrite them to their own, so every client behind one node would
+  # share the gateway's per-client limits (limits.max_connections_per_client
+  # is 256 by default) and access logs would show node addresses. Local
+  # sends traffic only to nodes running a gateway pod.
+  externalTrafficPolicy: Local
+  selector: { app.kubernetes.io/name: ployrix-gateway }
+  ports:
+    - { name: http, port: 80, targetPort: 80 }
+    - { name: https, port: 443, targetPort: 443 }

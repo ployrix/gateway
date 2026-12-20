@@ -1,0 +1,188 @@
+import { describe, expect, it } from 'vitest';
+import {
+  addressProblem,
+  hasErrors,
+  hostProblem,
+  hostsProblem,
+  idProblem,
+  pathPrefixProblem,
+  socketProblem,
+  splitList,
+  uniqueIdProblem,
+  validateCertificate,
+  validateListener,
+  validateRoute,
+  validateSite,
+  validateUpstream,
+  type RouteForm,
+} from './validation';
+
+describe('lists and ids', () => {
+  it('splits on whitespace and commas', () => {
+    expect(splitList('a.com, b.com\nc.com  d.com,,')).toEqual(['a.com', 'b.com', 'c.com', 'd.com']);
+    expect(splitList('')).toEqual([]);
+  });
+  it('checks ids like the server', () => {
+    expect(idProblem('shop-web.1_a')).toBeNull();
+    expect(idProblem('')).toBe('Required.');
+    expect(idProblem('-a')).not.toBeNull();
+    expect(idProblem('A')).not.toBeNull();
+    expect(idProblem('a b')).not.toBeNull();
+    expect(idProblem('a'.repeat(129))).not.toBeNull();
+    expect(idProblem('a'.repeat(128))).toBeNull();
+  });
+  it('checks uniqueness', () => {
+    expect(uniqueIdProblem('x', ['x'], 'route')).toBe("Another route already uses 'x'.");
+    expect(uniqueIdProblem('y', ['x'], 'route')).toBeNull();
+  });
+});
+
+describe('hosts', () => {
+  it('accepts names, wildcards, IPs and (for routes) the catch-all', () => {
+    for (const h of ['example.com', 'a.b.example.com', '*.example.com', '10.0.0.1', '[::1]', 'localhost']) expect(hostProblem(h)).toBeNull();
+    expect(hostProblem('*', true)).toBeNull();
+  });
+  it('rejects bad hosts', () => {
+    expect(hostProblem('*')).not.toBeNull();
+    expect(hostProblem('*.com')).toMatch(/two labels/);
+    expect(hostProblem('Example.com')).toMatch(/lower case/);
+    expect(hostProblem('exa mple.com')).not.toBeNull();
+    expect(hostProblem('-a.com')).not.toBeNull();
+    expect(hostProblem('http://a.com')).not.toBeNull();
+    expect(hostProblem('')).not.toBeNull();
+  });
+  it('checks a list', () => {
+    expect(hostsProblem([])).toBe('Add at least one host.');
+    expect(hostsProblem([], { required: false })).toBeNull();
+    expect(hostsProblem(['a.com', 'a.com'])).toMatch(/twice/);
+    expect(hostsProblem(['a.com', 'bad host'])).not.toBeNull();
+  });
+});
+
+describe('addresses', () => {
+  it('accepts host:port forms', () => {
+    for (const a of ['10.0.0.5:8080', 'app:3000', 'my-app.internal:80', '[::1]:8080', '127.0.0.1:1']) expect(addressProblem(a)).toBeNull();
+  });
+  it('rejects the rest', () => {
+    expect(addressProblem('')).toBe('Required.');
+    expect(addressProblem('10.0.0.5')).toMatch(/host:port/);
+    expect(addressProblem('10.0.0.5:0')).toMatch(/port/);
+    expect(addressProblem('10.0.0.5:70000')).toMatch(/port/);
+    expect(addressProblem('::1:80')).toMatch(/brackets/);
+    expect(addressProblem('Bad Host:80')).not.toBeNull();
+    expect(addressProblem('app:080')).toMatch(/port/);
+  });
+  it('listener addresses must be IPs', () => {
+    expect(socketProblem('0.0.0.0:80')).toBeNull();
+    expect(socketProblem('[::]:443')).toBeNull();
+    expect(socketProblem('example.com:80')).toMatch(/IP/);
+  });
+  it('checks path prefixes', () => {
+    expect(pathPrefixProblem('/')).toBeNull();
+    expect(pathPrefixProblem('/api/v1')).toBeNull();
+    expect(pathPrefixProblem('api')).toMatch(/Must start/);
+    expect(pathPrefixProblem('/api/')).toMatch(/end/);
+    expect(pathPrefixProblem('/a?b')).not.toBeNull();
+    expect(pathPrefixProblem('/a/../b')).toMatch(/segments/);
+    expect(pathPrefixProblem('/a b')).not.toBeNull();
+  });
+});
+
+const route = (o: Partial<RouteForm> = {}): RouteForm => ({ id: 'r1', tenant: 't', hosts: ['a.com'], path_prefix: '/', listeners: ['web'], action: 'forward', upstream: 'app', status: '', root: '', fpm: '', ...o });
+const rctx = { otherIds: ['r0'], listeners: ['web', 'tls'], upstreams: ['app'] };
+
+describe('route form', () => {
+  it('is clean when valid', () => {
+    expect(hasErrors(validateRoute(route(), rctx))).toBe(false);
+  });
+  it('finds each problem', () => {
+    const e = validateRoute(route({ id: 'r0', tenant: ' ', hosts: [], path_prefix: 'x', listeners: [], upstream: '' }), rctx);
+    expect(Object.keys(e).sort()).toEqual(['hosts', 'id', 'listeners', 'path_prefix', 'tenant', 'upstream']);
+  });
+  it('checks references', () => {
+    expect(validateRoute(route({ listeners: ['nope'] }), rctx).listeners).toMatch(/nope/);
+    expect(validateRoute(route({ upstream: 'nope' }), rctx).upstream).toMatch(/nope/);
+  });
+  it('checks action-specific fields', () => {
+    expect(validateRoute(route({ action: 'redirect_https', status: '200' }), rctx).status).toMatch(/redirect/);
+    expect(validateRoute(route({ action: 'redirect_https', status: '' }), rctx).status).toBeUndefined();
+    expect(validateRoute(route({ action: 'respond', status: '999' }), rctx).status).toBeDefined();
+    expect(validateRoute(route({ action: 'respond', status: '' }), rctx).status).toBe('Required.');
+    expect(validateRoute(route({ action: 'respond', status: '503' }), rctx).status).toBeUndefined();
+    expect(validateRoute(route({ action: 'static', root: 'www' }), rctx).root).toBeDefined();
+    expect(validateRoute(route({ action: 'static', root: '/var/www' }), rctx).root).toBeUndefined();
+    // forward-only checks do not fire for other actions
+    expect(validateRoute(route({ action: 'static', root: '/x', upstream: '' }), rctx).upstream).toBeUndefined();
+    expect(validateRoute(route({ action: 'php', root: '/x', fpm: '' }), rctx).fpm).toBeDefined();
+    expect(validateRoute(route({ action: 'php', root: '/x', fpm: 'unix:/run/php.sock' }), rctx).fpm).toBeUndefined();
+  });
+  it('allows the catch-all host', () => {
+    expect(validateRoute(route({ hosts: ['*'] }), rctx).hosts).toBeUndefined();
+  });
+});
+
+describe('upstream form', () => {
+  const base = { id: 'u', tenant: 't', targets: [{ address: '10.0.0.1:80', weight: '' }], balancing: 'round_robin', hc_enabled: false, hc_path: '/', hc_interval_ms: '' };
+  it('is clean when valid', () => {
+    expect(hasErrors(validateUpstream(base, { otherIds: [] }))).toBe(false);
+  });
+  it('needs targets and checks each one', () => {
+    expect(validateUpstream({ ...base, targets: [] }, { otherIds: [] }).targets).toBeDefined();
+    const e = validateUpstream({ ...base, targets: [{ address: 'bad', weight: '' }, { address: '10.0.0.1:80', weight: '0' }, { address: '10.0.0.1:80', weight: '' }] }, { otherIds: [] });
+    expect(e.target?.[0]).toMatch(/host:port/);
+    expect(e.target?.[1]).toMatch(/Weight/);
+    expect(e.target?.[2]).toMatch(/twice/);
+  });
+  it('checks the health check only when enabled', () => {
+    expect(validateUpstream({ ...base, hc_path: 'x', hc_interval_ms: '5' }, { otherIds: [] }).hc_path).toBeUndefined();
+    const e = validateUpstream({ ...base, hc_enabled: true, hc_path: 'x', hc_interval_ms: '5' }, { otherIds: [] });
+    expect(e.hc_path).toBeDefined();
+    expect(e.hc_interval_ms).toBeDefined();
+  });
+  it('checks id uniqueness', () => {
+    expect(validateUpstream(base, { otherIds: ['u'] }).id).toBeDefined();
+  });
+});
+
+describe('certificate form', () => {
+  const base = { name: 'c', hosts: ['a.com'], cert_path: '/c.pem', key_path: '/k.pem', default: false };
+  it('is clean when valid', () => {
+    expect(hasErrors(validateCertificate(base, { otherNames: [], otherHosts: [] }))).toBe(false);
+  });
+  it('needs hosts unless default', () => {
+    expect(validateCertificate({ ...base, hosts: [] }, { otherNames: [], otherHosts: [] }).hosts).toBeDefined();
+    expect(validateCertificate({ ...base, hosts: [], default: true }, { otherNames: [], otherHosts: [] }).hosts).toBeUndefined();
+  });
+  it('detects host clashes and relative paths', () => {
+    const e = validateCertificate({ ...base, cert_path: 'c.pem' }, { otherNames: ['c'], otherHosts: ['a.com'] });
+    expect(e.hosts).toMatch(/another certificate/);
+    expect(e.name).toBeDefined();
+    expect(e.cert_path).toBeDefined();
+    expect(e.key_path).toBeUndefined();
+  });
+});
+
+describe('listener form', () => {
+  it('checks name, address and protocol', () => {
+    expect(hasErrors(validateListener({ name: 'web', address: '0.0.0.0:80', protocol: 'http' }, { otherNames: [], otherAddresses: [] }))).toBe(false);
+    const e = validateListener({ name: 'web', address: '0.0.0.0:80', protocol: 'udp' }, { otherNames: ['web'], otherAddresses: ['0.0.0.0:80'] });
+    expect(Object.keys(e).sort()).toEqual(['address', 'name', 'protocol']);
+  });
+});
+
+describe('site form', () => {
+  const ctx = { listeners: ['web'], usedHosts: ['taken.com'] };
+  const ok = { domains: ['a.com'], targets: ['10.0.0.1:80'], listeners: ['web'], tenant: 't' };
+  it('is clean when valid', () => {
+    expect(hasErrors(validateSite(ok, ctx))).toBe(false);
+  });
+  it('finds problems', () => {
+    expect(validateSite({ ...ok, domains: ['taken.com'] }, ctx).domains).toMatch(/already has a route/);
+    expect(validateSite({ ...ok, domains: ['*'] }, ctx).domains).toBeDefined();
+    expect(validateSite({ ...ok, targets: [] }, ctx).targets).toBeDefined();
+    expect(validateSite({ ...ok, targets: ['x'] }, ctx).targets).toMatch(/^x:/);
+    expect(validateSite({ ...ok, targets: ['a:1', 'a:1'] }, ctx).targets).toMatch(/twice/);
+    expect(validateSite({ ...ok, listeners: [] }, ctx).listeners).toBeDefined();
+    expect(validateSite({ ...ok, tenant: '' }, ctx).tenant).toBeDefined();
+  });
+});

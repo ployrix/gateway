@@ -1,0 +1,121 @@
+{
+  "http": {
+    "routers": {
+      "app-http": {
+        "rule": "Host(`app.mig.test`)",
+        "entryPoints": ["web"],
+        "middlewares": ["to-https"],
+        "service": "app"
+      },
+      "www-http": {
+        "rule": "Host(`www.app.mig.test`)",
+        "entryPoints": ["web"],
+        "middlewares": ["www-to-apex"],
+        "service": "app"
+      },
+      "www": {
+        "rule": "Host(`www.app.mig.test`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["www-to-apex"],
+        "service": "app",
+        "tls": {}
+      },
+      "app": {
+        "rule": "Host(`app.mig.test`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["site"],
+        "service": "app",
+        "tls": {}
+      },
+      "api": {
+        "rule": "Host(`app.mig.test`) && PathPrefix(`/api`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["strip-api"],
+        "service": "svc",
+        "tls": {}
+      },
+      "admin": {
+        "rule": "Host(`app.mig.test`) && PathPrefix(`/admin`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["admin-auth"],
+        "service": "svc",
+        "tls": {}
+      },
+      "legacy": {
+        "rule": "Host(`app.mig.test`) && PathPrefix(`/legacy`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["legacy-auth"],
+        "service": "svc",
+        "tls": {}
+      },
+      "internal": {
+        "rule": "Host(`app.mig.test`) && PathPrefix(`/internal`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["office-only"],
+        "service": "svc",
+        "tls": {}
+      },
+      "lan": {
+        "rule": "Host(`app.mig.test`) && PathPrefix(`/lan`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["lan-only"],
+        "service": "svc",
+        "tls": {}
+      },
+      "limited": {
+        "rule": "Host(`app.mig.test`) && PathPrefix(`/limited`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["limit"],
+        "service": "svc",
+        "tls": {}
+      },
+      "plain": {
+        "rule": "Host(`plain.mig.test`)",
+        "entryPoints": ["web"],
+        "service": "svc"
+      }
+    },
+    "middlewares": {
+      "to-https": {"redirectScheme": {"scheme": "https", "permanent": true}},
+      "www-to-apex": {
+        "redirectRegex": {
+          "regex": "^https?://www\\.app\\.mig\\.test/(.*)",
+          "replacement": "https://app.mig.test/${1}",
+          "permanent": true
+        }
+      },
+      "site": {"chain": {"middlewares": ["site-headers", "gzip"]}},
+      "site-headers": {
+        "headers": {
+          "customRequestHeaders": {"X-Env": "prod"},
+          "customResponseHeaders": {"X-Mig-Site": "app"},
+          "stsSeconds": 31536000,
+          "frameDeny": true
+        }
+      },
+      "gzip": {"compress": {}},
+      "strip-api": {"stripPrefix": {"prefixes": ["/api"]}},
+      "admin-auth": {"basicAuth": {"users": ["migtest:@BCRYPT@"]}},
+      "legacy-auth": {"basicAuth": {"users": ["migtest:@APR1@"]}},
+      "office-only": {"ipAllowList": {"sourceRange": ["203.0.113.0/24"]}},
+      "lan-only": {
+        "ipAllowList": {
+          "sourceRange": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+        }
+      },
+      "limit": {"rateLimit": {"average": 1, "period": "1m", "burst": 2}}
+    },
+    "services": {
+      "app": {
+        "loadBalancer": {
+          "servers": [{"url": "http://127.0.0.1:@PORT_A@"}, {"url": "http://127.0.0.1:@PORT_B@"}]
+        }
+      },
+      "svc": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:@PORT_C@"}]}}
+    }
+  },
+  "tls": {
+    "certificates": [{"certFile": "/tls/site.crt", "keyFile": "/tls/site.key"}],
+    "stores": {"default": {"defaultCertificate": {"certFile": "/tls/site.crt", "keyFile": "/tls/site.key"}}}
+  }
+}

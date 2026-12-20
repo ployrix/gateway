@@ -1,0 +1,67 @@
+# The web application firewall beside a standalone Ployrix Gateway (ADR
+# G0009; docs/STANDALONE.md, "Web application firewall"). Optional: without
+# it, leave the `waf` module and the routes' `waf` policies out.
+#
+# The gateway and its admin panel run on the host (installer or systemd);
+# this runs only the WAF: OWASP CRS 4.25.2 in Coraza inside Caddy, the image
+# Ployrix uses. The admin panel loads its configuration through the Caddy
+# admin socket in /run/ployrix-waf and reads its log in /var/log/ployrix-waf;
+# nothing in the image reads environment variables.
+#
+# Before `docker compose up -d`:
+#   1. Build the WAF image from the pinned Coraza + OWASP CRS base digest:
+#        deploy/waf/build-image.sh
+#   2. An account of its own for the WAF, whose group the panel's account
+#      (the installer's is ployrix-gw-admin) joins. The WAF parses hostile
+#      traffic: it must not run as the panel, nor write the panel's files.
+#        useradd --system --no-create-home --shell /usr/sbin/nologin ployrix-gw-waf
+#        usermod -aG ployrix-gw-waf ployrix-gw-admin
+#      (or SupplementaryGroups=ployrix-gw-waf in `systemctl edit
+#      ployrix-gateway-admin`), then restart the panel.
+#   3. The shared directories, the WAF's and readable by its group only: the
+#      admin socket is 0660 and the log 0640 (boot.json next to this file).
+#        install -d -o ployrix-gw-waf -g ployrix-gw-waf -m 2750 /run/ployrix-waf /var/log/ployrix-waf
+#   4. WAF_USER in .env next to this file: the WAF account's uid:gid,
+#        echo "WAF_USER=$(id -u ployrix-gw-waf):$(id -g ployrix-gw-waf)" > .env
+#   5. The panel started with (systemctl edit ployrix-gateway-admin):
+#        --waf-admin-socket /run/ployrix-waf/admin.sock --waf-log /var/log/ployrix-waf/waf.log
+#        --waf-trusted-proxy 127.0.0.1
+#      (--waf-bind defaults to 127.0.0.1; --waf-trusted-proxy is required.)
+#   6. The gateway document: "waf": {"address": "127.0.0.1:18080", "health_port": 18081}
+#      and a `waf` policy on each route to protect (CONFIGURATION.md, 11d).
+#
+# Host networking: the WAF reaches the same upstream addresses the gateway
+# does (loopback services included) and listens on 127.0.0.1 only (the panel
+# renders its listeners from the document's ports and --waf-bind). It serves
+# protected sites only to connections from --waf-trusted-proxy (anyone else
+# gets 421), so a local process that names a site cannot skip the gateway.
+# With a bridge network instead, publish the two ports on 127.0.0.1, use
+# upstream addresses the container can reach, and give --waf-bind 0.0.0.0
+# and the bridge gateway's address (as the WAF sees the gateway) as
+# --waf-trusted-proxy; other containers on that bridge then get 421.
+services:
+  waf:
+    image: ployrix/waf:4.25.2-r1
+    container_name: ployrix-gateway-waf
+    user: "${WAF_USER:?set WAF_USER to the WAF account's uid:gid}"
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    # The image's boot configuration with the socket and the log opened to
+    # the shared group (the panel loads the same settings after that).
+    command: ["run", "--config", "/etc/ployrix-gateway-waf/boot.json"]
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    volumes:
+      - /run/ployrix-waf:/run/ployrix-waf
+      - /var/log/ployrix-waf:/var/log/ployrix-waf
+      - ./boot.json:/etc/ployrix-gateway-waf/boot.json:ro
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}

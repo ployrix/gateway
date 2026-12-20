@@ -1,0 +1,95 @@
+[package]
+name = "ployrix-gateway-admin"
+description = "Admin panel, accounts and configuration history for a standalone Ployrix Gateway (a separate process; ADR G0008)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ployrix-gateway-admin"
+path = "src/main.rs"
+
+[features]
+# The AI Gateway's part of the panel API (preview, off by default like the
+# gateway's feature of the same name). This only turns on the configuration
+# crate's feature, which is what the code asks: whenever that is on (also
+# through the gateway's feature alone) the panel API accepts documents that
+# use the AI Gateway and serves `/api/v1/ai-gateway`; otherwise neither.
+# Build both: --features ployrix-gateway/ai-gateway,ployrix-gateway-admin/ai-gateway
+# (the tests of this feature need the gateway built with its feature too).
+ai-gateway = ["ployrix-gateway-config/ai-gateway"]
+
+[dependencies]
+schemars = "=0.8.22"
+bcrypt.workspace = true
+zeroize = "1"
+ployrix-gateway-config = { workspace = true, features = ["schema"] }
+# `doctor`: read-only diagnostics (outside the data plane; docs/DOCTOR.md).
+ployrix-gateway-doctor.workspace = true
+# The WAF's renderer, log parser and CRS rule table (serde only, ADR G0009).
+ployrix-gateway-waf.workspace = true
+# Argon2id, TOTP, recovery codes, sealed secrets, QR SVG helpers: shared foundation crate.
+ployrix-security = { workspace = true, features = ["qr"] }
+ployrix-smtp.workspace = true
+actix-web = { version = "4.20", default-features = false, features = ["macros", "cookies", "rustls-0_23"] }
+sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
+tokio.workspace = true
+serde.workspace = true
+# raw_value: whole documents are checked before a JSON tree is built.
+serde_json = { workspace = true, features = ["raw_value"] }
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", default-features = false, features = ["std"] }
+# SMTP (password-reset mail): Ployrix's client verifies against these roots.
+webpki-roots = "1"
+# Passkeys (WebAuthn): the audited Kanidm implementation (RustCrypto, no OpenSSL).
+webauthn-rs = { version = "0.6.3", default-features = false }
+httpdate.workspace = true
+# Breached-password check: SHA-1 of the k-anonymity range API (already in
+# the tree through webauthn-rs) over the TLS stack actix already uses.
+sha1 = { version = "0.11", default-features = false }
+tokio-rustls.workspace = true
+# Country database updates: unpack DB-IP's .gz, check the MaxMind DB before
+# the gateway is pointed at it.
+flate2.workspace = true
+maxminddb = { workspace = true }
+# Release manifests: Ed25519 signatures (ring is already the TLS provider).
+ring.workspace = true
+# The node CA for remote gateway nodes (ADR-G0013): certificates and
+# certificate requests. x509-parser is already in the tree (doctor, gateway).
+rcgen = { workspace = true, features = ["x509-parser"] }
+x509-parser.workspace = true
+time = { version = "0.3", default-features = false }
+# Streams site uploads to disk (already in the tree through actix-web).
+futures.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+# The effective user id, to check who owns an API token file (no unsafe
+# call). Already in the tree through the doctor crate and crossterm.
+rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
+
+[dev-dependencies]
+ployrix-mmdb-test.workspace = true
+# A software authenticator for the passkey tests (already in the tree
+# through webauthn-rs).
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
+sha2 = { version = "0.11", default-features = false }
+serde_cbor_2 = "0.13"
+# The real gateway behind its real admin API, so applying a version is
+# tested end to end.
+ployrix-gateway = { workspace = true, features = ["cache", "geoip", "api-gateway", "acme", "hosting", "compression", "docker"] }

@@ -1,0 +1,6 @@
+{"version":1,"revision":"rev-a",
+ "limits":{"max_connections_per_client":0},
+ "listeners":[{"name":"web","address":"0.0.0.0:8000","protocol":"http"}],
+ "upstreams":[{"id":"u","tenant":"bench","targets":[{"address":"172.19.0.2:8080"}],"limits":{"max_connections":512,"max_queue":8192,"queue_timeout_ms":10000}}],
+ "routes":[{"id":"r","tenant":"bench","listeners":["web"],"hosts":["bench.test"],
+            "action":{"type":"forward","upstream":"u"}}]}

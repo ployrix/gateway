@@ -1,0 +1,16 @@
+inclusive, scaled to 7.07 us (groups overlap)
+   1.63 us  23.1%  upstream response head parse
+   1.58 us  22.4%  any http::header frame (maps, names, values)
+   1.02 us  14.4%  bytes crate
+   0.65 us   9.2%  prepare/upstream_request_headers
+   0.62 us   8.8%  allocator (mi_/malloc/free)
+   0.46 us   6.5%  memcpy/memmove
+   0.36 us   5.1%  parse_simple (request head)
+   0.31 us   4.4%  wakers
+   0.26 us   3.7%  tokio timers
+   0.16 us   2.2%  conclude (metrics, access record)
+   0.14 us   2.0%  upstream encode (request to upstream)
+   0.10 us   1.4%  encode_head (response to client)
+   0.05 us   0.7%  HeaderMap drop
+   0.04 us   0.6%  strip_hop_by_hop
+   0.02 us   0.3%  http::uri

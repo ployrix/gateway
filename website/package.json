@@ -1,0 +1,25 @@
+{
+  "name": "@ployrix/gateway-website",
+  "private": true,
+  "version": "0.1.0-beta.1",
+  "type": "module",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.34.9",
+  "scripts": {
+    "dev": "ASTRO_TELEMETRY_DISABLED=1 astro dev",
+    "build": "node scripts/check-tr-links.mjs && ASTRO_TELEMETRY_DISABLED=1 astro build",
+    "preview": "ASTRO_TELEMETRY_DISABLED=1 astro preview",
+    "check-tr-links": "node scripts/check-tr-links.mjs"
+  },
+  "dependencies": {
+    "@astrojs/markdown-satteri": "0.5.0",
+    "@astrojs/starlight": "0.43.3",
+    "astro": "7.5.2",
+    "starlight-links-validator": "0.27.2"
+  },
+  "pnpm": {
+    "overrides": {
+      "css-what": "8.1.0"
+    }
+  }
+}

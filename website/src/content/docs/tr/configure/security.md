@@ -1,0 +1,129 @@
+---
+title: Güvenlik ayarları
+description: Güvenlik başlıkları, giriş koruması, güvenilen proxy'ler, trust_all_peers, basic auth, ülke filtresi ve WAF adımı; varsayılanlar ve yanlış ayarlandıklarında ne bozulduğu.
+---
+
+Bu sayfa sitelerinizi koruyan ayarları listeler: tarayıcıları daha güvenli yapan başlıklar, parola tahminine karşı koruma, gateway'in bir istemcinin gerçek adresini nasıl öğrendiği, bir sayfa için parola sorma ve ülkeye göre filtre. Her biri, ihtiyaç duyan route'lar (rota) için açtığınız bir middleware (ara katman) ya da bir listener ayarıdır.
+
+Bir siteyi internete açtığınızda ya da gateway'i başka bir vekil sunucunun veya bir CDN'in arkasına koyduğunuzda okuyun. Sonunda hangi ayarın hangi riske karşılık geldiğini ve hangi hataların onu zayıflattığını bilirsiniz. Burada kullanılan kelimeler [Kavramlar](/tr/start/concepts/) sayfasında açıklanır.
+
+## Tam bir örnek
+
+```json
+{
+  "version": 1,
+  "listeners": [
+    {"name": "web", "address": "0.0.0.0:80", "protocol": "http",
+     "trusted_proxies": ["10.0.0.0/8"]}
+  ],
+  "upstreams": [{"id": "app", "tenant": "me", "targets": [{"address": "127.0.0.1:8080"}]}],
+  "security_headers": {"profile": "standard"},
+  "routes": [{
+    "id": "admin", "tenant": "me", "listeners": ["web"], "hosts": ["example.com"],
+    "path_prefix": "/admin",
+    "middlewares": {
+      "ip_allowlist": ["203.0.113.0/24"],
+      "basic_auth": [{"username": "admin", "hash": "$2y$10$bYNACGKBox7nLfo5PzzQ..b4m0xkpPgcLSVY4No4Kj/897JcORwd."}],
+      "login_guard": {"paths": ["/admin/login"], "max_failures": 10, "window_seconds": 300, "ban_seconds": 900}
+    },
+    "action": {"type": "forward", "upstream": "app"}
+  }]
+}
+```
+
+Bu ne yapar:
+
+- Gateway, `10.0.0.0/8` adresindeki yük dengeleyicinin ilettiği istemci adreslerine inanır, yalnızca onunkilere.
+- Kendi güvenlik başlıkları olmayan her cevap `standard` setini alır.
+- `/admin` path'i yalnızca `203.0.113.0/24` için açıktır, bir kullanıcı adı ve parola sorar (örnekteki hash, atılacak `correct horse battery` parolasına aittir: asla yeniden kullanmayın) ve 5 dakika içinde 10 başarısız girişten sonra bir istemciyi 15 dakika engeller.
+
+## Güvenlik başlıkları
+
+Güvenlik başlıkları tarayıcılara daha güvenli davranmalarını söyler. Bir profili tek bir route'ta ya da tüm belge için bir kez ayarlayın:
+
+```json
+"security_headers": {"profile": "standard"}
+```
+
+| Profil | Başlıklar |
+|---|---|
+| `disabled` | yok. Bir route bunu belgenin profilinden çıkmak için kullanabilir. |
+| `standard` | `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN` ve HTTPS'te `Strict-Transport-Security: max-age=31536000` |
+| `strict` | `standard`, alt alan adları dahil iki yıllık HSTS ve `Permissions-Policy: browsing-topics=()` ile |
+| `custom` | `frame_options` ve `content_security_policy` gibi alanlarla değiştirilmiş `standard` |
+
+Cevapta zaten olan bir başlık hiçbir zaman değiştirilmez. HSTS yalnızca HTTPS'te gönderilir. Bir route'un kendi ayarı belgeninkini yener.
+
+HSTS bir tarayıcıya siteniz için verilen süre boyunca yalnızca HTTPS kullanmasını söyler ve tarayıcılar başlığı sonradan kaldırsanız bile bunu hatırlar. `strict` kullanmadan önce her alt alan adının HTTPS sunduğundan emin olun. `X-Frame-Options: SAMEORIGIN`, diğer sitelerin sayfanızı bir çerçeve içinde göstermesini engeller. Başka bir siteye gömülmeniz gerekiyorsa `custom` kullanın.
+
+## Giriş koruması
+
+Giriş sayfaları için kaba kuvvet (brute force) koruması. Sayılan bir path'e yapılan her `POST` bir denemedir. Yanlış bir basic auth parolası da sayılır, doğru olanı sayacı sıfırlar.
+
+```json
+"middlewares": {"login_guard": {"paths": ["/login"], "max_failures": 10, "window_seconds": 300, "ban_seconds": 900}}
+```
+
+| Alan | Varsayılan | Anlamı |
+|---|---|---|
+| `paths` | yok | `/login` gibi giriş path'leri. |
+| `max_failures` | `10` | Pencere içinde izin verilen deneme. |
+| `window_seconds` | `300` | Pencerenin uzunluğu. |
+| `ban_seconds` | `900` | Sınıra ulaşan bir istemcinin ne kadar süre reddedileceği. |
+| `preset` | yok | `wordpress`, `/wp-login.php` adresini sayar ve reddedilen bir istemciyi `/xmlrpc.php` adresinden de uzak tutar. |
+
+Reddedilen bir istemci `429` alır. Koruma yalnızca başarısız olanları değil, path'e yapılan her `POST` isteğini sayar, çünkü gateway uygulamanızın içini göremez. `max_failures` değerini birkaç kez yanlış yazan normal bir kullanıcıya yetecek kadar yüksek ayarlayın. Bkz. [Giriş sayfasını koruma](/tr/guides/protect-login/).
+
+## Güvenilen proxy'ler
+
+Gateway'in önünde bir yük dengeleyici ya da CDN varsa gateway, dengeleyicinin adresini istemci olarak görür. Dengeleyicinin ilettiği istemci adresine inanmak için dengeleyiciyi listener'ın `trusted_proxies` alanında listeleyin:
+
+```json
+{"name": "web", "address": "0.0.0.0:80", "protocol": "http", "trusted_proxies": ["10.0.0.0/8"]}
+```
+
+- Gateway `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` başlıklarına ve bir PROXY protocol başlığına yalnızca bu eşlerden geldiğinde inanır. Diğer herkesten gelenler bağlantının gösterdiğiyle değiştirilir.
+- Boş liste: kimseye güvenilmez. İstemciler doğrudan bağlandığında bunu kullanın.
+- Dengeleyici PROXY protocol v1 ya da v2 gönderiyorsa `"proxy_protocol": true` ekleyin. Boş olmayan bir `trusted_proxies` gerektirir.
+- Öndeki vekil sunucu `X-Forwarded-*` başlıklarının üzerine yazmalı, istemcinin değerlerini aynen geçirmemelidir.
+
+Fazla şey listelerseniz herhangi bir ziyaretçi kendi adresini `X-Forwarded-For` başlığına yazabilir ve izin listelerini ve hız sınırlarını atlatabilir.
+
+### `trust_all_peers`
+
+Her adresi ya da çoğunu kapsayan bir aralık (`0.0.0.0/0`, `::/0`, `/8` değerinden kısa bir IPv4 öneki) reddedilir, çünkü o zaman herhangi bir istemci izin listeleri, hız sınırları ve günlükler için kendi adresini seçebilir. Listener'a yalnızca sizin vekil sunucunuz ulaşabiliyorsa (özel bir arayüz ya da bir güvenlik duvarı kuralı) bunu belirtebilirsiniz:
+
+```json
+{"name": "web", "address": "10.0.0.2:80", "protocol": "http",
+ "trusted_proxies": ["0.0.0.0/0"], "trust_all_peers": true}
+```
+
+Aksi halde vekil sunucunun kendi adreslerini listeleyin. Unuttuğunuzda aldığınız mesaj `trusts every peer or most of them` olur.
+
+## Basic auth
+
+Bir route için tarayıcıda parola sorma.
+
+```json
+"middlewares": {"basic_auth": [{"username": "admin", "hash": "$2y$10$..."}]}
+```
+
+`hash` bir bcrypt hash'idir (tam 60 karakter, `$2a$`, `$2b$` ya da `$2y$` ile başlar). En fazla 64 kullanıcı. Güvendiğiniz bir araçla bir hash oluşturun. Apache'nin `htpasswd` aracıyla:
+
+```bash
+htpasswd -nbB admin 'your password' | cut -d: -f2
+```
+
+Çıktı yalnızca hash'tir. Basic auth'u yalnızca HTTPS üzerinden kullanın: tarayıcı parolayı her istekle gönderir.
+
+## Ülke filtresi
+
+`middlewares.countries` ülkeye göre izin verir ya da engeller. Bir MaxMind DB ülke veritabanıyla üst düzey `geoip` bölümünü gerektirir. Engellenen istemciler `403` alır. Ayrıntılar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#countries).
+
+## Web uygulaması güvenlik duvarı
+
+Gateway istekleri kendisi incelemez. `waf` politikası olan bir route, gateway'in yanında kendi kapsayıcısında çalışan bir OWASP Core Rule Set motorundan (Coraza) geçer. Politikası olmayan route'lara dokunulmaz. `"waf": {"mode": "detect"}` ile başlayın ve olaylar yanlış pozitif göstermediğinde `"block"` kullanın. Adım adım: [WAF'ı açın](/tr/guides/waf/).
+
+## Middleware'lerin sırası
+
+Middleware'ler sabit bir sırayla çalışır. Yalnızca erişim denetimlerinin sırası değiştirilebilir. Bkz. [Bir istek nasıl ilerler](/tr/start/request-flow/) ve [MIDDLEWARE_ORDER.md](https://github.com/ployrix/gateway/blob/main/docs/admin/MIDDLEWARE_ORDER.md).

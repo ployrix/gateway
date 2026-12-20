@@ -1,0 +1,21 @@
+{
+  "admin": {
+    "listen": "unix//run/ployrix-waf/admin.sock|0600",
+    "config": { "persist": false }
+  },
+  "logging": {
+    "logs": {
+      "default": {
+        "level": "INFO",
+        "encoder": { "format": "json" },
+        "writer": {
+          "output": "file",
+          "filename": "/var/log/ployrix-waf/waf.log",
+          "roll_size_mb": 16,
+          "roll_keep": 2,
+          "mode": "0600"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,115 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/).
+#
+#   cargo deny check                 # advisories, bans, licenses, sources
+#
+# Ployrix Gateway ships as Apache-2.0 binaries to Linux amd64/arm64 (musl) and is
+# developed on macOS. Every crate of every target is checked, so Windows-only
+# crates in the lock file are covered too.
+
+[graph]
+# Every feature of every crate (test features included): a dependency behind a
+# non-default feature (s3, oidc, kubernetes, ...) is checked too (F-12).
+all-features = true
+no-default-features = false
+# Check what is actually linked in production and on the development host.
+targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+]
+
+[output]
+feature-depth = 1
+
+# --- Advisories (RustSec) ----------------------------------------------------
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Unmaintained crates are reported for direct and transitive dependencies;
+# yanked versions are refused.
+unmaintained = "all"
+yanked = "deny"
+# Keep this list in step with .cargo/audit.toml (cargo audit). Each entry
+# needs a reason and a date.
+ignore = [
+  # cookie 0.16.2: private cookie nonces can repeat after fork. actix-web 4.x
+  # (the admin panel's web server) still depends on cookie 0.16. The panel
+  # builds cookie without the `private`/`secure` features and never forks.
+  # Checked 2026-12-12.
+  { id = "RUSTSEC-2026-0594", reason = "cookie PrivateJar not compiled; no fork (see .cargo/audit.toml)" },
+  # Not listed here on purpose: RUSTSEC-2026-0543 (chrono unmaintained) is
+  # ignored in .cargo/audit.toml only. chrono is in Cargo.lock as an
+  # optional dependency of serde_with that no feature turns on; cargo deny
+  # checks the crates that are built, finds no chrono and would warn about
+  # an ignore that matches nothing. If chrono ever enters a build, this
+  # check fails, as it should. Checked 2026-12-18.
+]
+
+# --- Licences ----------------------------------------------------------------
+[licenses]
+# Permissive licences compatible with shipping Apache-2.0 binaries. Anything
+# else (GPL, AGPL, SSPL, unknown) fails the check and needs a decision.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "BSL-1.0",
+  "Unicode-3.0",
+  "Unlicense",
+  # Mozilla's CA bundle data (webpki-roots, webpki-root-certs).
+  "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.93
+# Passkeys in the admin panel: webauthn-rs (Kanidm) is MPL-2.0, a file-level
+# copyleft: the files are used unmodified from crates.io, so shipping them in
+# an Apache-2.0 binary only obliges us to say where their source is
+# (THIRD_PARTY in the release notes / SBOM). Allowed for these crates only;
+# never for the gateway binary itself.
+exceptions = [
+  { allow = ["MPL-2.0"], crate = "webauthn-rs" },
+  { allow = ["MPL-2.0"], crate = "webauthn-rs-core" },
+  { allow = ["MPL-2.0"], crate = "webauthn-rs-proto" },
+  { allow = ["MPL-2.0"], crate = "webauthn-attestation-ca" },
+  { allow = ["MPL-2.0"], crate = "crypto-glue" },
+]
+
+[licenses.private]
+# Workspace crates are `publish = false` and carry the workspace licence.
+ignore = true
+
+# --- Bans --------------------------------------------------------------------
+[bans]
+# Duplicate versions are common in the ecosystem (windows-sys, hashbrown);
+# they are reported, not fatal. Binary size is measured separately.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = [
+  # OpenSSL: the gateway uses rustls only (static musl builds, no system
+  # libssl). A crate pulling in openssl must be a deliberate decision.
+  { crate = "openssl", reason = "rustls only; static musl builds" },
+  { crate = "openssl-sys", reason = "rustls only; static musl builds" },
+  { crate = "native-tls", reason = "rustls only; static musl builds" },
+  # Outbound requests go through the gateway's own hyper client; a second
+  # HTTP client stack is a size and attack-surface regression.
+  { crate = "reqwest", reason = "hyper is the outbound HTTP client" },
+]
+
+# --- Sources -----------------------------------------------------------------
+[sources]
+# Only crates.io. Cargo.lock has no git or alternative-registry sources
+# (checked 2026-12-18: 559 packages, all registry+crates.io). Add a git
+# source here only with a pinned `rev` and a reason.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

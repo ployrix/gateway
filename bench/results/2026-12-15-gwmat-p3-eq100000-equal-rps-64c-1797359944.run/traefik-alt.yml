@@ -1,0 +1,6 @@
+http:
+  routers:
+    r: {rule: "Host(`bench.test`)", entryPoints: [web], service: s}
+    r2: {rule: "Host(`canary.bench.test`)", entryPoints: [web], service: s}
+  services:
+    s: {loadBalancer: {servers: [{url: "http://192.168.167.2:8080"}]}}

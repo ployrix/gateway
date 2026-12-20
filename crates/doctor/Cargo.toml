@@ -1,0 +1,45 @@
+[package]
+name = "ployrix-gateway-doctor"
+description = "Ployrix Doctor: read-only diagnostics of a gateway configuration, the running gateway, its host and its public names"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# A library only: the CLI is `ployrix-gateway-admin doctor` and the panel
+# runs the same engine in the admin process. Nothing here is
+# linked into the data-plane binary (docs/DOCTOR.md, "Where Doctor runs").
+[dependencies]
+ployrix-gateway-config.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+# Expiry, issuer and subject of certificates (the gateway uses the same crate).
+x509-parser.workspace = true
+# The public roots the probes verify against (the admin binary links them).
+webpki-roots = "1"
+# The private key of a certificate is read to check that it matches.
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+# Free disk space (statvfs) without unsafe code; already in the tree
+# through cap-std.
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+# `is_public` here must agree with the gateway's outbound guard; the test
+# compares both. Same feature set as the admin crate's dev-dependency so
+# the workspace builds the gateway once.
+ployrix-gateway = { workspace = true, features = ["cache", "geoip", "api-gateway"] }

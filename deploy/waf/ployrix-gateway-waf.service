@@ -1,0 +1,47 @@
+# The web application firewall beside a standalone Ployrix Gateway, as a
+# systemd service around `docker run` (ADR G0009; docs/STANDALONE.md, "Web
+# application firewall"). The same container as compose.yaml; use one or
+# the other. Optional: the gateway needs it only for routes with a `waf`
+# policy, and nothing in the gateway needs Docker.
+#
+# 1. Build the image (see compose.yaml, step 1).
+# 2. The WAF's own account, whose group the panel joins (compose.yaml,
+#    step 2), and its boot configuration next to the gateway's files:
+#      install -m 0644 boot.json /etc/ployrix-gateway/waf-boot.json
+# 3. /etc/ployrix-gateway/waf.env with the WAF account's uid:gid:
+#      echo "WAF_USER=$(id -u ployrix-gw-waf):$(id -g ployrix-gw-waf)" > /etc/ployrix-gateway/waf.env
+# 4. cp ployrix-gateway-waf.service /etc/systemd/system/ && systemctl enable --now ployrix-gateway-waf
+# 5. The panel's --waf-* flags and the document's `waf` section: compose.yaml,
+#    steps 5 and 6. The panel loads the WAF's configuration within 10 s of a
+#    (re)start of this service; until then blocking routes answer 503 and
+#    detecting ones go to their applications.
+
+[Unit]
+Description=Ployrix Gateway web application firewall (Coraza + OWASP CRS)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+Before=ployrix-gateway-admin.service
+
+[Service]
+EnvironmentFile=/etc/ployrix-gateway/waf.env
+# The socket and the log are the WAF's, readable by its group (the panel).
+ExecStartPre=/usr/bin/install -d -o ployrix-gw-waf -g ployrix-gw-waf -m 2750 /run/ployrix-waf /var/log/ployrix-waf
+ExecStartPre=-/usr/bin/docker rm -f ployrix-gateway-waf
+ExecStart=/usr/bin/docker run --rm --name ployrix-gateway-waf \
+    --user ${WAF_USER} \
+    --network host \
+    --read-only --cap-drop ALL --security-opt no-new-privileges:true --init \
+    --memory 512m --memory-swap 512m --pids-limit 256 \
+    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
+    -v /run/ployrix-waf:/run/ployrix-waf \
+    -v /var/log/ployrix-waf:/var/log/ployrix-waf \
+    -v /etc/ployrix-gateway/waf-boot.json:/etc/ployrix-gateway-waf/boot.json:ro \
+    --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
+    ployrix/waf:4.25.2-r1 run --config /etc/ployrix-gateway-waf/boot.json
+ExecStop=/usr/bin/docker stop -t 10 ployrix-gateway-waf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,48 @@
+# Secret scan settings for CI (.github/workflows/security.yml, job
+# `secrets`): gitleaks' own rules, minus what this repository holds on
+# purpose. Keep every exception as narrow as the thing it excuses, and say
+# what that is.
+title = "Ployrix Gateway"
+
+[extend]
+useDefault = true
+
+# Keys that exist for tests: a JWT signing key generated for the test suite
+# and used nowhere else. Named file by file, so that another private key
+# anywhere, also under tests/, is still reported.
+[[allowlists]]
+description = "private keys generated for tests, named one by one"
+paths = ['''(^|/)crates/gateway/tests/common/jwt_test_rsa\.pem$''']
+
+# Made-up API keys and tokens inside test code. Only the catch-all rule is
+# silenced there; the rules for real providers' key formats and for private
+# keys still apply to tests.
+[[allowlists]]
+description = "made-up keys in test code (generic rule only)"
+targetRules = ["generic-api-key"]
+paths = ['''(^|/)tests/.+\.rs$''', '''\.test\.ts$''']
+
+# SHA-256 checksums of pinned downloads in scripts look like keys to the
+# catch-all rule.
+[[allowlists]]
+description = "checksums of pinned downloads"
+targetRules = ["generic-api-key"]
+regexTarget = "line"
+regexes = ['''[a-z0-9_]*sha256="[0-9a-f]{64}"''']
+
+# The example challenge token and account-key thumbprint printed in
+# RFC 8555 (section 8.1), used by unit tests of the ACME answer.
+[[allowlists]]
+description = "RFC 8555's published example values"
+targetRules = ["generic-api-key"]
+regexes = ['''LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0''', '''9jg46WB3rR_AHD-EBXdN7cBkH1WOu0tA3M9fm21mqTI''']
+
+# A unit test feeds the certificate import a broken store: the first line
+# of a PEM key directly followed by the closing quote of the string, with
+# no key after it. Only that shape, only in that file.
+[[allowlists]]
+description = "a PEM header with no key behind it, in a test of refused input"
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''(^|/)crates/gateway/src/acme\.rs$''']
+regexes = ['''^-----BEGIN PRIVATE KEY-----", &provider''']
