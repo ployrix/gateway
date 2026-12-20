@@ -250,10 +250,12 @@ release_verify() {
   [ "$(openssl base64 -A < "$rv_work/raw")" = "$rv_key" ] \
     || die "the public key is not canonical base64 (44 characters, standard alphabet, one =)"
   { printf '\060\052\060\005\006\003\053\145\160\003\041\000'; cat "$rv_work/raw"; } > "$rv_work/pub.der"
-  [ -f "$rv_dir/manifest.json" ] && [ -f "$rv_dir/manifest.json.sig" ] \
-    || die "manifest.json and manifest.json.sig are required"
-  [ ! -L "$rv_dir/manifest.json" ] && [ ! -L "$rv_dir/manifest.json.sig" ] \
-    || die "manifest.json and manifest.json.sig must be files, not links"
+  if ! { [ -f "$rv_dir/manifest.json" ] && [ -f "$rv_dir/manifest.json.sig" ]; }; then
+    die "manifest.json and manifest.json.sig are required"
+  fi
+  if ! { [ ! -L "$rv_dir/manifest.json" ] && [ ! -L "$rv_dir/manifest.json.sig" ]; }; then
+    die "manifest.json and manifest.json.sig must be files, not links"
+  fi
   # Everything below reads this copy, never the folder's manifest again.
   cp "$rv_dir/manifest.json" "$rv_work/manifest.json"
   rv_m="$rv_work/manifest.json"
@@ -316,8 +318,9 @@ release_verify() {
         rv_state=asset ;;
       top)
         if rv_is "$rv_line" ' *"notes": "[^"\\]*",'; then
-          [ -z "$rv_product$rv_released$rv_version" ] && [ "$rv_notes_seen" = 0 ] \
-            || rv_layout '"notes" out of place or given twice'
+          if ! { [ -z "$rv_product$rv_released$rv_version" ] && [ "$rv_notes_seen" = 0 ]; }; then
+            rv_layout '"notes" out of place or given twice'
+          fi
           rv_notes_seen=1
         elif rv_is "$rv_line" ' *"product": "([^"\\]*)",'; then
           [ -z "$rv_product$rv_released$rv_version" ] || rv_layout '"product" out of place or given twice'
@@ -325,8 +328,9 @@ release_verify() {
           rv_product="${rv_product%\",}"
           [ -n "$rv_product" ] || rv_layout "an empty product"
         elif rv_is "$rv_line" ' *"released": "([^"\\]*)",'; then
-          [ -n "$rv_product" ] && [ -z "$rv_released$rv_version" ] \
-            || rv_layout '"released" out of place or given twice'
+          if ! { [ -n "$rv_product" ] && [ -z "$rv_released$rv_version" ]; }; then
+            rv_layout '"released" out of place or given twice'
+          fi
           rv_released="${rv_line#*: \"}"
           rv_released="${rv_released%\",}"
           [ -n "$rv_released" ] || rv_layout "an empty date"
@@ -340,11 +344,11 @@ release_verify() {
         fi ;;
       close)
         rv_is "$rv_line" '\}' || rv_layout "expected the closing }"
-        rv_state=done ;;
+        rv_state='done' ;;
       done) rv_layout "data after the end of the manifest" ;;
     esac
   done < "$rv_m"
-  [ "$rv_state" = done ] || { rv_n=$((rv_n + 1)); rv_layout "the manifest ends early"; }
+  [ "$rv_state" = 'done' ] || { rv_n=$((rv_n + 1)); rv_layout "the manifest ends early"; }
   # Byte for byte what was read: no NUL bytes (the shell drops them), no
   # carriage returns, one line feed at the end.
   cmp -s "$rv_work/seen" "$rv_m" \
@@ -381,7 +385,9 @@ release_verify() {
         *) continue ;;
       esac
     fi
-    [ -f "$rv_dir/$rv_file" ] && [ ! -L "$rv_dir/$rv_file" ] || die "$rv_file is missing (or a link)"
+    if ! { [ -f "$rv_dir/$rv_file" ] && [ ! -L "$rv_dir/$rv_file" ]; }; then
+      die "$rv_file is missing (or a link)"
+    fi
     rv_got="$(rv_sha "$rv_dir/$rv_file")"
     [ "$rv_got" = "$rv_want" ] || die "$rv_file: SHA-256 $rv_got, the manifest says $rv_want"
     say "$rv_file: ok"
@@ -459,9 +465,10 @@ release_verify() {
     rv_rh="$(rv_dec "${rv_r%%:*}")"; rv_r="${rv_r#*:}"
     rv_rmin="$(rv_dec "${rv_r%%:*}")"; rv_r="${rv_r#*:}"
     rv_rs="$(rv_dec "${rv_r%Z}")"
-    [ "$rv_ry" -ge 1970 ] && [ "$rv_rm" -ge 1 ] && [ "$rv_rm" -le 12 ] && [ "$rv_rd" -ge 1 ] && [ "$rv_rd" -le 31 ] \
-      && [ "$rv_rh" -le 23 ] && [ "$rv_rmin" -le 59 ] && [ "$rv_rs" -le 60 ] \
-      || die "the manifest's date \"$rv_released\" is not a date"
+    if ! { [ "$rv_ry" -ge 1970 ] && [ "$rv_rm" -ge 1 ] && [ "$rv_rm" -le 12 ] && [ "$rv_rd" -ge 1 ] && [ "$rv_rd" -le 31 ] \
+      && [ "$rv_rh" -le 23 ] && [ "$rv_rmin" -le 59 ] && [ "$rv_rs" -le 60 ]; }; then
+      die "the manifest's date \"$rv_released\" is not a date"
+    fi
     rv_today=$(($(date -u +%s) / 86400))
     rv_age=$((rv_today - $(rv_days_of "$rv_ry" "$rv_rm" "$rv_rd")))
     say "released: $rv_released ($rv_age days ago)"
@@ -618,8 +625,9 @@ above_safe() {
 # stays one until it is open is what the rules for the folder
 # (ployrix_gateway_install, "the source") are for.
 take() {
-  [ -f "$1/$2" ] && [ ! -L "$1/$2" ] \
-    || die "$1 has no $2 (or it is a link or not a regular file); a release folder holds manifest.json, manifest.json.sig, SHA256SUMS and the programs"
+  if ! { [ -f "$1/$2" ] && [ ! -L "$1/$2" ]; }; then
+    die "$1 has no $2 (or it is a link or not a regular file); a release folder holds manifest.json, manifest.json.sig, SHA256SUMS and the programs"
+  fi
   head -c "$(($4 + 1))" < "$1/$2" > "$3" || die "$1/$2 could not be read"
   [ "$(rv_size "$3")" -le "$4" ] || die "$1/$2 is larger than $4 bytes"
 }
@@ -839,7 +847,7 @@ ployrix_gateway_install() {
       case "$i_f" in
         manifest.json | manifest.json.sig | SHA256SUMS)
           if [ -n "$LOCAL" ]; then
-            [ -f "$LOCAL/$i_f" ] && [ ! -L "$LOCAL/$i_f" ] || continue
+            if ! { [ -f "$LOCAL/$i_f" ] && [ ! -L "$LOCAL/$i_f" ]; }; then continue; fi
           fi ;;
       esac
     fi

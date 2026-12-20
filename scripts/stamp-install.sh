@@ -81,7 +81,7 @@ if grep -qF -e '@RELEASE_KEY@' -e '@RELEASE_VERSION@' "$tmp"; then die "a placeh
 sh -n "$tmp" || die "the stamped script does not parse"
 
 if [ "$check" = 1 ]; then
-  [ -f "$out" ] && [ ! -L "$out" ] || die "$out is not a regular file"
+  if ! { [ -f "$out" ] && [ ! -L "$out" ]; }; then die "$out is not a regular file"; fi
   if grep -qF -- '@RELEASE_KEY@' "$out"; then
     die "$out still has the placeholder: it carries no release key and would verify nothing"
   fi
@@ -94,7 +94,7 @@ if [ "$check" = 1 ]; then
   echo "stamp-install: $out carries the key and the version $version and is otherwise scripts/install.sh"
   exit 0
 fi
-[ ! -e "$out" ] && [ ! -L "$out" ] || die "$out exists"
+if ! { [ ! -e "$out" ] && [ ! -L "$out" ]; }; then die "$out exists"; fi
 cat "$tmp" > "$out"
 chmod 0755 "$out"
 echo "stamp-install: $out (release key $key, release $version)"

@@ -55,13 +55,13 @@ while [ $# -gt 0 ]; do
       shift ;;
   esac
 done
-[ -n "$vr_dir" ] && [ -n "$vr_key" ] || vr_die "usage: $0 <release folder> --public-key <base64>"
+if ! { [ -n "$vr_dir" ] && [ -n "$vr_key" ]; }; then vr_die "usage: $0 <release folder> --public-key <base64>"; fi
 
 vr_here="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$vr_here/install.sh" ] || vr_die "install.sh must be next to this script (in $vr_here): it holds the checks"
 # Tells install.sh that only its functions are wanted.
 ployrix_gateway_release_check_only() { :; }
-# shellcheck source=scripts/install.sh
+# shellcheck source-path=SCRIPTDIR source=install.sh
 . "$vr_here/install.sh"
 PROG=verify-release
 

@@ -87,6 +87,8 @@ inside() {
     mkdir "$mk_d"
     printf '#!/bin/sh\necho gateway\n' > "$mk_d/ployrix-gateway-linux-$M"
     printf '#!/bin/sh\necho admin\n' > "$mk_d/ployrix-gateway-admin-linux-$M"
+    # single quotes on purpose: the text is expanded later, by the script or shell it is written for
+    # shellcheck disable=SC2016
     printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\n[ "${1:-}" != --version ] || echo "ployrix-gateway-installer 0.0.0"\n' "$ran" \
       > "$mk_d/ployrix-gateway-installer-linux-$M"
     cp "$w/install.sh" "$mk_d/install.sh"
@@ -134,7 +136,8 @@ EOF
     shift
     rm -f "$ran"
     st=0
-    # shellcheck disable=SC2086
+    # stdin is a pipe on purpose: the script runs as it does under curl | sh
+    # shellcheck disable=SC2002,SC2086
     cat "$run_s" | TMPDIR="$w/tmp" $SH -s -- "$@" > "$w/out" 2> "$w/err" || st=$?
   }
   nothing_ran() { [ ! -e "$ran" ] || fail "$1: the installer was run: $(cat "$ran")"; }
@@ -204,11 +207,13 @@ EOF
   accepted "the release asked for as v1.2.3" "release verified: 1.2.3" "$I" --from "$r" --version v1.2.3 --dry-run
   # The stand-in installer is run, after verification, with the folder.
   accepted "check (the installer is run)" "Running the installer of release 1.2.3" "$I" --from "$r" check
-  [ "$(sed -n '1p' "$ran")" = "--version" ] && [ "$(wc -l < "$ran" | tr -d ' ')" = 2 ] || fail "the installer was not run as expected: $(cat "$ran")"
+  if ! { [ "$(sed -n '1p' "$ran")" = "--version" ] && [ "$(wc -l < "$ran" | tr -d ' ')" = 2 ]; }; then fail "the installer was not run as expected: $(cat "$ran")"; fi
   case "$(sed -n '2p' "$ran")" in "check --bundle $w/tmp/ployrix-gateway-install."*"/release") ;; *) fail "the bundle given to the installer: $(cat "$ran")" ;; esac
   pass
   # The installer's exit status is this script's.
   cp -R "$r" "$w/exit7"
+  # single quotes on purpose: the text is expanded later, by the script or shell it is written for
+  # shellcheck disable=SC2016
   printf '#!/bin/sh\n[ "${1:-}" != check ] || exit 7\n' > "$w/exit7/ployrix-gateway-installer-linux-$M"
   sed "s/$(sha "$r/ployrix-gateway-installer-linux-$M")/$(sha "$w/exit7/ployrix-gateway-installer-linux-$M")/" "$r/manifest.json" > "$w/exit7/manifest.json"
   resign "$w/exit7"
@@ -262,18 +267,19 @@ EOF
     # is the owner's (root's own group here).
     cp -R "$r" "$w/g6"; chown 0:0 "$w/g6"; chmod g+w "$w/g6"
     refused "a folder the group with its owner's number can write" "can be written by its group (gid 0)" "$I" --from "$w/g6" check
-    grep -qF "chmod g-w $w/g6" "$w/err" && grep -qF "cp -R" "$w/err" || fail "the refusal of a group-writable folder does not say what to do: $(cat "$w/err")"
+    if ! { grep -qF "chmod g-w $w/g6" "$w/err" && grep -qF "cp -R" "$w/err"; }; then fail "the refusal of a group-writable folder does not say what to do: $(cat "$w/err")"; fi
     # Under sudo, the folder of the account that called it is that
     # account's own.
     from_sudo() {
       fs_uid="$1" fs_gid="$2"
       shift 2
       rm -f "$ran"; st=0
-      # shellcheck disable=SC2086
+      # stdin is a pipe on purpose: the script runs as it does under curl | sh
+      # shellcheck disable=SC2002,SC2086
       cat "$I" | SUDO_UID="$fs_uid" SUDO_GID="$fs_gid" TMPDIR="$w/tmp" $SH -s -- "$@" > "$w/out" 2> "$w/err" || st=$?
     }
     from_sudo 4242 4242 --from "$w/g3" --dry-run
-    [ "$st" = 0 ] && grep -qx "release verified: 1.2.3" "$w/out" || fail "the folder of the account that called sudo: $(cat "$w/err")"
+    if ! { [ "$st" = 0 ] && grep -qx "release verified: 1.2.3" "$w/out"; }; then fail "the folder of the account that called sudo: $(cat "$w/err")"; fi
     # Not with a group's write permission, though: neither the group
     # whose number is the owner's nor another, whatever group the caller
     # of sudo is in.
@@ -282,14 +288,15 @@ EOF
       chgrp "$fs_dg" "$w/g3"
       for fs_g in 4242 4243; do
         from_sudo 4242 "$fs_g" --from "$w/g3" --dry-run
-        [ "$st" != 0 ] && grep -qF "can be written by its group (gid $fs_dg)" "$w/err" \
-          || fail "a folder its group $fs_dg can write was taken under sudo (owner 4242, caller's group $fs_g): $(cat "$w/err")"
-        grep -qF "chmod g-w $w/g3" "$w/err" && grep -qF "cp -R" "$w/err" || fail "the refusal of a group-writable folder does not say what to do: $(cat "$w/err")"
+        if ! { [ "$st" != 0 ] && grep -qF "can be written by its group (gid $fs_dg)" "$w/err"; }; then
+          fail "a folder its group $fs_dg can write was taken under sudo (owner 4242, caller's group $fs_g): $(cat "$w/err")"
+        fi
+        if ! { grep -qF "chmod g-w $w/g3" "$w/err" && grep -qF "cp -R" "$w/err"; }; then fail "the refusal of a group-writable folder does not say what to do: $(cat "$w/err")"; fi
       done
     done
     chgrp 4242 "$w/g3"
     from_sudo "4242 0" 4242 --from "$w/g3" --dry-run
-    [ "$st" != 0 ] && grep -qF "belongs to another account" "$w/err" || fail "a SUDO_UID that is no number was taken: $(cat "$w/err")"
+    if ! { [ "$st" != 0 ] && grep -qF "belongs to another account" "$w/err"; }; then fail "a SUDO_UID that is no number was taken: $(cat "$w/err")"; fi
     nothing_ran "folders under sudo"; clean "folders under sudo"; pass
   else
     echo "test-install: note: folders of other accounts were not tried (the suite does not run as root)"
@@ -305,6 +312,8 @@ EOF
   refused "a link to a folder below one every account can write" "$w/open, which it is in, can be written by other accounts" "$I" --from "$w/rel-link" check
   ln -s "$r" "$w/rel-good-link"
   accepted "a link to a release folder" "release verified: 1.2.3" "$I" --from "$w/rel-good-link" check
+  # stdin is a pipe on purpose: the script runs as it does under curl | sh
+  # shellcheck disable=SC2002
   (cd "$w" && cat "$I" | CDPATH="$w/open" TMPDIR="$w/tmp" $SH -s -- --from rel check > "$w/out" 2> "$w/err") \
     || fail "a relative folder with CDPATH set: $(cat "$w/err")"
   grep -qF "Release folder: $r" "$w/out" || fail "a relative folder with CDPATH set was looked for elsewhere: $(cat "$w/out")"
@@ -324,7 +333,8 @@ EOF
     it_d="$1"
     shift
     rm -f "$ran"; st=0
-    # shellcheck disable=SC2086
+    # stdin is a pipe on purpose: the script runs as it does under curl | sh
+    # shellcheck disable=SC2002,SC2086
     cat "$I" | TMPDIR="$it_d" $SH -s -- "$@" > "$w/out" 2> "$w/err" || st=$?
   }
   refused_tmp() {
@@ -349,7 +359,7 @@ EOF
   fi
   mkdir "$w/t6"; chmod 1777 "$w/t6"
   in_tmp "$w/t6" --from "$r" check
-  [ "$st" = 0 ] && [ -z "$(ls -A "$w/t6")" ] || fail "a TMPDIR like /tmp (root's, sticky) was refused: $(cat "$w/err")"
+  if ! { [ "$st" = 0 ] && [ -z "$(ls -A "$w/t6")" ]; }; then fail "a TMPDIR like /tmp (root's, sticky) was refused: $(cat "$w/err")"; fi
   pass
   # The directories above it count too, and a link is followed to where
   # it leads before anything is judged.
@@ -367,10 +377,11 @@ EOF
   fi
   ln -s "$w/t6" "$w/t6-link"
   in_tmp "$w/t6-link" --from "$r" check
-  [ "$st" = 0 ] && [ -z "$(ls -A "$w/t6")" ] || fail "a link to a TMPDIR like /tmp was refused: $(cat "$w/err")"
+  if ! { [ "$st" = 0 ] && [ -z "$(ls -A "$w/t6")" ]; }; then fail "a link to a TMPDIR like /tmp was refused: $(cat "$w/err")"; fi
   # No TMPDIR at all: /tmp itself (root's, sticky, below /).
   rm -f "$ran"; st=0
-  # shellcheck disable=SC2086
+  # stdin is a pipe on purpose: the script runs as it does under curl | sh
+  # shellcheck disable=SC2002,SC2086
   (unset TMPDIR; cat "$I" | $SH -s -- --from "$r" check > "$w/out" 2> "$w/err") || st=$?
   [ "$st" = 0 ] || fail "the default /tmp was refused: $(cat "$w/err")"
   [ -z "$(find /tmp -maxdepth 1 -name 'ployrix-gateway-install.*')" ] || fail "the default /tmp: the temporary directory was left behind"
@@ -427,8 +438,9 @@ EOF
   refused "a release older than the script's own, on a new server" "older than this script's own release 1.0.0" "$I" --from "$w/old" --dry-run
   grep -qF -- "--allow-downgrade" "$w/err" || fail "the refusal of an old release does not name --allow-downgrade"
   refused "an older release pinned with --version" "use that release's own script" "$I" --from "$w/old" --version 0.9.0 --dry-run
-  grep -qF "releases/download/v0.9.0/install.sh" "$w/err" && grep -qF -- "--allow-downgrade" "$w/err" \
-    || fail "the refusal of a pinned old release does not say how to install it: $(cat "$w/err")"
+  if ! { grep -qF "releases/download/v0.9.0/install.sh" "$w/err" && grep -qF -- "--allow-downgrade" "$w/err"; }; then
+    fail "the refusal of a pinned old release does not say how to install it: $(cat "$w/err")"
+  fi
   refused "an older release, installer and all" "older than this script's own release 1.0.0" "$I" --from "$w/old" check
   accepted "an older release with --allow-downgrade" "release verified: 0.9.0" "$I" --from "$w/old" --allow-downgrade --dry-run
   mkrelease "$w/same" 1.0.0
@@ -486,11 +498,14 @@ EOF
   refused "an http:// source" "is refused" "$I" --from "http://127.0.0.1:9/rel" check
   refused "an ftp:// source" "is refused" "$I" --from "ftp://127.0.0.1/rel" check
   refused "a file: URL without a path" "is refused" "$I" --from "file:rel" check
+  # single quotes on purpose: the literal $(id) is the odd character under test
+  # shellcheck disable=SC2016
   refused "an https URL with odd characters" "characters other than" "$I" --from 'https://127.0.0.1/rel?x=$(id)' check
   rm -f "$ran"; st=0
-  # shellcheck disable=SC2086
+  # stdin is a pipe on purpose: the script runs as it does under curl | sh
+  # shellcheck disable=SC2002,SC2086
   cat "$I" | PLOYRIX_GATEWAY_RELEASE_URL="http://127.0.0.1:9/rel" TMPDIR="$w/tmp" $SH -s -- check > "$w/out" 2> "$w/err" || st=$?
-  [ "$st" != 0 ] && grep -qF "is refused" "$w/err" || fail "an http:// source in PLOYRIX_GATEWAY_RELEASE_URL: $(cat "$w/err")"
+  if ! { [ "$st" != 0 ] && grep -qF "is refused" "$w/err"; }; then fail "an http:// source in PLOYRIX_GATEWAY_RELEASE_URL: $(cat "$w/err")"; fi
   nothing_ran "an http:// source in the environment"; pass
 
   # -- refused: this machine -----------------------------------------------------------------------
@@ -577,7 +592,7 @@ esac
 LS
   chmod 755 "$p/ls"
   refused_with_path "a folder with an access control list" "has an access control list" "$p" "$I" --from "$r" check
-  grep -qF "setfacl -b" "$w/err" && grep -qF "cp -R" "$w/err" || fail "the refusal of an access control list does not say what to do: $(cat "$w/err")"
+  if ! { grep -qF "setfacl -b" "$w/err" && grep -qF "cp -R" "$w/err"; }; then fail "the refusal of an access control list does not say what to do: $(cat "$w/err")"; fi
   p="$(path_without openssl openssl)"
   refused_with_path "a machine without openssl" "openssl is required" "$p" "$I" --from "$r" check
   p="$(path_without downloader curl wget)"
@@ -586,8 +601,12 @@ LS
   [ "$st" = 0 ] || fail "a local folder needed a downloader: $(cat "$w/err")"
   pass
   p="$(path_without uname uname)"
+  # single quotes on purpose: the text is expanded later, by the script or shell it is written for
+  # shellcheck disable=SC2016
   printf '#!/bin/sh\ncase "${1:-}" in -m) echo mips64 ;; *) echo Linux ;; esac\n' > "$p/uname"; chmod 755 "$p/uname"
   refused_with_path "an unknown architecture" "no release for the architecture mips64" "$p" "$I" --from "$r" check
+  # single quotes on purpose: the text is expanded later, by the script or shell it is written for
+  # shellcheck disable=SC2016
   printf '#!/bin/sh\ncase "${1:-}" in -m) echo arm64 ;; *) echo Darwin ;; esac\n' > "$p/uname"
   refused_with_path "another system" "is installed on Linux; this is Darwin" "$p" "$I" --from "$r" check
   # No systemd in this container: everything but `check` and a dry run stops.
@@ -598,21 +617,24 @@ LS
   mkdir -p /run/systemd/system
   run "$I" --from "$r"
   rmdir /run/systemd/system
-  [ "$st" != 0 ] && grep -qF "sudo sh -s -- install --answers answers.json" "$w/err" \
-    || fail "without a terminal the unattended form is not shown: $(cat "$w/err")"
+  if ! { [ "$st" != 0 ] && grep -qF "sudo sh -s -- install --answers answers.json" "$w/err"; }; then
+    fail "without a terminal the unattended form is not shown: $(cat "$w/err")"
+  fi
   nothing_ran "no terminal"; clean "no terminal"; pass
   if [ "$(id -u)" = 0 ] && setpriv --reuid 65534 --regid 65534 --clear-groups true 2>/dev/null; then
     rm -f "$ran"; st=0
     chmod -R a+rX "$w"; chmod 1777 "$w/tmp"
-    # shellcheck disable=SC2086
+    # stdin is a pipe on purpose: the script runs as it does under curl | sh
+    # shellcheck disable=SC2002,SC2086
     cat "$I" | TMPDIR="$w/tmp" setpriv --reuid 65534 --regid 65534 --clear-groups $SH -s -- --from "$r" check > "$w/out" 2> "$w/err" || st=$?
-    [ "$st" != 0 ] && grep -qF "run this as root" "$w/err" || fail "an account other than root: $(cat "$w/err")"
+    if ! { [ "$st" != 0 ] && grep -qF "run this as root" "$w/err"; }; then fail "an account other than root: $(cat "$w/err")"; fi
     nothing_ran "not root"; pass
     # A dry run needs no root.
     st=0
-    # shellcheck disable=SC2086
+    # stdin is a pipe on purpose: the script runs as it does under curl | sh
+    # shellcheck disable=SC2002,SC2086
     cat "$I" | TMPDIR="$w/tmp" setpriv --reuid 65534 --regid 65534 --clear-groups $SH -s -- --from "$r" --dry-run > "$w/out" 2> "$w/err" || st=$?
-    [ "$st" = 0 ] && grep -qx "release verified: 1.2.3" "$w/out" || fail "a dry run as an account other than root: $(cat "$w/err")"
+    if ! { [ "$st" = 0 ] && grep -qx "release verified: 1.2.3" "$w/out"; }; then fail "a dry run as an account other than root: $(cat "$w/err")"; fi
     clean "a dry run as another account"; pass
     chmod 700 "$w/tmp"
   else
@@ -637,28 +659,29 @@ LS
     ht_s="$1"
     shift
     rm -f "$ran"; st=0
-    # shellcheck disable=SC2086
+    # stdin is a pipe on purpose: the script runs as it does under curl | sh
+    # shellcheck disable=SC2002,SC2086
     cat "$ht_s" | CURL_CA_BUNDLE="$w/tls.crt" TMPDIR="$w/tmp" $SH -s -- "$@" > "$w/out" 2> "$w/err" || st=$?
   }
   https "$I" --from https://localhost:8443/rel --dry-run
-  [ "$st" = 0 ] && grep -qx "release verified: 1.2.3" "$w/out" || fail "a dry run over HTTPS (curl): $(cat "$w/err")"
+  if ! { [ "$st" = 0 ] && grep -qx "release verified: 1.2.3" "$w/out"; }; then fail "a dry run over HTTPS (curl): $(cat "$w/err")"; fi
   grep -qF "Downloading the release from https://localhost:8443/rel" "$w/out" || fail "the download is not announced"
   nothing_ran "a dry run over HTTPS"; clean "a dry run over HTTPS"; pass
   https "$I" --from https://localhost:8443/rel/ check
-  [ "$st" = 0 ] && [ "$(sed -n '2p' "$ran" | cut -d' ' -f1-2)" = "check --bundle" ] || fail "check over HTTPS: $(cat "$w/err")"
+  if ! { [ "$st" = 0 ] && [ "$(sed -n '2p' "$ran" | cut -d' ' -f1-2)" = "check --bundle" ]; }; then fail "check over HTTPS: $(cat "$w/err")"; fi
   clean "check over HTTPS"; pass
   https "$I" --from https://localhost:8443/changed check
-  [ "$st" != 0 ] && grep -qF "SHA-256" "$w/err" || fail "a changed program over HTTPS: $(cat "$w/err")"
+  if ! { [ "$st" != 0 ] && grep -qF "SHA-256" "$w/err"; }; then fail "a changed program over HTTPS: $(cat "$w/err")"; fi
   nothing_ran "a changed program over HTTPS"; clean "a changed program over HTTPS"; pass
   https "$I" --from https://localhost:8443/big check
-  [ "$st" != 0 ] && grep -qE "could not download|is larger than" "$w/err" || fail "a signature of 20 kB over HTTPS: $(cat "$w/err")"
+  if ! { [ "$st" != 0 ] && grep -qE "could not download|is larger than" "$w/err"; }; then fail "a signature of 20 kB over HTTPS: $(cat "$w/err")"; fi
   nothing_ran "an oversized file"; clean "an oversized file"; pass
   https "$I" --from https://localhost:8443/nothing-here check
   [ "$st" != 0 ] || fail "a source without a release was accepted"
   nothing_ran "a source without a release"; clean "a source without a release"; pass
   # A certificate nobody vouches for: no download.
   run "$I" --from https://localhost:8443/rel check
-  [ "$st" != 0 ] && grep -qF "could not download" "$w/err" || fail "an untrusted certificate: $(cat "$w/err")"
+  if ! { [ "$st" != 0 ] && grep -qF "could not download" "$w/err"; }; then fail "an untrusted certificate: $(cat "$w/err")"; fi
   nothing_ran "an untrusted certificate"; clean "an untrusted certificate"; pass
   # curl is the one downloader (it keeps every redirect on HTTPS): where
   # only wget is installed, nothing is downloaded.
@@ -686,7 +709,7 @@ STANDIN
   rm -f "$ran" "$w/sent-all"; st=0
   # shellcheck disable=SC2086
   PATH="$p" CURL_SENT_ALL="$w/sent-all" TMPDIR="$w/tmp" $sh_abs -s -- --from https://localhost:8443/rel check < "$w/no-ulimit.sh" > "$w/out" 2> "$w/err" || st=$?
-  [ "$st" != 0 ] && grep -qF "is larger than 262144 bytes" "$w/err" || fail "a download without an end: $(cat "$w/err")"
+  if ! { [ "$st" != 0 ] && grep -qF "is larger than 262144 bytes" "$w/err"; }; then fail "a download without an end: $(cat "$w/err")"; fi
   [ ! -e "$w/sent-all" ] || fail "a download without an end was taken whole (8 MiB for a file of at most 256 KiB)"
   nothing_ran "a download without an end"; clean "a download without an end"; pass
   kill "$server" 2>/dev/null || :
@@ -695,7 +718,11 @@ STANDIN
   # -- one implementation of the release check ------------------------------------------------------
   # verify-release.sh reads install.sh and calls release_verify; it has no
   # rule of its own (no program that parses, hashes or verifies).
+  # single quotes on purpose: the $ names are the literal text looked for
+  # shellcheck disable=SC2016
   grep -qxF '. "$vr_here/install.sh"' "$S/verify-release.sh" || fail "verify-release.sh does not read install.sh"
+  # single quotes on purpose: the $ names are the literal text looked for
+  # shellcheck disable=SC2016
   grep -qx 'release_verify "$vr_dir" "$vr_key" "$vr_min" "$vr_max_age" "" "$vr_work"' "$S/verify-release.sh" \
     || fail "verify-release.sh does not call release_verify"
   if grep -v '^ *#' "$S/verify-release.sh" | grep -nE 'openssl|grep|sha256|shasum|cmp|cut|awk|manifest|SHA256SUMS|\[\[|=~' >&2; then
@@ -732,9 +759,15 @@ STANDIN
   if "$S/stamp-install.sh" "not-a-key" "$w/x.sh" >/dev/null 2>&1; then fail "stamp-install.sh took a key that is none"; fi
   [ ! -e "$w/x.sh" ] || fail "stamp-install.sh wrote a file for a key that is none"
   pass
+  # single quotes on purpose: the $ names are the literal text looked for
+  # shellcheck disable=SC2016
   grep -q 'stamp-install.sh" "\$PUB" "\$OUT/install.sh"' "$S/release.sh" || fail "release.sh does not put the stamped install.sh into the release"
+  # single quotes on purpose: the $ names are the literal text looked for
+  # shellcheck disable=SC2016
   grep -q 'stamp-install.sh" --check "\$PUB" "\$OUT/install.sh"' "$S/release.sh" || fail "release.sh does not check install.sh before it signs"
   grep -q '"install-script"' "$S/release.sh" || fail "release.sh does not list install.sh in the manifest"
+  # single quotes on purpose: the $ names are the literal text looked for
+  # shellcheck disable=SC2016
   grep -qF 'grep -cxF -- "RELEASE_VERSION=\"$VERSION\"" "$OUT/install.sh"' "$S/release.sh" \
     || fail "release.sh does not check that install.sh names the release before it signs"
   # Every file of a release is in the signed manifest.
@@ -752,7 +785,7 @@ STANDIN
   # The whole folder, as a person checks it, by the same function.
   # shellcheck disable=SC2086
   $SH "$S/verify-release.sh" "$r" --public-key "$key" > "$w/out" 2> "$w/err" || fail "verify-release.sh refuses the release folder: $(cat "$w/err")"
-  grep -qx "install.sh: ok" "$w/out" && grep -qx "release verified: 1.2.3" "$w/out" || fail "verify-release.sh: $(cat "$w/out")"
+  if ! { grep -qx "install.sh: ok" "$w/out" && grep -qx "release verified: 1.2.3" "$w/out"; }; then fail "verify-release.sh: $(cat "$w/out")"; fi
   [ ! -s "$w/err" ] || fail "verify-release.sh warns about a good folder: $(cat "$w/err")"
   pass
   # shellcheck disable=SC2086
@@ -777,6 +810,8 @@ e2e() {
   RUN="test-install-e2e-$$"
   C="" rel=""
   PASS=0
+  # called only by the EXIT trap below
+  # shellcheck disable=SC2317,SC2329
   cleanup_e2e() {
     [ -z "$C" ] || docker rm -f "$C" >/dev/null 2>&1 || :
     [ -z "$rel" ] || rm -rf -- "$rel"
@@ -822,6 +857,8 @@ e2e() {
   grep -qxF "RELEASE_KEY=\"$pubkey\"" "$rel/release/install.sh" || bad "the release's install.sh does not carry the key"
   grep -q '"install-script": {' "$rel/release/manifest.json" || bad "the manifest does not list install.sh"
   grep -q '  install.sh$' "$rel/release/SHA256SUMS" || bad "SHA256SUMS does not list install.sh"
+  # ls only counts the release files for the message
+  # shellcheck disable=SC2012
   ok "scripts/release.sh: install.sh with the key is in the folder, the signed manifest and SHA256SUMS ($(ls "$rel/release" | wc -l | tr -d ' ') files, release $version)"
 
   docker cp "$rel/release" "$C:/opt/release" >/dev/null
@@ -835,11 +872,15 @@ e2e() {
   # made beforehand lift that one setting; nothing else is relaxed.
   if [ "${E2E_EMULATED:-0}" = 1 ]; then
     for u in ployrix-gateway ployrix-gateway-admin ployrix-gateway-host; do
+      # single quotes on purpose: the text is expanded later, by the script or shell it is written for
+      # shellcheck disable=SC2016
       in_c sh -c 'mkdir -p "/etc/systemd/system/$1.service.d" && printf "[Service]\nMemoryDenyWriteExecute=no\n" > "/etc/systemd/system/$1.service.d/emulated.conf"' sh "$u"
     done
     echo "note: emulated run, MemoryDenyWriteExecute lifted by drop-ins"
   fi
   nothing_installed() {
+    # single quotes on purpose: the text is expanded later, by the script or shell it is written for
+    # shellcheck disable=SC2016
     in_c sh -c '[ ! -e /etc/ployrix-gateway ] && [ ! -e /usr/local/bin/ployrix-gateway ] && ! id ployrix-gateway 2>/dev/null && [ -z "$(ls -d /tmp/ployrix-gateway-install.* 2>/dev/null)" ]'
   }
 
@@ -883,11 +924,13 @@ e2e() {
   ok "health: the gateway's /healthz on its socket, the management API (ployrix-gateway status), HTTP on :80 ($(printf '%s' "$first" | tr -d '\r'))"
   in_c /usr/local/bin/ployrix-gateway-installer status | grep -q "^Release $version installed" || bad "the record: $(in_c /usr/local/bin/ployrix-gateway-installer status)"
   [ "$(in_c /usr/local/bin/ployrix-gateway-installer release-key)" = "$pubkey" ] || bad "the installed installer's key"
+  # single quotes on purpose: the text is expanded later, by the script or shell it is written for
+  # shellcheck disable=SC2016
   in_c sh -c '[ -z "$(ls -d /tmp/ployrix-gateway-install.* 2>/dev/null)" ]' || bad "the temporary directory was left behind"
   ok "the record names release $version; the temporary directory is gone"
 
   out="$(piped /opt/release/install.sh --from /opt/release)" || bad "second run: $out"
-  printf '%s\n' "$out" | grep -q "upgrading" && printf '%s\n' "$out" | grep -q "^Upgraded" || bad "second run: $out"
+  if ! { printf '%s\n' "$out" | grep -q "upgrading" && printf '%s\n' "$out" | grep -q "^Upgraded"; }; then bad "second run: $out"; fi
   for u in ployrix-gateway ployrix-gateway-admin; do
     [ "$(in_c systemctl is-active "$u")" = active ] || bad "$u is not active after the upgrade"
   done
@@ -919,10 +962,18 @@ if command -v shellcheck >/dev/null 2>&1; then
     || fail "shellcheck"
   echo "test-install: shellcheck passed"
 else
-  echo "test-install: note: shellcheck is not installed; not run"
+  # No shellcheck binary (a local run): the official image, pinned by digest,
+  # with the same arguments from the same folder as above.
+  sc_image="koalaman/shellcheck@sha256:c9a9cafadb136460fb5a362f6d111427486be1762adb3493d80a56a53c1cc00f"
+  docker run --rm --label "dev.ployrix.test=$RUN" -v "$here":/src:ro -w /src "$sc_image" \
+    -s sh scripts/install.sh scripts/verify-release.sh scripts/stamp-install.sh scripts/test-install.sh \
+    || fail "shellcheck ($sc_image)"
+  echo "test-install: shellcheck passed ($sc_image)"
 fi
 # The tools the suite needs, from the image's own package source when the
 # image does not have them.
+# single quotes on purpose: the text is expanded later, by the script or shell it is written for
+# shellcheck disable=SC2016
 prepare='
   set -eu
   need=""
