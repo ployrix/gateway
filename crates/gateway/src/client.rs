@@ -259,6 +259,74 @@ impl Write for UpstreamIo {
     }
 }
 
+/// Whether a kept connection's socket is open and has nothing to read, as
+/// the kernel sees it: one `recv` with `MSG_PEEK | MSG_DONTWAIT`, which
+/// takes nothing from it. Bytes, the end of the stream (0) or an error mean
+/// it is not to be used again. Tokio's readiness cannot answer this: until
+/// its I/O driver has handled the socket's event, a read returns `Pending`
+/// without asking the kernel, even with bytes already there.
+pub(crate) fn socket_quiet(socket: &impl std::os::fd::AsFd) -> bool {
+    let mut byte = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+    matches!(
+        socket2::SockRef::from(socket)
+            .recv_with_flags(&mut byte, libc::MSG_PEEK | libc::MSG_DONTWAIT),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// How a kept hyper connection, whose socket hyper owns, is checked
+/// before reuse.
+#[derive(Debug)]
+enum Watch {
+    /// A second descriptor of the same socket, for [`socket_quiet`].
+    Socket(std::os::fd::OwnedFd),
+    /// An in-memory pipe: hyper's own read sees all there is.
+    #[cfg(test)]
+    Memory,
+}
+
+impl Watch {
+    fn quiet(&self) -> bool {
+        match self {
+            Self::Socket(fd) => socket_quiet(fd),
+            #[cfg(test)]
+            Self::Memory => true,
+        }
+    }
+}
+
+impl UpstreamIo {
+    /// What checks this connection once hyper owns it. `None` when the
+    /// socket could not be duplicated (no descriptor left): the connection
+    /// then serves its request and is not kept.
+    fn watch(&self) -> Option<Watch> {
+        use std::os::fd::AsFd;
+        match self {
+            Self::Tcp(s) => s.inner().as_fd().try_clone_to_owned().ok(),
+            Self::Unix(s) => s.inner().as_fd().try_clone_to_owned().ok(),
+            #[cfg(test)]
+            Self::Duplex(_) => return Some(Watch::Memory),
+        }
+        .map(Watch::Socket)
+    }
+
+    /// Whether this idle connection is open and silent; see [`socket_quiet`].
+    fn quiet(&mut self) -> bool {
+        match self {
+            Self::Tcp(s) => socket_quiet(s.inner()),
+            Self::Unix(s) => socket_quiet(s.inner()),
+            // An in-memory pipe has no readiness cache: a read tells.
+            #[cfg(test)]
+            Self::Duplex(_) => {
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                let mut byte = [0u8; 1];
+                let mut read = tokio::io::ReadBuf::new(&mut byte);
+                tokio::io::AsyncRead::poll_read(Pin::new(self), &mut cx, &mut read).is_pending()
+            }
+        }
+    }
+}
+
 impl tokio::io::AsyncRead for UpstreamIo {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -455,6 +523,8 @@ struct DrivenConn {
     send: H1Send,
     conn: H1Conn,
     conn_done: bool,
+    /// Checks the socket before reuse; `None`: not kept.
+    watch: Option<Watch>,
 }
 
 impl DrivenConn {
@@ -473,14 +543,25 @@ impl DrivenConn {
     /// idle EOFs from the backend or post-body state resets) and reports
     /// whether the connection remains open for reuse.
     fn poll_idle(&mut self) -> bool {
-        if self.conn_done || self.send.is_closed() {
+        if self.closed() {
             return false;
         }
         let mut cx = Context::from_waker(std::task::Waker::noop());
         if self.poll_conn(&mut cx).is_ready() {
             return false;
         }
-        !self.send.is_closed()
+        !self.send.is_closed() && self.quiet()
+    }
+
+    fn closed(&self) -> bool {
+        self.conn_done || self.send.is_closed() || self.watch.is_none()
+    }
+
+    /// Whether the socket is open and silent as the kernel sees it (see
+    /// [`socket_quiet`]): hyper's own read, like any tokio read, may not
+    /// see yet bytes that already arrived.
+    fn quiet(&self) -> bool {
+        self.watch.as_ref().is_some_and(Watch::quiet)
     }
 }
 /// Unused HTTP/1.1 connections kept per target across all shards, until
@@ -581,13 +662,7 @@ impl RawConn {
     /// Whether an idle connection is still open and silent: a closed one,
     /// or one that sent bytes nobody asked for, is not used again.
     fn idle_ok(&mut self) -> bool {
-        if !self.buf.is_empty() {
-            return false;
-        }
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        let mut byte = [0u8; 1];
-        let mut read = tokio::io::ReadBuf::new(&mut byte);
-        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.io), &mut cx, &mut read).is_pending()
+        self.buf.is_empty() && self.io.quiet()
     }
 
     /// Sends the request head in `out` and reads the response's head.
@@ -634,7 +709,7 @@ enum Pooled {
 impl Pooled {
     fn closed(&self) -> bool {
         match self {
-            Self::Hyper(d) => d.conn_done || d.send.is_closed(),
+            Self::Hyper(d) => d.closed(),
             Self::Raw(_) => false,
         }
     }
@@ -925,6 +1000,34 @@ impl H1Pool {
             .sum()
     }
 
+    /// Whether a kept connection to `target` has bytes waiting in its
+    /// socket, asked with std's `peek` on a second descriptor: neither
+    /// tokio nor [`socket_quiet`] is involved.
+    #[cfg(test)]
+    fn kept_holds_bytes(&self, target: &EndpointAddr) -> bool {
+        use std::os::fd::AsFd;
+        self.shards.iter().any(|s| {
+            s.lock()
+                .iter()
+                .filter(|(k, _)| k == target)
+                .flat_map(|(_, list)| list)
+                .any(|c| {
+                    let fd = match &c.driven {
+                        Pooled::Raw(r) => match &r.io {
+                            UpstreamIo::Tcp(s) => s.inner().as_fd().try_clone_to_owned(),
+                            _ => return false,
+                        },
+                        Pooled::Hyper(d) => match &d.watch {
+                            Some(Watch::Socket(fd)) => fd.try_clone(),
+                            _ => return false,
+                        },
+                    };
+                    let socket = std::net::TcpStream::from(fd.expect("dup"));
+                    matches!(socket.peek(&mut [0u8; 1]), Ok(n) if n > 0)
+                })
+        })
+    }
+
     #[cfg(test)]
     fn is_all_empty(&self) -> bool {
         self.shards.iter().all(|s| s.lock().is_empty())
@@ -956,6 +1059,7 @@ impl H1Pool {
 
     /// A hyper connection on `io`.
     async fn handshake(io: UpstreamIo) -> Result<Box<DrivenConn>, UpstreamFailure> {
+        let watch = io.watch();
         let (send, conn) = hyper::client::conn::http1::Builder::new()
             .handshake(io)
             .await
@@ -968,6 +1072,7 @@ impl H1Pool {
             send,
             conn,
             conn_done: false,
+            watch,
         }))
     }
 
@@ -1118,6 +1223,11 @@ impl H1Pool {
                 }
             };
             if reused {
+                // Bytes nobody asked for would be read as this request's
+                // answer.
+                if !driven.quiet() {
+                    continue;
+                }
                 let ready = std::future::poll_fn(|cx| match driven.poll_conn(cx) {
                     Poll::Ready(_) => Poll::Ready(Err(())),
                     Poll::Pending => driven.send.poll_ready(cx).map_err(|_| ()),
@@ -1186,7 +1296,11 @@ impl H1Pool {
                     mut send,
                     conn,
                     mut conn_done,
+                    watch,
                 } = *driven;
+                // The tunnel's end closes the socket: no second descriptor
+                // may hold it open.
+                drop(watch);
                 let mut conn = conn.with_upgrades();
                 let _ = std::future::poll_fn(|cx| {
                     if !conn_done && Pin::new(&mut conn).poll(cx).is_ready() {
@@ -2234,6 +2348,7 @@ mod tests {
                 send,
                 conn,
                 conn_done: false,
+                watch: Some(Watch::Memory),
             })));
             peers.push(far);
         }
@@ -2470,7 +2585,7 @@ mod tests {
         EndpointAddr,
         Arc<AtomicUsize>,
         std::sync::mpsc::Sender<()>,
-        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Receiver<bool>,
     ) {
         use std::io::{Read as _, Write as _};
         const UNASKED: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\nunasked";
@@ -2478,7 +2593,7 @@ mod tests {
         let target = EndpointAddr::Tcp(listener.local_addr().expect("addr"));
         let conns = Arc::new(AtomicUsize::new(0));
         let (tell, told) = std::sync::mpsc::channel::<()>();
-        let (wrote, written) = std::sync::mpsc::channel::<()>();
+        let (wrote, written) = std::sync::mpsc::channel::<bool>();
         let last = Arc::new(Mutex::new(None::<std::net::TcpStream>));
         let (c, l) = (conns.clone(), last.clone());
         std::thread::spawn(move || {
@@ -2506,10 +2621,13 @@ mod tests {
                                 }
                             }
                             seen.drain(..whole);
+                            // Noted before the answer goes out: once the
+                            // client has it, the test may ask for the
+                            // unasked write at once.
+                            *last.lock().expect("lock") = stream.try_clone().ok();
                             if stream.write_all(answer).is_err() {
                                 return;
                             }
-                            *last.lock().expect("lock") = stream.try_clone().ok();
                         }
                     }
                 });
@@ -2517,10 +2635,12 @@ mod tests {
         });
         std::thread::spawn(move || {
             while told.recv().is_ok() {
-                if let Some(s) = last.lock().expect("lock").as_mut() {
-                    let _ = s.write_all(UNASKED);
-                }
-                if wrote.send(()).is_err() {
+                let done = last
+                    .lock()
+                    .expect("lock")
+                    .as_mut()
+                    .is_some_and(|s| s.write_all(UNASKED).is_ok());
+                if wrote.send(done).is_err() {
                     return;
                 }
             }
@@ -2570,10 +2690,19 @@ mod tests {
                 assert_eq!(read(resp).await, body, "{next:?}");
                 assert_eq!(pool.idle_len(&target), 1, "{next:?}: kept");
                 tell.send(()).expect("backend");
-                written.recv().expect("backend");
-                // Loopback: the bytes are in the socket once the write
-                // returned. The runtime's I/O driver gets its turn.
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    written.recv().expect("backend"),
+                    "{next:?}: unasked bytes written"
+                );
+                // The bytes are in the kept socket, as the kernel tells.
+                // The thread blocks meanwhile: tokio's I/O driver gets no
+                // turn, so its readiness may not show them, and the pool
+                // must not depend on it.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !pool.kept_holds_bytes(&target) {
+                    assert!(Instant::now() < deadline, "{next:?}: the bytes never came");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 let resp = match next {
                     Next::Lease => {
                         assert!(
@@ -2641,5 +2770,113 @@ mod tests {
             .await
             .expect_err("nothing listens");
         assert!(err.is_connect());
+    }
+
+    /// A backend that only accepts: each accepted socket is sent back, with
+    /// a read timeout that bounds the wait for its end.
+    fn silent_backend() -> (EndpointAddr, std::sync::mpsc::Receiver<std::net::TcpStream>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let target = EndpointAddr::Tcp(listener.local_addr().expect("addr"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("timeout");
+                if tx.send(stream).is_err() {
+                    return;
+                }
+            }
+        });
+        (target, rx)
+    }
+
+    /// A kept hyper connection on a new socket to `target`, and the
+    /// backend's end of that socket.
+    async fn hyper_conn(
+        pool: &H1Pool,
+        target: &EndpointAddr,
+        accepted: &std::sync::mpsc::Receiver<std::net::TcpStream>,
+    ) -> (Pooled, std::net::TcpStream) {
+        let io = pool.connect_io(target).await.expect("connect");
+        let driven = H1Pool::handshake(io).await.expect("handshake");
+        assert!(matches!(driven.watch, Some(Watch::Socket(_))), "watched");
+        let peer = accepted
+            .recv_timeout(Duration::from_secs(5))
+            .expect("accepted");
+        (Pooled::Hyper(driven), peer)
+    }
+
+    /// The end of the stream reaches the backend: no descriptor of the
+    /// socket is left open. Bounded by the read timeout.
+    fn assert_closed(mut peer: std::net::TcpStream, why: &str) {
+        use std::io::Read as _;
+        let mut b = [0u8; 1];
+        assert!(
+            matches!(peer.read(&mut b), Ok(0)),
+            "{why}: the backend did not see the connection close"
+        );
+    }
+
+    /// A hyper connection the pool does not keep (over the bound) or no
+    /// longer keeps (idle too long, reaped) is closed: the second
+    /// descriptor kept for [`socket_quiet`] does not hold it open.
+    #[tokio::test]
+    async fn a_hyper_connection_the_pool_drops_closes_its_socket() {
+        let (target, accepted) = silent_backend();
+        let pool = H1Pool::new(Duration::from_secs(2));
+        pool.idle_cap.store(1, Ordering::Relaxed);
+        let (kept, kept_peer) = hyper_conn(&pool, &target, &accepted).await;
+        let (over, over_peer) = hyper_conn(&pool, &target, &accepted).await;
+        pool.give_back(&target, kept);
+        pool.give_back(&target, over);
+        assert_eq!(pool.idle_len(&target), 1, "one kept");
+        assert_closed(over_peer, "over the bound");
+        let old = Instant::now()
+            .checked_sub(H1_IDLE + Duration::from_secs(1))
+            .expect("past");
+        pool.age_first(&target, old);
+        pool.reap();
+        assert!(pool.is_all_empty(), "reaped");
+        assert_closed(kept_peer, "reaped");
+    }
+
+    /// A hyper connection without a second descriptor (none could be made)
+    /// cannot be checked before reuse: it counts as closed and is not kept.
+    #[tokio::test]
+    async fn a_hyper_connection_that_cannot_be_watched_is_not_kept() {
+        let (mut sends, _peers) = pipe_senders(1).await;
+        let Some(Pooled::Hyper(mut driven)) = sends.pop() else {
+            panic!("a hyper connection");
+        };
+        assert!(!driven.closed(), "watched: open");
+        driven.watch = None;
+        assert!(driven.closed());
+        assert!(!driven.quiet());
+        let pooled = Pooled::Hyper(driven);
+        assert!(pooled.closed());
+        let pool = H1Pool::new(Duration::from_secs(2));
+        let target = EndpointAddr::Tcp("127.0.0.1:9".parse().expect("addr"));
+        pool.give_back(&target, pooled);
+        assert!(pool.is_all_empty(), "not kept");
+    }
+
+    /// `socket_quiet` on a Unix socket: clean when empty; not clean with a
+    /// byte waiting, which is still there to read; not clean at the end.
+    #[tokio::test]
+    async fn socket_quiet_asks_a_unix_socket_without_taking_from_it() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut near, mut far) = UnixStream::pair().expect("pair");
+        assert!(socket_quiet(&near), "empty");
+        // A Unix socket's write is in the peer's buffer once it returned.
+        far.write_all(b"x").await.expect("write");
+        assert!(!socket_quiet(&near), "a byte waits");
+        assert!(!socket_quiet(&near), "still waits: peeked, not taken");
+        let mut b = [0u8; 1];
+        near.read_exact(&mut b).await.expect("read");
+        assert_eq!(&b, b"x");
+        assert!(socket_quiet(&near), "read: empty again");
+        drop(far);
+        assert!(!socket_quiet(&near), "closed by the peer");
     }
 }

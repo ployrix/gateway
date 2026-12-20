@@ -105,6 +105,9 @@ maxminddb = { workspace = true, optional = true }
 cap-std = { workspace = true, optional = true }
 # Certificate files are opened without blocking (O_NONBLOCK); bindings only.
 libc = { workspace = true }
+# Already in the tree through tokio and hyper-util: a kept upstream
+# connection is checked with the kernel (`recv` with `MSG_PEEK`) before reuse.
+socket2 = { version = "0.6.5", default-features = false }
 brotli = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }

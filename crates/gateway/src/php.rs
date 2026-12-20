@@ -159,13 +159,13 @@ enum Conn {
 
 impl Conn {
     /// `false` when the peer has closed it (or sent something unasked).
+    /// Asked of the kernel (see [`crate::client::socket_quiet`]): tokio's
+    /// `try_read` answers from its readiness and may miss what arrived.
     fn looks_open(&self) -> bool {
-        let mut b = [0u8; 1];
-        let r = match self {
-            Self::Tcp(s) => s.try_read(&mut b),
-            Self::Unix(s) => s.try_read(&mut b),
-        };
-        matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        match self {
+            Self::Tcp(s) => crate::client::socket_quiet(s),
+            Self::Unix(s) => crate::client::socket_quiet(s),
+        }
     }
 }
 
@@ -1080,5 +1080,27 @@ mod tests {
         assert_eq!(head_end(b"A: b\n\nbody"), Some((4, 2)));
         assert_eq!(head_end(b"A: b\r\n\r\nbody\n\n"), Some((4, 4)));
         assert_eq!(head_end(b"A: b\r\n"), None);
+    }
+
+    /// A kept PHP-FPM connection over a Unix socket: open while silent,
+    /// not with a byte nobody asked for (left in place), not once closed.
+    #[tokio::test]
+    async fn looks_open_asks_the_kernel() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (near, mut far) = tokio::net::UnixStream::pair().expect("pair");
+        let conn = Conn::Unix(near);
+        assert!(conn.looks_open(), "silent");
+        far.write_all(b"x").await.expect("write");
+        assert!(!conn.looks_open(), "unasked byte");
+        let Conn::Unix(mut near) = conn else {
+            unreachable!()
+        };
+        let mut b = [0u8; 1];
+        near.read_exact(&mut b).await.expect("left in place");
+        assert_eq!(&b, b"x");
+        let conn = Conn::Unix(near);
+        assert!(conn.looks_open(), "read: silent again");
+        drop(far);
+        assert!(!conn.looks_open(), "closed");
     }
 }
