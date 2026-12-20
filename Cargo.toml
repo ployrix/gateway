@@ -99,7 +99,7 @@ prost = { version = "0.14", default-features = false, features = ["std"] }
 # HTTP/3 (feature `http3`): QUIC from quinn on the same rustls/ring stack,
 # HTTP/3 framing and QPACK from hyperium's h3 (ADR-G0005).
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-h3 = { version = "0.0.8", default-features = false }
+h3 = { version = "0.0.9", default-features = false }
 h3-quinn = { version = "0.0.10", default-features = false }
 
 # Kubernetes Gateway API controller (feature `kubernetes`): the same kube
