@@ -68,6 +68,24 @@ Admin API: `GET /healthz`, `GET /readyz`, `GET /metrics` (open); `GET /status`, 
 
 Docker labels (`--docker`, [docs/DOCKER.md](docs/DOCKER.md)) are in the release binaries and image; Kubernetes (`deploy/kubernetes/`, [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)) is a build option, see "Build and test" below.
 
+## Installer
+The installer (started by the install script above, or from a release folder) walks through the setup in the terminal: system and port checks, the installation mode, the panel's address and certificate, the first owner with two-factor sign-in, then one review before anything on the server changes. If a step fails, every change is undone. The same installation runs unattended from an answers file ([docs/admin/INSTALLER.md](docs/admin/INSTALLER.md)).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-mode-dark.svg">
+  <img alt="Installer, step 3 of 17: choose the installation mode. Gateway with the admin panel is selected; terminal management, headless and Ployrix Platform are the other choices." src="docs/images/tui-mode-light.svg" width="720">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-review-dark.svg">
+  <img alt="Installer, the review before installing: mode Panel, server name edge-1, panel at https://admin.example.com, owner ops@example.com with two-factor on, ports 80, 443 and 9443. Press i to install." src="docs/images/tui-review-light.svg" width="720">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-summary-dark.svg">
+  <img alt="Installer, the summary: Ployrix Gateway is installed, open https://admin.example.com and sign in as ops@example.com; firewall and CA certificate checks are ok." src="docs/images/tui-summary-light.svg" width="720">
+</picture>
+
+The pictures are the installer's own screens with sample answers, drawn by `scripts/render-readme-images.sh`.
+
 ## Documentation
 | Guide | Where |
 |---|---|
@@ -92,8 +110,27 @@ Docker labels (`--docker`, [docs/DOCKER.md](docs/DOCKER.md)) are in the release 
 
 All in [docs/](docs/): [CONFIGURATION](docs/CONFIGURATION.md) (every field, flag and endpoint), [STANDALONE](docs/STANDALONE.md), [DOCKER](docs/DOCKER.md), [CATALOGS](docs/CATALOGS.md), [COMPATIBILITY](docs/COMPATIBILITY.md), [ARCHITECTURE](docs/ARCHITECTURE.md), [SECURITY](docs/SECURITY.md), [THREAT_MODEL](docs/THREAT_MODEL.md), [BENCHMARKS](docs/BENCHMARKS.md), [IMPLEMENTATION_STATUS](docs/IMPLEMENTATION_STATUS.md), [ROADMAP](docs/ROADMAP.md), [CHANGELOG](docs/CHANGELOG.md) and the decisions in `docs/adr/`.
 
-## Benchmarks
-`scripts/bench-matrix.sh` compares the gateway with NGINX, Traefik and Caddy on one Docker host, each proxy pinned to one core; the method, the raw results and every number are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). On a 4-vCPU Linux VPS (2026-12-18, five rotated rounds, spread about ±6 %) the gateway served about a third more requests than NGINX at 64 connections with a fifth of the memory, was equal to it within the spread from 512 to 4096 connections while using 9–32 % more user CPU per request, and served two to six times what Traefik and Caddy did. Earlier sections of that file were recorded on a development laptop VM and are labelled so. Rerun the script on your own hardware before relying on any of it.
+## Performance
+`scripts/bench-matrix.sh` compares the gateway with NGINX, Traefik and Caddy on one Docker host, each proxy pinned to one core. On a 4-vCPU Linux VPS (2026-12-18, five rotated rounds, spread about ±6 %) the gateway served about a third more requests than NGINX at 64 connections with a fifth of the memory; from 512 to 4096 connections it was equal to NGINX within the spread, used 9–32 % more user CPU per request and, at 4096, more memory. It served two to six times what Traefik and Caddy did, and both of them had failed requests at 4096 connections (the gateway and NGINX had none). The method, the raw results and every number are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); rerun the script on your own hardware before relying on any of it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-rps-dark.svg">
+  <img alt="Successful requests per second, minimal scenario. 64 connections: Gateway 28,190, NGINX 20,534, Traefik 11,305, Caddy 7,542. 1,024: 18,172, 16,755, 8,478, 4,299. 4,096: 20,327, 20,887, 3,411 (with failed requests), 3,227 (with failed requests)." src="docs/images/bench-rps-light.svg" width="720">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-cpu-dark.svg">
+  <img alt="User CPU microseconds per request. 64 connections: Gateway 7.1, NGINX 8.6, Traefik 44.0, Caddy 76.7. 1,024: 12.4, 11.3, 67.7, 130.3. 4,096: 14.2, 11.3, 154.7, 158.2." src="docs/images/bench-cpu-light.svg" width="720">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-memory-dark.svg">
+  <img alt="Peak memory in MiB. 64 connections: Gateway 2.0, NGINX 9.3, Traefik 33.7, Caddy 23.0. 1,024: 13.1, 16.1, 238.3, 144.8. 4,096: 46.3, 38.2, 1,062.7, 520.8." src="docs/images/bench-memory-light.svg" width="720">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-p99-dark.svg">
+  <img alt="p99 latency in milliseconds, logarithmic axis. 64 connections: Gateway 3.0, NGINX 5.6, Traefik 13.9, Caddy 28.8. 1,024: 69.0, 73.9, 199.9, 852.0. 4,096: 248.2, 300.3, 2,144.3, 2,009.1." src="docs/images/bench-p99-light.svg" width="720">
+</picture>
+
+The charts are drawn from the raw rounds in `bench/results/2026-12-18-vps-release/` by `scripts/render-readme-images.sh`, which first checks them against the table in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Earlier sections of that file were recorded on a development laptop VM and are labelled so.
 
 ## Build and test
 Building from source is for development and for builds with other features; installing needs none of it (Rust stable, see `rust-version` in `Cargo.toml`):

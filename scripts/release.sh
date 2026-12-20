@@ -100,7 +100,7 @@ if [ "$MODE" != assemble ]; then
   [[ "$BASE_URL" =~ ^https://[A-Za-z0-9._~:/%+-]+$ ]] || die "--base-url must be an https URL of plain characters"
   BASE_URL="${BASE_URL%/}"
   [ -f "$KEY" ] && [ ! -L "$KEY" ] || die "--key must be a regular file"
-  case "$(stat -f %Lp "$KEY" 2>/dev/null || stat -c %a "$KEY")" in 600|400) ;; *) die "--key must be readable by its owner only (chmod 600)";; esac
+  case "$(stat -c %a "$KEY" 2>/dev/null || stat -f %Lp "$KEY")" in 600|400) ;; *) die "--key must be readable by its owner only (chmod 600)";; esac
   openssl pkey -in "$KEY" -noout 2>/dev/null || die "--key is not a private key openssl can read"
   PUB=$(openssl pkey -in "$KEY" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')
   [ -z "$EXPECT" ] || [ "$PUB" = "$EXPECT" ] || die "--key does not match --expect-public-key (wrong or rotated signing key)"

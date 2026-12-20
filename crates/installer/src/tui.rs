@@ -1760,6 +1760,10 @@ fn status_hint(mode: Mode) -> String {
     }
 }
 
+/// The README's pictures of these screens (`scripts/render-readme-images.sh`).
+#[cfg(test)]
+mod screenshots;
+
 #[cfg(test)]
 mod tests {
     use super::*;

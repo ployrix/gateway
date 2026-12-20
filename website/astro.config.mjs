@@ -8,6 +8,8 @@ import starlightLinksValidator from 'starlight-links-validator';
 // `pnpm astro telemetry disable`).
 
 export default defineConfig({
+  // Public address: canonical URLs and the sitemap use it.
+  site: 'https://gateway.ployrix.com',
   integrations: [
     starlight({
       title: 'Ployrix Gateway',

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="393" viewBox="0 0 800 393" role="img" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>p99 latency (lower is better)</title>
+<text x="72" y="28" font-size="17" font-weight="600" fill="#e6edf3">p99 latency (lower is better)</text>
+<text x="72" y="48" font-size="12.5" fill="#9198a1">Milliseconds, logarithmic axis: each line is ten times the one below.</text>
+<rect x="72" y="60" width="11" height="11" rx="2" fill="#e0701f"/>
+<text x="88" y="70" font-size="12.5" fill="#e6edf3">Ployrix Gateway</text>
+<rect x="210.2" y="60" width="11" height="11" rx="2" fill="#3f8f8a"/>
+<text x="226.2" y="70" font-size="12.5" fill="#e6edf3">NGINX</text>
+<rect x="287.2" y="60" width="11" height="11" rx="2" fill="#5b7bc4"/>
+<text x="303.2" y="70" font-size="12.5" fill="#e6edf3">Traefik</text>
+<rect x="371.0" y="60" width="11" height="11" rx="2" fill="#9a72b8"/>
+<text x="387.0" y="70" font-size="12.5" fill="#e6edf3">Caddy</text>
+<line x1="72" y1="312" x2="780" y2="312" stroke="#3d444d" stroke-width="1"/>
+<text x="64" y="316" font-size="11.5" text-anchor="end" fill="#9198a1">1</text>
+<line x1="72" y1="256" x2="780" y2="256" stroke="#3d444d" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="260" font-size="11.5" text-anchor="end" fill="#9198a1">10</text>
+<line x1="72" y1="200" x2="780" y2="200" stroke="#3d444d" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="204" font-size="11.5" text-anchor="end" fill="#9198a1">100</text>
+<line x1="72" y1="144" x2="780" y2="144" stroke="#3d444d" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="148" font-size="11.5" text-anchor="end" fill="#9198a1">1,000</text>
+<line x1="72" y1="88" x2="780" y2="88" stroke="#3d444d" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="92" font-size="11.5" text-anchor="end" fill="#9198a1">10,000</text>
+<text x="190" y="332" font-size="12.5" text-anchor="middle" fill="#e6edf3">64 connections</text>
+<line x1="115" y1="312" x2="115" y2="285.47" stroke="#e0701f" stroke-width="2"/>
+<circle cx="115" cy="285.47" r="5.5" fill="#e0701f"/>
+<text x="115" y="275.47" font-size="11" text-anchor="middle" fill="#e6edf3">3.0</text>
+<line x1="165" y1="312" x2="165" y2="270.04" stroke="#3f8f8a" stroke-width="2"/>
+<circle cx="165" cy="270.04" r="5.5" fill="#3f8f8a"/>
+<text x="165" y="260.04" font-size="11" text-anchor="middle" fill="#e6edf3">5.6</text>
+<line x1="215" y1="312" x2="215" y2="247.99" stroke="#5b7bc4" stroke-width="2"/>
+<circle cx="215" cy="247.99" r="5.5" fill="#5b7bc4"/>
+<text x="215" y="237.99" font-size="11" text-anchor="middle" fill="#e6edf3">13.9</text>
+<line x1="265" y1="312" x2="265" y2="230.27" stroke="#9a72b8" stroke-width="2"/>
+<circle cx="265" cy="230.27" r="5.5" fill="#9a72b8"/>
+<text x="265" y="220.27" font-size="11" text-anchor="middle" fill="#e6edf3">28.8</text>
+<text x="426" y="332" font-size="12.5" text-anchor="middle" fill="#e6edf3">1,024 connections</text>
+<line x1="351" y1="312" x2="351" y2="209.03" stroke="#e0701f" stroke-width="2"/>
+<circle cx="351" cy="209.03" r="5.5" fill="#e0701f"/>
+<text x="351" y="199.03" font-size="11" text-anchor="middle" fill="#e6edf3">69.0</text>
+<line x1="401" y1="312" x2="401" y2="207.35" stroke="#3f8f8a" stroke-width="2"/>
+<circle cx="401" cy="207.35" r="5.5" fill="#3f8f8a"/>
+<text x="401" y="197.35" font-size="11" text-anchor="middle" fill="#e6edf3">73.9</text>
+<line x1="451" y1="312" x2="451" y2="183.15" stroke="#5b7bc4" stroke-width="2"/>
+<circle cx="451" cy="183.15" r="5.5" fill="#5b7bc4"/>
+<text x="451" y="173.15" font-size="11" text-anchor="middle" fill="#e6edf3">199.9</text>
+<line x1="501" y1="312" x2="501" y2="147.9" stroke="#9a72b8" stroke-width="2"/>
+<circle cx="501" cy="147.9" r="5.5" fill="#9a72b8"/>
+<text x="501" y="137.9" font-size="11" text-anchor="middle" fill="#e6edf3">852.0</text>
+<text x="662" y="332" font-size="12.5" text-anchor="middle" fill="#e6edf3">4,096 connections</text>
+<line x1="587" y1="312" x2="587" y2="177.89" stroke="#e0701f" stroke-width="2"/>
+<circle cx="587" cy="177.89" r="5.5" fill="#e0701f"/>
+<text x="587" y="167.89" font-size="11" text-anchor="middle" fill="#e6edf3">248.2</text>
+<line x1="637" y1="312" x2="637" y2="173.26" stroke="#3f8f8a" stroke-width="2"/>
+<circle cx="637" cy="173.26" r="5.5" fill="#3f8f8a"/>
+<text x="637" y="163.26" font-size="11" text-anchor="middle" fill="#e6edf3">300.3</text>
+<line x1="687" y1="312" x2="687" y2="125.45" stroke="#5b7bc4" stroke-width="2"/>
+<circle cx="687" cy="125.45" r="5.5" fill="#5b7bc4"/>
+<text x="687" y="115.45" font-size="11" text-anchor="middle" fill="#e6edf3">2,144.3</text>
+<text x="687" y="102.45" font-size="11" font-weight="600" text-anchor="middle" fill="#f85149">✗ failed</text>
+<line x1="737" y1="312" x2="737" y2="127.03" stroke="#9a72b8" stroke-width="2"/>
+<circle cx="737" cy="127.03" r="5.5" fill="#9a72b8"/>
+<text x="737" y="117.03" font-size="11" text-anchor="middle" fill="#e6edf3">2,009.1</text>
+<text x="737" y="104.03" font-size="11" font-weight="600" text-anchor="middle" fill="#f85149">✗ failed</text>
+<line x1="72" y1="312" x2="780" y2="312" stroke="#9198a1" stroke-width="1"/>
+<text x="72" y="360" font-size="11.5" fill="#f85149">✗ failed requests at 4,096 connections, all rounds: Traefik 3,582, Caddy 19,004. The gateway and NGINX had none.</text>
+<text x="72" y="379" font-size="11.5" fill="#9198a1">4 vCPU Linux VPS, one core per proxy · 2026-12-18 · minimal scenario, median of 5 rounds · docs/BENCHMARKS.md</text>
+</svg>

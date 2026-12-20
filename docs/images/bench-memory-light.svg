@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="412" viewBox="0 0 800 412" role="img" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Peak memory (lower is better)</title>
+<text x="72" y="28" font-size="17" font-weight="600" fill="#1f2328">Peak memory (lower is better)</text>
+<text x="72" y="48" font-size="12.5" fill="#59636e">MiB, the proxy's highest resident memory during the run.</text>
+<rect x="72" y="60" width="11" height="11" rx="2" fill="#e0701f"/>
+<text x="88" y="70" font-size="12.5" fill="#1f2328">Ployrix Gateway</text>
+<rect x="210.2" y="60" width="11" height="11" rx="2" fill="#3f8f8a"/>
+<text x="226.2" y="70" font-size="12.5" fill="#1f2328">NGINX</text>
+<rect x="287.2" y="60" width="11" height="11" rx="2" fill="#5b7bc4"/>
+<text x="303.2" y="70" font-size="12.5" fill="#1f2328">Traefik</text>
+<rect x="371.0" y="60" width="11" height="11" rx="2" fill="#9a72b8"/>
+<text x="387.0" y="70" font-size="12.5" fill="#1f2328">Caddy</text>
+<line x1="72" y1="312" x2="780" y2="312" stroke="#d1d9e0" stroke-width="1"/>
+<text x="64" y="316" font-size="11.5" text-anchor="end" fill="#59636e">0</text>
+<line x1="72" y1="267.2" x2="780" y2="267.2" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="271.2" font-size="11.5" text-anchor="end" fill="#59636e">250</text>
+<line x1="72" y1="222.4" x2="780" y2="222.4" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="226.4" font-size="11.5" text-anchor="end" fill="#59636e">500</text>
+<line x1="72" y1="177.6" x2="780" y2="177.6" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="181.6" font-size="11.5" text-anchor="end" fill="#59636e">750</text>
+<line x1="72" y1="132.8" x2="780" y2="132.8" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="136.8" font-size="11.5" text-anchor="end" fill="#59636e">1,000</text>
+<line x1="72" y1="88" x2="780" y2="88" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3 3"/>
+<text x="64" y="92" font-size="11.5" text-anchor="end" fill="#59636e">1,250</text>
+<text x="190" y="332" font-size="12.5" text-anchor="middle" fill="#1f2328">64 connections</text>
+<rect x="93" y="311.65" width="44" height="0.35" fill="#e0701f"/>
+<text x="115" y="305.65" font-size="11" text-anchor="middle" fill="#1f2328">2.0</text>
+<rect x="143" y="310.34" width="44" height="1.66" fill="#3f8f8a"/>
+<text x="165" y="304.34" font-size="11" text-anchor="middle" fill="#1f2328">9.3</text>
+<rect x="193" y="305.96" width="44" height="6.04" fill="#5b7bc4"/>
+<text x="215" y="299.96" font-size="11" text-anchor="middle" fill="#1f2328">33.7</text>
+<rect x="243" y="307.88" width="44" height="4.12" fill="#9a72b8"/>
+<text x="265" y="301.88" font-size="11" text-anchor="middle" fill="#1f2328">23.0</text>
+<text x="426" y="332" font-size="12.5" text-anchor="middle" fill="#1f2328">1,024 connections</text>
+<rect x="329" y="309.66" width="44" height="2.34" fill="#e0701f"/>
+<text x="351" y="303.66" font-size="11" text-anchor="middle" fill="#1f2328">13.1</text>
+<rect x="379" y="309.12" width="44" height="2.88" fill="#3f8f8a"/>
+<text x="401" y="303.12" font-size="11" text-anchor="middle" fill="#1f2328">16.1</text>
+<rect x="429" y="269.29" width="44" height="42.71" fill="#5b7bc4"/>
+<text x="451" y="263.29" font-size="11" text-anchor="middle" fill="#1f2328">238.3</text>
+<rect x="479" y="286.05" width="44" height="25.95" fill="#9a72b8"/>
+<text x="501" y="280.05" font-size="11" text-anchor="middle" fill="#1f2328">144.8</text>
+<text x="662" y="332" font-size="12.5" text-anchor="middle" fill="#1f2328">4,096 connections</text>
+<rect x="565" y="303.7" width="44" height="8.3" fill="#e0701f"/>
+<text x="587" y="297.7" font-size="11" text-anchor="middle" fill="#1f2328">46.3</text>
+<rect x="615" y="305.15" width="44" height="6.85" fill="#3f8f8a"/>
+<text x="637" y="299.15" font-size="11" text-anchor="middle" fill="#1f2328">38.2</text>
+<rect x="665" y="121.57" width="44" height="190.43" fill="#5b7bc4"/>
+<text x="687" y="115.57" font-size="11" text-anchor="middle" fill="#1f2328">1,062.7</text>
+<text x="687" y="102.57" font-size="11" font-weight="600" text-anchor="middle" fill="#cf222e">✗ failed</text>
+<rect x="715" y="218.68" width="44" height="93.32" fill="#9a72b8"/>
+<text x="737" y="212.68" font-size="11" text-anchor="middle" fill="#1f2328">520.8</text>
+<text x="737" y="199.68" font-size="11" font-weight="600" text-anchor="middle" fill="#cf222e">✗ failed</text>
+<line x1="72" y1="312" x2="780" y2="312" stroke="#59636e" stroke-width="1"/>
+<text x="72" y="360" font-size="11.5" fill="#1f2328">At 4,096 connections the gateway peaks above NGINX (46.3 vs 38.2 MiB).</text>
+<text x="72" y="379" font-size="11.5" fill="#cf222e">✗ failed requests at 4,096 connections, all rounds: Traefik 3,582, Caddy 19,004. The gateway and NGINX had none.</text>
+<text x="72" y="398" font-size="11.5" fill="#59636e">4 vCPU Linux VPS, one core per proxy · 2026-12-18 · minimal scenario, median of 5 rounds · docs/BENCHMARKS.md</text>
+</svg>
