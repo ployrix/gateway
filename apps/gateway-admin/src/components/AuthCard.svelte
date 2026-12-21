@@ -23,7 +23,7 @@
       <ul class="mt-9 flex flex-col gap-5">
         {#each points as p (p.title)}
           <li class="flex gap-3.5">
-            <span class="grid size-9 shrink-0 place-items-center rounded-lg border border-white/10 bg-white/5 text-brand"><Icon name={p.icon} class="size-[18px]" /></span>
+            <span class="grid size-9 shrink-0 place-items-center rounded-md border border-white/10 bg-white/5 text-white/70"><Icon name={p.icon} class="size-[18px]" /></span>
             <span>
               <span class="block text-sm font-medium">{p.title}</span>
               <span class="block text-[14px] text-white/55">{p.text}</span>
@@ -39,7 +39,6 @@
     <div class="w-full max-w-[25rem]">
       <div class="mb-8 flex justify-center lg:hidden"><Logo size={40} /></div>
       <div class="card overflow-hidden">
-        <div class="brand-bar h-1" aria-hidden="true"></div>
         <div class="p-7">
           <h1 class="mb-5 text-[20px] leading-7 font-bold tracking-[-0.015em]">{title}</h1>
           {@render children()}

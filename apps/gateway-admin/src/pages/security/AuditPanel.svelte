@@ -34,8 +34,8 @@
     { id: 'actor', label: 'Actor', sort: (r) => r.actor, class: 'whitespace-nowrap' },
     { id: 'action', label: 'Action', sort: (r) => r.action, class: 'whitespace-nowrap' },
     { id: 'target', label: 'Target', sort: (r) => r.target, class: 'hidden sm:table-cell' },
-    { id: 'ip', label: 'Address', class: 'hidden md:table-cell whitespace-nowrap' },
-    { id: 'detail', label: 'Detail', class: 'hidden lg:table-cell' },
+    { id: 'ip', label: 'Address', class: 'hidden lg:table-cell whitespace-nowrap' },
+    { id: 'detail', label: 'Detail', class: 'hidden xl:table-cell' },
   ];
 </script>
 

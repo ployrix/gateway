@@ -190,7 +190,7 @@
   </div>
 
   {#if loading}<p class="sr-only" role="status">Loading {label}…</p>{/if}
-  {#if !loading && !error && rows.length > 0}
+  {#if !loading && !error && rows.length > 0 && (view.pages > 1 || view.total !== rows.length)}
     <div class="flex flex-wrap items-center justify-between gap-2 px-2 py-2 text-[13px] text-muted">
       <p class="tabular-nums" aria-live="polite">{view.from}–{view.to} of {view.total}{#if view.total !== rows.length} (filtered from {rows.length}){/if}</p>
       {#if view.pages > 1}

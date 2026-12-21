@@ -346,7 +346,7 @@ Uniqueness and ownership rules:
 - Two routes may not share the same (listener, host, `path_prefix`, `path_exact`, `priority`, `headers`, `methods`).
 - A non-wildcard-`*` host belongs to one tenant: another tenant's route (or TCP route `sni`) naming the same host is rejected.
 - A wildcard `*.parent` owned by one tenant must not cover an exact host owned by a different tenant.
-- A route that has middlewares must use a `forward`, `static`, `php` or `respond` action; `redirect_https` routes cannot have middlewares.
+- A route that has middlewares must use a `forward`, `static`, `php`, `respond`, `redirect` or `ai` action; `redirect_https` routes cannot have middlewares.
 
 ### RouteLimits (`limits`)
 
@@ -453,6 +453,31 @@ Redirect to the same host and path over HTTPS.
 
 This action cannot have middlewares.
 
+#### `{"type": "redirect", "to": "https://..."}`
+
+Redirect to one fixed absolute URL, for example one path of a host to a file
+on a code host:
+
+```json
+{"id": "get-gateway", "tenant": "site", "listeners": ["web", "websecure"],
+ "hosts": ["get.example.com"], "path_prefix": "/gateway", "path_exact": true,
+ "action": {"type": "redirect", "to": "https://github.com/example/gateway/raw/main/install.sh"}}
+```
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `to` | string | none (required) | An absolute `https://` or `http://` URL (lower-case scheme), at most 2,048 bytes. The host is a lower-case DNS name (no `_`), an IPv4 address or a bracketed IPv6 literal, with an optional port 1-65535; then any path, query and fragment. Printable ASCII only (percent-encode the rest): no spaces, control characters or backslashes, and no user name or password before the host. |
+| `status` | integer | `302` | One of 301, 302, 307, 308. 307 and 308 keep the request method and body. 301 and 308 are kept by browsers: use them once the target is final. |
+| `keep_query` | bool | `false` | Appends the request's query string to `to` (after `&` when `to` has a query of its own). Refused when `to` has a fragment. |
+
+The target is the document's, never the request's: the path, the host and
+any header of the request are ignored, and only the query string, with
+`keep_query`, is added, after the URL's own host and path. The route cannot be
+used as an open redirect. The answer has no body. Middlewares apply (access
+checks, `response_headers`, `security_headers`); `response_headers` may not name
+`Location`. To send a whole host to another origin with its paths, use the
+`redirect` middleware instead.
+
 #### `{"type": "ai"}`
 
 The AI Gateway's OpenAI-compatible API, answered by the gateway itself over the
@@ -477,7 +502,7 @@ Kubernetes route whose backends do not resolve).
 
 | Field | Type | Required | Rule |
 |---|---|---|---|
-| `status` | integer | yes | 200 to 599. |
+| `status` | integer | yes | 200 to 599, but not a redirect status (301, 302, 303, 307, 308): a `respond` answer has no `Location`, so use the `redirect` action. A document stored by an earlier release with one still loads, with a warning. |
 | `body` | string | no | Plain text sent instead of the reason phrase (`text/plain`, at most 1024 bytes). An error status with a body is sent as it is: no error page replaces it. A route whose `ai` action a build without the AI gateway leaves out answers this way (503, "this route needs a module that is not in this build"). |
 
 #### `{"type": "static", ...}`
@@ -570,8 +595,8 @@ when empty. All keys are optional.
 | `oidc` | OidcAuth | absent |
 | `quota` | Quota | absent |
 
-Middlewares apply to `forward`, `static`, `php` and `respond` routes, not to
-`redirect_https`. `cache` additionally needs a `forward` or `php` action;
+Middlewares apply to `forward`, `static`, `php`, `respond`, `redirect` and `ai`
+routes, not to `redirect_https`. `cache` additionally needs a `forward` or `php` action;
 `browser_cache` a `forward`, `static` or `php` action.
 
 ### `ip_allowlist`
@@ -634,7 +659,8 @@ own limits (section 11b) are kept the same way.
 
 ### `redirect`
 
-Sends every request to another origin, keeping path and query.
+Sends every request to another origin, keeping path and query. To send one
+path to a fixed URL elsewhere, use the `redirect` action.
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
@@ -656,6 +682,18 @@ At most 64 users.
 Maps of header name to value. `request_headers` is set on the request sent
 upstream; `response_headers` on the response sent to the client. An empty value
 removes the header.
+
+`response_headers` apply to every answer the route's action gives: the
+upstream's or PHP's response (an intercepted one included), a static file and
+its 404, a `respond` answer, with or without a body, and a `redirect`
+answer. An error status keeps
+them on the error page that replaces it, with `Cache-Control: no-store`
+whatever the route sets. They are set over the gateway's own defaults, so a
+`respond` route can, for example, drop `X-Content-Type-Options`. They do not
+apply to the gateway's own answers on the route: the access checks before the
+action (`ip_allowlist` 403, `rate_limit` 429, `basic_auth` 401, the `redirect`
+middleware, overload 503) and an upstream that cannot be reached (502, 504).
+`security_headers` apply to all of them.
 
 - At most 32 headers per map.
 - Names: HTTP header-name token characters, 1-64; names are unique ignoring case.

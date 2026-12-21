@@ -293,6 +293,104 @@ async fn live_streams_are_limited_and_end_when_the_session_does() {
     }
 }
 
+/// Opens the live stream on a Unix socket with no credential at all: on
+/// root's socket the connection is the credential.
+#[cfg(unix)]
+async fn open_unix_stream(path: &std::path::Path) -> Stream {
+    let unix = tokio::net::UnixStream::connect(path)
+        .await
+        .expect("connect");
+    let (mut send, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(unix))
+            .await
+            .expect("handshake");
+    tokio::spawn(conn);
+    let req = http::Request::builder()
+        .uri("/api/v1/traffic/stream")
+        .header("host", "localhost")
+        .header("accept", "text/event-stream")
+        .body(Full::new(Bytes::new()))
+        .expect("req");
+    let resp = send.send_request(req).await.expect("send");
+    let (parts, body) = resp.into_parts();
+    Stream {
+        status: parts.status,
+        headers: parts.headers,
+        body: Some(body),
+        buf: String::new(),
+    }
+}
+
+/// `sudo ployrix-gateway manage`'s Traffic screen: the stream on root's
+/// socket needs no token, ends when the terminal account is disabled, and
+/// another uid on the socket still gets nothing.
+#[cfg(unix)]
+#[actix_web::test]
+async fn the_live_stream_works_on_roots_socket_and_ends_with_the_terminal_account() {
+    use ployrix_gateway_admin::web::RootSocket;
+    let dir = tmpdir("root-stream");
+    let path = std::path::PathBuf::from(format!("/tmp/pgw-rs-{}.sock", std::process::id()));
+    let uid = my_uid(&dir);
+    let p = path.clone();
+    let env = start_full("127.0.0.1", move |panel| {
+        panel.root_socket = Some(RootSocket { path: p, uid });
+    })
+    .await;
+    env.state
+        .store
+        .ensure_terminal_account()
+        .await
+        .expect("account");
+
+    let mut s = open_unix_stream(&path).await;
+    assert_eq!(s.status, StatusCode::OK);
+    assert_eq!(s.headers["content-type"], "text/event-stream");
+    let first = s.event("traffic", WAIT).await;
+    assert!(first["routes"].is_array(), "{first}");
+    s.event("traffic", WAIT).await;
+
+    // The account disabled while the stream is open: it ends at the next
+    // check, with no more events.
+    sqlx::query("UPDATE users SET disabled = 1 WHERE email = ?")
+        .bind(ployrix_gateway_admin::accounts::TERMINAL_ACCOUNT)
+        .execute(&env.state.store.pool)
+        .await
+        .expect("disable");
+    let end = s.event("end", std::time::Duration::from_secs(25)).await;
+    assert!(end["reason"].is_string(), "{end}");
+    let mut rest = s.block(WAIT).await;
+    while let Some(b) = rest {
+        assert!(
+            !b.contains("event: traffic"),
+            "no events after the end: {b}"
+        );
+        rest = s.block(WAIT).await;
+    }
+    // And a new one is refused while it stays disabled.
+    let again = open_unix_stream(&path).await;
+    assert_ne!(again.status, StatusCode::OK);
+
+    // Another uid on root's socket: refused, no stream.
+    let other = std::path::PathBuf::from(format!("/tmp/pgw-ro-{}.sock", std::process::id()));
+    let o = other.clone();
+    let env2 = start_full("127.0.0.1", move |panel| {
+        panel.root_socket = Some(RootSocket {
+            path: o,
+            uid: uid.wrapping_add(1),
+        });
+    })
+    .await;
+    env2.state
+        .store
+        .ensure_terminal_account()
+        .await
+        .expect("account");
+    let stranger = open_unix_stream(&other).await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&other);
+}
+
 /// Runs `ployrix-gateway-admin <args> --url <panel> --token-file <file>`.
 pub(super) async fn cli(
     env: &Env,

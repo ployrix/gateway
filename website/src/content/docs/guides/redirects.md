@@ -13,6 +13,7 @@ You need a gateway that serves a site over HTTPS ([Put a site behind HTTPS](/gui
 |---|---|---|
 | `http://...` to `https://...` on the same host | The action `redirect_https` | `308` by default. You may set `status` to `301`, `302`, `307` or `308`. |
 | Another host, or another origin | The `redirect` middleware | `to` names the new origin. Path and query are kept. |
+| One path to one fixed address elsewhere (a download, a moved page) | The action `redirect` | `to` is the full address. `302` by default; only the query is added, with `keep_query`. See [Routing](/configure/routing/#redirect-and-fixed-answers). |
 
 Differences between the status codes: `301` and `308` are permanent, so browsers and search engines remember them. `302` and `307` are temporary. `307` and `308` keep the request method (a `POST` stays a `POST`), `301` and `302` may turn a `POST` into a `GET` in some browsers. When in doubt, use the default `308`.
 

@@ -14,6 +14,7 @@
 
 mod build;
 mod editor;
+pub mod input;
 mod keys;
 mod live;
 mod picker;
@@ -46,6 +47,8 @@ use crate::brand::{self, BAD, MUTED, OK, WARN};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Nav {
     Full,
+    /// Named entries without the logo (80-column terminals).
+    Compact,
     Rail,
     Bar,
 }
@@ -54,13 +57,23 @@ impl Nav {
     fn for_width(w: u16) -> Self {
         if w >= 110 {
             Self::Full
-        } else if w >= 60 {
+        } else if w >= 76 {
+            Self::Compact
+        } else if w >= 56 {
             Self::Rail
         } else {
             Self::Bar
         }
     }
 }
+
+/// Below this the screens do not fit; a note asks for a larger terminal.
+const MIN_COLS: u16 = 40;
+const MIN_ROWS: u16 = 10;
+/// From this width of the main area on, a details panel shows every
+/// column of the selected row beside the table.
+const DETAILS_FROM: u16 = 90;
+const DETAILS_W: u16 = 40;
 
 /// The rail's width.
 const RAIL: u16 = 5;
@@ -73,12 +86,65 @@ fn sortable(s: Screen) -> bool {
 
 /// What the last frame drew where, for the mouse: the sidebar's entries and
 /// the rows of the list in front (its area and the index of its top row).
+/// Everything here comes from the areas the frame was drawn in, so it is
+/// right after any resize; nothing is a fixed coordinate.
 #[derive(Default, Debug)]
 struct Hits {
     nav: Vec<(Rect, Screen)>,
     rows: Option<(Rect, usize)>,
     /// The table's header cells and their columns.
     head: Vec<(Rect, usize)>,
+    /// The dialog in front, if any: while one is open, only it gets the
+    /// mouse (a click elsewhere does nothing, never what lies beneath).
+    modal: Option<Rect>,
+    /// What can be clicked inside it (or on the screen when none is open).
+    clicks: Vec<(Rect, Click)>,
+    /// How far the help overlay can scroll at the size last drawn.
+    help_max: usize,
+}
+
+/// What has the keys and the mouse: a dialog, or the screen itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Screen,
+    Palette,
+    Menu,
+    Order,
+    Form,
+    Picker,
+    Viewer,
+    Confirm,
+    Help,
+}
+
+/// The key an actions-menu entry stands for: its first key ("Enter e" is
+/// Enter).
+fn menu_key(keys: &str) -> Option<KeyCode> {
+    let first = keys.split_whitespace().next()?;
+    match first {
+        "Enter" => Some(KeyCode::Enter),
+        _ => {
+            let mut c = first.chars();
+            match (c.next(), c.next()) {
+                (Some(ch), None) => Some(KeyCode::Char(ch)),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// A clickable thing in a dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Click {
+    /// A button: the key it stands for, so the mouse and the keyboard run
+    /// the same code.
+    Key(KeyCode),
+    /// A form field: its index and the column where its text starts.
+    Field { field: usize, x: u16, cols: u16 },
+    /// An entry of a list in a dialog (palette, picker, order editor).
+    Item(usize),
+    /// A choice field's ◂ or ▸: the previous or next choice.
+    Cycle { field: usize, by: isize },
 }
 
 fn inside(r: Rect, x: u16, y: u16) -> bool {
@@ -366,9 +432,32 @@ pub fn rows(screen: Screen, v: &Value) -> Rows {
                 .flatten()
                 .map(|r| {
                     let kind = s(&r["action"]["type"]);
-                    let action = match r["action"]["upstream"].as_str() {
-                        Some(u) => format!("{kind} → {}", sanitize(u)),
-                        None => kind,
+                    let redirect = &r["middlewares"]["redirect"];
+                    // An origin redirect answers every request before the
+                    // action runs: that is what the route does.
+                    let action = if let Some(to) = redirect["to"].as_str() {
+                        let code = redirect["status"]
+                            .as_u64()
+                            .map_or_else(String::new, |c| format!(" {c}"));
+                        format!("redirect{code} → {}", sanitize(to))
+                    } else {
+                        let action = &r["action"];
+                        match (action["upstream"].as_str(), action["to"].as_str()) {
+                            (Some(u), _) => format!("{kind} → {}", sanitize(u)),
+                            // A redirect to a URL: its status (302 when
+                            // the document leaves it out) and target.
+                            (None, Some(to)) if kind == "redirect" => format!(
+                                "redirect {} → {}{}",
+                                action["status"].as_u64().unwrap_or(302),
+                                sanitize(to),
+                                if action["keep_query"] == true {
+                                    " (+query)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            _ => kind,
+                        }
                     };
                     vec![
                         s(&r["id"]),
@@ -628,6 +717,37 @@ pub fn rows(screen: Screen, v: &Value) -> Rows {
 
 fn arr(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
+}
+
+/// The certificates the gateway serves, from its status: files plus the
+/// managed (ACME) ones already issued; the status's `certificates` counts
+/// only files, so on a server that uses ACME alone it reads 0.
+fn certificate_summary(status: &Value) -> Option<String> {
+    let files = status["certificates"].as_u64();
+    let acme: Vec<&Value> = arr(&status["acme"]).collect();
+    if files.is_none() && acme.is_empty() {
+        return None;
+    }
+    let files = files.unwrap_or(0);
+    let managed = acme.iter().filter(|a| a["state"] == "valid").count() as u64;
+    let waiting = acme.len() as u64 - managed;
+    let mut parts = Vec::new();
+    if files > 0 {
+        parts.push(format!("{files} from files"));
+    }
+    if managed > 0 {
+        parts.push(format!("{managed} managed (ACME)"));
+    }
+    if waiting > 0 {
+        parts.push(format!("{waiting} not issued yet"));
+    }
+    let total = files + managed;
+    // Files alone need no breakdown.
+    Some(if managed == 0 && waiting == 0 {
+        total.to_string()
+    } else {
+        format!("{total} · {}", parts.join(", "))
+    })
 }
 
 /// The middlewares a route sets, by name, in the document's order.
@@ -1132,16 +1252,18 @@ pub fn summary(screen: Screen, v: &Value) -> Vec<String> {
 }
 
 /// Fields of the route form, in order (indexes in [`build::rf`]).
-pub const ROUTE_FIELDS: [&str; 16] = [
+pub const ROUTE_FIELDS: [&str; 18] = [
     "ID",
     "Hosts (comma-separated)",
     "Path prefix",
     "Upstream (forward)",
     "Tenant",
     "Listeners (comma-separated)",
-    "Action: forward, static, redirect_https or respond",
+    "Action: forward, static, redirect_https, redirect or respond",
     "Document root (static or php; a folder on the server)",
-    "Status (redirect_https: empty is 308; respond: required)",
+    "Status (redirect_https: empty is 308; redirect: empty is 302; respond: required, not 3xx)",
+    "Redirect to (redirect: an absolute https:// or http:// URL)",
+    "Keep the query string on the redirect: yes or no",
     "Retry attempts, 2-5 (empty: no retries)",
     "Retry on: connect, timeout=<ms>, statuses (e.g. connect, 502, 503)",
     "Mirror upstream (empty: no mirror)",
@@ -1162,6 +1284,7 @@ fn route_choices(doc: &Value) -> Vec<Vec<String>> {
     let mut c = vec![Vec::new(); ROUTE_FIELDS.len()];
     c[rf::UPSTREAM] = ids("upstreams");
     c[rf::ACTION] = build::ROUTE_ACTIONS.map(String::from).to_vec();
+    c[rf::KEEP_QUERY] = ["no", "yes"].map(String::from).to_vec();
     c[rf::MIRROR] = ids("upstreams");
     c[rf::WAF] = ["off", "detect", "block"].map(String::from).to_vec();
     c
@@ -1576,14 +1699,63 @@ fn read_pem(path: &std::path::Path) -> Result<zeroize::Zeroizing<String>, String
 }
 
 /// Fields of the domain wizard, in order.
-pub const DOMAIN_FIELDS: [&str; 6] = [
+pub const DOMAIN_FIELDS: [&str; 8] = [
     "Domain",
     "Canonical name: www, apex or none",
     "HTTPS: yes or no",
     "Redirect status: 301, 302, 307 or 308",
     "Upstream (an existing one)",
     "… or a new target (host:port)",
+    "… or redirect every name to a URL (https://…; the upstream is then not used)",
+    "Keep the query string on that redirect: yes or no",
 ];
+
+/// The domain wizard asked to redirect the domain to a URL: the
+/// `POST /domains/plan` request that lays out its names, listeners and
+/// certificate (with an existing upstream, or a stand-in target when there
+/// is none, which [`build::domain_as_redirect`] takes away again), and the
+/// `redirect` action its route gets. `None`: no URL, a plain domain.
+pub fn domain_redirect(
+    fields: &[(&'static str, String)],
+    doc: &Value,
+) -> Result<Option<(Value, Value, bool)>, String> {
+    let get = |i: usize| fields.get(i).map_or("", |(_, v)| v.trim());
+    let to = get(6);
+    if to.is_empty() {
+        return Ok(None);
+    }
+    if !get(5).is_empty() {
+        return Err(
+            "a new target or a redirect URL, not both: Ctrl-U clears the one you do not want"
+                .into(),
+        );
+    }
+    ployrix_gateway_config::check_redirect_url(to)
+        .map_err(|why| format!("redirect to {}: {why}", sanitize(to)))?;
+    let keep = build::yes_no_answer(if get(7).is_empty() { "no" } else { get(7) })
+        .map_err(|_| format!("keep the query {:?}: yes or no", get(7)))?;
+    let existing = arr(&doc["upstreams"])
+        .filter_map(|u| u["id"].as_str())
+        .next()
+        .map(str::to_owned);
+    let stand_in = existing.is_none();
+    let mut plan_fields: Vec<(&'static str, String)> = fields.iter().take(6).cloned().collect();
+    plan_fields.resize(6, ("", String::new()));
+    plan_fields[4].1 = existing.unwrap_or_default();
+    // A target nothing will ever reach: the planned upstream is removed.
+    plan_fields[5].1 = if stand_in {
+        "127.0.0.1:9".into()
+    } else {
+        String::new()
+    };
+    let request = domain_request(&plan_fields)?;
+    let status = request["redirect_status"].as_u64().unwrap_or(302);
+    let mut action = json!({"type": "redirect", "to": to, "status": status});
+    if keep {
+        action["keep_query"] = json!(true);
+    }
+    Ok(Some((request, action, stand_in)))
+}
 
 /// The `POST /domains/plan` request from the wizard's fields; the engine
 /// and its checks are the API's (`admin::domains`).
@@ -1611,7 +1783,12 @@ pub fn domain_request(fields: &[(&'static str, String)]) -> Result<Value, String
     match (get(4), get(5)) {
         (u, "") if !u.is_empty() => r["upstream"] = json!(u),
         ("", t) if !t.is_empty() => r["target"] = json!(t),
-        _ => return Err("give an upstream or a new target, not both".into()),
+        _ => {
+            return Err(
+                "give an upstream or a new target, not both: ←→ on Upstream reaches an empty one, or Ctrl-U clears it"
+                    .into(),
+            );
+        }
     }
     Ok(r)
 }
@@ -1965,10 +2142,191 @@ pub fn commands() -> Vec<(String, Command)> {
     v
 }
 
+/// The key that runs `c` (on the screen it belongs to), for the palette.
+fn shortcut(c: &Command) -> String {
+    let k = match c {
+        Command::Go(s) => return screen_key(idx(*s)).replace('·', ""),
+        Command::Refresh => "r",
+        Command::RollbackSelected => "R",
+        Command::Undo => "Z",
+        Command::NewRoute | Command::NewUpstream => "n",
+        Command::AddDomain => "a",
+        Command::SetUpApp => "p",
+        Command::EditRoute | Command::EditUpstream => "e",
+        Command::OrderRoute => "o",
+        Command::DeleteRoute | Command::DeleteUpstream => "d",
+        Command::ImportCertificate | Command::InviteNode | Command::Inspect => "i",
+        Command::RenewCertificate => "n",
+        Command::PurgeCache => "p",
+        Command::ApplySet | Command::RouteContainer => "a",
+        Command::DeleteSet | Command::DeleteRelease | Command::RemoveNode => "x",
+        Command::FixFinding => "f",
+        Command::SyncNodes | Command::ServeRelease => "s",
+        Command::ContainerLabels => "l",
+        Command::BuildMiddleware => "m",
+        Command::EditSelected => "E",
+        Command::Canary | Command::CreateSite => "c",
+        Command::UploadRelease => "u",
+        Command::Quit => "q",
+        Command::EditWhole | Command::ExportConfig | Command::ImportConfig | Command::Migrate => "",
+    };
+    k.to_owned()
+}
+
+/// How well `query` matches `name` as a fuzzy subsequence (case
+/// ignored): `None` if some letter of the query is missing; higher is
+/// better, rewarding letters that follow each other and that start words.
+pub fn fuzzy(query: &str, name: &str) -> Option<i32> {
+    let q: Vec<char> = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .take(64)
+        .collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let n: Vec<char> = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .take(200)
+        .collect();
+    // best[j]: the best score with the query so far ending on n[j]. Every
+    // alignment is weighed, so "dmn" finds "Add a Domain" by its word
+    // start rather than the first d it meets.
+    let start = |j: usize| j == 0 || !n[j - 1].is_alphanumeric();
+    let mut best: Vec<Option<i32>> = n
+        .iter()
+        .enumerate()
+        .map(|(j, c)| {
+            (*c == q[0]).then(|| {
+                1 + if start(j) { 8 } else { 0 } - i32::try_from(j).unwrap_or(99).min(10) / 5
+            })
+        })
+        .collect();
+    for qc in &q[1..] {
+        let mut next = vec![None; n.len()];
+        let mut run: Option<(i32, usize)> = None; // best earlier score and where
+        for j in 0..n.len() {
+            if n[j] == *qc {
+                let mut here: Option<i32> = None;
+                if j > 0
+                    && let Some(p) = best[j - 1]
+                {
+                    here = Some(p + 1 + 6 + if start(j) { 8 } else { 0 });
+                }
+                if let Some((p, at)) = run {
+                    // Letters far apart (across words) weigh less than
+                    // letters close together.
+                    let gap = i32::try_from(j - at - 1).unwrap_or(99).min(20);
+                    let v = p + 1 + if start(j) { 8 } else { 0 } - gap;
+                    here = Some(here.map_or(v, |h| h.max(v)));
+                }
+                next[j] = here;
+            }
+            if let Some(p) = best[j]
+                && run.is_none_or(|(r, _)| p >= r)
+            {
+                run = Some((p, j));
+            }
+        }
+        best = next;
+    }
+    let top = best.into_iter().flatten().max()?;
+    // Shorter names first among equal matches.
+    Some(top * 100 - i32::try_from(n.len()).unwrap_or(100).min(99))
+}
+
+/// The panel's permissions the API asks for when `c` runs (every one of
+/// them), as `GET /api/v1/auth/me` names them. Only a guide for the
+/// palette: the API decides, and a few answers depend on what is changed
+/// (an import that touches certificates also needs `certificates`).
+pub fn needs(c: &Command) -> &'static [&'static str] {
+    match c {
+        Command::Go(_) | Command::Refresh | Command::Quit => &[],
+        Command::Inspect | Command::ContainerLabels | Command::ExportConfig => &["read"],
+        Command::ImportCertificate => &["config_write", "certificates"],
+        Command::RenewCertificate => &["certificates"],
+        // Inviting also needs an owner; the API says so if not.
+        Command::InviteNode | Command::RemoveNode => &["settings"],
+        Command::RollbackSelected
+        | Command::Undo
+        | Command::NewRoute
+        | Command::AddDomain
+        | Command::SetUpApp
+        | Command::EditRoute
+        | Command::OrderRoute
+        | Command::DeleteRoute
+        | Command::PurgeCache
+        | Command::ApplySet
+        | Command::DeleteSet
+        | Command::FixFinding
+        | Command::SyncNodes
+        | Command::ServeRelease
+        | Command::RouteContainer
+        | Command::BuildMiddleware
+        | Command::EditSelected
+        | Command::EditWhole
+        | Command::ImportConfig
+        | Command::Migrate
+        | Command::NewUpstream
+        | Command::EditUpstream
+        | Command::DeleteUpstream
+        | Command::Canary
+        | Command::CreateSite
+        | Command::UploadRelease
+        | Command::DeleteRelease => &["config_write"],
+    }
+}
+
+/// The first permission `c` needs that `perms` lacks; none while the
+/// permissions are not known.
+pub fn lacking(c: &Command, perms: Option<&[String]>) -> Option<&'static str> {
+    let perms = perms?;
+    needs(c)
+        .iter()
+        .find(|n| !perms.iter().any(|p| p == *n))
+        .copied()
+}
+
+/// One palette entry: its name, its command, and the permission it lacks
+/// (shown disabled).
+pub type Entry = (String, Command, Option<&'static str>);
+
+/// The palette's entries for `query`, best match first; those the
+/// credential may not run come after the others.
+pub fn palette_matches(query: &str, perms: Option<&[String]>) -> Vec<Entry> {
+    let mut v: Vec<(i32, usize, Entry)> = commands()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (n, c))| {
+            fuzzy(query, &n).map(|s| {
+                let lack = lacking(&c, perms);
+                (s, i, (n, c, lack))
+            })
+        })
+        .collect();
+    let ranked = !query.trim().is_empty();
+    v.sort_by(|a, b| {
+        a.2.2
+            .is_some()
+            .cmp(&b.2.2.is_some())
+            .then(if ranked {
+                b.0.cmp(&a.0)
+            } else {
+                std::cmp::Ordering::Equal
+            })
+            .then(a.1.cmp(&b.1))
+    });
+    v.into_iter().map(|(_, _, e)| e).collect()
+}
+
 /// A request to the worker thread.
 enum Job {
     /// A screen's data, tagged with the screen's generation.
     Fetch(Screen, u64),
+    /// The credential's permissions (`GET /api/v1/auth/me`).
+    Me,
     /// Prepare a rollback: the target version's document and the running
     /// one, for the preview.
     PreviewRollback(i64),
@@ -1994,6 +2352,16 @@ enum Job {
     },
     /// Ask the API's domain engine for the document with a domain added.
     PlanDomain(Value),
+    /// The domain wizard with a redirect URL: the plan's routes become one
+    /// `redirect` route (see [`build::domain_as_redirect`]), then the
+    /// result is validated like any edited document.
+    PlanDomainRedirect {
+        request: Value,
+        action: Value,
+        stand_in: bool,
+        base: Option<i64>,
+        old: Value,
+    },
     /// Ask the API's preset engine for a route set up for an application.
     PlanApp(Value),
     /// Read the PEM files and import them: the API answers a plan.
@@ -2131,6 +2499,8 @@ pub struct EditRequest {
 
 enum Done {
     Fetched(Screen, u64, Result<Value, String>),
+    /// The answer of `Job::Me`.
+    Me(Result<Value, String>),
     Preview {
         title: String,
         pending: Pending,
@@ -2283,6 +2653,11 @@ pub struct Form {
     /// Why the last Enter was refused (a local check or the API's answer),
     /// shown inside the form, as the panel shows it under its fields.
     pub error: Option<String>,
+    /// The cursor in the field at `at`, a byte offset on a grapheme
+    /// boundary. `None`: the field was just entered from the keyboard (or
+    /// its choice changed) and its whole value is selected, so typing
+    /// replaces it, as in any text field; the cursor shows at its end.
+    pub cursor: Option<usize>,
 }
 
 impl Form {
@@ -2306,6 +2681,7 @@ impl Form {
             folders: Vec::new(),
             secret: None,
             error: None,
+            cursor: None,
         }
     }
 
@@ -2324,6 +2700,102 @@ impl Form {
         self
     }
 
+    /// Moves the focus to field `i`, with the cursor at its end.
+    pub fn focus(&mut self, i: usize) {
+        if i < self.fields.len() {
+            self.at = i;
+            self.cursor = None;
+        }
+    }
+
+    fn masked(&self) -> bool {
+        self.secret.as_ref().is_some_and(|(i, _)| *i == self.at)
+    }
+
+    /// The text of the field in focus (the masked one's secret) and its
+    /// cursor, for an edit.
+    fn with_text<R>(&mut self, op: impl FnOnce(&mut String, &mut usize) -> R) -> Option<R> {
+        let masked = self.masked();
+        let text: &mut String = if masked {
+            let t: &mut String = &mut self.secret.as_mut()?.1.0;
+            // Room for the longest secret up front: growing the string
+            // would leave a copy of what was typed in freed memory.
+            if t.is_empty() && t.capacity() < 512 {
+                t.reserve(512);
+            }
+            t
+        } else {
+            &mut self.fields.get_mut(self.at)?.1
+        };
+        let mut at = self.cursor.unwrap_or(text.len());
+        let r = op(text, &mut at);
+        self.cursor = Some(at);
+        Some(r)
+    }
+
+    /// One editing step in the field in focus.
+    /// Whether the whole value of the field in focus is selected.
+    pub fn all_selected(&self) -> bool {
+        self.cursor.is_none() && self.cursor_at() > 0
+    }
+
+    pub fn edit(&mut self, e: input::Edit) {
+        use input::Edit as E;
+        if self.all_selected() {
+            // On a selection: a deletion removes all of it, a move leaves
+            // the cursor at its start or end.
+            match e {
+                E::Backspace | E::Delete | E::CutToStart | E::CutWord => {
+                    self.with_text(|t, at| {
+                        t.clear();
+                        *at = 0;
+                    });
+                    return;
+                }
+                E::Left | E::WordLeft | E::Home => {
+                    self.cursor = Some(0);
+                    return;
+                }
+                E::Right | E::WordRight | E::End => {
+                    self.cursor = Some(self.cursor_at());
+                    return;
+                }
+                E::CutToEnd => {
+                    self.cursor = Some(self.cursor_at());
+                    return;
+                }
+            }
+        }
+        self.with_text(|t, at| input::apply(t, at, e));
+        self.sync();
+    }
+
+    /// Text typed or pasted at the cursor, within the field's limit (100
+    /// characters for a secret, 1000 for the rest); it replaces a selected
+    /// value.
+    pub fn type_text(&mut self, s: &str) {
+        let max = if self.masked() { 100 } else { 1000 };
+        let replace = self.all_selected();
+        self.with_text(|t, at| {
+            if replace {
+                t.clear();
+                *at = 0;
+            }
+            input::insert(t, at, s, max)
+        });
+        self.sync();
+    }
+
+    /// The cursor in the field in focus, as a byte offset.
+    pub fn cursor_at(&self) -> usize {
+        let len = if self.masked() {
+            self.secret.as_ref().map_or(0, |(_, p)| p.0.len())
+        } else {
+            self.fields.get(self.at).map_or(0, |f| f.1.len())
+        };
+        self.cursor.map_or(len, |c| c.min(len))
+    }
+
     /// Moves field `at` to the next (`by` 1) or previous choice.
     fn cycle(&mut self, by: isize) {
         let Some(c) = self.choices.get(self.at).filter(|c| !c.is_empty()) else {
@@ -2336,6 +2808,21 @@ impl Form {
             None => 0,
         };
         self.fields[self.at].1 = c[next as usize].clone();
+        self.cursor = None;
+        self.sync();
+    }
+
+    /// Choices that follow another field: a route's Status offers what its
+    /// Action takes (no redirect statuses for `respond`).
+    fn sync(&mut self) {
+        if self.kind == FormKind::Route
+            && let (Some(action), Some(slot)) = (
+                self.fields.get(rf::ACTION),
+                self.choices.get_mut(rf::STATUS),
+            )
+        {
+            *slot = build::status_choices(&action.1);
+        }
     }
 }
 
@@ -2579,12 +3066,14 @@ impl std::fmt::Debug for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Fetch(..) => "Job::Fetch",
+            Self::Me => "Job::Me",
             Self::PreviewRollback(..) => "Job::PreviewRollback",
             Self::PreviewUndo => "Job::PreviewUndo",
             Self::Rollback { .. } => "Job::Rollback",
             Self::PreviewChange { .. } => "Job::PreviewChange",
             Self::Apply { .. } => "Job::Apply",
             Self::PlanDomain(..) => "Job::PlanDomain",
+            Self::PlanDomainRedirect { .. } => "Job::PlanDomainRedirect",
             Self::PlanApp(..) => "Job::PlanApp",
             Self::PlanImport(..) => "Job::PlanImport",
             Self::Renew(..) => "Job::Renew",
@@ -2609,6 +3098,7 @@ impl std::fmt::Debug for Done {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Fetched(..) => "Done::Fetched",
+            Self::Me(..) => "Done::Me",
             Self::Preview { .. } => "Done::Preview",
             Self::Changed(..) => "Done::Changed",
             Self::Said(..) => "Done::Said",
@@ -2717,6 +3207,9 @@ pub struct App {
     remembered: [usize; SCREENS],
     /// The key overlay (`?`).
     pub help: bool,
+    /// The first line of the help overlay shown (it scrolls when the
+    /// terminal is shorter than the list of keys).
+    help_scroll: usize,
     /// Upstream responses per second and 5xx per second, one point per
     /// status reading, newest last; and the totals they were taken from.
     rates: std::collections::VecDeque<(f64, f64)>,
@@ -2755,6 +3248,12 @@ pub struct App {
     /// What follows the apply in flight.
     follow: Option<Follow>,
     jobs: mpsc::SyncSender<Job>,
+    /// The credential's permissions, as the panel names them; `None`
+    /// until known.
+    perms: Option<Vec<String>>,
+    /// Jobs sent and not answered yet: the loop waits less for input
+    /// while one is out, so an answer is drawn as soon as it arrives.
+    outstanding: usize,
     /// Opens the live traffic stream while `true` (the reader thread);
     /// `None`: no stream, the Traffic screen polls.
     live: Option<tokio::sync::watch::Sender<bool>>,
@@ -2766,6 +3265,24 @@ pub struct App {
     /// The label builder's form while its answer is shown, so the operator
     /// can change it and build again (as the panel keeps it open).
     parked: Option<Form>,
+    /// Which button of the confirmation has the focus: Apply (`true`) or
+    /// Cancel, the one it opens with.
+    confirm_apply: bool,
+    /// The actions menu (`.` or a right click on a row): the screen's
+    /// keys and the entry selected.
+    pub menu: Option<(Vec<keys::Key>, usize)>,
+    /// Space: the screen in front is not refreshed (and live readings are
+    /// not taken) until Space again, so a row can be read in peace.
+    pub paused: bool,
+    /// When the status line last changed; a message goes after a while so
+    /// the footer shows the screen's keys again.
+    status_seen: (String, Option<Instant>),
+    /// Tab moves the keys between the sidebar (`true`: ↑↓ pick a screen)
+    /// and the screen in front.
+    pub nav_focus: bool,
+    /// The last answer of the panel: when it last answered, and the last
+    /// failure since then (shown in the header).
+    conn: (Option<Instant>, Option<String>),
 }
 
 fn idx(s: Screen) -> usize {
@@ -2785,6 +3302,7 @@ impl App {
             selected: 0,
             remembered: [0; SCREENS],
             help: false,
+            help_scroll: 0,
             mouse: true,
             hits: std::cell::RefCell::default(),
             sort: [None; SCREENS],
@@ -2808,11 +3326,19 @@ impl App {
             pending_follow: None,
             follow: None,
             jobs,
+            perms: None,
+            outstanding: 0,
             live: None,
             live_mode: LiveMode::Off,
             live_at: None,
             live_problem: None,
             parked: None,
+            confirm_apply: false,
+            menu: None,
+            paused: false,
+            status_seen: (String::new(), None),
+            nav_focus: false,
+            conn: (None, None),
         }
     }
 
@@ -2838,6 +3364,9 @@ impl App {
 
     /// What the live reader posted since the last frame.
     pub fn live_msgs(&mut self, msgs: Vec<live::Msg>) {
+        if self.paused {
+            return;
+        }
         for m in msgs {
             // Late messages of a stream that was closed.
             if self.live_mode == LiveMode::Off {
@@ -2919,7 +3448,9 @@ impl App {
     /// worker is gone.
     fn send(&mut self, j: Job) -> bool {
         let ok = self.jobs.try_send(j).is_ok();
-        if !ok {
+        if ok {
+            self.outstanding += 1;
+        } else {
             self.status = "busy; try again".into();
         }
         ok
@@ -2939,6 +3470,29 @@ impl App {
     fn tick(&mut self, now: Instant) {
         self.sync_live();
         self.watch(now);
+        // A message stays 8 s after it last changed (an error 20 s), then
+        // the footer shows the screen's keys again.
+        if self.status != self.status_seen.0 {
+            self.status_seen = (self.status.clone(), Some(now));
+        } else if let Some(t) = self.status_seen.1 {
+            let keep = if self.form.is_some() || self.confirm.is_some() {
+                Duration::from_secs(60)
+            } else if self.status.contains("fail")
+                || self.status.contains("HTTP 4")
+                || self.status.contains("HTTP 5")
+            {
+                Duration::from_secs(20)
+            } else {
+                Duration::from_secs(8)
+            };
+            if !self.status.is_empty() && now.duration_since(t) >= keep {
+                self.status.clear();
+                self.status_seen = (String::new(), None);
+            }
+        }
+        if self.paused {
+            return;
+        }
         let i = idx(self.screen);
         // The stream feeds the Traffic screen; it polls only after the
         // stream failed (or when there is no stream).
@@ -3109,7 +3663,19 @@ impl App {
     }
 
     fn done(&mut self, d: Done) {
+        self.outstanding = self.outstanding.saturating_sub(1);
         match d {
+            // Unknown (an older panel, an error): every command is shown
+            // and the API answers for it.
+            Done::Me(r) => {
+                self.perms = r.ok().and_then(|v| {
+                    v["permissions"].as_array().map(|a| {
+                        a.iter()
+                            .filter_map(|p| p.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                });
+            }
             Done::Fetched(s, generation, r) => {
                 let i = idx(s);
                 if generation != self.generation[i] {
@@ -3132,6 +3698,15 @@ impl App {
                 };
                 if let (Screen::Overview | Screen::Upstreams, Ok(v)) = (s, &r) {
                     self.record_rates(v, Instant::now());
+                }
+                match &r {
+                    Ok(_) => self.conn = (Some(Instant::now()), None),
+                    // The Inspector's questions and screens the token may
+                    // not read say nothing about the connection.
+                    Err(e) if s != Screen::Inspector && !e.contains("HTTP 403") => {
+                        self.conn.1 = Some(e.clone());
+                    }
+                    Err(_) => {}
                 }
                 match (r, &self.data[i]) {
                     (Ok(v), _) => {
@@ -3171,6 +3746,11 @@ impl App {
                     if c.is_empty() {
                         lines.push("no differences from the running configuration".into());
                     }
+                    // The preview covers its form: kept aside again, so Esc
+                    // returns to it and an applied change closes it.
+                    if self.parked.is_none() {
+                        self.parked = self.form.take();
+                    }
                     self.confirm = Some(Confirm {
                         changes,
                         scroll: 0,
@@ -3182,10 +3762,21 @@ impl App {
                 }
                 Err(e) => {
                     self.pending_follow = None;
+                    self.unpark(&e);
                     self.status = e;
                 }
             },
             Done::Said(r) => {
+                match &r {
+                    Ok(_) => {
+                        if self.viewer.is_none() {
+                            self.parked = None;
+                        }
+                    }
+                    Err(e) => {
+                        self.unpark(e);
+                    }
+                }
                 self.status = r.unwrap_or_else(|e| e);
                 for sc in Screen::ALL {
                     self.invalidate(sc);
@@ -3193,10 +3784,30 @@ impl App {
             }
             Done::Ask(r) => match r {
                 Ok(c) => self.confirm = Some(c),
-                Err(e) => self.status = e,
+                Err(e) => {
+                    self.unpark(&e);
+                    self.status = e;
+                }
             },
             Done::Changed(r) => {
                 let ok = r.is_ok();
+                match &r {
+                    Ok(_) => self.parked = None,
+                    Err(e) => {
+                        // A 409 names the newer version: the form keeps what
+                        // was typed; refresh and apply it again. The panel's
+                        // and the gateway's own answers already say so.
+                        let says_what_to_do = e.contains("reload") || e.contains("again");
+                        let e = if e.contains("409") && !says_what_to_do {
+                            format!(
+                                "{e} · another client changed the configuration: Esc, r to refresh, and apply again"
+                            )
+                        } else {
+                            e.clone()
+                        };
+                        self.unpark(&e);
+                    }
+                }
                 self.status = match r {
                     Ok(v) => format!("applied; running version {}", s(&v["version"])),
                     Err(e) => e,
@@ -3243,8 +3854,9 @@ impl App {
                 (Ok(v), parked) => {
                     self.status.clear();
                     self.viewer = Some(v);
-                    // Closing the labels returns to their form.
-                    self.parked = parked;
+                    // Closing the labels returns to their form; any other
+                    // form shown an answer is done.
+                    self.parked = parked.filter(|f| f.kind == FormKind::Labels);
                 }
                 // The API refused the label request: shown in the form,
                 // which stays as it was typed.
@@ -4062,10 +4674,14 @@ impl App {
                 folders: Vec::new(),
                 secret: None,
                 error: None,
+                cursor: None,
             }
             .choices(route_choices(doc))
             .folder(rf::ROOT),
         );
+        if let Some(f) = self.form.as_mut() {
+            f.sync();
+        }
     }
 
     fn open_app_form(&mut self) {
@@ -4132,6 +4748,8 @@ impl App {
             "308".into(),
             upstream,
             String::new(),
+            String::new(),
+            "no".into(),
         ];
         self.form = Some(
             Form {
@@ -4146,16 +4764,22 @@ impl App {
                 folders: Vec::new(),
                 secret: None,
                 error: None,
+                cursor: None,
             }
             .choices(vec![
                 Vec::new(),
                 ["www", "apex", "none"].map(String::from).to_vec(),
                 ["yes", "no"].map(String::from).to_vec(),
                 ["308", "301", "302", "307"].map(String::from).to_vec(),
+                // Empty last: no existing upstream, for a new target.
                 arr(&doc["upstreams"])
                     .filter_map(|u| u["id"].as_str())
                     .map(str::to_owned)
+                    .chain([String::new()])
                     .collect(),
+                Vec::new(),
+                Vec::new(),
+                ["no", "yes"].map(String::from).to_vec(),
             ]),
         );
     }
@@ -4200,6 +4824,7 @@ impl App {
             folders: Vec::new(),
             secret: None,
             error: None,
+            cursor: None,
         });
     }
 
@@ -4224,6 +4849,7 @@ impl App {
             folders: Vec::new(),
             secret: None,
             error: None,
+            cursor: None,
         });
     }
 
@@ -4262,6 +4888,7 @@ impl App {
                 folders: Vec::new(),
                 secret: None,
                 error: None,
+                cursor: None,
             }
         } else {
             Form {
@@ -4276,6 +4903,7 @@ impl App {
                 folders: Vec::new(),
                 secret: None,
                 error: None,
+                cursor: None,
             }
         });
     }
@@ -4405,6 +5033,7 @@ impl App {
             folders: Vec::new(),
             secret: None,
             error: None,
+            cursor: None,
         });
     }
 
@@ -4431,6 +5060,7 @@ impl App {
             folders: Vec::new(),
             secret: None,
             error: None,
+            cursor: None,
         });
     }
 
@@ -4504,7 +5134,53 @@ impl App {
 
     /// Builds the changed document from the form and asks for its
     /// validation and preview; the form stays open on a local error.
+    /// Enter in a form. What was typed is never lost: a form the local
+    /// checks refuse stays open with the reason inside it, and a form
+    /// handed to the API is kept aside until the change is applied, so a
+    /// refused preview or apply (an invalid value, a 409 because another
+    /// client changed the configuration) brings it back as it was typed,
+    /// with the API's answer in it.
     fn submit_form(&mut self) {
+        let Some(before) = self.form.clone() else {
+            return;
+        };
+        let status = self.status.clone();
+        self.submit_form_inner();
+        match &mut self.form {
+            Some(f) if f.kind == before.kind && f.title == before.title => {
+                if self.status != status && !self.status.is_empty() {
+                    f.error = Some(self.status.clone());
+                }
+            }
+            // Another form followed (a chained step): nothing to keep.
+            Some(_) => {}
+            None if before.kind == FormKind::Inspect => {}
+            None => {
+                if self.parked.is_none() {
+                    let mut kept = before;
+                    kept.error = None;
+                    self.parked = Some(kept);
+                }
+            }
+        }
+    }
+
+    /// Brings back the form kept by [`App::submit_form`] with `e` in it.
+    fn unpark(&mut self, e: &str) -> bool {
+        match self.parked.take() {
+            Some(mut f) if self.form.is_none() => {
+                f.error = Some(e.to_owned());
+                self.form = Some(f);
+                true
+            }
+            other => {
+                self.parked = other;
+                false
+            }
+        }
+    }
+
+    fn submit_form_inner(&mut self) {
         let Some(f) = self.form.take() else { return };
         if self.submit_new_kinds(&f) {
             return;
@@ -4628,6 +5304,29 @@ impl App {
             return;
         }
         if f.kind == FormKind::Domain {
+            match domain_redirect(&f.fields, &f.document) {
+                Ok(Some((request, action, stand_in))) => {
+                    let job = Job::PlanDomainRedirect {
+                        request,
+                        action,
+                        stand_in,
+                        base: f.base,
+                        old: f.document.clone(),
+                    };
+                    if self.send(job) {
+                        self.status = "planning the redirect…".into();
+                    } else {
+                        self.form = Some(f);
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.status = e;
+                    self.form = Some(f);
+                    return;
+                }
+            }
             match domain_request(&f.fields) {
                 Ok(r) => {
                     if self.send(Job::PlanDomain(r)) {
@@ -4902,46 +5601,56 @@ impl App {
 
     /// Keys while the form is open.
     fn form_key(&mut self, k: KeyEvent) {
+        use input::Edit;
         let Some(f) = &mut self.form else { return };
         let n = f.fields.len().max(1);
-        let masked = f.secret.as_ref().is_some_and(|(i, _)| *i == f.at);
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let has_choices = f.choices.get(f.at).is_some_and(|c| !c.is_empty());
+        let yes_no = f
+            .choices
+            .get(f.at)
+            .is_some_and(|c| c.len() == 2 && c.iter().all(|x| x == "yes" || x == "no"));
+        let edit = match k.code {
+            KeyCode::Left if ctrl || alt => Some(Edit::WordLeft),
+            KeyCode::Right if ctrl || alt => Some(Edit::WordRight),
+            KeyCode::Left if !has_choices => Some(Edit::Left),
+            KeyCode::Right if !has_choices => Some(Edit::Right),
+            KeyCode::Home => Some(Edit::Home),
+            KeyCode::End => Some(Edit::End),
+            KeyCode::Char('a') if ctrl => Some(Edit::Home),
+            KeyCode::Char('e') if ctrl => Some(Edit::End),
+            KeyCode::Char('b') if alt => Some(Edit::WordLeft),
+            KeyCode::Char('f') if alt => Some(Edit::WordRight),
+            KeyCode::Backspace if ctrl || alt => Some(Edit::CutWord),
+            KeyCode::Char('w') if ctrl => Some(Edit::CutWord),
+            KeyCode::Char('u') if ctrl => Some(Edit::CutToStart),
+            KeyCode::Char('k') if ctrl => Some(Edit::CutToEnd),
+            KeyCode::Backspace => Some(Edit::Backspace),
+            KeyCode::Delete => Some(Edit::Delete),
+            _ => None,
+        };
+        if let Some(e) = edit {
+            f.edit(e);
+            return;
+        }
         match k.code {
             KeyCode::Esc => {
                 self.form = None;
+                self.parked = None;
                 self.status = "cancelled".into();
             }
             KeyCode::Enter => self.submit_form(),
             KeyCode::Char('o') if ctrl => self.open_picker(),
-            KeyCode::Tab | KeyCode::Down => f.at = (f.at + 1) % n,
-            KeyCode::BackTab | KeyCode::Up => f.at = (f.at + n - 1) % n,
+            KeyCode::Tab | KeyCode::Down => f.focus((f.at + 1) % n),
+            KeyCode::BackTab | KeyCode::Up => f.focus((f.at + n - 1) % n),
             KeyCode::Right => f.cycle(1),
             KeyCode::Left => f.cycle(-1),
-            KeyCode::Backspace if masked => {
-                if let Some((_, p)) = &mut f.secret {
-                    p.0.pop();
-                }
-            }
-            KeyCode::Char(ch) if masked && !ch.is_control() => {
-                if let Some((_, p)) = &mut f.secret
-                    && p.0.chars().count() < 100
-                {
-                    p.0.push(ch);
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(x) = f.fields.get_mut(f.at) {
-                    x.1.pop();
-                }
-            }
-            KeyCode::Char(ch)
-                if !ch.is_control()
-                    && !ctrl
-                    && f.fields
-                        .get(f.at)
-                        .is_some_and(|x| x.1.chars().count() < 1000) =>
-            {
-                f.fields[f.at].1.push(ch);
+            // Space flips a yes/no field; elsewhere it is a space.
+            KeyCode::Char(' ') if yes_no => f.cycle(1),
+            KeyCode::Char(ch) if !ch.is_control() && !ctrl && !alt => {
+                let mut b = [0u8; 4];
+                f.type_text(ch.encode_utf8(&mut b));
             }
             _ => {}
         }
@@ -5052,8 +5761,19 @@ impl App {
             return true;
         }
         if self.help {
-            // Any key closes the overlay; it does nothing else.
-            self.help = false;
+            // The scroll keys move a list taller than the terminal; any
+            // other key closes the overlay and does nothing else.
+            let max = self.hits.borrow().help_max;
+            let at = &mut self.help_scroll;
+            match k.code {
+                KeyCode::Down | KeyCode::Char('j') => *at = (*at + 1).min(max),
+                KeyCode::Up | KeyCode::Char('k') => *at = at.saturating_sub(1),
+                KeyCode::PageDown | KeyCode::Char(' ') => *at = (*at + PAGE).min(max),
+                KeyCode::PageUp => *at = at.saturating_sub(PAGE),
+                KeyCode::Home | KeyCode::Char('g') => *at = 0,
+                KeyCode::End | KeyCode::Char('G') => *at = max,
+                _ => self.help = false,
+            }
             return false;
         }
         if let Some(c) = &mut self.confirm {
@@ -5076,11 +5796,29 @@ impl App {
                     c.scroll = c.scroll.saturating_sub(PAGE);
                     return false;
                 }
-                _ => {}
+                KeyCode::Home => {
+                    c.scroll = 0;
+                    return false;
+                }
+                KeyCode::End => {
+                    c.scroll = last;
+                    return false;
+                }
+                // The buttons: Cancel has the focus when the dialog opens.
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                    self.confirm_apply = !self.confirm_apply;
+                    return false;
+                }
+                KeyCode::Char('y' | 'Y' | 'n' | 'N' | 'q') | KeyCode::Esc | KeyCode::Enter => {}
+                // Anything else is not an answer: the dialog stays.
+                _ => return false,
             }
         }
         if let Some(c) = self.confirm.take() {
-            if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+            let apply = matches!(k.code, KeyCode::Char('y' | 'Y'))
+                || (k.code == KeyCode::Enter && self.confirm_apply);
+            self.confirm_apply = false;
+            if apply {
                 let job = match c.pending {
                     Pending::Rollback { version } => {
                         self.status = format!("rolling back to version {version}…");
@@ -5134,7 +5872,21 @@ impl App {
                 self.send(job);
             } else {
                 self.pending_follow = None;
-                self.status = "cancelled".into();
+                // Esc on a preview opened from a form goes back to that
+                // form, as it was typed, to change it (Esc there closes
+                // it); n drops the change.
+                let back = if k.code == KeyCode::Esc {
+                    self.parked.take()
+                } else {
+                    None
+                };
+                self.parked = None;
+                if let Some(f) = back {
+                    self.form = Some(f);
+                    self.status = "not applied; back to the form (Esc closes it)".into();
+                } else {
+                    self.status = "cancelled".into();
+                }
             }
             return false;
         }
@@ -5177,30 +5929,74 @@ impl App {
             self.order_key(k);
             return false;
         }
+        if let Some((items, sel)) = &mut self.menu {
+            let n = items.len();
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('.') => self.menu = None,
+                KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(n.saturating_sub(1)),
+                KeyCode::Enter => {
+                    let key = items.get(*sel).and_then(|(k, _, _)| menu_key(k));
+                    self.menu = None;
+                    if let Some(code) = key {
+                        return self.key(KeyEvent::new(code, KeyModifiers::NONE));
+                    }
+                }
+                // The key itself runs the entry, as on the screen.
+                _ => {
+                    self.menu = None;
+                    return self.key(k);
+                }
+            }
+            return false;
+        }
         if let Some((q, sel)) = &mut self.palette {
-            let cmds: Vec<(String, Command)> = commands()
-                .into_iter()
-                .filter(|(n, _)| n.to_lowercase().contains(&q.to_lowercase()))
-                .collect();
+            let cmds = palette_matches(q, self.perms.as_deref());
             match k.code {
                 KeyCode::Esc => self.palette = None,
                 KeyCode::Up => *sel = sel.saturating_sub(1),
-                KeyCode::Down => *sel = (*sel + 1).min(cmds.len().saturating_sub(1)),
+                KeyCode::Down | KeyCode::Tab => {
+                    *sel = (*sel + 1).min(cmds.len().saturating_sub(1));
+                }
+                KeyCode::BackTab => *sel = sel.saturating_sub(1),
+                KeyCode::PageUp => *sel = sel.saturating_sub(PAGE),
+                KeyCode::PageDown => *sel = (*sel + PAGE).min(cmds.len().saturating_sub(1)),
+                KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    *sel = (*sel + 1).min(cmds.len().saturating_sub(1));
+                }
+                KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    *sel = sel.saturating_sub(1);
+                }
+                KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    q.clear();
+                    *sel = 0;
+                }
                 KeyCode::Backspace => {
                     q.pop();
                     *sel = 0;
                 }
-                KeyCode::Char(ch) => {
+                KeyCode::Char(ch)
+                    if !k.modifiers.contains(KeyModifiers::CONTROL)
+                        && !ch.is_control()
+                        && q.chars().count() < 100 =>
+                {
                     q.push(ch);
                     *sel = 0;
                 }
-                KeyCode::Enter => {
-                    let pick = cmds.get(*sel).map(|(_, c)| c.clone());
-                    self.palette = None;
-                    if let Some(c) = pick {
+                KeyCode::Enter => match cmds.get(*sel) {
+                    // Kept open: the operator sees why and picks another.
+                    Some((n, _, Some(lack))) => {
+                        self.status = format!(
+                            "{n}: this credential lacks the {lack} permission (ask an owner or use another token)"
+                        );
+                    }
+                    Some((_, c, None)) => {
+                        let c = c.clone();
+                        self.palette = None;
                         return self.run(c);
                     }
-                }
+                    None => self.palette = None,
+                },
                 _ => {}
             }
             return false;
@@ -5222,9 +6018,47 @@ impl App {
             return false;
         }
         let i = idx(self.screen);
+        if self.nav_focus {
+            let n = Screen::ALL.len();
+            match k.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.go(Screen::ALL[(i + n - 1) % n]);
+                    return false;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.go(Screen::ALL[(i + 1) % n]);
+                    return false;
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.go(Screen::ALL[0]);
+                    return false;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.go(Screen::ALL[n - 1]);
+                    return false;
+                }
+                KeyCode::Enter
+                | KeyCode::Right
+                | KeyCode::Char('l')
+                | KeyCode::Esc
+                | KeyCode::Tab
+                | KeyCode::BackTab => {
+                    self.nav_focus = false;
+                    return false;
+                }
+                _ => {}
+            }
+        }
         match k.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.nav_focus = true;
+                return false;
+            }
             KeyCode::Char('q') => return true,
-            KeyCode::Char('?') | KeyCode::F(1) => self.help = true,
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                self.help = true;
+                self.help_scroll = 0;
+            }
             KeyCode::Char('>') => self.resort(1),
             KeyCode::Char('<') => self.resort(-1),
             KeyCode::Char('S') => self.resort(0),
@@ -5245,6 +6079,16 @@ impl App {
             KeyCode::Enter if self.screen == Screen::Diagnostics => self.fix_selected_finding(),
             KeyCode::Enter if self.screen == Screen::Containers => self.open_container_route(),
             KeyCode::Enter if self.screen == Screen::Sites => self.open_serve_form(),
+            // Elsewhere Enter opens the selected row whole, as text to read
+            // and copy (an audit entry, a version, a certificate).
+            KeyCode::Enter
+                if !matches!(
+                    self.screen,
+                    Screen::Inspector | Screen::Overview | Screen::Topology
+                ) =>
+            {
+                self.show_row();
+            }
             KeyCode::PageDown => {
                 self.selected = (self.selected + PAGE).min(self.visible_len().saturating_sub(1));
             }
@@ -5253,12 +6097,22 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => {
                 self.selected = self.visible_len().saturating_sub(1);
             }
-            KeyCode::Char(':') | KeyCode::Char('p')
+            KeyCode::Char(':') | KeyCode::Char('p') | KeyCode::Char('k')
                 if k.code == KeyCode::Char(':') || k.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 self.palette = Some((String::new(), 0));
             }
             KeyCode::Char('/') => self.filtering = true,
+            KeyCode::Char('.') => self.open_menu(),
+            KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                self.status = if self.paused {
+                    "paused: this screen is not refreshed; Space resumes".into()
+                } else {
+                    self.invalidate(self.screen);
+                    "resumed".into()
+                };
+            }
             KeyCode::Char('r') if self.screen == Screen::Inspector => {
                 match self.inspect_last.clone() {
                     Some(q) => {
@@ -5310,8 +6164,8 @@ impl App {
             KeyCode::Char('x') if self.screen == Screen::Sites => self.delete_selected_release(),
             KeyCode::Char('i') if self.screen == Screen::Nodes => self.open_invite_form(),
             KeyCode::Char('x') if self.screen == Screen::Nodes => self.remove_selected_node(),
-            KeyCode::Tab | KeyCode::Right => self.go(Screen::ALL[(i + 1) % Screen::ALL.len()]),
-            KeyCode::BackTab | KeyCode::Left => {
+            KeyCode::Right => self.go(Screen::ALL[(i + 1) % Screen::ALL.len()]),
+            KeyCode::Left => {
                 self.go(Screen::ALL[(i + Screen::ALL.len() - 1) % Screen::ALL.len()]);
             }
             KeyCode::Char(d @ '0'..='9') => {
@@ -5354,6 +6208,202 @@ impl App {
         }
     }
 
+    /// The selected row in the viewer: every column on a line of its own,
+    /// sanitized, the mouse off so it can be selected and copied.
+    fn show_row(&mut self) {
+        let Some(r) = self.rows() else { return };
+        let vis = self.shown(&r.rows);
+        let Some(cells) = vis.get(self.selected) else {
+            self.status = "no row selected".into();
+            return;
+        };
+        let w = r
+            .head
+            .iter()
+            .map(|h| h.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(5);
+        let lines = r
+            .head
+            .iter()
+            .zip(cells.iter())
+            .map(|(h, c)| {
+                let h = if h.is_empty() { "STATE" } else { h };
+                format!(" {h:<w$}  {}", sanitize(c))
+            })
+            .collect();
+        self.viewer = Some(Viewer {
+            title: format!(
+                "{} · row {} of {}",
+                self.screen.title(),
+                self.selected + 1,
+                vis.len()
+            ),
+            lines,
+            scroll: 0,
+        });
+    }
+
+    /// Opens the actions menu: the keys of the screen in front.
+    fn open_menu(&mut self) {
+        let items: Vec<keys::Key> = keys::on(self.screen).to_vec();
+        if items.is_empty() {
+            self.status = format!(
+                "{} has no actions of its own; : lists every command",
+                self.screen.title()
+            );
+            return;
+        }
+        self.menu = Some((items, 0));
+    }
+
+    /// The dialog in front, in the order [`App::key`] gives them keys.
+    fn layer(&self) -> Layer {
+        if self.help {
+            Layer::Help
+        } else if self.confirm.is_some() {
+            Layer::Confirm
+        } else if self.viewer.is_some() {
+            Layer::Viewer
+        } else if self.picker.is_some() {
+            Layer::Picker
+        } else if self.form.is_some() {
+            Layer::Form
+        } else if self.order.is_some() {
+            Layer::Order
+        } else if self.menu.is_some() {
+            Layer::Menu
+        } else if self.palette.is_some() {
+            Layer::Palette
+        } else {
+            Layer::Screen
+        }
+    }
+
+    /// The mouse in a dialog: only the dialog in front gets it; a click
+    /// outside it does nothing.
+    fn dialog_mouse(&mut self, layer: Layer, m: MouseEvent) -> bool {
+        let (modal, hit) = {
+            let h = self.hits.borrow();
+            let hit = h
+                .clicks
+                .iter()
+                .find(|(r, _)| inside(*r, m.column, m.row))
+                .map(|(r, c)| (*r, *c));
+            (h.modal, hit)
+        };
+        let wheel = match m.kind {
+            MouseEventKind::ScrollDown => Some(true),
+            MouseEventKind::ScrollUp => Some(false),
+            _ => None,
+        };
+        if let Some(down) = wheel {
+            let code = if down { KeyCode::Down } else { KeyCode::Up };
+            match layer {
+                Layer::Help | Layer::Confirm | Layer::Viewer => {
+                    for _ in 0..WHEEL {
+                        self.key(KeyEvent::new(code, KeyModifiers::NONE));
+                    }
+                }
+                // One field, entry or row per notch.
+                _ => {
+                    self.key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+            }
+            return false;
+        }
+        if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return false;
+        }
+        if layer == Layer::Help {
+            self.help = false;
+            return false;
+        }
+        if !modal.is_some_and(|r| inside(r, m.column, m.row)) {
+            return false;
+        }
+        match hit {
+            Some((_, Click::Key(code))) => {
+                return self.key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            Some((_, Click::Cycle { field, by })) => {
+                if let Some(f) = &mut self.form {
+                    f.focus(field);
+                    f.cycle(by);
+                }
+            }
+            Some((r, Click::Field { field, x, cols })) => {
+                if let Some(f) = &mut self.form {
+                    // A click on the value of a choice field in focus picks
+                    // the next choice.
+                    if f.at == field
+                        && m.row == r.y + 1
+                        && f.choices.get(field).is_some_and(|c| !c.is_empty())
+                    {
+                        f.cycle(1);
+                        return false;
+                    }
+                    if f.at != field {
+                        f.focus(field);
+                    }
+                    // A click on the value line puts the cursor there.
+                    if m.row == r.y + 1 && m.column >= x {
+                        let masked = f.masked();
+                        let text = if masked {
+                            f.secret
+                                .as_ref()
+                                .map(|(_, p)| p.0.as_str().to_owned())
+                                .unwrap_or_default()
+                        } else {
+                            f.fields.get(field).map(|x| x.1.clone()).unwrap_or_default()
+                        };
+                        let at = f.cursor_at();
+                        f.cursor = Some(input::at_column(
+                            &text,
+                            at,
+                            usize::from(cols),
+                            usize::from(m.column - x),
+                        ));
+                    }
+                }
+            }
+            Some((_, Click::Item(i))) => {
+                let again = match layer {
+                    Layer::Palette => self
+                        .palette
+                        .as_mut()
+                        .map(|(_, sel)| std::mem::replace(sel, i) == i),
+                    Layer::Menu => self
+                        .menu
+                        .as_mut()
+                        .map(|(_, sel)| std::mem::replace(sel, i) == i),
+                    Layer::Picker => self
+                        .picker
+                        .as_mut()
+                        .map(|p| std::mem::replace(&mut p.at, i) == i),
+                    Layer::Order => self
+                        .order
+                        .as_mut()
+                        .map(|o| std::mem::replace(&mut o.at, i) == i),
+                    _ => None,
+                };
+                // A second click on the selected entry opens it (the order
+                // editor turns it on or off).
+                if again == Some(true) {
+                    let code = if layer == Layer::Order {
+                        KeyCode::Char(' ')
+                    } else {
+                        KeyCode::Enter
+                    };
+                    return self.key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+            }
+            None => {}
+        }
+        false
+    }
+
     /// Whether the terminal should report the mouse now: not while text is
     /// shown to be copied (an invite code, labels) or when turned off.
     pub fn wants_mouse(&self) -> bool {
@@ -5361,23 +6411,37 @@ impl App {
     }
 
     /// A click picks a screen in the sidebar or a row; a click on the
-    /// selected row acts like `Enter`. The wheel moves the selection.
+    /// selected row acts like `Enter`, a right click opens the row's
+    /// actions. The wheel moves the selection. In a dialog the mouse goes
+    /// to the dialog alone ([`App::dialog_mouse`]).
     pub fn mouse_event(&mut self, m: MouseEvent) -> bool {
-        if self.help {
-            if matches!(m.kind, MouseEventKind::Down(_)) {
-                self.help = false;
+        let layer = self.layer();
+        if layer != Layer::Screen {
+            return self.dialog_mouse(layer, m);
+        }
+        if let MouseEventKind::Down(MouseButton::Right) = m.kind {
+            let rows = self.hits.borrow().rows;
+            if let Some((r, first)) = rows
+                && inside(r, m.column, m.row)
+            {
+                let n = first + usize::from(m.row - r.y);
+                if n < self.visible_len() {
+                    self.selected = n;
+                    self.open_menu();
+                }
             }
             return false;
         }
-        let overlay = self.confirm.is_some()
-            || self.form.is_some()
-            || self.order.is_some()
-            || self.palette.is_some()
-            || self.picker.is_some()
-            || self.viewer.is_some()
-            || self.filtering;
-        if overlay {
-            return false;
+        let clicked = {
+            let h = self.hits.borrow();
+            h.clicks
+                .iter()
+                .find(|(r, _)| inside(*r, m.column, m.row))
+                .map(|(_, c)| *c)
+        };
+        if let (MouseEventKind::Down(MouseButton::Left), Some(Click::Key(code))) = (m.kind, clicked)
+        {
+            return self.key(KeyEvent::new(code, KeyModifiers::NONE));
         }
         match m.kind {
             MouseEventKind::ScrollDown => {
@@ -5439,17 +6503,45 @@ impl App {
         let area = f.area();
         *self.hits.borrow_mut() = Hits::default();
         brand::paint(f, area);
+        if area.width < MIN_COLS || area.height < MIN_ROWS {
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::styled(
+                        "Terminal too small",
+                        Style::new().fg(WARN).add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(format!(
+                        "{}×{}; needs {MIN_COLS}×{MIN_ROWS}.",
+                        area.width, area.height
+                    )),
+                    Line::styled("Resize it, or q quits.", Style::new().fg(MUTED)),
+                ])
+                .wrap(Wrap { trim: true }),
+                area,
+            );
+            brand::finish(f);
+            return;
+        }
         let nav = Nav::for_width(area.width);
-        let [body, foot] =
-            Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+        let [head, body, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        self.draw_header(f, head);
         let (side, main) = match nav {
             Nav::Bar => {
                 let [top, main] =
                     Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
                 (top, main)
             }
-            Nav::Rail | Nav::Full => {
-                let w = if nav == Nav::Rail { RAIL } else { 20 };
+            Nav::Rail | Nav::Compact | Nav::Full => {
+                let w = match nav {
+                    Nav::Rail => RAIL,
+                    Nav::Compact => 18,
+                    _ => 20,
+                };
                 let [side, main] =
                     Layout::horizontal([Constraint::Length(w), Constraint::Min(20)]).areas(body);
                 (side, main)
@@ -5458,47 +6550,252 @@ impl App {
         if nav == Nav::Rail {
             self.draw_rail(f, side);
         } else {
-            self.draw_nav(f, side, nav == Nav::Bar);
+            self.draw_nav(f, side, nav == Nav::Bar, nav == Nav::Compact);
         }
-        self.draw_main(f, main);
-        let target = format!(" {} ", sanitize(&self.target));
-        let help = if self.filtering {
-            format!("filter: {}▏  Enter keep · Esc clear", self.filter)
-        } else if !self.status.is_empty() {
-            self.status.clone()
+        // Main area with a gap after the sidebar; the details panel on
+        // wide terminals.
+        let main = if nav == Nav::Bar {
+            main
         } else {
-            let room = usize::from(foot.width).saturating_sub(target.chars().count() + 1);
-            keys::footer(self.screen, room)
+            Rect {
+                x: main.x + 1,
+                width: main.width.saturating_sub(1),
+                ..main
+            }
+        };
+        let (main, details) = if main.width >= DETAILS_FROM + DETAILS_W && self.has_details() {
+            let [m, d] = Layout::horizontal([Constraint::Min(40), Constraint::Length(DETAILS_W)])
+                .areas(main);
+            (m, Some(d))
+        } else {
+            (main, None)
+        };
+        self.draw_main(f, main);
+        if let Some(d) = details {
+            self.draw_details(f, d);
+        }
+        let help = if self.filtering {
+            format!("/ {}▏  Enter keeps · Esc clears", sanitize(&self.filter))
+        } else if !self.status.is_empty() {
+            sanitize(&self.status)
+        } else {
+            keys::footer(self.screen, usize::from(foot.width).saturating_sub(2))
+        };
+        let st = if self.status.contains("fail")
+            || self.status.contains("HTTP 4")
+            || self.status.contains("HTTP 5")
+            || self.status.contains("refused")
+        {
+            Style::new().fg(BAD)
+        } else {
+            Style::new().fg(MUTED)
         };
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(target, Style::new().fg(brand::FG).bg(brand::BAR)),
-                Span::styled(format!(" {help}"), Style::new().fg(MUTED)),
-            ])),
+            Paragraph::new(Line::from(vec![Span::styled(format!(" {help}"), st)])),
             foot,
         );
+        // Dialogs sit between the header and the status line, which stay
+        // readable; the viewer alone takes the whole screen (to copy).
+        let screen = area;
+        let area = Rect {
+            y: area.y + 1,
+            height: area.height.saturating_sub(2),
+            ..area
+        };
         if let Some((q, sel)) = &self.palette {
-            draw_palette(f, area, q, *sel);
+            draw_palette(
+                f,
+                area,
+                (q, *sel),
+                self.perms.as_deref(),
+                &mut self.hits.borrow_mut(),
+            );
         }
         if let Some(form) = &self.form {
-            draw_form(f, area, form);
+            draw_form(f, area, form, &mut self.hits.borrow_mut());
+        }
+        if let Some((items, sel)) = &self.menu {
+            draw_menu(
+                f,
+                area,
+                self.screen,
+                items,
+                *sel,
+                &mut self.hits.borrow_mut(),
+            );
         }
         if let Some(p) = &self.picker {
-            draw_picker(f, area, p);
+            draw_picker(f, area, p, &mut self.hits.borrow_mut());
         }
         if let Some(v) = &self.viewer {
-            draw_viewer(f, area, v);
+            draw_viewer(f, screen, v);
+            let mut h = self.hits.borrow_mut();
+            h.modal = Some(screen);
+            h.clicks.clear();
         }
         if let Some(o) = &self.order {
-            draw_order(f, area, o);
+            draw_order(f, area, o, &mut self.hits.borrow_mut());
         }
         if let Some(c) = &self.confirm {
-            draw_confirm(f, area, c);
+            draw_confirm(f, area, c, self.confirm_apply, &mut self.hits.borrow_mut());
         }
         if self.help {
-            draw_help(f, area, self.screen);
+            let max = draw_help(f, area, self.screen, self.help_scroll);
+            let mut h = self.hits.borrow_mut();
+            h.modal = Some(area);
+            h.clicks.clear();
+            h.help_max = max;
         }
         brand::finish(f);
+    }
+
+    /// The header: product, panel address, whether the panel answers,
+    /// the gateway's state, and what is paused or live. Every state is a
+    /// word as well as a colour.
+    fn draw_header(&self, f: &mut Frame, area: Rect) {
+        let now = Instant::now();
+        let mut spans = vec![
+            Span::styled(" ● ", Style::new().fg(brand::BRAND)),
+            Span::styled(
+                "Ployrix Gateway",
+                Style::new().fg(brand::FG).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::new()),
+        ];
+        let (conn, tone) = match &self.conn {
+            (None, Some(_)) => ("✕ unreachable".to_owned(), BAD),
+            (Some(t), Some(_)) => (
+                format!("▲ stale {} s", now.duration_since(*t).as_secs()),
+                WARN,
+            ),
+            (Some(_), None) => ("● connected".to_owned(), OK),
+            (None, None) => ("… connecting".to_owned(), MUTED),
+        };
+        spans.push(Span::styled(conn, Style::new().fg(tone)));
+        let status =
+            [Screen::Overview, Screen::Upstreams]
+                .iter()
+                .find_map(|s| match &self.data[idx(*s)] {
+                    Data::Ready(v) => Some(v.clone()),
+                    _ => None,
+                });
+        if let Some(v) = status {
+            let ok = v["config_error"].is_null();
+            spans.push(Span::styled("  gateway ", Style::new().fg(MUTED)));
+            spans.push(Span::styled(
+                if ok {
+                    "● running"
+                } else {
+                    "✕ configuration error"
+                },
+                Style::new().fg(if ok { OK } else { BAD }),
+            ));
+            if !v["revision"].is_null() {
+                spans.push(Span::styled(
+                    format!("  rev {}", sanitize(&s(&v["revision"]))),
+                    Style::new().fg(MUTED),
+                ));
+            }
+        }
+        if self.paused {
+            spans.push(Span::styled(
+                "  ⏸ PAUSED",
+                Style::new().fg(WARN).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if self.screen == Screen::Traffic {
+            spans.push(Span::styled(
+                format!("  {}", self.traffic_mode(now)),
+                Style::new().fg(brand::BUSY),
+            ));
+        }
+        let left: usize = spans.iter().map(|x| input::width(&x.content)).sum();
+        let target = sanitize(&self.target);
+        let right = format!("{target}  ? keys · Ctrl-K commands ");
+        let room = usize::from(area.width).saturating_sub(left);
+        let right = if input::width(&right) + 2 <= room {
+            right
+        } else if input::width(&target) + 3 <= room {
+            format!("{target} ")
+        } else {
+            String::new()
+        };
+        let pad = room.saturating_sub(input::width(&right));
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(right, Style::new().fg(MUTED)));
+        f.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::new().bg(brand::SIDEBAR)),
+            area,
+        );
+    }
+
+    /// Whether the screen in front is a table whose selected row the
+    /// details panel can show.
+    fn has_details(&self) -> bool {
+        !matches!(
+            self.screen,
+            Screen::Overview | Screen::Topology | Screen::Inspector
+        ) && matches!(self.data[idx(self.screen)], Data::Ready(_))
+    }
+
+    /// Every column of the selected row, one under the other, with what
+    /// the screen's keys can do with it.
+    fn draw_details(&self, f: &mut Frame, area: Rect) {
+        let Data::Ready(v) = &self.data[idx(self.screen)] else {
+            return;
+        };
+        let r = rows(self.screen, v);
+        let vis = self.shown(&r.rows);
+        let mut lines = Vec::new();
+        match vis.get(self.selected) {
+            Some(cells) => {
+                for (h, c) in r.head.iter().zip(cells.iter()) {
+                    let head = if h.is_empty() { "state" } else { h };
+                    lines.push(Line::styled(
+                        format!(" {}", head.to_lowercase()),
+                        Style::new().fg(MUTED),
+                    ));
+                    let st = match table::tone(h, c) {
+                        Tone::Good => Style::new().fg(OK),
+                        Tone::Warn => Style::new().fg(WARN),
+                        Tone::Bad => Style::new().fg(BAD).add_modifier(Modifier::BOLD),
+                        Tone::Quiet => Style::new().fg(MUTED),
+                        Tone::Plain => Style::new().fg(brand::FG),
+                    };
+                    let text = if c.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        sanitize(c)
+                    };
+                    lines.push(Line::styled(format!("   {text}"), st));
+                }
+            }
+            None => lines.push(Line::styled(" nothing selected", Style::new().fg(MUTED))),
+        }
+        let acts = keys::on(self.screen);
+        if !acts.is_empty() {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                " actions  (. or right click)",
+                Style::new().fg(MUTED),
+            ));
+            for (k, _, what) in acts.iter().take(8) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("   {k:<8}"), Style::new().fg(brand::BRAND_INK)),
+                    Span::styled(what.to_string(), Style::new().fg(brand::FG)),
+                ]));
+            }
+        }
+        f.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+                Block::new()
+                    .borders(ratatui::widgets::Borders::LEFT)
+                    .border_style(Style::new().fg(brand::BAR))
+                    .title(" Details ")
+                    .style(Style::new().bg(brand::BG)),
+            ),
+            area,
+        );
     }
 
     /// The sidebar as a rail: the brand dot, then each screen's key and
@@ -5536,7 +6833,7 @@ impl App {
         f.render_widget(Paragraph::new(lines), area);
     }
 
-    fn draw_nav(&self, f: &mut Frame, area: Rect, narrow: bool) {
+    fn draw_nav(&self, f: &mut Frame, area: Rect, narrow: bool, compact: bool) {
         if narrow {
             let mut x = area.x;
             let mut hits = self.hits.borrow_mut();
@@ -5571,7 +6868,9 @@ impl App {
         let inner = area.inner(ratatui::layout::Margin::new(1, 1));
         let entries = Screen::ALL.len() as u16;
         let mut head: Vec<Line> = Vec::new();
-        if inner.height >= brand::MARK_SIZE.1 + 1 + entries {
+        if compact {
+            // The header names the product; the list starts at the top.
+        } else if inner.height >= brand::MARK_SIZE.1 + 1 + entries {
             head.extend(brand::logo("Gateway", None));
         } else {
             head.push(Line::from(vec![
@@ -5580,7 +6879,9 @@ impl App {
                 Span::styled(" Gateway", Style::new().fg(MUTED)),
             ]));
         }
-        head.push(Line::raw(""));
+        if !compact {
+            head.push(Line::raw(""));
+        }
         let [top, list] =
             Layout::vertical([Constraint::Length(head.len() as u16), Constraint::Min(1)])
                 .areas(inner);
@@ -5599,11 +6900,21 @@ impl App {
             .enumerate()
             .map(|(n, s)| {
                 let width = usize::from(inner.width);
-                let badge = self.badge(*s).map(|(n, c)| (format!(" ●{n}"), c));
+                let badge = self.badge(*s).map(|(n, c)| {
+                    (
+                        if compact {
+                            " ●".to_owned()
+                        } else {
+                            format!(" ●{n}")
+                        },
+                        c,
+                    )
+                });
                 let badge_w = badge.as_ref().map_or(0, |(t, _)| t.chars().count());
                 if *s == self.screen {
                     // The whole row in brand orange.
-                    let label = format!(" {} {}", screen_key(n), s.title());
+                    let mark = if self.nav_focus { '›' } else { ' ' };
+                    let label = format!("{mark}{} {}", screen_key(n), s.title());
                     let w = width.saturating_sub(badge_w);
                     let mut spans =
                         vec![Span::styled(format!("{label:<w$}"), brand::nav_selected())];
@@ -5706,6 +7017,7 @@ impl App {
                     f.render_widget(
                         Paragraph::new(msg)
                             .style(Style::new().fg(MUTED))
+                            .wrap(Wrap { trim: true })
                             .block(block),
                         area,
                     );
@@ -5949,14 +7261,18 @@ impl App {
         if !listeners.is_empty() {
             lines.push(row("Listeners", listeners.join(", "), Style::new()));
         }
-        for (label, key) in [
-            ("Routes", "routes"),
-            ("Certificates", "certificates"),
-            ("Open connections", "open_connections"),
-        ] {
-            if !v[key].is_null() {
-                lines.push(row(label, s(&v[key]), Style::new()));
-            }
+        if !v["routes"].is_null() {
+            lines.push(row("Routes", s(&v["routes"]), Style::new()));
+        }
+        if let Some(text) = certificate_summary(v) {
+            lines.push(row("Certificates", text, Style::new()));
+        }
+        if !v["open_connections"].is_null() {
+            lines.push(row(
+                "Open connections",
+                s(&v["open_connections"]),
+                Style::new(),
+            ));
         }
         // Responses and 5xx per second over the last readings.
         if let Some((rps, fps)) = self.rates.back().copied() {
@@ -6101,47 +7417,144 @@ fn window(at: usize, len: usize, visible: usize) -> usize {
     at.saturating_sub(visible / 2).min(len - visible)
 }
 
-fn draw_palette(f: &mut Frame, area: Rect, q: &str, sel: usize) {
-    let r = centered(area, 64, 16);
+fn draw_palette(
+    f: &mut Frame,
+    area: Rect,
+    (q, sel): (&str, usize),
+    perms: Option<&[String]>,
+    hits: &mut Hits,
+) {
+    let r = centered(area, 72, 18);
     brand::paint(f, r);
-    let cmds: Vec<String> = commands()
-        .into_iter()
-        .map(|(n, _)| n)
-        .filter(|n| n.to_lowercase().contains(&q.to_lowercase()))
-        .collect();
-    let visible = usize::from(r.height.saturating_sub(2));
-    let first = window(sel, cmds.len(), visible);
-    let items: Vec<ListItem> = cmds
-        .iter()
-        .enumerate()
-        .skip(first)
-        .take(visible)
-        .map(|(k, n)| {
-            let st = if k == sel {
-                brand::selected()
-            } else {
-                Style::new()
-            };
-            ListItem::new(n.clone()).style(st)
-        })
-        .collect();
+    hits.modal = Some(r);
+    hits.clicks.clear();
+    let cmds = palette_matches(q, perms);
+    let inner = r.inner(ratatui::layout::Margin::new(1, 1));
+    let [input_row, list, foot] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let v = input::view(
+        &sanitize(q),
+        q.len(),
+        usize::from(input_row.width.saturating_sub(4)),
+        false,
+    );
     f.render_widget(
-        List::new(items).block(
-            Block::bordered()
-                .title(format!(" › {q}▏ "))
-                .border_style(brand::focus()),
-        ),
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(" › ", Style::new().fg(brand::BRAND_INK)),
+                Span::styled(v.text.clone(), Style::new().fg(brand::FG)),
+            ]),
+            Line::styled(
+                "─".repeat(usize::from(input_row.width)),
+                Style::new().fg(brand::BAR),
+            ),
+        ]),
+        input_row,
+    );
+    f.set_cursor_position((
+        input_row.x + 3 + u16::try_from(v.cursor).unwrap_or(0),
+        input_row.y,
+    ));
+    let visible = usize::from(list.height);
+    let first = window(sel, cmds.len(), visible);
+    let mut lines = Vec::new();
+    for (k, (n, c, lack)) in cmds.iter().enumerate().skip(first).take(visible) {
+        // A refused command says which permission it needs, in place of
+        // its key: readable without colour.
+        let key = match lack {
+            Some(p) => format!("needs {p}"),
+            None => shortcut(c),
+        };
+        let w = usize::from(list.width).saturating_sub(key.chars().count() + 3);
+        let name: String = if n.chars().count() > w {
+            n.chars().take(w.saturating_sub(1)).chain(['…']).collect()
+        } else {
+            n.clone()
+        };
+        let st = match (k == sel, lack.is_some()) {
+            (true, _) => brand::selected(),
+            (false, true) => Style::new().fg(MUTED),
+            (false, false) => Style::new().fg(brand::FG),
+        };
+        let pad =
+            usize::from(list.width).saturating_sub(name.chars().count() + key.chars().count() + 2);
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {name}{}", " ".repeat(pad)), st),
+            Span::styled(format!("{key} "), st.fg(MUTED)),
+        ]));
+        let y = list.y + u16::try_from(k - first).unwrap_or(0);
+        hits.clicks
+            .push((Rect::new(list.x, y, list.width, 1), Click::Item(k)));
+    }
+    if cmds.is_empty() {
+        lines.push(Line::styled(
+            " No command matches. Backspace or Ctrl-U to change the search.",
+            Style::new().fg(MUTED),
+        ));
+    }
+    f.render_widget(Paragraph::new(lines), list);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            match cmds.iter().filter(|e| e.2.is_some()).count() {
+                0 => format!(
+                    " {} commands · ↑↓ select · Enter run · Esc close",
+                    cmds.len()
+                ),
+                n => format!(
+                    " {} commands, {n} not allowed for this credential · Enter run · Esc close",
+                    cmds.len()
+                ),
+            },
+            Style::new().fg(MUTED),
+        )),
+        foot,
+    );
+    f.render_widget(
+        Block::bordered()
+            .title(" Commands ")
+            .border_style(brand::focus()),
         r,
     );
 }
 
-fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
+/// Buttons on one line, each registered as a click on the key it names.
+/// `labels` are (text, key, primary).
+fn buttons(hits: &mut Hits, area: Rect, labels: &[(&str, KeyCode, bool)]) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    let mut x = area.x + 1;
+    for (text, key, primary) in labels {
+        let t = format!(" {text} ");
+        let w = u16::try_from(input::width(&t)).unwrap_or(0);
+        if x.saturating_add(w) > area.x.saturating_add(area.width) {
+            break;
+        }
+        hits.clicks
+            .push((Rect::new(x, area.y, w, 1), Click::Key(*key)));
+        let st = if *primary {
+            brand::chosen()
+        } else {
+            Style::new().fg(brand::FG).bg(brand::BAR)
+        };
+        spans.push(Span::styled(t, st));
+        spans.push(Span::raw("  "));
+        x = x.saturating_add(w + 2);
+    }
+    Line::from(spans)
+}
+
+fn draw_form(f: &mut Frame, area: Rect, form: &Form, hits: &mut Hits) {
+    let width = area.width.min(78);
+    let inner_w = usize::from(width.saturating_sub(2));
     // The error, cut into lines that fit the form (fields are not wrapped:
     // each takes exactly two lines).
     let error: Vec<String> = form.error.as_deref().map_or_else(Vec::new, |e| {
         let chars: Vec<char> = sanitize(e).chars().collect();
         chars
-            .chunks(73)
+            .chunks(inner_w.saturating_sub(4).max(10))
             .take(4)
             .map(|c| c.iter().collect())
             .collect()
@@ -6151,20 +7564,20 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
         .saturating_mul(2)
         .saturating_add(4)
         .saturating_add(error_lines as u16);
-    let r = centered(area, 78, want);
+    let r = centered(area, width, want);
     brand::paint(f, r);
+    hits.modal = Some(r);
+    hits.clicks.clear();
+    let inner = r.inner(ratatui::layout::Margin::new(1, 1));
     // Two lines per field; only the fields around the cursor when the
     // form is taller than the screen.
-    let room = usize::from(r.height.saturating_sub(3 + error_lines as u16)) / 2;
+    let room = usize::from(inner.height.saturating_sub(2 + error_lines as u16)) / 2;
     let first = window(form.at, form.fields.len(), room.max(1));
+    let cols = inner.width.saturating_sub(4);
     let mut lines = Vec::new();
+    let mut cursor = None;
     for (k, (label, value)) in form.fields.iter().enumerate().skip(first).take(room.max(1)) {
         let here = k == form.at;
-        let st = if here {
-            brand::selected()
-        } else {
-            Style::new()
-        };
         let mut hint = String::new();
         if form.choices.get(k).is_some_and(|c| !c.is_empty()) {
             hint.push_str("  ◂▸");
@@ -6172,16 +7585,69 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
         if form.folders.contains(&k) {
             hint.push_str("  Ctrl-O browse");
         }
-        lines.push(Line::styled(
-            format!(" {label}{hint}"),
-            Style::new().fg(MUTED),
-        ));
-        let shown = match &form.secret {
-            Some((i, p)) if *i == k => "•".repeat(p.0.chars().count()),
+        let y = inner.y + u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        if form.choices.get(k).is_some_and(|c| !c.is_empty()) {
+            // ◂ and ▸ after the label, three cells each so they are easy
+            // to hit; registered before the field so they win.
+            let hx = inner.x + 1 + u16::try_from(input::width(label)).unwrap_or(0) + 1;
+            hits.clicks
+                .push((Rect::new(hx, y, 2, 1), Click::Cycle { field: k, by: -1 }));
+            hits.clicks
+                .push((Rect::new(hx + 2, y, 2, 1), Click::Cycle { field: k, by: 1 }));
+        }
+        let label_style = if here {
+            Style::new()
+                .fg(brand::BRAND_INK)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(MUTED)
+        };
+        let mark = if here { "›" } else { " " };
+        lines.push(Line::from(vec![
+            Span::styled(mark, Style::new().fg(brand::BRAND_INK)),
+            Span::styled(label.to_string(), label_style),
+            Span::styled(hint, Style::new().fg(brand::FAINT)),
+        ]));
+        let secret = matches!(&form.secret, Some((i, _)) if *i == k);
+        let text: String = match &form.secret {
+            Some((i, p)) if *i == k => p.0.as_str().to_owned(),
             _ => sanitize(value),
         };
-        let cursor = if here { "▏" } else { "" };
-        lines.push(Line::styled(format!(" {shown}{cursor}"), st));
+        let at = if here { form.cursor_at() } else { text.len() };
+        // A sanitized value may be shorter than the stored one; the cursor
+        // follows the stored text only where the two agree.
+        let at = if secret || text == *value {
+            at
+        } else {
+            text.len()
+        };
+        let v = input::view(&text, at, usize::from(cols), secret);
+        let field_style = if here {
+            brand::selected()
+        } else {
+            Style::new().fg(brand::FG).bg(brand::STRIPE)
+        };
+        // A selected value (typing replaces it) is reversed and
+        // underlined: told apart without colour too.
+        let text_style = if here && form.all_selected() {
+            field_style.add_modifier(Modifier::REVERSED | Modifier::UNDERLINED)
+        } else {
+            field_style
+        };
+        let pad = usize::from(cols).saturating_sub(input::width(&v.text));
+        lines.push(Line::from(vec![
+            Span::styled(if v.left { " ‹" } else { "  " }, Style::new().fg(MUTED)),
+            Span::styled(v.text.clone(), text_style),
+            Span::styled(" ".repeat(pad), field_style),
+            Span::styled(if v.right { "›" } else { " " }, Style::new().fg(MUTED)),
+        ]));
+        let x = inner.x + 2;
+        let field = Click::Field { field: k, x, cols };
+        hits.clicks
+            .push((Rect::new(inner.x, y, inner.width, 2), field));
+        if here {
+            cursor = Some((x + u16::try_from(v.cursor).unwrap_or(0), y + 1));
+        }
     }
     let more = if form.fields.len() > room.max(1) {
         format!(" · field {} of {}", form.at + 1, form.fields.len())
@@ -6193,8 +7659,22 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
         lines.push(Line::styled(format!(" {mark} {e}"), Style::new().fg(BAD)));
     }
     lines.push(Line::styled(
-        format!(" Tab/↑↓ next · ←→ choose · Enter preview · Esc cancel{more}"),
+        format!(" Tab/↑↓ field · ←→ choose · Space yes/no{more}"),
         Style::new().fg(MUTED),
+    ));
+    let by = inner.y + u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    lines.push(buttons(
+        hits,
+        Rect::new(
+            inner.x,
+            by.min(inner.bottom().saturating_sub(1)),
+            inner.width,
+            1,
+        ),
+        &[
+            ("Preview  Enter", KeyCode::Enter, true),
+            ("Cancel  Esc", KeyCode::Esc, false),
+        ],
     ));
     f.render_widget(
         Paragraph::new(lines).block(
@@ -6204,14 +7684,31 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form) {
         ),
         r,
     );
+    if let Some((x, y)) = cursor
+        && x < r.right()
+        && y < r.bottom()
+    {
+        // The terminal's own cursor: input methods and screen readers
+        // follow it.
+        f.set_cursor_position((x, y));
+    }
 }
 
-fn draw_picker(f: &mut Frame, area: Rect, p: &picker::Picker) {
+fn draw_picker(f: &mut Frame, area: Rect, p: &picker::Picker, hits: &mut Hits) {
     let r = centered(area, 70, 20);
     brand::paint(f, r);
+    hits.modal = Some(r);
+    hits.clicks.clear();
     let (title, rows) = p.lines();
-    let visible = usize::from(r.height.saturating_sub(3));
+    let visible = usize::from(r.height.saturating_sub(4));
     let first = window(p.at, rows.len(), visible.max(1));
+    for k in 0..rows.len().saturating_sub(first).min(visible.max(1)) {
+        let y = r.y + 1 + u16::try_from(k).unwrap_or(0);
+        hits.clicks.push((
+            Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1),
+            Click::Item(first + k),
+        ));
+    }
     let mut lines: Vec<Line> = rows
         .into_iter()
         .skip(first)
@@ -6231,8 +7728,23 @@ fn draw_picker(f: &mut Frame, area: Rect, p: &picker::Picker) {
         lines.push(Line::styled(" (no folder here)", Style::new().fg(MUTED)));
     }
     lines.push(Line::styled(
-        " ↑↓ select · Enter open · Backspace up · c choose this folder · Esc close",
+        " ↑↓ select · Enter/click twice open · Backspace up · c choose · Esc close",
         Style::new().fg(MUTED),
+    ));
+    let by = r.y + 1 + u16::try_from(lines.len()).unwrap_or(0);
+    lines.push(buttons(
+        hits,
+        Rect::new(
+            r.x + 1,
+            by.min(r.bottom().saturating_sub(2)),
+            r.width.saturating_sub(2),
+            1,
+        ),
+        &[
+            ("Choose  c", KeyCode::Char('c'), true),
+            ("Up  ⌫", KeyCode::Backspace, false),
+            ("Close  Esc", KeyCode::Esc, false),
+        ],
     ));
     f.render_widget(
         Paragraph::new(lines).block(
@@ -6278,11 +7790,22 @@ fn draw_viewer(f: &mut Frame, area: Rect, v: &Viewer) {
     );
 }
 
-fn draw_order(f: &mut Frame, area: Rect, o: &OrderEditor) {
+fn draw_order(f: &mut Frame, area: Rect, o: &OrderEditor, hits: &mut Hits) {
     let preview = order_preview(&o.document, &o.route, &o.rows);
-    let height = (o.rows.len() + preview.len()) as u16 + 8;
+    let height = (o.rows.len() + preview.len()) as u16 + 9;
     let r = centered(area, 78, height);
     brand::paint(f, r);
+    hits.modal = Some(r);
+    hits.clicks.clear();
+    for k in 0..o.rows.len() {
+        let y = r.y + 2 + u16::try_from(k).unwrap_or(0);
+        if y < r.bottom().saturating_sub(1) {
+            hits.clicks.push((
+                Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1),
+                Click::Item(k),
+            ));
+        }
+    }
     let mut lines = vec![Line::styled(
         " Access checks run first and can be moved; the rest keep the gateway's order.",
         Style::new().fg(MUTED),
@@ -6313,8 +7836,22 @@ fn draw_order(f: &mut Frame, area: Rect, o: &OrderEditor) {
         lines.push(Line::styled(format!(" {}", sanitize(&l)), st));
     }
     lines.push(Line::styled(
-        " ↑↓ select · Shift+↑↓ or K/J move · Space on/off · Enter preview · Esc cancel",
+        " ↑↓ select · Shift+↑↓ or K/J move · Space or click twice on/off",
         Style::new().fg(MUTED),
+    ));
+    let by = r.y + 1 + u16::try_from(lines.len()).unwrap_or(0);
+    lines.push(buttons(
+        hits,
+        Rect::new(
+            r.x + 1,
+            by.min(r.bottom().saturating_sub(2)),
+            r.width.saturating_sub(2),
+            1,
+        ),
+        &[
+            ("Preview  Enter", KeyCode::Enter, true),
+            ("Cancel  Esc", KeyCode::Esc, false),
+        ],
     ));
     f.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: false }).block(
@@ -6351,12 +7888,61 @@ fn empty_hint(screen: Screen) -> &'static str {
     }
 }
 
-/// Every key of the screen in front, then the keys that work everywhere.
-fn draw_help(f: &mut Frame, area: Rect, screen: Screen) {
-    let mine = keys::on(screen);
-    let h = (mine.len() + keys::EVERYWHERE.len() + 6) as u16;
-    let r = centered(area, 64, h);
+/// The actions menu of the screen in front, next to nothing in particular:
+/// centred, as a short list of what its keys do.
+fn draw_menu(
+    f: &mut Frame,
+    area: Rect,
+    screen: Screen,
+    items: &[keys::Key],
+    sel: usize,
+    hits: &mut Hits,
+) {
+    let h = u16::try_from(items.len() + 3).unwrap_or(u16::MAX);
+    let r = centered(area, 48, h);
     brand::paint(f, r);
+    hits.modal = Some(r);
+    hits.clicks.clear();
+    let inner = r.inner(ratatui::layout::Margin::new(1, 1));
+    let mut lines = Vec::new();
+    for (k, (key, _, what)) in items.iter().enumerate() {
+        let st = if k == sel {
+            brand::selected()
+        } else {
+            Style::new().fg(brand::FG)
+        };
+        let text = format!(" {what}");
+        let pad =
+            usize::from(inner.width).saturating_sub(input::width(&text) + input::width(key) + 1);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{text}{}", " ".repeat(pad)), st),
+            Span::styled(format!("{key} "), st.fg(MUTED)),
+        ]));
+        let y = inner.y + u16::try_from(k).unwrap_or(0);
+        if y < inner.bottom() {
+            hits.clicks
+                .push((Rect::new(inner.x, y, inner.width, 1), Click::Item(k)));
+        }
+    }
+    lines.push(Line::styled(
+        " Enter or the key runs it · Esc closes",
+        Style::new().fg(MUTED),
+    ));
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(format!(" {} actions ", screen.title()))
+                .border_style(brand::focus()),
+        ),
+        r,
+    );
+}
+
+/// Every key of the screen in front, then the keys that work everywhere.
+/// Draws the keys from line `scroll` on; returns how far the list can
+/// scroll at this size.
+fn draw_help(f: &mut Frame, area: Rect, screen: Screen, scroll: usize) -> usize {
+    let mine = keys::on(screen);
     let row = |(k, _, what): &keys::Key| {
         Line::from(vec![
             Span::styled(
@@ -6382,60 +7968,96 @@ fn draw_help(f: &mut Frame, area: Rect, screen: Screen) {
     lines.extend(keys::EVERYWHERE.iter().map(row));
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        " Forms: Tab/↑↓ field · ←→ choice · Ctrl-O folder · Enter preview · Esc cancel",
+        " Forms: Tab/↑↓ field · ←→ cursor or choice · typing replaces a selected value",
         Style::new().fg(MUTED),
     ));
+    lines.push(Line::styled(
+        " Ctrl-W Ctrl-U Ctrl-K cut · Ctrl-O folder · Enter preview · Esc cancel",
+        Style::new().fg(MUTED),
+    ));
+    let total = lines.len();
+    let h = u16::try_from(total + 2).unwrap_or(u16::MAX);
+    let r = centered(area, 72, h);
+    brand::paint(f, r);
+    let room = usize::from(r.height.saturating_sub(2)).max(1);
+    let max = total.saturating_sub(room);
+    let first = scroll.min(max);
+    let title = if max > 0 {
+        format!(
+            " Keys {}-{} of {} · ↑↓ PgUp PgDn wheel scroll · other keys close ",
+            first + 1,
+            (first + room).min(total),
+            total
+        )
+    } else {
+        " Keys · any key or click closes ".to_owned()
+    };
     f.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .title(" Keys · any key closes ")
-                .border_style(brand::focus()),
-        ),
+        Paragraph::new(lines)
+            .scroll((u16::try_from(first).unwrap_or(u16::MAX), 0))
+            .block(Block::bordered().title(title).border_style(brand::focus())),
         r,
     );
+    max
 }
 
-fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm) {
+fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm, apply: bool, hits: &mut Hits) {
     // As tall as the preview needs, up to the screen.
     let body = c.lines.len() + c.changes.len();
-    let h = u16::try_from(body + 4)
+    let h = u16::try_from(body + 5)
         .unwrap_or(u16::MAX)
-        .clamp(8, area.height.saturating_sub(2).max(8));
+        .clamp(9, area.height.saturating_sub(2).max(9));
     let r = centered(area, 100, h);
     brand::paint(f, r);
+    hits.modal = Some(r);
+    hits.clicks.clear();
     let mut lines: Vec<Line> = c.lines.iter().map(|l| Line::raw(sanitize(l))).collect();
     if !c.lines.is_empty() && !c.changes.is_empty() {
         lines.push(Line::raw(""));
     }
     lines.extend(c.changes.iter().map(DiffLine::line));
-    let room = usize::from(r.height.saturating_sub(4));
+    let inner = r.inner(ratatui::layout::Margin::new(1, 1));
+    let [top, note, bottom] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let room = usize::from(top.height);
     let more = lines.len() > room;
     let scroll = c.scroll.min(lines.len().saturating_sub(room));
     let foot = if more {
         format!(
-            "y applies · ↑↓ PgUp PgDn scroll ({}-{} of {}) · any other key cancels",
+            " ↑↓ PgUp PgDn wheel scroll ({}-{} of {}) · y applies · Esc or n cancels · Tab switches",
             scroll + 1,
             (scroll + room).min(lines.len()),
             lines.len()
         )
     } else {
-        "y applies · any other key cancels".to_owned()
+        " y applies · Esc or n cancels · Tab switches, Enter presses".to_owned()
     };
     let shown: Vec<Line> = lines.into_iter().skip(scroll).take(room).collect();
-    let [top, _, bottom] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(r.inner(ratatui::layout::Margin::new(1, 1)));
     f.render_widget(
         Block::bordered()
             .title(format!(" {} ", c.title))
-            .border_style(Style::new().fg(BAD)),
+            .border_style(Style::new().fg(WARN)),
         r,
     );
     f.render_widget(Paragraph::new(shown).wrap(Wrap { trim: false }), top);
-    f.render_widget(Paragraph::new(foot).style(Style::new().fg(MUTED)), bottom);
+    f.render_widget(Paragraph::new(foot).style(Style::new().fg(MUTED)), note);
+    // The focused button is the filled one; a mark keeps it apparent
+    // without colour.
+    let (a, x) = if apply {
+        ("▸ Apply  y", "  Cancel  Esc")
+    } else {
+        ("  Apply  y", "▸ Cancel  Esc")
+    };
+    let line = buttons(
+        hits,
+        bottom,
+        &[(a, KeyCode::Char('y'), apply), (x, KeyCode::Esc, !apply)],
+    );
+    f.render_widget(Paragraph::new(line), bottom);
 }
 
 fn message(e: ClientError) -> String {
@@ -6520,6 +8142,11 @@ async fn work(c: &Client, j: Job) -> Done {
             };
             Done::Fetched(s, g, r)
         }
+        Job::Me => Done::Me(
+            c.ok(Method::GET, "/api/v1/auth/me", None)
+                .await
+                .map_err(message),
+        ),
         Job::PreviewUndo => {
             let r = async {
                 let v = c.ok(Method::GET, "/api/v1/config/versions", None).await?;
@@ -6566,6 +8193,58 @@ async fn work(c: &Client, j: Job) -> Done {
             let title = format!("Add domain {}?", sanitize(&domain));
             let note = format!("terminal: domain {domain}");
             plan_preview(c, "/api/v1/domains/plan", &r, title, note).await
+        }
+        Job::PlanDomainRedirect {
+            request,
+            action,
+            stand_in,
+            base,
+            old,
+        } => {
+            let domain = request["domain"].as_str().unwrap_or("").to_owned();
+            let title = format!("Redirect domain {}?", sanitize(&domain));
+            let note = format!("terminal: domain {domain} redirects");
+            let failed = |why: String| Done::Preview {
+                title: title.clone(),
+                pending: Pending::Apply {
+                    document: Value::Null,
+                    note: note.clone(),
+                },
+                base: None,
+                changes: Err(why),
+                notes: Vec::new(),
+            };
+            match c
+                .ok(Method::POST, "/api/v1/domains/plan", Some(&request))
+                .await
+            {
+                Err(e) => failed(message(e)),
+                // Planned against another version than the form shows:
+                // the diff would mislead.
+                Ok(p) if p["version"].as_i64() != base => failed(
+                    "the configuration changed since the wizard opened; close it and open it again"
+                        .into(),
+                ),
+                Ok(p) => match build::domain_as_redirect(
+                    &p["document"],
+                    &request,
+                    action,
+                    stand_in,
+                    &arr(&p["notes"])
+                        .filter_map(Value::as_str)
+                        .map(sanitize)
+                        .collect::<Vec<_>>(),
+                ) {
+                    Err(e) => failed(e),
+                    Ok((new, notes)) => {
+                        let mut done = validated_preview(c, title, base, &old, new, note).await;
+                        if let Done::Preview { notes: n, .. } = &mut done {
+                            *n = notes;
+                        }
+                        done
+                    }
+                },
+            }
         }
         Job::PlanApp(r) => {
             let route = r["route"].as_str().unwrap_or("").to_owned();
@@ -6978,7 +8657,8 @@ pub fn main(args: &[String]) -> u8 {
         }
     };
     match run(client, target.url.clone()) {
-        Ok(()) => 0,
+        // A signal ends it with the shell's status for that signal.
+        Ok(()) => STOP_CODE.load(std::sync::atomic::Ordering::SeqCst),
         Err(e) => {
             eprintln!("error: {e}");
             1
@@ -6992,6 +8672,8 @@ pub fn main(args: &[String]) -> u8 {
 /// thread and exits, in case the loop cannot. Nothing can restore the
 /// terminal after SIGKILL or a crash that skips unwinding; `reset` does.
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The exit status the signal that set `STOP` asks for (128 + its number).
+static STOP_CODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(unix)]
 fn watch_signals() -> Result<(), String> {
@@ -7030,6 +8712,7 @@ fn watch_signals() -> Result<(), String> {
                         continue;
                     }
                     seen += 1;
+                    STOP_CODE.store(code, Ordering::SeqCst);
                     STOP.store(true, Ordering::SeqCst);
                     if seen > 1 {
                         // `exit` runs no destructors: the editor's private
@@ -7112,9 +8795,11 @@ fn run(client: Client, label: String) -> Result<(), String> {
     let mut app = App::new(label, jobs_tx);
     app.live = Some(live_tx);
     app.watching = true;
+    app.send(Job::Me);
     // `ratatui::init` also restores the terminal from a panic hook; the
     // hook in front of it gives the mouse back and ends bracketed paste
     // first.
+    brand::detect_depth();
     let mut terminal = ratatui::init();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -7124,6 +8809,11 @@ fn run(client: Client, label: String) -> Result<(), String> {
     }));
     bracketed_paste(true);
     let mut captured = false;
+    // Drawn when something changed (a key, the mouse, a resize, an answer
+    // of the panel, a live reading) and once a second for the clocks the
+    // screens show; ratatui then sends only the cells that differ.
+    let mut dirty = true;
+    let mut drawn = Instant::now();
     let result = (|| -> Result<(), String> {
         loop {
             if app.wants_mouse() != captured {
@@ -7133,8 +8823,13 @@ fn run(client: Client, label: String) -> Result<(), String> {
             app.tick(Instant::now());
             while let Ok(d) = done_rx.try_recv() {
                 app.done(d);
+                dirty = true;
             }
-            app.live_msgs(mail.drain());
+            let msgs = mail.drain();
+            if !msgs.is_empty() {
+                app.live_msgs(msgs);
+                dirty = true;
+            }
             if let Some(req) = app.edit.take() {
                 let name = match &req.scope {
                     Scope::Whole => "gateway-config.json",
@@ -7148,23 +8843,42 @@ fn run(client: Client, label: String) -> Result<(), String> {
                 captured = false;
                 bracketed_paste(true);
                 app.edited(req, r);
+                dirty = true;
             }
-            terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+            if dirty || drawn.elapsed() >= Duration::from_secs(1) {
+                terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+                dirty = false;
+                drawn = Instant::now();
+            }
             if STOP.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(());
             }
-            if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
-                let quit = match event::read().map_err(|e| e.to_string())? {
-                    Event::Key(k) => app.key(k),
-                    Event::Mouse(m) => app.mouse_event(m),
-                    Event::Paste(text) => {
-                        app.paste(&text);
-                        false
+            // Short waits while the panel is answering, long ones when
+            // idle: an answer is drawn within 20 ms, and an idle screen
+            // wakes four times a second.
+            let wait = if app.outstanding > 0 { 20 } else { 250 };
+            if event::poll(Duration::from_millis(wait)).map_err(|e| e.to_string())? {
+                // Everything already queued is handled before the next
+                // frame (a paste, a burst of wheel turns, a drag).
+                loop {
+                    let quit = match event::read().map_err(|e| e.to_string())? {
+                        Event::Key(k) => app.key(k),
+                        // Mouse moves without a button change nothing.
+                        Event::Mouse(m) if m.kind == MouseEventKind::Moved => false,
+                        Event::Mouse(m) => app.mouse_event(m),
+                        Event::Paste(text) => {
+                            app.paste(&text);
+                            false
+                        }
+                        _ => false,
+                    };
+                    dirty = true;
+                    if quit {
+                        return Ok(());
                     }
-                    _ => false,
-                };
-                if quit {
-                    return Ok(());
+                    if !event::poll(Duration::ZERO).map_err(|e| e.to_string())? {
+                        break;
+                    }
                 }
             }
         }
@@ -7177,6 +8891,26 @@ fn run(client: Client, label: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_certificate_count_includes_issued_acme_certificates() {
+        let acme_only = serde_json::json!({"certificates": 0, "acme": [
+            {"name": "a", "state": "valid"}, {"name": "b", "state": "valid"},
+            {"name": "c", "state": "pending"}]});
+        assert_eq!(
+            certificate_summary(&acme_only).as_deref(),
+            Some("2 · 2 managed (ACME), 1 not issued yet")
+        );
+        let files_only = serde_json::json!({"certificates": 3, "acme": []});
+        assert_eq!(certificate_summary(&files_only).as_deref(), Some("3"));
+        let both =
+            serde_json::json!({"certificates": 1, "acme": [{"name": "a", "state": "valid"}]});
+        assert_eq!(
+            certificate_summary(&both).as_deref(),
+            Some("2 · 1 from files, 1 managed (ACME)")
+        );
+        assert_eq!(certificate_summary(&serde_json::json!({})), None);
+    }
 
     fn app() -> (App, mpsc::Receiver<Job>) {
         let (tx, rx) = mpsc::sync_channel(8);
@@ -7866,10 +9600,13 @@ mod tests {
         assert_eq!(l.spans[0].style.fg, Some(WARN));
         assert_eq!(c.changes[1].line().spans[0].style.fg, Some(OK));
         assert_eq!(c.changes[2].line().spans[0].style.fg, Some(BAD));
-        // Arrows scroll and keep the dialog; another key cancels it.
+        // Arrows scroll and keep the dialog; a key that is no answer does
+        // nothing; n cancels it.
         a.key(key(KeyCode::Down));
         assert_eq!(a.confirm.as_ref().map(|c| c.scroll), Some(1));
         a.key(key(KeyCode::Char('x')));
+        assert!(a.confirm.is_some(), "x is not an answer");
+        a.key(key(KeyCode::Char('n')));
         assert!(a.confirm.is_none());
     }
 
@@ -7928,13 +9665,14 @@ mod tests {
     #[test]
     fn narrower_terminals_get_a_rail_then_a_bar_and_clicks_still_work() {
         assert_eq!(Nav::for_width(140), Nav::Full);
-        assert_eq!(Nav::for_width(80), Nav::Rail);
+        assert_eq!(Nav::for_width(80), Nav::Compact);
+        assert_eq!(Nav::for_width(70), Nav::Rail);
         assert_eq!(Nav::for_width(50), Nav::Bar);
         let (mut a, _rx) = app();
-        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 24)).unwrap();
         t.draw(|f| a.draw(f)).unwrap();
         let b = t.backend().buffer().clone();
-        let line = |y: u16| -> String { (0..80).map(|x| b[(x, y)].symbol().to_string()).collect() };
+        let line = |y: u16| -> String { (0..70).map(|x| b[(x, y)].symbol().to_string()).collect() };
         // The rail: " 2 R" on its own line, five cells wide, the rest main.
         let y = (0..24)
             .find(|y| line(*y).starts_with(" 2 R "))
@@ -8014,8 +9752,10 @@ mod tests {
         a.key(key(KeyCode::Char('e')));
         let form = a.form.as_ref().expect("form open");
         assert_eq!(form.fields[0].1, "site");
-        // Edit the hosts field.
+        // Edit the hosts field: entered with Tab its value is selected,
+        // End keeps it and goes to its end.
         a.key(key(KeyCode::Tab));
+        a.key(key(KeyCode::End));
         for ch in ", www.a.example".chars() {
             a.key(key(KeyCode::Char(ch)));
         }
@@ -8682,8 +10422,8 @@ mod tests {
         assert_eq!(Screen::Nodes.sources()[0].path, "/api/v1/nodes");
         let (mut a, _rx) = app();
         a.go(Screen::Topology);
-        a.key(key(KeyCode::Tab));
-        assert_eq!(a.screen, Screen::Nodes, "Tab reaches it after Topology");
+        a.key(key(KeyCode::Right));
+        assert_eq!(a.screen, Screen::Nodes, "→ reaches it after Topology");
         fetched(&mut a, Screen::Nodes, nodes_answer());
         let r = rows(Screen::Nodes, &nodes_answer());
         assert_eq!(
@@ -8939,7 +10679,8 @@ mod tests {
             a.key(key(KeyCode::Char(ch)));
         }
         a.key(key(KeyCode::Tab));
-        for ch in "api/x".chars() {
+        // The path field starts as "/", selected: typing replaces it.
+        for ch in "/api/x".chars() {
             a.key(key(KeyCode::Char(ch)));
         }
         a.key(key(KeyCode::Tab));
@@ -9366,6 +11107,137 @@ mod tests {
             panic!("ready")
         };
         assert_eq!(v["live"], true);
+    }
+
+    #[test]
+    fn the_route_form_offers_the_redirect_action_and_no_redirect_status_for_respond() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        a.key(key(KeyCode::Char('n')));
+        set_field(&mut a, 0, "to-github");
+        set_field(&mut a, 1, "code.example");
+        a.form.as_mut().expect("form").at = rf::ACTION;
+        for _ in 0..3 {
+            a.key(key(KeyCode::Right));
+        }
+        let f = a.form.as_ref().expect("form");
+        assert_eq!(f.fields[rf::ACTION].1, "redirect");
+        assert_eq!(f.choices[rf::STATUS][0], "302", "the redirect's statuses");
+        a.key(key(KeyCode::Enter));
+        assert!(a.status.contains("URL"), "{}", a.status);
+        set_field(&mut a, rf::TO, "https://github.com/ployrix/gateway");
+        a.form.as_mut().expect("form").at = rf::KEEP_QUERY;
+        a.key(key(KeyCode::Right));
+        a.key(key(KeyCode::Enter));
+        let Ok(Job::PreviewChange { new, .. }) = rx.try_recv() else {
+            panic!("a preview: {}", a.status)
+        };
+        let r = arr(&new["routes"])
+            .find(|r| r["id"] == "to-github")
+            .expect("route");
+        assert_eq!(
+            r["action"],
+            json!({"type": "redirect", "to": "https://github.com/ployrix/gateway", "keep_query": true})
+        );
+        // respond: its Status offers no redirect status, and one typed in
+        // is refused before anything is sent.
+        a.key(key(KeyCode::Char('n')));
+        set_field(&mut a, 0, "gone");
+        set_field(&mut a, 1, "gone.example");
+        a.form.as_mut().expect("form").at = rf::ACTION;
+        for _ in 0..4 {
+            a.key(key(KeyCode::Right));
+        }
+        let f = a.form.as_ref().expect("form");
+        assert_eq!(f.fields[rf::ACTION].1, "respond");
+        assert!(!f.choices[rf::STATUS].is_empty());
+        assert!(
+            f.choices[rf::STATUS].iter().all(|c| !c.starts_with('3')),
+            "{:?}",
+            f.choices[rf::STATUS]
+        );
+        // Typing the action changes the choices too.
+        a.form.as_mut().expect("form").focus(rf::ACTION);
+        type_text(&mut a, "redirect_https");
+        assert_eq!(a.form.as_ref().expect("form").choices[rf::STATUS][0], "308");
+        a.form.as_mut().expect("form").focus(rf::ACTION);
+        type_text(&mut a, "respond");
+        set_field(&mut a, rf::STATUS, "301");
+        a.key(key(KeyCode::Enter));
+        assert!(a.status.contains("redirect action"), "{}", a.status);
+        assert!(rx.try_recv().is_err(), "nothing sent");
+    }
+
+    #[test]
+    fn redirect_routes_show_their_status_and_target_in_the_list_and_topology() {
+        let doc = json!({
+        "listeners": [{"name": "web", "protocol": "http", "address": ":80"}],
+        "upstreams": [],
+        "routes": [
+            {"id": "away", "hosts": ["old.test"], "listeners": ["web"],
+             "action": {"type": "redirect", "to": "https://new.test/x", "status": 301, "keep_query": true}},
+            {"id": "tmp", "hosts": ["tmp.test"], "listeners": ["web"],
+             "action": {"type": "redirect", "to": "https://elsewhere.test/"}}
+        ]});
+        let r = rows(Screen::Routes, &json!({"version": 1, "document": doc}));
+        assert_eq!(r.rows[0][3], "redirect 301 → https://new.test/x (+query)");
+        assert_eq!(
+            r.rows[1][3], "redirect 302 → https://elsewhere.test/",
+            "302 when left out"
+        );
+        let lines: Vec<String> = topology::lines(&json!({"config": {"document": doc}}))
+            .iter()
+            .map(topology::indented)
+            .collect();
+        let all = lines.join("\n");
+        assert!(all.contains("redirect 301 https://new.test/x"), "{all}");
+        assert!(
+            all.contains("redirect 302 https://elsewhere.test/"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn the_domain_wizard_sends_a_redirect_through_the_domain_engine() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        a.key(key(KeyCode::Char('a')));
+        let f = a.form.as_mut().expect("the domain wizard");
+        assert_eq!(f.fields.len(), DOMAIN_FIELDS.len());
+        f.fields[0].1 = "old.example".into();
+        f.fields[6].1 = "https://new.example/".into();
+        a.key(key(KeyCode::Enter));
+        let Ok(Job::PlanDomainRedirect {
+            request,
+            action,
+            stand_in,
+            base,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("a redirect plan: {}", a.status)
+        };
+        assert_eq!(request["domain"], "old.example");
+        assert!(request["upstream"].is_string() || request["target"].is_string());
+        assert!(
+            request.get("redirect").is_none(),
+            "the engine's request has only its own keys"
+        );
+        assert_eq!(
+            action,
+            json!({"type": "redirect", "to": "https://new.example/", "status": 308})
+        );
+        assert_eq!(base, Some(7));
+        let _ = stand_in;
+        // A target and a URL: refused, the form stays.
+        a.key(key(KeyCode::Char('a')));
+        let f = a.form.as_mut().expect("the domain wizard");
+        f.fields[0].1 = "old.example".into();
+        f.fields[5].1 = "10.0.0.1:80".into();
+        f.fields[6].1 = "https://new.example/".into();
+        a.key(key(KeyCode::Enter));
+        assert!(a.status.contains("not both"), "{}", a.status);
+        assert!(a.form.is_some());
     }
 
     #[test]
@@ -9956,5 +11828,492 @@ mod tests {
         let text = screen_text(&a, 100, 30);
         assert!(text.contains(name.as_str()), "{name} in {text}");
         assert!(window(0, 3, 10) == 0 && window(39, 40, 10) == 30 && window(5, 40, 10) == 0);
+    }
+
+    // ---- interaction: forms, dialogs, mouse, palette (TUI redesign) ----
+
+    fn routes_app() -> (App, mpsc::Receiver<Job>) {
+        let (mut a, rx) = app();
+        a.go(Screen::Routes);
+        fetched(
+            &mut a,
+            Screen::Routes,
+            json!({"version": 7, "document": sample_document()}),
+        );
+        drain(&rx);
+        (a, rx)
+    }
+
+    fn draw_at(a: &App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+        t.backend().buffer().clone()
+    }
+
+    fn find(b: &ratatui::buffer::Buffer, needle: &str) -> Option<(u16, u16)> {
+        for y in 0..b.area.height {
+            let line: String = (0..b.area.width)
+                .map(|x| b[(x, y)].symbol().to_string())
+                .collect();
+            if let Some(i) = line.find(needle) {
+                let x = line[..i].chars().count();
+                return Some((u16::try_from(x).unwrap(), y));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_field_edits_at_the_cursor_with_words_home_end_and_cuts() {
+        let (mut a, _rx) = routes_app();
+        a.key(key(KeyCode::Char('a')));
+        type_text(&mut a, "exmple.com");
+        for _ in 0..8 {
+            a.key(key(KeyCode::Left));
+        }
+        type_text(&mut a, "a");
+        a.key(key(KeyCode::Home));
+        type_text(&mut a, "www.");
+        assert_eq!(a.form.as_ref().unwrap().fields[0].1, "www.example.com");
+        a.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(a.form.as_ref().unwrap().fields[0].1, "example.com");
+        a.key(key(KeyCode::End));
+        a.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        a.key(key(KeyCode::Delete));
+        assert_eq!(a.form.as_ref().unwrap().fields[0].1, "example.om");
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(a.form.as_ref().unwrap().fields[0].1, "om");
+        // Choice fields: ←→ choose, Space flips yes/no.
+        a.key(key(KeyCode::Tab));
+        a.key(key(KeyCode::Tab));
+        a.key(key(KeyCode::Char(' ')));
+        assert_eq!(a.form.as_ref().unwrap().fields[2].1, "no");
+        // q and digits are text in a field, never a quit or a screen.
+        a.key(key(KeyCode::Tab));
+        assert!(!a.key(key(KeyCode::Char('q'))));
+        assert_eq!(a.screen, Screen::Routes);
+    }
+
+    #[test]
+    fn a_refused_preview_or_apply_brings_the_form_back_as_typed() {
+        let (mut a, rx) = routes_app();
+        a.key(key(KeyCode::Char('a')));
+        type_text(&mut a, "shop.example");
+        a.key(key(KeyCode::Enter));
+        assert!(a.form.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Job::PlanDomain(_))));
+        // The API refuses: the form is back with what was typed and why.
+        a.done(Done::Preview {
+            title: "Add?".into(),
+            pending: Pending::Apply {
+                document: json!({}),
+                note: String::new(),
+            },
+            base: Some(7),
+            changes: Err("the configuration has no HTTPS listener (HTTP 400)".into()),
+            notes: Vec::new(),
+        });
+        let f = a.form.as_ref().expect("the form is back");
+        assert_eq!(f.fields[0].1, "shop.example");
+        assert!(f.error.as_deref().unwrap().contains("HTTPS listener"));
+        // Again; this time the preview opens, and Esc goes back to the form.
+        a.key(key(KeyCode::Enter));
+        a.done(Done::Preview {
+            title: "Add?".into(),
+            pending: Pending::Apply {
+                document: json!({"x": 1}),
+                note: "n".into(),
+            },
+            base: Some(7),
+            changes: Ok(vec![]),
+            notes: Vec::new(),
+        });
+        assert!(a.confirm.is_some() && a.form.is_none());
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.form.as_ref().expect("back").fields[0].1, "shop.example");
+        // Applied, but another client changed the configuration first.
+        a.key(key(KeyCode::Enter));
+        drain(&rx);
+        a.done(Done::Preview {
+            title: "Add?".into(),
+            pending: Pending::Apply {
+                document: json!({"x": 1}),
+                note: "n".into(),
+            },
+            base: Some(7),
+            changes: Ok(vec![]),
+            notes: Vec::new(),
+        });
+        a.key(key(KeyCode::Char('y')));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Job::Apply { base: Some(7), .. })
+        ));
+        a.done(Done::Changed(Err(
+            "the configuration changed: running version is 8 (HTTP 409)".into(),
+        )));
+        let f = a.form.as_ref().expect("kept after a conflict");
+        assert_eq!(f.fields[0].1, "shop.example");
+        assert!(
+            f.error.as_deref().unwrap().contains("another client"),
+            "{:?}",
+            f.error
+        );
+        // And a success closes it for good.
+        a.key(key(KeyCode::Enter));
+        a.done(Done::Changed(Ok(json!({"version": 9}))));
+        assert!(a.form.is_none() && a.parked.is_none());
+        a.key(key(KeyCode::Char('n')));
+        assert!(
+            a.form.is_some(),
+            "n opens the new-route form, no stale form"
+        );
+    }
+
+    #[test]
+    fn the_confirmation_has_buttons_and_ignores_keys_that_are_no_answer() {
+        let (mut a, rx) = routes_app();
+        a.done(Done::Preview {
+            title: "Change?".into(),
+            pending: Pending::Apply {
+                document: json!({}),
+                note: "n".into(),
+            },
+            base: Some(7),
+            changes: Ok(vec![]),
+            notes: Vec::new(),
+        });
+        // Enter presses the focused button: Cancel when it opens.
+        a.key(key(KeyCode::Char('d')));
+        assert!(a.confirm.is_some(), "d is not an answer");
+        a.key(key(KeyCode::Tab));
+        a.key(key(KeyCode::Enter));
+        assert!(
+            matches!(rx.try_recv(), Ok(Job::Apply { .. })),
+            "Tab then Enter applies"
+        );
+        // A click on Apply applies; outside the dialog nothing happens.
+        a.done(Done::Preview {
+            title: "Change?".into(),
+            pending: Pending::Apply {
+                document: json!({}),
+                note: "n".into(),
+            },
+            base: Some(7),
+            changes: Ok(vec![]),
+            notes: Vec::new(),
+        });
+        let b = draw_at(&a, 120, 40);
+        click(&mut a, 0, 0);
+        assert!(a.confirm.is_some(), "no click-through");
+        let (x, y) = find(&b, "Apply  y").expect("an Apply button");
+        click(&mut a, x + 1, y);
+        assert!(a.confirm.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Job::Apply { .. })));
+    }
+
+    #[test]
+    fn the_mouse_focuses_fields_places_the_cursor_and_presses_buttons() {
+        let (mut a, _rx) = routes_app();
+        a.key(key(KeyCode::Char('a')));
+        type_text(&mut a, "example.com");
+        let b = draw_at(&a, 120, 40);
+        let (x, y) = find(&b, "HTTPS: yes or no").expect("the HTTPS field");
+        click(&mut a, x, y + 1);
+        assert_eq!(a.form.as_ref().unwrap().at, 2);
+        // A click inside the first field's text puts the cursor there.
+        let (x, y) = find(&b, "example.com").expect("the domain value");
+        click(&mut a, x + 7, y);
+        assert_eq!(a.form.as_ref().unwrap().at, 0);
+        type_text(&mut a, "X");
+        assert_eq!(a.form.as_ref().unwrap().fields[0].1, "exampleX.com");
+        // The sidebar under the dialog does not get the click.
+        let (sx, sy) = find(&b, "Overview").expect("sidebar");
+        click(&mut a, sx, sy);
+        assert_eq!(a.screen, Screen::Routes);
+        assert!(a.form.is_some());
+        // The wheel moves between fields; Cancel closes.
+        a.mouse_event(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(a.form.as_ref().unwrap().at, 1);
+        let b = draw_at(&a, 120, 40);
+        let (cx, cy) = find(&b, "Cancel  Esc").expect("Cancel");
+        click(&mut a, cx + 1, cy);
+        assert!(a.form.is_none());
+    }
+
+    #[test]
+    fn ctrl_k_opens_a_fuzzy_palette_that_shows_keys_and_takes_clicks() {
+        let (mut a, _rx) = routes_app();
+        a.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(a.palette.is_some());
+        type_text(&mut a, "dmn");
+        let m = palette_matches("dmn", None);
+        assert_eq!(m[0].0, "Add a domain (wizard)");
+        let text = screen_text(&a, 120, 40);
+        assert!(text.contains("Add a domain (wizard)"), "{text}");
+        a.key(key(KeyCode::Enter));
+        assert_eq!(
+            a.form.as_ref().map(|f| f.title.as_str()),
+            Some("Add a domain")
+        );
+        a.key(key(KeyCode::Esc));
+        // Clicks: one selects, a second on it runs.
+        a.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut a, "go hist");
+        let b = draw_at(&a, 120, 40);
+        let (x, y) = find(&b, "Go to History").expect("entry");
+        click(&mut a, x, y);
+        click(&mut a, x, y);
+        assert_eq!(a.screen, Screen::History);
+        assert!(fuzzy("zzz", "Go to History").is_none());
+        assert!(palette_matches("qqqq", None).is_empty());
+    }
+
+    #[test]
+    fn typing_replaces_a_value_entered_from_the_keyboard() {
+        let mut f = Form::new(
+            "t".into(),
+            vec![("A", "old".into()), ("B", "keep".into())],
+            FormKind::Inspect,
+            None,
+            Value::Null,
+        );
+        f.choices = vec![Vec::new(), vec!["301".into(), "308".into()]];
+        // Just opened: the value is selected and typing replaces it.
+        assert!(f.all_selected());
+        f.type_text("new");
+        assert_eq!(f.fields[0].1, "new");
+        assert!(!f.all_selected(), "the cursor is in the text now");
+        f.type_text("er");
+        assert_eq!(f.fields[0].1, "newer");
+        // Entered again: Backspace removes the whole selection.
+        f.focus(0);
+        f.edit(input::Edit::Backspace);
+        assert_eq!(f.fields[0].1, "");
+        // ← or Home leave the value and put the cursor at its start.
+        f.fields[0].1 = "abc".into();
+        f.focus(0);
+        f.edit(input::Edit::Home);
+        f.type_text("x");
+        assert_eq!(f.fields[0].1, "xabc");
+        // → or End at its end.
+        f.focus(0);
+        f.edit(input::Edit::End);
+        f.type_text("y");
+        assert_eq!(f.fields[0].1, "xabcy");
+        // A choice field: a cycled choice is selected too, so typing a
+        // value of its own replaces it instead of appending to it.
+        f.focus(1);
+        f.cycle(1);
+        assert_eq!(f.fields[1].1, "301");
+        f.type_text("302");
+        assert_eq!(f.fields[1].1, "302");
+        // An empty field has nothing to select.
+        f.fields[0].1.clear();
+        f.focus(0);
+        assert!(!f.all_selected());
+    }
+
+    #[test]
+    fn typed_keys_and_a_paste_replace_the_selected_value_in_an_open_form() {
+        let (mut a, _rx) = routes_app();
+        a.key(key(KeyCode::Char('a')));
+        type_text(&mut a, "first.test");
+        a.key(key(KeyCode::Tab));
+        a.key(key(KeyCode::BackTab));
+        // Back on the domain: drawn selected, then replaced by a paste.
+        let b = draw_at(&a, 120, 40);
+        let (x, y) = find(&b, "first.test").expect("value drawn");
+        assert!(
+            b[(x, y)]
+                .modifier
+                .contains(Modifier::REVERSED | Modifier::UNDERLINED)
+        );
+        a.paste("second.test");
+        assert_eq!(a.form.as_ref().unwrap().fields[0].1, "second.test");
+        // A click puts the cursor where it lands: typing goes in there.
+        let b = draw_at(&a, 120, 40);
+        let (x, y) = find(&b, "second.test").expect("value drawn");
+        click(&mut a, x + 6, y);
+        type_text(&mut a, "x");
+        assert_eq!(a.form.as_ref().unwrap().fields[0].1, "secondx.test");
+    }
+
+    #[test]
+    fn the_help_scrolls_on_a_short_terminal_and_other_keys_close_it() {
+        let (mut a, _rx) = routes_app();
+        a.key(key(KeyCode::Char('?')));
+        let top = screen_text(&a, 100, 16);
+        assert!(top.contains("of") && top.contains("scroll"), "{top}");
+        assert!(!top.contains("quit (q types"), "the last keys are below");
+        a.key(key(KeyCode::End));
+        let end = screen_text(&a, 100, 16);
+        assert!(end.contains("Ctrl-O folder"), "{end}");
+        assert!(a.help, "scroll keys keep it open");
+        // Up from the end moves one line back, not from a value past it.
+        let max = a.hits.borrow().help_max;
+        assert!(max > 0);
+        a.key(key(KeyCode::Up));
+        assert_eq!(a.help_scroll, max - 1);
+        a.key(key(KeyCode::PageUp));
+        a.key(key(KeyCode::Home));
+        assert_eq!(a.help_scroll, 0);
+        // The wheel scrolls too.
+        draw_at(&a, 100, 16);
+        a.mouse_event(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(a.help_scroll, WHEEL.min(max));
+        // Any other key closes it and does nothing else.
+        assert!(!a.key(key(KeyCode::Char('q'))));
+        assert!(!a.help);
+        // Tall enough: nothing to scroll, the old title.
+        a.key(key(KeyCode::Char('?')));
+        assert_eq!(a.help_scroll, 0, "opens at the top");
+        let tall = screen_text(&a, 120, 60);
+        assert!(tall.contains("any key or click closes"), "{tall}");
+        assert_eq!(a.hits.borrow().help_max, 0);
+    }
+
+    #[test]
+    fn the_palette_marks_commands_the_credential_may_not_run() {
+        let (mut a, rx) = routes_app();
+        drain(&rx);
+        // Before the panel answers, every command is offered.
+        assert!(palette_matches("", None).iter().all(|e| e.2.is_none()));
+        a.done(Done::Me(Ok(json!({"permissions": ["read"]}))));
+        assert_eq!(a.perms.as_deref(), Some(&["read".to_owned()][..]));
+        a.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        type_text(&mut a, "dmn");
+        let m = palette_matches("dmn", a.perms.as_deref());
+        let add = m
+            .iter()
+            .find(|e| e.0 == "Add a domain (wizard)")
+            .expect("listed");
+        assert_eq!(add.2, Some("config_write"));
+        // Allowed entries come first: the read-only ones rank above it.
+        assert!(m.first().is_some_and(|e| e.2.is_none()) || m.iter().all(|e| e.2.is_some()));
+        let text = screen_text(&a, 120, 40);
+        assert!(text.contains("needs config_write"), "{text}");
+        assert!(text.contains("not allowed for this credential"), "{text}");
+        // Enter on a refused one says why and opens nothing.
+        let at = m
+            .iter()
+            .position(|e| e.0 == "Add a domain (wizard)")
+            .unwrap();
+        a.palette.as_mut().unwrap().1 = at;
+        a.key(key(KeyCode::Enter));
+        assert!(a.form.is_none());
+        assert!(a.palette.is_some(), "kept open to pick another");
+        assert!(
+            a.status.contains("lacks the config_write permission"),
+            "{}",
+            a.status
+        );
+        assert!(rx.try_recv().is_err(), "nothing asked of the API");
+        // Reading commands still run.
+        a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        type_text(&mut a, "go hist");
+        a.key(key(KeyCode::Enter));
+        assert_eq!(a.screen, Screen::History);
+        // Two permissions: certificates alone is not enough to import.
+        let p = vec!["read".to_owned(), "certificates".to_owned()];
+        assert_eq!(
+            lacking(&Command::ImportCertificate, Some(&p)),
+            Some("config_write")
+        );
+        assert_eq!(lacking(&Command::RenewCertificate, Some(&p)), None);
+        assert_eq!(lacking(&Command::Quit, Some(&[])), None);
+        // An answer without permissions (an older panel) leaves all on.
+        a.done(Done::Me(Ok(json!({}))));
+        assert!(a.perms.is_none());
+        a.done(Done::Me(Err("HTTP 404".into())));
+        assert!(a.perms.is_none());
+    }
+
+    #[test]
+    fn tab_moves_the_keys_to_the_sidebar_and_back() {
+        let (mut a, _rx) = app();
+        a.key(key(KeyCode::Tab));
+        assert!(a.nav_focus);
+        a.key(key(KeyCode::Down));
+        a.key(key(KeyCode::Down));
+        assert_eq!(a.screen, Screen::Upstreams);
+        a.key(key(KeyCode::Enter));
+        assert!(!a.nav_focus);
+        a.key(key(KeyCode::Down));
+        assert_eq!(a.screen, Screen::Upstreams, "↓ now selects rows");
+    }
+
+    #[test]
+    fn space_pauses_refreshes_and_the_menu_runs_a_screen_key() {
+        let (mut a, rx) = routes_app();
+        a.key(key(KeyCode::Char(' ')));
+        assert!(a.paused);
+        a.invalidate(Screen::Routes);
+        a.tick(Instant::now());
+        assert!(rx.try_recv().is_err(), "nothing fetched while paused");
+        assert!(screen_text(&a, 120, 40).contains("PAUSED"));
+        a.key(key(KeyCode::Char(' ')));
+        a.tick(Instant::now());
+        assert!(matches!(rx.try_recv(), Ok(Job::Fetch(Screen::Routes, _))));
+        // A right click on a row selects it and opens the actions.
+        let b = draw_at(&a, 120, 40);
+        let (x, y) = find(&b, "old").expect("row");
+        a.mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(a.selected, 1);
+        assert!(a.menu.is_some());
+        // Its keys run as on the screen.
+        a.key(key(KeyCode::Char('e')));
+        assert!(a.menu.is_none());
+        assert!(a.form.as_ref().is_some_and(|f| f.title.contains("old")));
+    }
+
+    #[test]
+    fn small_terminals_get_a_note_and_every_size_draws() {
+        let (mut a, _rx) = routes_app();
+        assert!(screen_text(&a, 30, 8).contains("Terminal too small"));
+        a.key(key(KeyCode::Char('a')));
+        for (w, h) in [
+            (40, 10),
+            (80, 24),
+            (100, 30),
+            (120, 40),
+            (160, 50),
+            (200, 60),
+            (1, 1),
+            (0, 0),
+        ] {
+            let _ = screen_text(&a, w, h);
+        }
+        a.key(key(KeyCode::Esc));
+        a.key(key(KeyCode::Char('.')));
+        for (w, h) in [(40, 10), (80, 24), (200, 60)] {
+            let _ = screen_text(&a, w, h);
+        }
+        // The header names the connection in words, not colour alone.
+        let (mut a, _rx) = routes_app();
+        assert!(screen_text(&a, 120, 40).contains("connected"));
+        a.done(Done::Fetched(
+            Screen::Routes,
+            a.generation[idx(Screen::Routes)],
+            Err("connection refused".into()),
+        ));
+        assert!(screen_text(&a, 120, 40).contains("stale"));
+        // Wide terminals show the selected row's details.
+        assert!(screen_text(&a, 170, 40).contains("Details"));
     }
 }

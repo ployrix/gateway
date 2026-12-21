@@ -96,6 +96,13 @@ pub enum Action {
     RedirectHttps {
         status: http::StatusCode,
     },
+    /// A fixed redirect: `location` is the document's `to`, checked when
+    /// the document was validated.
+    Redirect {
+        status: http::StatusCode,
+        location: http::HeaderValue,
+        keep_query: bool,
+    },
     Respond(http::StatusCode),
     /// The status with this plain text, sent as it is (no error page).
     RespondText(http::StatusCode, bytes::Bytes),

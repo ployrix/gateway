@@ -52,7 +52,10 @@ pub struct Facts {
     pub proxy_socket: bool,
     /// Whether a TCP listener serves the API (`--listen off`: none).
     pub tcp: bool,
-    /// Whether root's socket is on (`--root-socket`, terminal mode).
+    /// Whether the web panel is served (`--no-web`: not, terminal mode).
+    pub web: bool,
+    /// Whether root's socket is on (`--root-socket`, panel and terminal
+    /// mode).
     pub root_socket: bool,
     pub browse_roots: usize,
     pub control: Endpoint,
@@ -247,14 +250,31 @@ pub fn assess(f: &Facts) -> Vec<Check> {
             Some("#/security/users"),
         );
     }
+    // People's owner accounts: the terminal-management account (root's
+    // socket, in both modes) signs in nowhere and is no second owner.
     let owners = active
         .iter()
-        .filter(|u| u.role == crate::rbac::Role::Owner)
+        .filter(|u| {
+            u.role == crate::rbac::Role::Owner && !crate::accounts::is_terminal_account(&u.email)
+        })
         .count();
     let terminal = active
         .iter()
         .any(|u| crate::accounts::is_terminal_account(&u.email));
-    if owners == 1 && terminal {
+    if owners == 0 && f.web {
+        // The terminal account cannot sign in to the panel: nobody can
+        // manage accounts or settings there.
+        push(
+            "ACC-003",
+            Level::Critical,
+            "No owner can sign in",
+            "no enabled person's owner account: nobody can sign in to the panel as an owner".into(),
+            Some(
+                "On this server: `sudo ployrix-gateway-admin user create <email> --role owner --data-dir /var/lib/ployrix-gateway-admin`",
+            ),
+            Some("#/security/users"),
+        );
+    } else if owners == 0 && terminal {
         push(
             "ACC-003",
             Level::Ok,
@@ -453,6 +473,7 @@ mod tests {
             allow_networks: 1,
             proxy_socket: false,
             tcp: true,
+            web: true,
             root_socket: false,
             browse_roots: 0,
             control: Endpoint::Tcp(([127, 0, 0, 1], 9901).into()),
@@ -525,6 +546,7 @@ mod tests {
         f.public_url = "http://localhost".into();
         f.allow_networks = 0;
         f.tcp = false;
+        f.web = false;
         f.root_socket = true;
         f.users = vec![user(crate::accounts::TERMINAL_ACCOUNT, Role::Owner, true)];
         let token = |name: &str, revoked: Option<i64>| {
@@ -549,6 +571,48 @@ mod tests {
         assert_eq!(level(&assess(&f), "TRM-001"), Some(Level::Warning));
         // Other installations get no such line.
         assert_eq!(level(&assess(&facts()), "TRM-001"), None);
+    }
+
+    #[test]
+    fn a_panel_with_roots_socket_is_judged_as_strictly() {
+        let mut f = facts();
+        f.root_socket = true;
+        f.users = vec![
+            user("a@x.test", Role::Owner, true),
+            user(crate::accounts::TERMINAL_ACCOUNT, Role::Owner, true),
+        ];
+        let c = assess(&f);
+        assert_eq!(level(&c, "TRM-001"), Some(Level::Ok));
+        // The terminal account is no second owner: one person is still one.
+        assert_eq!(level(&c, "ACC-003"), Some(Level::Recommendation));
+        // A live token of the terminal account is flagged here too.
+        f.tokens = tokens(&[serde_json::json!({"name": "t",
+            "owner": crate::accounts::TERMINAL_ACCOUNT, "scopes": ["read"], "created_at": 0,
+            "expires_at": null, "last_used_at": null, "revoked_at": null})]);
+        assert_eq!(level(&assess(&f), "TRM-001"), Some(Level::Warning));
+        // Two people: owners counted without it.
+        f.tokens = vec![];
+        f.users.push(user("b@x.test", Role::Owner, true));
+        let acc = assess(&f).into_iter().find(|c| c.id == "ACC-003").unwrap();
+        assert!(
+            acc.level == Level::Ok && acc.detail.starts_with("2 "),
+            "{acc:?}"
+        );
+        // No person's owner left (disabled, or none): with the web panel on
+        // nobody can sign in as an owner, which the terminal account does
+        // not make up for.
+        let mut gone = user("a@x.test", Role::Owner, true);
+        gone.disabled = true;
+        f.users = vec![
+            gone,
+            user(crate::accounts::TERMINAL_ACCOUNT, Role::Owner, true),
+        ];
+        assert_eq!(level(&assess(&f), "ACC-003"), Some(Level::Critical));
+        f.users = vec![user(crate::accounts::TERMINAL_ACCOUNT, Role::Owner, true)];
+        assert_eq!(level(&assess(&f), "ACC-003"), Some(Level::Critical));
+        // Terminal mode (no web panel): the terminal account is the owner.
+        f.web = false;
+        assert_eq!(level(&assess(&f), "ACC-003"), Some(Level::Ok));
     }
 
     #[test]

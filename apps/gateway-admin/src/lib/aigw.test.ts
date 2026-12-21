@@ -335,13 +335,13 @@ describe('AI Gateway navigation', () => {
   const all = () => true;
   it('is a group while the module runs and hidden when it is off', () => {
     const g = navGroups(navVisible(all, hiddenSections(mod('enabled')))).find((x) => x.title === 'AI Gateway');
-    expect(g?.items.map((i) => i.label)).toEqual(['Overview', 'Providers', 'Models', 'Pricing', 'Budgets', 'Usage and cost']);
+    expect(g?.items.map((i) => i.label)).toEqual(['AI summary', 'Providers', 'Models', 'Pricing', 'Budgets', 'Usage and cost']);
     expect(navVisible(all, hiddenSections(mod('disabled'))).some((n) => n.href.startsWith('/ai-gateway'))).toBe(false);
     expect(navVisible((p) => p !== 'read', []).some((n) => n.href.startsWith('/ai-gateway'))).toBe(false);
   });
   it('marks the current page, the bare section being the overview', () => {
     const items = navVisible(all, []).filter((n) => n.group === 'AI Gateway');
-    expect(items.filter((i) => navActive(i, ['ai-gateway'])).map((i) => i.label)).toEqual(['Overview']);
+    expect(items.filter((i) => navActive(i, ['ai-gateway'])).map((i) => i.label)).toEqual(['AI summary']);
     expect(items.filter((i) => navActive(i, ['ai-gateway', 'pricing'])).map((i) => i.label)).toEqual(['Pricing']);
   });
 });

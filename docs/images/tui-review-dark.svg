@@ -196,16 +196,18 @@
 <text x="302.4" y="211.5" textLength="151.2" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Site uploads   off</text>
 <text x="25.2" y="229.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="229.5" textLength="159.6" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Admin panel address</text>
-<text x="302.4" y="229.5" textLength="562.8" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Ports          80 (HTTP), 443 (HTTPS), 9443 (admin panel, loopback)</text>
+<text x="302.4" y="229.5" textLength="672" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Management     the panel, and root's socket /run/ployrix-gateway-admin/root.sock</text>
 <text x="25.2" y="247.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="247.5" textLength="126" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">TLS certificate</text>
+<text x="302.4" y="247.5" textLength="84" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">(no token)</text>
 <text x="25.2" y="265.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="265.5" textLength="159.6" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Administrator email</text>
-<text x="285.6" y="265.5" textLength="520.8" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Press i to install. If any step fails, every change is undone.</text>
+<text x="302.4" y="265.5" textLength="562.8" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Ports          80 (HTTP), 443 (HTTPS), 9443 (admin panel, loopback)</text>
 <text x="25.2" y="283.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="283.5" textLength="184.8" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Administrator password</text>
 <text x="25.2" y="301.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="301.5" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Confirm password</text>
+<text x="285.6" y="301.5" textLength="520.8" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Press i to install. If any step fails, every change is undone.</text>
 <text x="25.2" y="319.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="319.5" textLength="210" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Two-factor authentication</text>
 <text x="25.2" y="337.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>

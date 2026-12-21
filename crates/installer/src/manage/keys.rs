@@ -9,25 +9,49 @@ use super::Screen;
 pub type Key = (&'static str, &'static str, &'static str);
 
 /// Keys that work on every screen.
-pub const EVERYWHERE: [Key; 14] = [
-    ("Tab ←→", "screens", "next or previous screen"),
-    ("1-9 0", "screens", "the first ten screens"),
+pub const EVERYWHERE: [Key; 18] = [
+    (
+        "←→ 1-9 0",
+        "screens",
+        "previous or next screen; the first ten by digit",
+    ),
+    (
+        "Tab",
+        "sidebar",
+        "keys to the sidebar (↑↓ pick a screen) and back",
+    ),
     ("↑↓ j k", "select", "select a row"),
     ("PgUp PgDn", "page", "a page up or down"),
     ("Home End g G", "ends", "first or last row"),
+    (
+        "Enter",
+        "open",
+        "the row's main action, else the whole row to read",
+    ),
+    (
+        ".",
+        "actions",
+        "the screen's actions (also a right click on a row)",
+    ),
     ("/", "filter", "filter the rows (Esc clears)"),
     (
         "< > S",
         "sort",
         "sort by the previous or next column, S flips",
     ),
-    (": Ctrl-P", "commands", "every command, by name"),
+    (
+        "Ctrl-K : Ctrl-P",
+        "commands",
+        "every command, by name (fuzzy)",
+    ),
     ("r", "refresh", "refresh this screen"),
+    ("Space", "pause", "pause or resume refreshing this screen"),
     ("Z", "undo", "undo the last change (after a preview)"),
     ("E", "$EDITOR", "edit in $EDITOR"),
     ("M", "mouse", "mouse on or off (off: select text)"),
     ("?", "keys", "these keys"),
-    ("q Ctrl-C", "quit", "quit"),
+    ("Esc", "back", "close a dialog, clear the filter"),
+    ("q Ctrl-C", "quit", "quit (q types a q in a field)"),
 ];
 
 /// What the keys of `screen` do, the most used first. `Enter` is listed

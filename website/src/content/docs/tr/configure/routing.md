@@ -104,9 +104,25 @@ Bir öneki kaldırırsanız ve uygulama bağlantıları hâlâ onsuz oluşturuyo
 
 `redirect_https` varsayılan olarak `308` ile cevap verir ve ziyaretçiyi aynı host'a ve path'e HTTPS üzerinden gönderir. `status` değeri `301`, `302`, `307` ya da `308` olabilir. `301` ve `302`, tarayıcılarda bir `POST` isteğini `GET` isteğine çevirebilir. `307` ve `308` metodu korur.
 
-`{"type": "respond", "status": 503}`, uygulama olmadan o durum kodu ve standart açıklama metniyle cevap verir. `"body": "..."` ile (düz metin, en fazla 1024 bayt) bunun yerine o metni gönderir.
+Tek bir path'i başka bir yerdeki sabit bir adrese göndermek için (örneğin bir kod barındırma sitesindeki bir indirme) `redirect` eylemini kullanın:
 
-Her şeyi başka bir kökene göndermek için (örneğin `www` adresinden çıplak alan adına) `redirect` middleware'ini (ara katman) kullanın: bkz. [www ve HTTP yönlendirmesi](/tr/guides/redirects/).
+```json
+{"id": "get-gateway", "tenant": "me", "listeners": ["web"], "hosts": ["get.example.com"],
+ "path_prefix": "/gateway", "path_exact": true,
+ "action": {"type": "redirect", "to": "https://github.com/example/gateway/raw/main/install.sh"}}
+```
+
+| Alan | Varsayılan | Kural |
+|---|---|---|
+| `to` | zorunlu | `https://` ya da `http://` ile başlayan mutlak bir adres, en fazla 2048 bayt. Host küçük harfli bir ad, bir IPv4 adresi ya da köşeli parantez içinde bir IPv6 adresidir; isteğe bağlı bir port alabilir. Yalnızca yazdırılabilir ASCII (diğer karakterleri yüzde kodlamasıyla yazın): boşluk, ters eğik çizgi, kullanıcı adı ya da parola olmaz. |
+| `status` | `302` | `301`, `302`, `307` ya da `308`. `301` ve `308` tarayıcılarda kalıcı olarak hatırlanır; adres kesinleştiğinde kullanın. |
+| `keep_query` | `false` | İsteğin sorgu dizesini `to` adresine ekler (`to` kendi sorgusunu taşıyorsa `&` ile). `to` bir `#` parçası içeriyorsa kullanılamaz. |
+
+Adres her zaman yapılandırmanındır, isteğin değil: `Location` başlığına isteğin yalnızca sorgusu (`keep_query` ile) girer; bu yüzden rota açık yönlendirme (open redirect) olarak kullanılamaz. Middleware'ler uygulanır, ancak `response_headers` içinde `Location` ayarlanamaz. Panelde rotanın eylemi olarak **Redirect to a URL** seçeneğini seçin.
+
+`{"type": "respond", "status": 503}`, uygulama olmadan o durum kodu ve standart açıklama metniyle cevap verir. `"body": "..."` ile (düz metin, en fazla 1024 bayt) bunun yerine o metni gönderir. `status` 200 ile 599 arasındadır ve bir yönlendirme kodu (`301`, `302`, `303`, `307`, `308`) olamaz: sabit bir cevabın gidilecek bir `Location` başlığı yoktur, bunun için `redirect` eylemini kullanın. Önceki bir sürümün kaydettiği böyle bir yapılandırma yine yüklenir, ama bir uyarıyla.
+
+Bir host'un tamamını path'leriyle birlikte başka bir kökene göndermek için (örneğin `www` adresinden çıplak alan adına) `redirect` middleware'ini (ara katman) kullanın: bkz. [www ve HTTP yönlendirmesi](/tr/guides/redirects/).
 
 ## Gateway path'leri nasıl okur
 

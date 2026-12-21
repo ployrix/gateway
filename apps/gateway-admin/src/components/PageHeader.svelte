@@ -35,16 +35,16 @@
   });
 </script>
 
-<header class="mb-5">
+<header class="mb-4">
   <div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
     <div class="flex min-w-[min(100%,16rem)] flex-1 basis-0 items-center gap-3">
-      {#if icon}<div class="grid size-10 shrink-0 place-items-center rounded-lg border border-line bg-surface shadow-xs">{@render icon()}</div>{/if}
+      {#if icon}<div class="grid size-9 shrink-0 place-items-center rounded-md border border-line bg-surface">{@render icon()}</div>{/if}
       <div class="min-w-0">
-        <h1 class="h1 truncate {mono ? 'font-mono text-[24px]! tracking-[-0.03em]!' : ''}">{title}</h1>
-        {#if description}<p class="mt-0.5 max-w-3xl text-muted">{description}</p>{/if}
-        {#if meta}<div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted">{@render meta()}</div>{/if}
+        <h1 class="h1 truncate {mono ? 'font-mono text-[18px]! tracking-[-0.02em]!' : ''}">{title}</h1>
+        {#if description}<p class="mt-0.5 max-w-3xl text-[13.5px] text-muted">{description}</p>{/if}
+        {#if meta}<div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted">{@render meta()}</div>{/if}
       </div>
     </div>
-    {#if actions}<div class="flex shrink-0 flex-wrap items-center gap-2 sm:pt-1">{@render actions()}</div>{/if}
+    {#if actions}<div class="flex shrink-0 flex-wrap items-center gap-2">{@render actions()}</div>{/if}
   </div>
 </header>

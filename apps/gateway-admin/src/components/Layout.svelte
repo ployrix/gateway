@@ -33,8 +33,10 @@
 
   let palette = $state(false);
   let drawer = $state(false);
+  // A new page, not a new query (`?health=…`) or a refresh of the same one, resets the scroll.
+  const pathKey = $derived(router.path.join('/'));
   $effect(() => {
-    void router.path.join('/');
+    void pathKey;
     drawer = false;
     window.scrollTo(0, 0);
   });
@@ -63,15 +65,15 @@
     document.getElementById('main')?.focus();
   }}>Skip to content</a>
 
-<div class="min-h-dvh bg-bg lg:grid lg:transition-[grid-template-columns] lg:duration-200 {compact ? 'lg:grid-cols-[3.5rem_minmax(0,1fr)]' : 'lg:grid-cols-[16.5rem_minmax(0,1fr)]'}">
-  <aside class="theme-dark sidebar-skin sticky top-0 z-20 hidden h-dvh min-h-0 flex-col text-fg lg:flex" aria-label="Sidebar">
+<div class="min-h-dvh bg-bg lg:grid lg:transition-[grid-template-columns] lg:duration-200 {compact ? 'lg:grid-cols-[3.5rem_minmax(0,1fr)]' : 'lg:grid-cols-[15rem_minmax(0,1fr)]'}">
+  <aside class="sidebar-skin sticky top-0 z-20 hidden h-dvh min-h-0 flex-col border-r border-line text-fg lg:flex" aria-label="Sidebar">
     <AppSidebar {compact} {shortcut} ontoggle={toggleCompact} />
   </aside>
 
   {#if drawer}
     <div class="fixed inset-0 z-40 lg:hidden">
       <button class="absolute inset-0 bg-fg/40" aria-label="Close menu" onclick={() => (drawer = false)}></button>
-      <aside class="theme-dark sidebar-skin absolute inset-y-0 left-0 flex w-64 max-w-[85vw] flex-col overflow-hidden text-fg shadow-pop">
+      <aside class="sidebar-skin absolute inset-y-0 left-0 flex w-64 max-w-[85vw] flex-col overflow-hidden text-fg shadow-pop">
         <AppSidebar {shortcut} ontoggle={() => (drawer = false)} />
       </aside>
     </div>
@@ -80,15 +82,15 @@
   <div class="flex min-w-0 flex-col bg-bg">
     <GlobalHeader shortcut={shortcut.search} {drawer} onmenu={() => (drawer = true)} onsearch={() => (palette = true)} />
 
-    <main id="main" tabindex="-1" class="mx-auto w-full max-w-[100rem] min-w-0 flex-1 px-4 py-5 outline-none sm:px-6 lg:px-8 lg:py-6">
+    <main id="main" tabindex="-1" class="mx-auto w-full max-w-[90rem] min-w-0 flex-1 px-4 py-5 outline-none sm:px-6 lg:px-8 lg:py-6">
       {#if session.me?.user.role === 'viewer'}
-        <p class="mb-5 flex items-center gap-2 rounded-xl border border-line bg-sunken px-3.5 py-2.5 text-muted" role="status">
+        <p class="mb-4 flex items-center gap-2 rounded-lg border border-line bg-sunken px-3 py-2 text-muted" role="status">
           <Icon name="lock" class="text-faint" />
           <span>You have <strong class="font-medium text-fg">read-only</strong> access. Ask an owner or administrator if you need to change settings.</span>
         </p>
       {/if}
       {#if session.me?.user.password_breached && router.path.join('/') !== 'settings/account'}
-        <p class="mb-5 flex flex-wrap items-center gap-2 rounded-xl border border-warn/30 bg-warn-soft px-3.5 py-2.5" role="alert">
+        <p class="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-warn/30 bg-warn-soft px-3 py-2" role="alert">
           <Icon name="alert" class="text-warn" />
           <span>Your password appears in known data breaches, so others may be able to guess it.</span>
           <a class="font-medium underline underline-offset-2" href="#/settings/account">Change it now</a>

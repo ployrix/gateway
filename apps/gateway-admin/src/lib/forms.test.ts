@@ -4,6 +4,12 @@ import { certificateToForm, describeAction, formToCertificate, formToListener, f
 const route = { id: 'r', tenant: 't', listeners: ['web'], hosts: ['a.com'], path_prefix: '/api', priority: 3, middlewares: { compress: true }, action: { type: 'forward', upstream: 'app', rewrite: { type: 'replace_prefix', with: '/' } } };
 
 describe('route', () => {
+  it('reads a redirect to a URL and keeps a stated 302', () => {
+    const item = { ...route, action: { type: 'redirect', to: 'https://x.test/', status: 302, keep_query: true } };
+    const f = routeToForm(item, { tenant: 'x', listeners: [] });
+    expect(f).toMatchObject({ action: 'redirect', to: 'https://x.test/', status: '302', keep_query: true });
+    expect(formToRoute(item, f).action).toEqual(item.action);
+  });
   it('fills a blank form with the defaults', () => {
     expect(routeToForm(null, { tenant: 'acme', listeners: ['web'] })).toMatchObject({ id: '', tenant: 'acme', listeners: ['web'], path_prefix: '/', action: 'forward' });
   });
@@ -23,6 +29,8 @@ describe('route', () => {
     expect(formToRoute(route, f).action).toEqual({ type: 'static', root: '/var/www' });
     expect(formToRoute(route, { ...f, action: 'redirect_https', status: '' }).action).toEqual({ type: 'redirect_https' });
     expect(formToRoute(route, { ...f, action: 'respond', status: '503' }).action).toEqual({ type: 'respond', status: 503 });
+    expect(formToRoute(route, { ...f, action: 'redirect', to: ' https://x.test/a ', status: '302', keep_query: false }).action).toEqual({ type: 'redirect', to: 'https://x.test/a' });
+    expect(formToRoute(route, { ...f, action: 'redirect', to: 'https://x.test/a', status: '308', keep_query: true }).action).toEqual({ type: 'redirect', to: 'https://x.test/a', status: 308, keep_query: true });
     expect(formToRoute(route, { ...f, action: 'php', root: '/srv', fpm: 'unix:/run/php.sock' }).action).toEqual({ type: 'php', root: '/srv', fpm: 'unix:/run/php.sock' });
   });
   it('creates a new route item', () => {
@@ -73,6 +81,8 @@ describe('describeAction', () => {
     expect(describeAction({ type: 'forward', upstream: 'a' })).toBe('forward to a');
     expect(describeAction({ type: 'redirect_https' })).toBe('redirect to HTTPS (308)');
     expect(describeAction({ type: 'respond', status: 503 })).toBe('answer 503');
+    expect(describeAction({ type: 'redirect', to: 'https://x.test/a' })).toBe('redirect to https://x.test/a (302)');
+    expect(describeAction({ type: 'redirect', to: 'https://x.test/a', status: 301, keep_query: true })).toBe('redirect to https://x.test/a (301, keeps the query)');
     expect(describeAction({ type: 'static', root: '/w' })).toBe('static files /w');
     expect(describeAction({ type: 'php', root: '/w' })).toBe('PHP /w');
     expect(describeAction(null)).toBe('—');

@@ -109,6 +109,32 @@ describe('route form', () => {
     expect(validateRoute(route({ action: 'respond', status: '999' }), rctx).status).toBeDefined();
     expect(validateRoute(route({ action: 'respond', status: '' }), rctx).status).toBe('Required.');
     expect(validateRoute(route({ action: 'respond', status: '503' }), rctx).status).toBeUndefined();
+    // A fixed answer has no Location: redirect statuses point to the redirect action.
+    for (const st of ['301', '302', '303', '307', '308']) expect(validateRoute(route({ action: 'respond', status: st }), rctx).status).toMatch(/Redirect to a URL/);
+    expect(validateRoute(route({ action: 'respond', status: '150' }), rctx).status).toMatch(/200 and 599/);
+    expect(validateRoute(route({ action: 'redirect_https', status: '303' }), rctx).status).toMatch(/301, 302, 307 or 308/);
+  });
+  it('checks a redirect to a URL like the gateway', () => {
+    const r = (to: string, more: Partial<RouteForm> = {}) => validateRoute(route({ action: 'redirect', to, status: '', ...more }), rctx);
+    expect(hasErrors(r('https://example.com/new?x=1#top'))).toBe(false);
+    expect(hasErrors(r('http://10.0.0.5:8080/a'))).toBe(false);
+    expect(hasErrors(r('https://[2001:db8::1]:8443/'))).toBe(false);
+    expect(r('').to).toMatch(/Required/);
+    expect(r('/relative').to).toMatch(/absolute/);
+    expect(r('ftp://example.com/').to).toMatch(/absolute/);
+    expect(r('https://Example.com/').to).toMatch(/lower-case/);
+    expect(r('https://ex_ample.com/').to).toMatch(/lower-case/);
+    expect(r('https://user:pw@example.com/').to).toMatch(/user name/);
+    expect(r('https://example.com/a b').to).toMatch(/spaces/);
+    expect(r('https://example.com/ü').to).toMatch(/ASCII/);
+    expect(r('https://example.com\\@evil.test/').to).toMatch(/backslash/);
+    expect(r('https://example.com:0/').to).toMatch(/port/);
+    expect(r('https://example.com:080/').to).toMatch(/port/);
+    expect(r(`https://example.com/${'a'.repeat(2048)}`).to).toMatch(/2048/);
+    expect(r('https://example.com/', { status: '303' }).status).toMatch(/301, 302, 307 or 308/);
+    expect(r('https://example.com/', { status: '308' }).status).toBeUndefined();
+    expect(r('https://example.com/#x', { keep_query: true }).keep_query).toMatch(/fragment/);
+    expect(r('https://example.com/?a=1', { keep_query: true }).keep_query).toBeUndefined();
     expect(validateRoute(route({ action: 'static', root: 'www' }), rctx).root).toBeDefined();
     expect(validateRoute(route({ action: 'static', root: '/var/www' }), rctx).root).toBeUndefined();
     // forward-only checks do not fire for other actions

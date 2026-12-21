@@ -168,6 +168,7 @@ async fn start_all_in(
         sites: None,
         root_socket: None,
         tcp: true,
+        web: true,
     };
     tweak(&mut panel);
     let state = Arc::new(State {
@@ -1721,6 +1722,68 @@ async fn basic_auth_hashes_are_rate_limited_per_account() {
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
 }
 
+/// The terminal account (root's socket, in panel mode too) is no owner a
+/// person signs in with: next to it, the last person's owner can be
+/// neither disabled, demoted nor removed.
+#[actix_web::test]
+async fn the_last_persons_owner_stays_next_to_the_terminal_account() {
+    use ployrix_gateway_admin::rbac::Role;
+    let env = start().await;
+    let (mut ob, _, _) = owner(&env).await;
+    let store = Store::open(&env.store_dir).await.expect("store");
+    store.ensure_terminal_account().await.expect("terminal");
+    let mut pb = signed_in(&env, &store, "p@example.com", Role::Owner).await;
+    let id = |e: &'static str| {
+        let store = &store;
+        async move { store.user_by_email(e).await.expect("q").expect("user").id }
+    };
+    let (o, p) = (id("o@example.com").await, id("p@example.com").await);
+    // Both at once, each disabling the other: at most one succeeds, and a
+    // person's owner is left enabled.
+    let off = Some(json!({"disabled": true}));
+    let (to_p, to_o) = (format!("/api/v1/users/{p}"), format!("/api/v1/users/{o}"));
+    let (a, b) = tokio::join!(
+        ob.call(Method::PATCH, &to_p, off.clone()),
+        pb.call(Method::PATCH, &to_o, off.clone()),
+    );
+    let ok = [&a, &b].iter().filter(|r| r.0 == StatusCode::OK).count();
+    assert!(ok <= 1, "both succeeded: {:?} {:?}", a.1, b.1);
+    for r in [&a, &b] {
+        assert!(
+            r.0 == StatusCode::OK || r.1.to_string().contains("last owner"),
+            "{:?} {}",
+            r.0,
+            r.1
+        );
+    }
+    let mut left = 0;
+    for u in [o, p] {
+        let u = store.user(u).await.expect("q").expect("kept");
+        left += usize::from(u.role == Role::Owner && !u.disabled);
+    }
+    assert!(left >= 1);
+    // One after the other: the second is refused, whoever is left.
+    if ok == 0 {
+        let (s, v, _) = ob.call(Method::PATCH, &to_p, off.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let last = if store.user(o).await.expect("q").expect("o").disabled {
+        p
+    } else {
+        o
+    };
+    // The terminal account acts on root's socket only; as the store it is
+    // still no person's owner: the last one cannot be demoted or removed.
+    store
+        .set_role(last, Role::Viewer)
+        .await
+        .expect_err("the last person's owner");
+    store
+        .delete_user(last)
+        .await
+        .expect_err("the last person's owner");
+}
+
 #[actix_web::test]
 async fn administrators_manage_only_roles_below_their_own() {
     use ployrix_gateway_admin::rbac::{Permission, Role};
@@ -2236,6 +2299,105 @@ async fn the_gateways_socket_is_believed_and_the_tcp_listener_is_not() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A GET of `path` with `headers`, answering the status and the body.
+#[cfg(unix)]
+async fn get_with<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut s: S,
+    path: &str,
+    headers: &str,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\n{headers}Connection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await.expect("write");
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.expect("read");
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .expect("status");
+    (status, text)
+}
+
+/// Panel mode's listeners side by side: root's socket, the gateway's
+/// proxy socket and TCP. Only the root peer on root's socket acts as the
+/// terminal account; headers a client sends (a loopback X-Forwarded-For or
+/// X-Real-IP, a made-up Authorization or root-looking header) give nothing
+/// on the other two.
+#[cfg(unix)]
+#[actix_web::test]
+async fn only_roots_socket_gives_root_access_next_to_the_proxy_socket_and_tcp() {
+    use ployrix_gateway_admin::web::RootSocket;
+    let dir = PathBuf::from(format!("/tmp/pgr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let proxy = dir.join("p.sock");
+    let root = dir.join("r.sock");
+    let uid = my_uid(&dir);
+    let (p2, r2) = (proxy.clone(), root.clone());
+    let env = start_full("127.0.0.1", move |p| {
+        p.proxy_socket = Some(p2);
+        p.root_socket = Some(RootSocket { path: r2, uid });
+    })
+    .await;
+    env.state
+        .store
+        .ensure_terminal_account()
+        .await
+        .expect("account");
+    let spoofs = [
+        "X-Forwarded-For: 127.0.0.1\r\nX-Real-IP: 127.0.0.1\r\n",
+        "Authorization: Root\r\n",
+        "Authorization: Bearer root\r\nX-Forwarded-For: 127.0.0.1\r\n",
+        "X-Peer-Uid: 0\r\nX-Remote-User: root\r\nX-Forwarded-For: 127.0.0.1\r\n",
+    ];
+    for path in ["/api/v1/auth/me", "/api/v1/config"] {
+        for h in spoofs {
+            let unix = tokio::net::UnixStream::connect(&proxy)
+                .await
+                .expect("proxy");
+            let (s, body) = get_with(unix, path, h).await;
+            assert!(
+                s == 401 || s == 403,
+                "proxy socket {path} {h:?}: {s} {body}"
+            );
+            assert!(
+                !body.contains(ployrix_gateway_admin::accounts::TERMINAL_ACCOUNT),
+                "{body}"
+            );
+            let tcp = tokio::net::TcpStream::connect(env.addr).await.expect("tcp");
+            let (s, body) = get_with(tcp, path, h).await;
+            assert!(s == 401 || s == 403, "tcp {path} {h:?}: {s} {body}");
+            assert!(
+                !body.contains(ployrix_gateway_admin::accounts::TERMINAL_ACCOUNT),
+                "{body}"
+            );
+        }
+    }
+    // The live stream too.
+    for h in spoofs {
+        let tcp = tokio::net::TcpStream::connect(env.addr).await.expect("tcp");
+        let (s, _) = get_with(tcp, "/api/v1/traffic/stream", h).await;
+        assert!(s == 401 || s == 403, "tcp stream {h:?}: {s}");
+        let unix = tokio::net::UnixStream::connect(&proxy)
+            .await
+            .expect("proxy");
+        let (s, _) = get_with(unix, "/api/v1/traffic/stream", h).await;
+        assert!(s == 401 || s == 403, "proxy stream {h:?}: {s}");
+    }
+    // Root on root's socket still is root, with or without such headers.
+    for h in ["", spoofs[2]] {
+        let unix = tokio::net::UnixStream::connect(&root).await.expect("root");
+        let (s, body) = get_with(unix, "/api/v1/auth/me", h).await;
+        assert_eq!(s, 200, "{body}");
+        assert!(
+            body.contains(ployrix_gateway_admin::accounts::TERMINAL_ACCOUNT),
+            "{body}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[actix_web::test]
 async fn the_proxy_socket_never_replaces_a_file() {
@@ -2260,6 +2422,7 @@ async fn the_proxy_socket_never_replaces_a_file() {
             sites: None,
             root_socket: None,
             tcp: true,
+            web: true,
         },
         assets: None,
         passkeys: ployrix_gateway_admin::passkey::Passkeys::new("http://127.0.0.1:1"),
@@ -5949,6 +6112,8 @@ mod client_e2e;
 mod containers_e2e;
 #[path = "api/content.rs"]
 mod content_e2e;
+#[path = "api/host_users.rs"]
+mod host_users_e2e;
 #[path = "api/inspect.rs"]
 mod inspect_e2e;
 #[path = "api/middleware_sets.rs"]

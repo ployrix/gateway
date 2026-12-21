@@ -30,7 +30,7 @@ You need the words from [Concepts](/start/concepts/). At the end you will know t
       |                          authentication, limits, cache, headers, WAF
       |  5. what to do?
       v
-  ACTION ....................... forward | redirect_https | respond | static | php | ai
+  ACTION ....................... forward | redirect_https | redirect | respond | static | php | ai
       |
       |  6. only for "forward"
       v
@@ -110,7 +110,8 @@ Only the access checks can be reordered (with `order`). The rest keep their plac
 |---|---|
 | `forward` | The answer of your application (steps 7 and 8). |
 | `redirect_https` | A redirect to the same address over HTTPS (`308` unless you set `status`). |
-| `respond` | A fixed status, for example `503` for a maintenance page. |
+| `redirect` | A redirect to one fixed address from the configuration (`302` unless you set `status`). |
+| `respond` | A fixed status, for example `503` for a maintenance page. Not a redirect status: use `redirect`. |
 | `static` | A file from a folder on the server. |
 | `php` | The output of a PHP script, run by PHP-FPM. |
 | `ai` | An OpenAI-compatible endpoint over the AI providers you configured (see [API and AI gateway](/configure/api-ai/)). Preview: not in the beta builds. |

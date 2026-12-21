@@ -288,7 +288,7 @@ describe('API Gateway navigation', () => {
       expect(navVisible(all, hidden).some((n) => n.href.startsWith('/api-gateway'))).toBe(false);
       expect(paletteNav(all, hidden).some((e) => e.href?.startsWith('#/api-gateway'))).toBe(false);
       // Configuration stays: the module owns only fields there.
-      expect(navVisible(all, hidden).some((n) => n.href === '/config')).toBe(true);
+      expect(navVisible(all, hidden).some((n) => n.href === '/config/routes')).toBe(true);
     }
   });
   it('marks the current page', () => {

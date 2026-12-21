@@ -38,6 +38,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub mod bounds {
     /// The text a `respond` action may send (`action.body`).
     pub const MAX_RESPOND_BODY_BYTES: usize = 1024;
+    /// A `redirect` action's URL (`action.to`).
+    pub const MAX_REDIRECT_URL_LEN: usize = 2048;
     pub const MAX_LISTENERS: usize = 64;
     pub const MAX_CERTIFICATES: usize = 50_000;
     pub const MAX_UPSTREAMS: usize = 50_000;
@@ -2859,8 +2861,28 @@ pub enum RouteAction {
         #[serde(default = "default_redirect_status")]
         status: u16,
     },
+    /// Redirect to one fixed absolute URL (another site, a file on a code
+    /// host). The target is this document's: nothing of the request goes
+    /// into it but, with `keep_query`, its query string.
+    Redirect {
+        /// `https://` or `http://`, a lower-case host or IP address, an
+        /// optional port, path, query and fragment; printable ASCII
+        /// without spaces or backslashes, at most
+        /// [`bounds::MAX_REDIRECT_URL_LEN`] bytes.
+        #[cfg_attr(feature = "schema", schemars(length(max = 2048)))]
+        to: String,
+        /// 301, 302 (the default), 307 or 308. 307 and 308 keep the
+        /// method and body.
+        #[serde(default = "default_url_redirect_status")]
+        status: u16,
+        /// Appends the request's query string to `to` (after `&` when
+        /// `to` has a query). Not with a fragment in `to`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        keep_query: bool,
+    },
     /// Answer with this status and its reason phrase (for example 500 for a
-    /// Kubernetes route whose backends do not resolve).
+    /// Kubernetes route whose backends do not resolve). Not a redirect
+    /// status (301, 302, 303, 307, 308): those need the `redirect` action.
     Respond {
         status: u16,
         /// Plain text sent instead of the reason phrase (at most
@@ -2894,6 +2916,7 @@ impl RouteAction {
         match self {
             RouteAction::Forward { .. } => "forward",
             RouteAction::RedirectHttps { .. } => "redirect_https",
+            RouteAction::Redirect { .. } => "redirect",
             RouteAction::Respond { .. } => "respond",
             RouteAction::Static(_) => "static",
             RouteAction::Php(_) => "php",
@@ -2988,6 +3011,53 @@ pub enum PathRewrite {
 
 fn default_redirect_status() -> u16 {
     308
+}
+
+/// Temporary by default: browsers keep a 301 or 308 long after the
+/// document changes.
+fn default_url_redirect_status() -> u16 {
+    302
+}
+
+/// The statuses whose answer tells the client to go to `Location`.
+#[must_use]
+pub fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// A `redirect` action's target (see [`RouteAction::Redirect`]): an
+/// absolute `https://` or `http://` URL whose origin passes
+/// [`check_origin`], then printable ASCII without spaces or backslashes
+/// (a browser reads `\` as `/`, which would change the host it goes to).
+pub fn check_redirect_url(to: &str) -> Result<(), String> {
+    if to.len() > bounds::MAX_REDIRECT_URL_LEN {
+        return Err(format!(
+            "must be at most {} bytes",
+            bounds::MAX_REDIRECT_URL_LEN
+        ));
+    }
+    if let Some(b) = to.bytes().find(|b| !(0x21..=0x7e).contains(b)) {
+        return Err(if b.is_ascii_control() || b == b' ' {
+            "must not contain spaces or control characters".into()
+        } else {
+            "must be ASCII; percent-encode other characters".into()
+        });
+    }
+    if to.contains('\\') {
+        return Err("must not contain backslashes".into());
+    }
+    let after_scheme = to
+        .strip_prefix("https://")
+        .or_else(|| to.strip_prefix("http://"))
+        .ok_or("must be an absolute URL starting with https:// or http://")?;
+    let authority_len = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if after_scheme[..authority_len].contains('@') {
+        return Err("must not carry a user name or password".into());
+    }
+    let origin = &to[..to.len() - after_scheme.len() + authority_len];
+    check_origin(origin).map_err(|why| format!("{why} (in the URL's origin '{origin}')"))
 }
 
 /// Resource limits of the data plane. Connection limits apply to running
@@ -3505,6 +3575,20 @@ impl GatewayConfig {
                 .map(|(i, _)| ConfigError {
                     path: format!("routes[{i}].id"),
                     message: "requests that match no route are counted as route `none` in metrics and live traffic, so this route's numbers are mixed with theirs; give it another id".into(),
+                }),
+        );
+        // Refused for new writes; one stored by an earlier build still
+        // answers, with no `Location` to follow.
+        out.extend(
+            self.routes
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    matches!(r.action, RouteAction::Respond { status, .. } if is_redirect_status(status))
+                })
+                .map(|(i, _)| ConfigError {
+                    path: format!("routes[{i}].action.status"),
+                    message: "a respond route answers this redirect status without a Location, so clients go nowhere; use the \"redirect\" action".into(),
                 }),
         );
         for (i, r) in self.routes.iter().enumerate() {
@@ -4161,6 +4245,7 @@ impl Validator {
                         | RouteAction::Static(_)
                         | RouteAction::Php(_)
                         | RouteAction::Respond { .. }
+                        | RouteAction::Redirect { .. }
                         | RouteAction::Ai(_)
                 )
             {
@@ -4260,9 +4345,65 @@ impl Validator {
                         self.err(format!("{p}.action.status"), "must be 301, 302, 307 or 308");
                     }
                 }
+                RouteAction::Redirect {
+                    to,
+                    status,
+                    keep_query,
+                } => {
+                    if ![301, 302, 307, 308].contains(status) {
+                        self.err(format!("{p}.action.status"), "must be 301, 302, 307 or 308");
+                    }
+                    if let Err(why) = check_redirect_url(to) {
+                        self.err(format!("{p}.action.to"), why);
+                    } else if *keep_query && to.contains('#') {
+                        self.err(
+                            format!("{p}.action.keep_query"),
+                            "the query would go after the fragment of 'to'; remove the fragment or keep_query",
+                        );
+                    }
+                    // The target is the document's alone; a header of the
+                    // route's could otherwise replace or remove it.
+                    if let Some(name) = r
+                        .middlewares
+                        .response_headers
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case("location"))
+                    {
+                        self.err(
+                            format!("{p}.middlewares.response_headers.{name}"),
+                            "a redirect route sets Location from action.to",
+                        );
+                    }
+                }
                 RouteAction::Respond { status, body } => {
                     if !(200..=599).contains(status) {
                         self.err(format!("{p}.action.status"), "must be between 200 and 599");
+                    }
+                    // A redirect without `Location` goes nowhere. Refused
+                    // for new writes only, like the body below; a stored
+                    // one loads with a warning (see `warnings`).
+                    if is_redirect_status(*status) && !self.stored {
+                        self.err(
+                            format!("{p}.action.status"),
+                            format!(
+                                "a respond route sends no Location, so {status} would redirect nowhere; use the \"redirect\" action with \"to\""
+                            ),
+                        );
+                    }
+                    // A redirect target goes through the "redirect" action,
+                    // whose URL is checked; a Location header here would
+                    // skip that check. New writes only, like the above.
+                    if !self.stored
+                        && let Some(name) = r
+                            .middlewares
+                            .response_headers
+                            .keys()
+                            .find(|k| k.eq_ignore_ascii_case("location"))
+                    {
+                        self.err(
+                            format!("{p}.middlewares.response_headers.{name}"),
+                            "a respond route may not set Location; use the \"redirect\" action with \"to\"",
+                        );
                     }
                     // Refused for new writes only: a stored document from an
                     // earlier release may carry such a body, and the gateway

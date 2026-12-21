@@ -1,5 +1,6 @@
 <script lang="ts">
   import DataTable from '../../components/DataTable.svelte';
+  import Icon from '../../components/Icon.svelte';
   import Modal from '../../components/Modal.svelte';
   import StatusBadge from '../../components/StatusBadge.svelte';
   import { api, ApiError, errorMessage } from '../../lib/api';
@@ -10,7 +11,8 @@
   import type { Loader } from '../../lib/loader.svelte';
   import type { Column } from '../../lib/table';
   import type { VersionInfo, Versions } from '../../lib/types';
-  import { isCurrentVersion, versionState } from '../../lib/versions';
+  import { isCurrentVersion, isStaleBase, previousRunning, versionState } from '../../lib/versions';
+  import { relative } from '../../lib/format';
 
   let { draft, versions, canWrite }: { draft: ConfigDraft; versions: Loader<Versions>; canWrite: boolean } = $props();
 
@@ -26,7 +28,7 @@
       toast(`Rolled back to version ${v.id} (new version ${r.version}).`);
       await draft.load();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) draft.conflict = true;
+      if (err instanceof ApiError && isStaleBase(err)) draft.conflict = true;
       else toast(errorMessage(err), 'error');
     }
   }
@@ -48,6 +50,9 @@
   // Authors, notes and refusal reasons wrap anywhere: text a cell cannot wrap widens the
   // table past its frame. Why a version was refused goes under its note, not into the
   // narrow result column.
+  const before = $derived(previousRunning(versions.data?.versions ?? [], versions.data?.current));
+  const current = $derived(versions.data?.versions.find((v) => isCurrentVersion(v, versions.data?.current)) ?? null);
+
   const cols: Column<VersionInfo>[] = [
     { id: 'id', label: 'Version', sort: (r) => r.id, class: 'whitespace-nowrap' },
     { id: 'when', label: 'When', sort: (r) => r.created_at, class: 'hidden sm:table-cell whitespace-nowrap' },
@@ -58,10 +63,26 @@
   ];
 </script>
 
-<h2 class="h2 mb-2">Versions</h2>
+{#if current}
+  <section class="card mb-5 flex flex-wrap items-center justify-between gap-x-6 gap-y-3 p-4" aria-labelledby="ver-now">
+    <div class="min-w-0">
+      <h2 id="ver-now" class="h2">Version {current.id} is running</h2>
+      <p class="text-muted">Applied {relative(current.created_at)} by <span class="[overflow-wrap:anywhere]">{current.author}</span>{current.note ? `: ${current.note}` : ''}.</p>
+      {#if before}<p class="text-muted">Before it, version {before.id} ran{before.note ? ` (${before.note})` : ''}.</p>{/if}
+    </div>
+    {#if before}
+      <div class="flex flex-wrap gap-2">
+        <button class="btn btn-sm" onclick={() => view(before)}>Compare with version {before.id}</button>
+        {#if canWrite}<button class="btn btn-sm" onclick={() => rollback(before)}><Icon name="undo" />Undo: roll back to version {before.id}</button>{/if}
+      </div>
+    {/if}
+  </section>
+{/if}
+
+<h2 class="h2 mb-2">All versions</h2>
 <DataTable label="Versions" rows={versions.data?.versions ?? []} columns={cols} key={(r) => String(r.id)} loading={versions.loading && !versions.data} error={versions.data ? '' : versions.message} onretry={() => versions.run()} empty={{ title: 'No versions yet' }}>
   {#snippet cell(v, c)}
-    {#if c.id === 'id'}<span class="tabular-nums">{v.id}{isCurrentVersion(v, versions.data?.current) ? ' (current)' : ''}</span>
+    {#if c.id === 'id'}<span class="tabular-nums">{v.id}</span>{#if isCurrentVersion(v, versions.data?.current)}<span class="ml-1.5 text-[13px] font-medium text-ok">running</span>{:else if before && v.id === before.id}<span class="ml-1.5 text-[13px] text-muted">ran before</span>{/if}
     {:else if c.id === 'when'}{dateTime(v.created_at)}
     {:else if c.id === 'author'}<span class="inline-block min-w-[5rem] [overflow-wrap:anywhere]">{v.author}</span>
     {:else if c.id === 'note'}<span class="[overflow-wrap:anywhere]">{v.note || '—'}</span>

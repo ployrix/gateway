@@ -178,6 +178,7 @@ async fn posture(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
         allow_networks: st.panel.allow.len(),
         proxy_socket: st.panel.proxy_socket.is_some(),
         tcp: st.panel.tcp,
+        web: st.panel.web,
         root_socket: st.panel.root_socket.is_some(),
         browse_roots: st.panel.browse_roots.len(),
         control: st.gateway.addr().clone(),
@@ -345,11 +346,15 @@ async fn traffic_routes(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
 
 /// The credential a live stream checks again while it is open. An API
 /// token is kept (zeroized on drop) because only its plain value can be
-/// looked up; it is never logged or sent.
+/// looked up; it is never logged or sent. On root's socket the connection
+/// itself is the credential (the kernel reported the peer as root when it
+/// connected, [`super::RootPeer`]); what can change while it is open is the
+/// terminal account, kept here by id.
 #[derive(Clone)]
 enum StreamCredential {
     Session(String),
     Token(zeroize::Zeroizing<String>),
+    RootPeer(i64),
 }
 
 impl std::fmt::Debug for StreamCredential {
@@ -357,11 +362,13 @@ impl std::fmt::Debug for StreamCredential {
         f.write_str(match self {
             Self::Session(_) => "Session(***)",
             Self::Token(_) => "Token(***)",
+            Self::RootPeer(_) => "RootPeer",
         })
     }
 }
 
-/// Whether the stream's session (full, live, not disabled) or token still
+/// Whether the stream's session (full, live, not disabled), token or, on
+/// root's socket, the terminal account (still there, not disabled) still
 /// grants `Read`. Any store error ends the stream (the panel reconnects).
 async fn still_reads(st: &Shared, c: &StreamCredential) -> bool {
     match c {
@@ -374,6 +381,10 @@ async fn still_reads(st: &Shared, c: &StreamCredential) -> bool {
         }
         StreamCredential::Token(t) => matches!(st.store.api_token(t).await,
             Ok(Some((_, p))) if p.contains(&Permission::Read)),
+        StreamCredential::RootPeer(uid) => matches!(st.store.user(*uid).await, Ok(Some(u))
+            if !u.disabled
+                && crate::accounts::is_terminal_account(&u.email)
+                && u.role.permissions().contains(&Permission::Read)),
     }
 }
 
@@ -389,7 +400,13 @@ async fn traffic_stream(
     req: HttpRequest,
 ) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
+    // The listener's fact about the connection, never a header: the
+    // extractor took the same one to act as the terminal account.
+    let root_peer = req
+        .conn_data::<super::RootPeer>()
+        .is_some_and(|p| p.trusted);
     let cred = match &a.session {
+        _ if root_peer => StreamCredential::RootPeer(a.user.id),
         Some(s) => StreamCredential::Session(s.id_hash.clone()),
         // The extractor accepted this bearer token a moment ago.
         None => StreamCredential::Token(zeroize::Zeroizing::new(
@@ -2113,6 +2130,7 @@ async fn user_update(
             .await?;
     }
     if let Some(d) = body.disabled {
+        let person = st.store.is_persons_owner(target.id).await?;
         let mut tx = st
             .store
             .pool
@@ -2125,12 +2143,7 @@ async fn user_update(
             .execute(&mut *tx)
             .await
             .map_err(crate::store::StoreError::from)?;
-        let owners: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled = 0")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(crate::store::StoreError::from)?;
-        if owners == 0 {
+        if !crate::accounts::owners_left(&mut tx, person).await? {
             return Err(ApiError::bad("the last owner cannot be disabled"));
         }
         tx.commit().await.map_err(crate::store::StoreError::from)?;

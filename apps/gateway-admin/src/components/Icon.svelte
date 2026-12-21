@@ -3,7 +3,7 @@
   import {
     ArrowDown, ArrowUp, ChartLine, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock, Copy, Download, Eye, EyeOff, FileCode, HardDrive, Inbox, Info,
     Blocks, Boxes, KeyRound, Server, Sparkles, Tag, Wallet, ChevronUp, LayoutGrid, Lock, LogOut, Mail, Menu, Monitor, Moon, PanelLeft, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Sun,
-    Stethoscope, Trash2, User, Users, Waypoints, X, type IconNode,
+    Stethoscope, Trash2, User, Users, Waypoints, X, Route, Plug, History, Database, Activity, Undo2, Globe, type IconNode,
   } from 'lucide';
 
   const NODES = {
@@ -52,6 +52,13 @@
     wallet: Wallet,
     'chevron-up': ChevronUp,
     'chevron-right': ChevronRight,
+    route: Route,
+    plug: Plug,
+    history: History,
+    database: Database,
+    activity: Activity,
+    undo: Undo2,
+    globe: Globe,
   } satisfies Record<string, IconNode>;
 
   export type IconName = keyof typeof NODES;

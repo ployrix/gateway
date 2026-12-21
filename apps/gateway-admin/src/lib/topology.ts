@@ -58,6 +58,7 @@ export function covers(pattern: string, host: string): boolean {
 function describe(r: Route): string {
   const a = r.action;
   if (a.type === 'forward') return a.upstream ?? '';
+  if (a.type === 'redirect') return typeof a.to === 'string' ? a.to : '';
   if (a.type === 'respond' || a.type === 'redirect_https') return a.status != null ? String(a.status) : '';
   if (a.type === 'static' || a.type === 'php') return a.root ?? '';
   return '';

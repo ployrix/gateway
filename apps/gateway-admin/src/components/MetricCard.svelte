@@ -36,21 +36,21 @@
   const toneWord = { ok: 'healthy', warn: 'needs attention', bad: 'failing' };
 </script>
 
-<svelte:element this={href ? 'a' : 'div'} {href} class="group flex min-w-0 items-center gap-4">
+<svelte:element this={href ? 'a' : 'div'} {href} class="group flex min-w-0 items-center gap-3">
   {#if icon}<span class="icon-tile" data-tone={tone === 'neutral' ? undefined : tone} aria-hidden="true"><Icon name={icon} class="size-6" /></span>{/if}
   <div class="flex min-w-0 flex-1 items-end justify-between gap-3">
     <div class="min-w-0">
-      <p class="flex items-center gap-1.5 truncate text-[14px] font-medium text-muted">
+      <p class="flex items-center gap-1.5 truncate text-[12.5px] font-medium text-muted">
         {#if tone !== 'neutral' && !icon}<span class="size-1.5 shrink-0 rounded-full {dot[tone]}" aria-hidden="true"></span>{/if}{label}{#if tone !== 'neutral'}<span class="sr-only">, {toneWord[tone]}</span>{/if}
       </p>
       {#if loading}
-        <div class="skeleton mt-1 h-8 w-14" role="status" aria-label="Loading {label}"></div>
+        <div class="skeleton mt-1 h-6 w-14" role="status" aria-label="Loading {label}"></div>
       {:else}
-        <p class="mt-0.5 truncate text-[28px] leading-9 font-bold tracking-[-0.02em] tabular-nums {href ? 'group-hover:underline' : ''}">
-          {value ?? '—'}{#if unit && value !== null}<span class="ml-1 text-[14px] font-medium tracking-normal text-muted">{unit}</span>{/if}
+        <p class="mt-0.5 truncate text-[20px] leading-7 font-semibold tracking-[-0.015em] tabular-nums {href ? 'group-hover:underline' : ''}">
+          {value ?? '—'}{#if unit && value !== null}<span class="ml-1 text-[13px] font-normal tracking-normal text-muted">{unit}</span>{/if}
         </p>
       {/if}
-      {#if note}<p class="truncate text-[13px] text-muted">{note}</p>{/if}
+      {#if note}<p class="truncate text-[12.5px] text-muted">{note}</p>{/if}
     </div>
     {#if children}<div class="hidden min-w-0 shrink sm:block">{@render children()}</div>{/if}
   </div>

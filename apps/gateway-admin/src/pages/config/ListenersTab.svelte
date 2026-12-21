@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { otherRows } from '../../lib/rows';
   import ConfirmDelete from '../../components/ConfirmDelete.svelte';
   import DataTable from '../../components/DataTable.svelte';
   import Field from '../../components/Field.svelte';
@@ -33,7 +34,7 @@
   const snapshot = () => JSON.stringify(f);
   const dirty = $derived(open && opened !== '' && snapshot() !== opened);
 
-  const others = $derived(rows.filter((r) => r !== editing));
+  const others = $derived(otherRows(rows, editing));
   const errors = $derived(validateListener(f, { otherNames: others.map((r) => str(r.item, 'name')), otherAddresses: others.map((r) => str(r.item, 'address')) }));
   const shown = $derived(tried ? errors : {});
   const used = $derived(removing ? usedBy(doc, 'listeners', str(removing.item, 'name')) : []);
@@ -64,8 +65,8 @@
 {#if !draft.usable}
   <Blocked {draft} />
 {:else}
-  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-    <h2 class="h2">Listeners</h2>
+  <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <p class="text-[13px] text-muted tabular-nums">{rows.length === 1 ? '1 listener' : `${rows.length} listeners`}</p>
     {#if canWrite}<button class="btn btn-sm btn-primary" onclick={() => openForm(null)}>Add listener</button>{/if}
   </div>
   <DataTable label="Listeners" {rows} columns={cols} key={(r) => `${r.index}:${str(r.item, 'name')}`} empty={{ title: 'No listeners', text: 'A listener is an address and port the gateway accepts connections on.' }}>

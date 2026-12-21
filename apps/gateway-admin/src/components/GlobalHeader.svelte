@@ -40,12 +40,12 @@
   onhashchange={() => (menu = false)}
 />
 
-<header class="sticky top-0 z-30 flex h-11 shrink-0 items-center gap-2 border-b border-line bg-bg px-3 sm:px-4 lg:px-8">
+<header class="sticky top-0 z-30 flex h-12 shrink-0 items-center gap-2 border-b border-line bg-bg px-3 sm:px-4 lg:px-8">
   <button class="-ml-1.5 grid size-8 place-items-center rounded-md text-muted hover:bg-hover hover:text-fg lg:hidden" aria-label="Open menu" aria-expanded={drawer} onclick={onmenu}>
     <Icon name="menu" class="size-[18px]" />
   </button>
 
-  <nav aria-label="Breadcrumb" class="flex min-w-0 flex-1 items-center gap-0.5 text-[14px]">
+  <nav aria-label="Breadcrumb" class="flex min-w-0 flex-1 items-center gap-0.5 text-[13.5px]">
     <a class="shrink-0 rounded-md px-1.5 py-1 text-muted transition-colors hover:bg-hover hover:text-fg" href="#/overview">Gateway</a>
     {#each ui.crumbs as c, i (i)}
       {#if c.href && i < ui.crumbs.length - 1}
@@ -59,7 +59,7 @@
   </nav>
 
   <button type="button" onclick={onsearch} aria-keyshortcuts="Control+K Meta+K"
-    class="flex h-7 shrink-0 items-center gap-2 rounded-[9px] border border-line bg-surface px-2.5 text-[14px] text-muted shadow-xs transition-colors hover:border-line-strong hover:text-fg sm:w-60">
+    class="flex h-8 shrink-0 items-center gap-2 rounded-md border border-line bg-surface px-2.5 text-[13.5px] text-muted shadow-xs transition-colors hover:border-line-strong hover:text-fg sm:w-60">
     <Icon name="search" class="shrink-0" />
     <span class="hidden flex-1 truncate text-left sm:inline">Search…</span>
     <kbd class="kbd hidden sm:inline-flex">{shortcut}</kbd>

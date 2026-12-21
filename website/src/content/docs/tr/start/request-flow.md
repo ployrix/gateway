@@ -30,7 +30,7 @@ Bu sayfa bir isteği ziyaretçinin tarayıcısından gateway üzerinden uygulama
       |                          kimlik doğrulama, sınırlar, önbellek, başlıklar, WAF
       |  5. ne yapılacak?
       v
-  EYLEM ........................ forward | redirect_https | respond | static | php | ai
+  EYLEM ........................ forward | redirect_https | redirect | respond | static | php | ai
       |
       |  6. yalnızca "forward" için
       v
@@ -110,7 +110,8 @@ Yalnızca erişim denetimlerinin sırası (`order` ile) değiştirilebilir. Geri
 |---|---|
 | `forward` | Uygulamanızın cevabı (7. ve 8. adımlar). |
 | `redirect_https` | Aynı adrese HTTPS üzerinden bir yönlendirme (`status` vermezseniz `308`). |
-| `respond` | Sabit bir durum kodu; örneğin bakım sayfası için `503`. |
+| `redirect` | Yapılandırmadaki sabit bir adrese yönlendirme (`status` vermezseniz `302`). |
+| `respond` | Sabit bir durum kodu; örneğin bakım sayfası için `503`. Yönlendirme kodu olamaz; bunun için `redirect` kullanın. |
 | `static` | Sunucudaki bir klasörden dosya. |
 | `php` | PHP-FPM'in çalıştırdığı bir PHP betiğinin çıktısı. |
 | `ai` | Yapılandırdığınız yapay zekâ sağlayıcıları üzerinde OpenAI uyumlu bir uç nokta (bkz. [API ve AI gateway](/tr/configure/api-ai/)). Önizleme: beta sürümlerinde yoktur. |

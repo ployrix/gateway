@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import DataTable from '../components/DataTable.svelte';
+  import Icon from '../components/Icon.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import PageState from '../components/PageState.svelte';
   import StatusBadge from '../components/StatusBadge.svelte';
@@ -77,6 +78,8 @@
         return `forward → ${a.upstream}`;
       case 'redirect_https':
         return `redirect to HTTPS${a.status ? ` (${a.status})` : ''}`;
+      case 'redirect':
+        return `redirect ${a.status ?? 302} → ${typeof a.to === 'string' ? a.to : ''}`;
       case 'respond':
         return `respond ${a.status}`;
       case 'static':
@@ -101,6 +104,13 @@
     <LiveRoutes />
     <Inspector />
     <Topology {doc} status={live.data ?? null} />
+    <!-- The running configuration as read-only tables; each part has its own page to change it. -->
+    <details class="group card">
+      <summary class="flex items-center justify-between gap-3 px-4 py-2.5 font-medium select-none">
+        <span>Running configuration as tables <span class="font-normal text-muted">listeners, routes, upstreams, certificates</span></span>
+        <Icon name="chevron" class="size-4 text-faint transition-transform group-open:rotate-180" />
+      </summary>
+      <div class="flex flex-col gap-4 border-t border-line p-4">
     <section>
       <h2 class="h2 mb-2">Listeners</h2>
       <DataTable label="Listeners" rows={doc.listeners ?? []} columns={listenerCols} key={(r) => r.name} empty={{ title: 'No listeners' }}>
@@ -165,5 +175,7 @@
       {/snippet}
     </DataTable>
     </section>
+      </div>
+    </details>
   </div>
 {/if}

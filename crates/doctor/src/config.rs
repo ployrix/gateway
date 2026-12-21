@@ -143,7 +143,9 @@ fn https_content_routes(cfg: &GatewayConfig) -> Vec<&ployrix_gateway_config::Rou
         .filter(|r| {
             !matches!(
                 r.action,
-                RouteAction::RedirectHttps { .. } | RouteAction::Respond { .. }
+                RouteAction::RedirectHttps { .. }
+                    | RouteAction::Redirect { .. }
+                    | RouteAction::Respond { .. }
             )
         })
         .collect()
@@ -437,7 +439,9 @@ fn http_beside_https(cfg: &GatewayConfig, subject: &str) -> Finding {
         if !r.listeners.iter().any(|l| http.contains(l.as_str()))
             || matches!(
                 r.action,
-                RouteAction::RedirectHttps { .. } | RouteAction::Respond { .. }
+                RouteAction::RedirectHttps { .. }
+                    | RouteAction::Redirect { .. }
+                    | RouteAction::Respond { .. }
             )
             || redirects_to_https(r)
         {

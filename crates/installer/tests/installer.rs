@@ -1238,6 +1238,115 @@ async fn terminal_mode_stores_no_credential_and_listens_on_roots_socket_only() {
     assert!(!p(plan::UNIT_ADMIN).exists());
 }
 
+/// Panel mode opens root's socket too, so `sudo ployrix-gateway manage`
+/// works on the server without a token; an earlier panel installation's
+/// unit without it gains it on upgrade and on repair, and repair revokes
+/// any API token of the terminal account there as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn panel_mode_opens_roots_socket_and_upgrade_and_repair_add_it() {
+    let root = tmp("panel-socket");
+    let h = host(&root);
+    let p = |s: &str| root.join(s.trim_start_matches('/'));
+    let a = panel();
+    apply::install(
+        &h,
+        &a,
+        &with_password(PW),
+        &bundle("v1"),
+        &unverified(),
+        &Live,
+        &mut |_| {},
+    )
+    .await
+    .expect("install");
+    let socket = format!(" \\\n    --root-socket {}", plan::ROOT_SOCKET);
+    let unit = || std::fs::read_to_string(p(plan::UNIT_ADMIN)).expect("unit");
+    let u = unit();
+    assert!(u.contains(&socket), "{u}");
+    assert!(
+        !u.contains("--no-web") && u.contains("--listen 127.0.0.1:"),
+        "{u}"
+    );
+
+    // An earlier release's unit: the same without root's socket.
+    let earlier = u.replace(&socket, "");
+    let as_earlier = || {
+        std::fs::write(p(plan::UNIT_ADMIN), &earlier).expect("earlier unit");
+        let mut m = apply::read_manifest(&h).expect("r").expect("m");
+        for f in m.files.iter_mut().filter(|f| f.path == plan::UNIT_ADMIN) {
+            f.sha256 = ployrix_gateway_installer::sys::sha256_hex(earlier.as_bytes());
+        }
+        std::fs::write(
+            p(plan::MANIFEST),
+            serde_json::to_vec_pretty(&m).expect("json"),
+        )
+        .expect("manifest");
+    };
+    as_earlier();
+    let mut said = Vec::new();
+    apply::upgrade(&h, &bundle("v2"), &replacing(), &Live, &mut |s| {
+        said.push(s.to_owned())
+    })
+    .await
+    .expect("upgrade");
+    assert_eq!(unit(), u, "upgrade rewrites the admin unit");
+    assert!(
+        !said.iter().any(|s| s.contains(".bak")),
+        "the installer's own earlier unit is replaced without a copy: {said:?}"
+    );
+    as_earlier();
+    apply::repair(&h, &Live, &mut |_| {}).await.expect("repair");
+    assert_eq!(unit(), u, "repair rewrites the admin unit");
+
+    // A unit the operator edited (an option of theirs): upgrade rewrites it
+    // too, and says so at the end, naming the copy and the option.
+    let edited = u.replace(
+        " \\\n    --root-socket",
+        " \\\n    --allow 10.0.0.0/8 \\\n    --root-socket",
+    );
+    assert_ne!(edited, u);
+    std::fs::write(p(plan::UNIT_ADMIN), &edited).expect("edit");
+    let notes = apply::upgrade_noting(&h, &bundle("v3"), &replacing(), &Live, &mut |_| {})
+        .await
+        .expect("upgrade");
+    assert_eq!(unit(), u);
+    let bak = format!("{}.bak", plan::UNIT_ADMIN);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&bak) && n.contains("--allow 10.0.0.0/8") && n.contains(".d/")),
+        "{notes:?}"
+    );
+    assert_eq!(std::fs::read_to_string(p(&bak)).expect("copy"), edited);
+
+    // A token of the terminal account: repair revokes it in panel mode too.
+    let store = ployrix_gateway_admin::store::Store::open(&p(plan::ADMIN_DATA_DIR))
+        .await
+        .expect("store");
+    let t = store.ensure_terminal_account().await.expect("account");
+    let (tok, _) = store
+        .api_token_create(&t, "stray", &ployrix_gateway_admin::rbac::ALL, None)
+        .await
+        .expect("token");
+    store.pool.close().await;
+    let notes = apply::repair(&h, &Live, &mut |_| {}).await.expect("repair");
+    assert!(notes.iter().any(|n| n.contains("revoked 1")), "{notes:?}");
+    let store = ployrix_gateway_admin::store::Store::open(&p(plan::ADMIN_DATA_DIR))
+        .await
+        .expect("store");
+    assert!(store.api_token(&tok).await.expect("q").is_none(), "revoked");
+    // The owner is untouched.
+    assert!(
+        store
+            .user_by_email(&a.admin_email)
+            .await
+            .expect("q")
+            .is_some()
+    );
+    store.pool.close().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn terminal_mode_has_no_panel_host_or_email() {
     let mut a = Answers {

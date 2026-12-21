@@ -28,6 +28,9 @@ fn route_view(r: &Value) -> Value {
         Some("forward") => action["upstream"].clone(),
         Some("static" | "php") => action["root"].clone(),
         Some("respond") => action["status"].clone(),
+        // The URL is the document's own; the status a redirect sends is
+        // its default (302) when left out.
+        Some("redirect") => action["to"].clone(),
         _ => Value::Null,
     };
     let middlewares: Vec<&String> = r["middlewares"]
@@ -147,5 +150,14 @@ mod tests {
             &doc,
         );
         assert_eq!(none["listeners"][0]["chosen"], Value::Null);
+    }
+
+    #[test]
+    fn a_redirect_route_shows_where_it_sends_visitors() {
+        let r = json!({"id": "go", "hosts": ["get.test"], "path_prefix": "/gateway",
+            "action": {"type": "redirect", "to": "https://example.org/install.sh", "status": 307}});
+        let v = route_view(&r);
+        assert_eq!(v["action"], "redirect");
+        assert_eq!(v["target"], "https://example.org/install.sh");
     }
 }

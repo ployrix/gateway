@@ -390,7 +390,7 @@ fn run(args: Args) -> Result<(), String> {
                     a.admin_email
                 );
             }
-            if a.mode == Mode::Terminal {
+            if a.mode.has_api() {
                 println!(
                     "Manage it on this server with `sudo ployrix-gateway manage` (or the `ployrix-gateway` commands), through root's socket {}; no token is stored.",
                     plan::ROOT_SOCKET
@@ -400,7 +400,7 @@ fn run(args: Args) -> Result<(), String> {
             Ok(())
         }
         "upgrade" => {
-            rt.block_on(apply::upgrade(
+            let notes = rt.block_on(apply::upgrade_noting(
                 &host,
                 &bundle(&args),
                 &apply::Trust {
@@ -411,6 +411,9 @@ fn run(args: Args) -> Result<(), String> {
                 &mut log,
             ))?;
             println!("Upgraded.");
+            for n in notes {
+                println!("note: {n}");
+            }
             Ok(())
         }
         "update-source" => {
@@ -541,11 +544,16 @@ fn run(args: Args) -> Result<(), String> {
             if m.answers.mode == Mode::Panel {
                 println!("Panel: {}", m.answers.public_url());
             }
-            if m.answers.mode == Mode::Terminal {
-                println!(
+            match m.answers.mode {
+                Mode::Terminal => println!(
                     "Management API: root's socket {} (no web panel, no port; `sudo ployrix-gateway manage`)",
                     plan::ROOT_SOCKET
-                );
+                ),
+                Mode::Panel => println!(
+                    "Management API: root's socket {} too (`sudo ployrix-gateway manage` on this server, no token)",
+                    plan::ROOT_SOCKET
+                ),
+                Mode::Headless | Mode::Platform => {}
             }
             Ok(())
         }

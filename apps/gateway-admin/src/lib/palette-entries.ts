@@ -5,8 +5,16 @@ import { navVisible } from './nav';
 
 /** What the palette can open or run, for the permissions of the signed-in account. */
 export function nav(can: (p: Permission) => boolean, hidden: readonly HiddenSection[] = []): Entry[] {
-  const pages: Entry[] = navVisible(can, hidden).map((n) => ({ id: n.href.slice(1), group: 'Go to', title: n.label, ...(n.group ? { subtitle: n.group } : {}), href: `#${n.href}`, icon: n.icon }));
+  const pages: Entry[] = navVisible(can, hidden).map((n) => ({ id: n.href.slice(1), group: 'Go to', title: n.label, ...(n.group ?? n.section ? { subtitle: n.group ?? n.section } : {}), href: `#${n.href}`, icon: n.icon }));
   const sub: Entry[] = [
+    ...(can('read')
+      ? ([
+          { id: 'config/acme', group: 'Go to', title: 'ACME certificates', subtitle: 'Routing', href: '#/config/acme', icon: 'lock' },
+          { id: 'config/tcp', group: 'Go to', title: 'TCP routes', subtitle: 'Routing', href: '#/config/tcp', icon: 'plug' },
+          { id: 'config/sets', group: 'Go to', title: 'Middleware sets', subtitle: 'Gateway settings', href: '#/config/sets', icon: 'config' },
+          { id: 'config/json', group: 'Go to', title: 'Configuration as JSON', subtitle: 'Gateway settings', href: '#/config/json', icon: 'config' },
+        ] as Entry[])
+      : []),
     ...(can('users') ? [{ id: 'security/users', group: 'Go to' as const, title: 'Users', subtitle: 'Security', href: '#/security/users', icon: 'users' }] : []),
     { id: 'security/tokens', group: 'Go to', title: 'API tokens', subtitle: 'Security', href: '#/security/tokens', icon: 'key' },
     ...(can('audit') ? [{ id: 'security/audit', group: 'Go to' as const, title: 'Audit log', subtitle: 'Security', href: '#/security/audit', icon: 'clock' }] : []),

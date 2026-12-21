@@ -19,7 +19,7 @@ For a step-by-step setup of a token, see [Use the CLI with an API token](/guides
 
 ## Connect
 
-The management commands talk to the management API (the panel's, or the root socket in terminal mode). They need an API token.
+The management commands talk to the management API (the panel's, or root's socket on the server in panel and terminal mode). Over root's socket, as root, they need no token; elsewhere they need an API token.
 
 | Option | Meaning | Default |
 |---|---|---|

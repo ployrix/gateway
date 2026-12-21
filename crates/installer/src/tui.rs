@@ -19,9 +19,11 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
+
+use crate::manage::input;
 
 pub const STEPS: [&str; 19] = [
     "System requirements",
@@ -133,7 +135,14 @@ pub struct Field {
     pub label: &'static str,
     pub value: Zeroizing<String>,
     pub masked: bool,
+    /// The cursor, a byte offset on a grapheme boundary. `None`: the field
+    /// was just entered and its whole value is selected, so typing
+    /// replaces it, as in any text field.
+    pub cursor: Option<usize>,
 }
+
+/// The longest value a field takes, in characters.
+const FIELD_MAX: usize = 1000;
 
 impl std::fmt::Debug for Field {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -147,6 +156,7 @@ impl Field {
             label,
             value: Zeroizing::new(value.to_owned()),
             masked: false,
+            cursor: None,
         }
     }
     fn secret(label: &'static str) -> Self {
@@ -154,22 +164,83 @@ impl Field {
             label,
             value: Zeroizing::new(String::new()),
             masked: true,
+            cursor: None,
         }
     }
-    /// Appends typed or pasted text. The buffer never grows in place: a
+
+    /// Room for `extra` more bytes. The buffer never grows in place: a
     /// larger one is allocated and the old one dropped, which wipes it
     /// (`String` would otherwise move the text and free the old copy
     /// unwiped).
-    fn push_str(&mut self, text: &str) {
-        let need = self.value.len() + text.len();
+    fn reserve(&mut self, extra: usize) {
+        let need = self.value.len() + extra;
         if need > self.value.capacity() {
             let mut grown = Zeroizing::new(String::with_capacity(need.max(64).next_power_of_two()));
             grown.push_str(&self.value);
             self.value = grown;
         }
+    }
+
+    /// Appends text at the end, whatever the cursor.
+    #[cfg(test)]
+    fn push_str(&mut self, text: &str) {
+        self.reserve(text.len());
         self.value.push_str(text);
     }
 
+    /// Where the cursor is (the end while the value is selected).
+    pub fn at(&self) -> usize {
+        self.cursor
+            .map_or(self.value.len(), |c| c.min(self.value.len()))
+    }
+
+    /// Whether the whole value is selected (just entered, not empty).
+    pub fn all_selected(&self) -> bool {
+        self.cursor.is_none() && !self.value.is_empty()
+    }
+
+    /// Typed or pasted text at the cursor; it replaces a selected value.
+    /// Control characters are kept, so the step's check refuses them
+    /// instead of a pasted password silently changing. Characters go in one at a time into a
+    /// buffer with room for them, so no copy of a secret is left in a
+    /// temporary string or a freed allocation.
+    pub fn type_text(&mut self, text: &str) {
+        if self.all_selected() {
+            self.value.clear();
+        }
+        let mut at = input::clamp(&self.value, self.at());
+        let room = FIELD_MAX.saturating_sub(self.value.chars().count());
+        for c in text.chars().take(room) {
+            self.reserve(c.len_utf8());
+            self.value.insert(at, c);
+            at += c.len_utf8();
+        }
+        // A combining mark joins the character before it.
+        self.cursor = Some(input::clamp(&self.value, at));
+    }
+
+    /// A cursor movement or deletion. On a selected value a deletion
+    /// removes all of it and a movement keeps it, leaving the cursor at
+    /// its start or end.
+    pub fn edit(&mut self, e: input::Edit) {
+        use input::Edit as E;
+        if self.all_selected() {
+            self.cursor = Some(match e {
+                E::Backspace | E::Delete | E::CutToStart | E::CutWord => {
+                    self.value.clear();
+                    0
+                }
+                E::Left | E::WordLeft | E::Home => 0,
+                E::Right | E::WordRight | E::End | E::CutToEnd => self.value.len(),
+            });
+            return;
+        }
+        let mut at = self.at();
+        input::apply(&mut self.value, &mut at, e);
+        self.cursor = Some(at);
+    }
+
+    #[cfg(test)]
     fn shown(&self) -> String {
         if self.masked {
             "•".repeat(self.value.chars().count())
@@ -220,6 +291,19 @@ pub struct App {
     pub revoke: bool,
     /// Where the last frame drew what a click can pick.
     hits: RefCell<Hits>,
+    /// The first row of the step's text shown (long steps scroll).
+    scroll: Cell<usize>,
+    /// Bring the focused field into view at the next frame.
+    follow: Cell<bool>,
+    /// The size the step's text is drawn in (columns, rows).
+    room: Cell<(u16, u16)>,
+    /// The installation is running (its progress is in `log`).
+    pub installing: bool,
+    /// When it started, for the elapsed time.
+    started: Option<std::time::Instant>,
+    /// A note for the operator that is not an error (a key that does
+    /// nothing during the installation).
+    pub note: Option<String>,
 }
 
 /// What a click on the step's body picks.
@@ -227,6 +311,8 @@ pub struct App {
 enum Hit {
     Choice(usize),
     Field(usize),
+    /// A field's value line: a click there also places the cursor.
+    Value(usize),
     /// The step's checkbox (terms, codes saved).
     Tick,
 }
@@ -235,6 +321,14 @@ enum Hit {
 struct Hits {
     steps: Vec<(Rect, Step)>,
     body: Vec<(Rect, Hit)>,
+    /// The footer's buttons and the key each presses.
+    buttons: Vec<(Rect, KeyCode)>,
+    /// Where field values start and how many cells they show.
+    value_x: u16,
+    value_cols: usize,
+    /// Rows of the step's text and how many fit, at the size last drawn.
+    body_rows: usize,
+    body_height: usize,
 }
 
 fn inside(r: Rect, x: u16, y: u16) -> bool {
@@ -361,6 +455,12 @@ impl App {
             fresh: false,
             revoke: true,
             hits: RefCell::default(),
+            scroll: Cell::new(0),
+            follow: Cell::new(true),
+            room: Cell::new((80, 20)),
+            installing: false,
+            started: None,
+            note: None,
         };
         // A record that cannot be believed shows on the kept-data step,
         // where only "Start fresh" goes on.
@@ -408,6 +508,9 @@ impl App {
     /// Prepares the current step's fields and checks.
     fn enter(&mut self) {
         self.error = None;
+        self.note = None;
+        self.scroll.set(0);
+        self.follow.set(true);
         self.focus = 0;
         self.ticked = false;
         self.fields.clear();
@@ -747,9 +850,18 @@ impl App {
             return Action::None;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.installing {
+            // Stopping halfway would leave a half-installed server; a
+            // failure undoes every change on its own.
+            self.note = Some(RUNNING.into());
+            return Action::None;
+        }
         if ctrl && k.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        self.note = None;
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let editing = self.field_mut().is_some_and(|f| f.cursor.is_some());
         match k.code {
             KeyCode::Esc => {
                 if self.step == Step::System || self.step == Step::Summary {
@@ -764,7 +876,7 @@ impl App {
                     return Action::Quit;
                 }
                 if self.focus + 1 < self.active_fields() {
-                    self.focus += 1;
+                    self.move_focus(self.focus + 1);
                     return Action::None;
                 }
                 match self.commit() {
@@ -772,14 +884,21 @@ impl App {
                     Err(e) => self.error = Some(e),
                 }
             }
-            KeyCode::Tab | KeyCode::Down if !self.fields.is_empty() => {
-                self.focus = (self.focus + 1) % self.active_fields().max(1);
+            KeyCode::PageDown => self.scroll_by(true, self.page()),
+            KeyCode::PageUp => self.scroll_by(false, self.page()),
+            KeyCode::Tab | KeyCode::Down if !self.fields.is_empty() && self.active_fields() > 0 => {
+                self.move_focus((self.focus + 1) % self.active_fields().max(1));
             }
-            KeyCode::BackTab | KeyCode::Up if !self.fields.is_empty() => {
+            KeyCode::BackTab | KeyCode::Up
+                if !self.fields.is_empty() && self.active_fields() > 0 =>
+            {
                 let n = self.active_fields().max(1);
-                self.focus = (self.focus + n - 1) % n;
+                self.move_focus((self.focus + n - 1) % n);
             }
-            KeyCode::Left | KeyCode::Right if self.choices() > 0 => {
+            // In a field being edited the arrows move the cursor; on a
+            // field just entered (its value selected) or empty, and on
+            // steps without fields, they change the choice.
+            KeyCode::Left | KeyCode::Right if self.choices() > 0 && !editing => {
                 let n = self.choices();
                 self.choice = if k.code == KeyCode::Right {
                     (self.choice + 1) % n
@@ -797,25 +916,25 @@ impl App {
                     (self.choice + n - 1) % n
                 };
             }
-            KeyCode::Backspace => {
-                if let Some(f) = self.field_mut() {
-                    f.value.pop();
+            KeyCode::Down | KeyCode::Char('j') if self.field_mut().is_none() => {
+                self.scroll_by(true, 1);
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.field_mut().is_none() => {
+                self.scroll_by(false, 1);
+            }
+            code if self.field_mut().is_some() && Self::field_edit(code, ctrl, alt).is_some() => {
+                if let (Some(e), Some(f)) = (Self::field_edit(code, ctrl, alt), self.field_mut()) {
+                    f.edit(e);
                 }
             }
-            KeyCode::Char(c) if ctrl => match c {
-                'u' => {
-                    if let Some(f) = self.field_mut() {
-                        f.value.clear();
-                    }
+            KeyCode::Char(c) if ctrl => {
+                if c == 't' && self.step == Step::Tls && self.choice == 0 {
+                    self.ticked = !self.ticked;
                 }
-                't' if self.step == Step::Tls && self.choice == 0 => self.ticked = !self.ticked,
-                _ => {}
-            },
-            KeyCode::Char(c) => {
-                if self.field_mut().is_some() {
-                    if let Some(f) = self.field_mut() {
-                        f.push_str(c.encode_utf8(&mut [0; 4]));
-                    }
+            }
+            KeyCode::Char(c) if !alt => {
+                if let Some(f) = self.field_mut() {
+                    f.type_text(c.encode_utf8(&mut [0; 4]));
                 } else {
                     match (self.step, c) {
                         (Step::Install, 'i') if !self.done => return Action::Install,
@@ -831,6 +950,60 @@ impl App {
         Action::None
     }
 
+    /// The editing a key does in a field: the same keys as in
+    /// `ployrix-gateway manage` and a shell's line editor.
+    fn field_edit(code: KeyCode, ctrl: bool, alt: bool) -> Option<input::Edit> {
+        use input::Edit as E;
+        Some(match code {
+            KeyCode::Left if ctrl || alt => E::WordLeft,
+            KeyCode::Right if ctrl || alt => E::WordRight,
+            KeyCode::Left => E::Left,
+            KeyCode::Right => E::Right,
+            KeyCode::Home => E::Home,
+            KeyCode::End => E::End,
+            KeyCode::Backspace if ctrl || alt => E::CutWord,
+            KeyCode::Backspace => E::Backspace,
+            KeyCode::Delete => E::Delete,
+            KeyCode::Char('a') if ctrl => E::Home,
+            KeyCode::Char('e') if ctrl => E::End,
+            KeyCode::Char('u') if ctrl => E::CutToStart,
+            KeyCode::Char('k') if ctrl => E::CutToEnd,
+            KeyCode::Char('w') if ctrl => E::CutWord,
+            KeyCode::Char('b') if alt => E::WordLeft,
+            KeyCode::Char('f') if alt => E::WordRight,
+            _ => return None,
+        })
+    }
+
+    /// Focuses field `i` (of the ones in use), its value selected.
+    fn move_focus(&mut self, i: usize) {
+        self.focus = i;
+        if let Some(f) = self.field_mut() {
+            f.cursor = None;
+        }
+        self.follow.set(true);
+    }
+
+    /// Rows a page moves: the step's text height less one.
+    fn page(&self) -> usize {
+        self.hits.borrow().body_height.saturating_sub(1).max(1)
+    }
+
+    /// Scrolls the step's text; the next frame keeps it in range.
+    fn scroll_by(&mut self, down: bool, n: usize) {
+        let max = {
+            let h = self.hits.borrow();
+            h.body_rows.saturating_sub(h.body_height)
+        };
+        let at = self.scroll.get();
+        self.scroll.set(if down {
+            (at + n).min(max)
+        } else {
+            at.saturating_sub(n)
+        });
+        self.follow.set(false);
+    }
+
     /// Mouse reporting stops text selection, so it is off while the step
     /// shows something to copy (the two-factor key, recovery codes, the
     /// commands of the summary).
@@ -839,10 +1012,20 @@ impl App {
     }
 
     /// A click on a finished step goes back to it; on an option, a field or
-    /// the step's checkbox, picks it. The wheel moves between options.
-    pub fn mouse(&mut self, m: MouseEvent) {
+    /// the step's checkbox, picks it; on a footer button, presses its key.
+    /// The wheel moves between options, or scrolls a long step.
+    pub fn mouse(&mut self, m: MouseEvent) -> Action {
+        if self.installing {
+            return Action::None;
+        }
+        let overflows = {
+            let h = self.hits.borrow();
+            h.body_rows > h.body_height
+        };
         match m.kind {
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if self.choices() > 0 => {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                if self.choices() > 0 && !overflows =>
+            {
                 let n = self.choices();
                 self.choice = if m.kind == MouseEventKind::ScrollDown {
                     (self.choice + 1).min(n - 1)
@@ -852,8 +1035,10 @@ impl App {
                 self.focus = 0;
                 self.error = None;
             }
+            MouseEventKind::ScrollDown => self.scroll_by(true, 3),
+            MouseEventKind::ScrollUp => self.scroll_by(false, 3),
             MouseEventKind::Down(MouseButton::Left) => {
-                let (step, hit) = {
+                let (step, hit, button, (vx, cols)) = {
                     let h = self.hits.borrow();
                     (
                         h.steps
@@ -864,8 +1049,16 @@ impl App {
                             .iter()
                             .find(|(r, _)| inside(*r, m.column, m.row))
                             .map(|(_, h)| *h),
+                        h.buttons
+                            .iter()
+                            .find(|(r, _)| inside(*r, m.column, m.row))
+                            .map(|(_, k)| *k),
+                        (h.value_x, h.value_cols),
                     )
                 };
+                if let Some(code) = button {
+                    return self.key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
                 if let Some(target) = step {
                     self.back_to(target);
                 }
@@ -877,14 +1070,25 @@ impl App {
                             self.error = None;
                         }
                     }
-                    Some(Hit::Field(i)) => {
+                    Some(Hit::Field(i) | Hit::Value(i)) => {
                         // The field's place among the ones this choice uses.
                         let first = match (self.step, self.choice) {
                             (Step::Tls, 1) => 1,
                             _ => 0,
                         };
                         if i >= first && i - first < self.active_fields() {
-                            self.focus = i - first;
+                            let again = self.focus == i - first;
+                            if !again {
+                                self.move_focus(i - first);
+                            }
+                            // On the value: the cursor goes where it lands.
+                            if matches!(hit, Some(Hit::Value(_)))
+                                && let Some(f) = self.field_mut()
+                            {
+                                let col = usize::from(m.column.saturating_sub(vx));
+                                let at = input::at_column(&f.value, f.at(), cols, col);
+                                f.cursor = Some(at);
+                            }
                         }
                     }
                     Some(Hit::Tick) => match self.step {
@@ -898,6 +1102,7 @@ impl App {
             }
             _ => {}
         }
+        Action::None
     }
 
     /// Goes back to an earlier step this installation takes, as `Esc` would
@@ -918,10 +1123,14 @@ impl App {
         }
     }
 
-    /// Pasted text (password managers) goes into the focused field.
+    /// Pasted text (password managers) goes into the focused field, at
+    /// the cursor (in place of a selected value); line breaks left out.
     pub fn paste(&mut self, text: &str) {
+        if self.installing {
+            return;
+        }
         if let Some(f) = self.field_mut() {
-            f.push_str(text.trim_end_matches(['\r', '\n']));
+            f.type_text(text.trim_end_matches(['\r', '\n']));
         }
     }
 
@@ -951,59 +1160,60 @@ impl App {
         self.fields.get_mut(i)
     }
 
-    /// Runs the installation (the "Service installation" step).
+    /// Runs the installation (the "Service installation" step) here, then
+    /// calls `redraw` once. The terminal runs it on a thread of its own
+    /// instead and draws the progress as it comes ([`run`]).
     pub fn install(&mut self, mut redraw: impl FnMut(&App) + Send) {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                self.error = Some(e.to_string());
-                return;
-            }
-        };
-        let answers = self.answers.clone();
-        let secrets = std::mem::take(&mut self.secrets);
-        let reinstall = apply::Reinstall {
-            kept: if self.applies(Step::Kept) && self.fresh {
-                apply::Kept::Fresh
-            } else {
-                apply::Kept::Reuse
-            },
-            keep_accounts: self.keeping(),
-            revoke_sessions: self.keeping() && self.revoke,
-        };
+        let job = self.begin_install();
         let mut lines: Vec<String> = Vec::new();
         let result = {
-            let host = &self.host;
-            let bundle = self.bundle.clone();
             let mut progress = |s: &str| lines.push(s.to_owned());
-            rt.block_on(apply::install_with(
-                host,
-                &answers,
-                &secrets,
-                &bundle,
-                &self.trust,
-                &Live,
-                &mut progress,
-                reinstall,
-            ))
+            run_job(&self.host, &self.trust, &job, &mut progress)
         };
         self.log = lines;
+        self.end_install(result, job);
+        redraw(self);
+    }
+
+    /// Takes what the installation needs, its secrets included.
+    pub fn begin_install(&mut self) -> Job {
+        self.installing = true;
+        self.started = Some(std::time::Instant::now());
+        self.error = None;
+        self.log.clear();
+        Job {
+            answers: self.answers.clone(),
+            secrets: std::mem::take(&mut self.secrets),
+            bundle: self.bundle.clone(),
+            reinstall: apply::Reinstall {
+                kept: if self.applies(Step::Kept) && self.fresh {
+                    apply::Kept::Fresh
+                } else {
+                    apply::Kept::Reuse
+                },
+                keep_accounts: self.keeping(),
+                revoke_sessions: self.keeping() && self.revoke,
+            },
+        }
+    }
+
+    /// The installation's outcome: on success the next step; on failure
+    /// the error, with the secrets back for another try.
+    pub fn end_install(&mut self, result: Result<plan::Manifest, String>, job: Job) {
+        self.installing = false;
+        self.note = None;
         match result {
             Ok(_) => {
                 self.done = true;
                 // Recovery codes were shown; the rest is no longer needed.
-                drop(secrets);
+                drop(job);
                 self.go(true);
             }
             Err(e) => {
-                self.secrets = secrets;
+                self.secrets = job.secrets;
                 self.error = Some(e);
             }
         }
-        redraw(self);
     }
 
     /// [`apply::kept_accounts`] for the answers so far, on a thread of its
@@ -1040,6 +1250,29 @@ impl App {
     pub fn draw(&self, f: &mut Frame) {
         brand::paint(f, f.area());
         *self.hits.borrow_mut() = Hits::default();
+        let area = f.area();
+        if area.width < MIN_W || area.height < MIN_H {
+            let text = vec![
+                Line::styled(
+                    "Ployrix Gateway installer",
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
+                Line::raw(""),
+                Line::raw(format!(
+                    "This terminal is {}×{}; the installer needs at least {MIN_W}×{MIN_H}.",
+                    area.width, area.height
+                )),
+                Line::raw("Make the window larger; nothing has changed."),
+                Line::raw(if self.installing {
+                    "The installation goes on meanwhile."
+                } else {
+                    "Ctrl+C quits."
+                }),
+            ];
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), area);
+            brand::finish(f);
+            return;
+        }
         let [content, foot] =
             Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
         // The steps get a sidebar when the terminal leaves room for the
@@ -1051,7 +1284,11 @@ impl App {
             self.draw_steps(f, side);
         }
         let main = main.inner(Margin::new(2, 1));
-        let err_h = if self.error.is_some() { 3 } else { 0 };
+        let err_h = match &self.error {
+            Some(e) => 2 + u16::try_from(e.lines().count()).unwrap_or(1).min(4),
+            None if self.note.is_some() => 3,
+            None => 0,
+        };
         let [title, bar, _, body, err] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -1086,61 +1323,242 @@ impl App {
             ])),
             bar,
         );
+        self.room.set((body.width, body.height));
         let rows = self.body().rows(usize::from(body.width));
+        // A long step scrolls: the last row says where it is.
+        let over = rows.len() > usize::from(body.height);
+        let (body, more) = if over {
+            let [b, m] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(body);
+            (b, m)
+        } else {
+            (body, Rect::default())
+        };
+        let height = usize::from(body.height);
+        let max = rows.len().saturating_sub(height);
+        let mut top = self.scroll.get().min(max);
+        if self.follow.get()
+            && let Some(i) = self.field_index()
+            && let Some(at) = rows.iter().position(|(_, h)| *h == Some(Hit::Value(i)))
+        {
+            // The focused field's label and value both in view.
+            let first = at.saturating_sub(1);
+            if first < top {
+                top = first;
+            } else if at + 1 >= top + height {
+                // And the blank row under it, so the last field leaves
+                // nothing below.
+                top = (at + 2).saturating_sub(height).min(max);
+            }
+        }
+        self.scroll.set(top);
+        self.follow.set(false);
         {
             let mut hits = self.hits.borrow_mut();
-            for (n, (_, hit)) in rows.iter().enumerate() {
+            hits.body_rows = rows.len();
+            hits.body_height = height;
+            hits.value_x = body.x.saturating_add(3);
+            hits.value_cols = self.value_cols();
+            for (n, (_, hit)) in rows.iter().skip(top).take(height).enumerate() {
                 let y = body.y.saturating_add(u16::try_from(n).unwrap_or(u16::MAX));
-                if let Some(h) = hit
-                    && y < body.y.saturating_add(body.height)
-                {
+                if let Some(h) = hit {
                     hits.body.push((Rect::new(body.x, y, body.width, 1), *h));
                 }
             }
         }
-        f.render_widget(
-            Paragraph::new(rows.into_iter().map(|(l, _)| l).collect::<Vec<_>>()),
-            body,
-        );
-        if let Some(e) = &self.error {
+        let shown: Vec<Line> = rows
+            .into_iter()
+            .skip(top)
+            .take(height)
+            .map(|(l, _)| l)
+            .collect();
+        f.render_widget(Paragraph::new(shown), body);
+        if over {
+            let last = (top + height).min(max + height);
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled("✗ ", Style::new().fg(BAD).add_modifier(Modifier::BOLD)),
-                    Span::styled(e.as_str(), Style::new().fg(BAD)),
-                ]))
-                .wrap(Wrap { trim: true }),
+                    Span::styled(
+                        if top < max {
+                            "▼ more below"
+                        } else {
+                            "▲ more above"
+                        },
+                        Style::new().fg(brand::BRAND_INK),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  rows {}–{last} of {} · PgUp PgDn or the wheel scroll",
+                            top + 1,
+                            max + height
+                        ),
+                        Style::new().fg(brand::MUTED),
+                    ),
+                ])),
+                more,
+            );
+        }
+        if let Some(e) = &self.error {
+            // Each line of the message on its own row (a span would run
+            // them together).
+            let lines: Vec<Line> = e
+                .lines()
+                .enumerate()
+                .map(|(i, part)| {
+                    Line::from(vec![
+                        Span::styled(
+                            if i == 0 { "✗ " } else { "  " },
+                            Style::new().fg(BAD).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(part.to_owned(), Style::new().fg(BAD)),
+                    ])
+                })
+                .collect();
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), err);
+        } else if let Some(n) = &self.note {
+            f.render_widget(
+                Paragraph::new(Line::styled(n.as_str(), Style::new().fg(WARN)))
+                    .wrap(Wrap { trim: true }),
                 err,
             );
         }
-        let keys = match self.step {
-            Step::System => "Enter next · q/Esc quit",
-            Step::Summary => "Enter/q exit",
-            Step::Install if !self.done => "i install · Esc back",
-            Step::Codes => "s codes saved · Enter next · Esc back",
-            Step::Kept if self.choice == 0 => {
-                "←/→ choose · r end sessions and revoke tokens · Enter next · Esc back"
-            }
-            Step::Tls if self.choice == 0 => {
-                "←/→ kind · Ctrl+T accept terms · Enter next · Esc back"
-            }
-            // With fields (TLS files, SMTP) ↑/↓ move between them.
-            _ if self.choices() > 0 && !self.fields.is_empty() => {
-                "←/→ choose · Tab/↑/↓ field · Enter next · Esc back"
-            }
-            _ if self.choices() > 0 => "←/→ or ↑/↓ choose · Enter next · Esc back",
-            _ => "Tab/↑/↓ field · Enter next · Esc back · Ctrl+U clear",
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " Ployrix Gateway installer ",
-                    Style::new().fg(brand::FG).bg(brand::BAR),
-                ),
-                Span::styled(format!(" {keys}"), Style::new().fg(brand::MUTED)),
-            ])),
-            foot,
-        );
+        self.draw_footer(f, foot);
         brand::finish(f);
+    }
+
+    /// What the installation does with root's rights, said before it runs.
+    fn as_root(&self) -> Vec<Line<'static>> {
+        let a = &self.answers;
+        let api = a.mode.has_api();
+        let mut accounts = vec![plan::USER_GATEWAY];
+        let mut bins = vec![plan::BIN_GATEWAY];
+        let mut units = vec!["ployrix-gateway.service"];
+        let mut dirs = vec![plan::CONFIG_DIR, plan::STATE_DIR];
+        if api {
+            accounts.push(plan::USER_ADMIN);
+            bins.push(plan::BIN_ADMIN);
+            units.push("ployrix-gateway-admin.service");
+            dirs.push(plan::ADMIN_DATA_DIR);
+            dirs.push(plan::GEOIP_DIR);
+        }
+        if a.site_uploads {
+            dirs.push(plan::SITES_DIR);
+        }
+        let mut l = vec![Line::styled(
+            "Run as root, the installer will:",
+            Style::new().add_modifier(Modifier::BOLD),
+        )];
+        let item = |t: String| {
+            Line::from(vec![
+                Span::styled("  • ", Style::new().fg(brand::MUTED)),
+                Span::raw(t),
+            ])
+        };
+        l.push(item(format!(
+            "create the system accounts {} (no login shell, no home); the services run as them, not as root",
+            accounts.join(" and ")
+        )));
+        l.push(item(format!(
+            "copy the verified programs to {}",
+            bins.join(" and ")
+        )));
+        l.push(item(format!("create {}", dirs.join(", "))));
+        l.push(item(format!(
+            "install and start the systemd units {}, which start again at boot",
+            units.join(" and ")
+        )));
+        l.push(item(
+            "leave the firewall, DNS and every other service as they are".to_owned(),
+        ));
+        l
+    }
+
+    /// The keys this step takes, and buttons for Back and the step's next
+    /// move that a click presses.
+    fn draw_footer(&self, f: &mut Frame, foot: Rect) {
+        let has_fields = self.active_fields() > 0;
+        let keys: &str = if self.installing {
+            "installing · it cannot be stopped halfway; a failure undoes every change"
+        } else {
+            match self.step {
+                Step::System => "Enter next · q/Esc quit",
+                Step::Summary => "Enter/q exit",
+                Step::Install if !self.done => "i install · Esc back · PgUp/PgDn scroll",
+                Step::Codes => "s codes saved · Enter next · Esc back",
+                Step::Kept if self.choice == 0 => {
+                    "←/→ choose · r end sessions and revoke tokens · Enter next · Esc back"
+                }
+                Step::Tls if self.choice == 0 => {
+                    "←/→ kind · Tab field · Ctrl+T accept terms · Enter next · Esc back"
+                }
+                _ if self.choices() > 0 && has_fields => {
+                    "←/→ choose · Tab/↑/↓ field · Enter next · Esc back · once you edit, ←/→ move the cursor"
+                }
+                _ if self.choices() > 0 => "←/→ or ↑/↓ choose · Enter next · Esc back",
+                _ if has_fields => {
+                    "Enter next · Esc back · Tab/↑/↓ field · ←/→ Home End move · Ctrl+W/U/K delete"
+                }
+                _ => "Enter next · PgUp/PgDn scroll · Esc back",
+            }
+        };
+        let buttons: Vec<(&str, KeyCode)> = if self.installing {
+            Vec::new()
+        } else {
+            match self.step {
+                Step::System => vec![("Quit", KeyCode::Esc), ("Next", KeyCode::Enter)],
+                Step::Summary => vec![("Exit", KeyCode::Enter)],
+                Step::Install if !self.done => {
+                    vec![("Back", KeyCode::Esc), ("Install", KeyCode::Char('i'))]
+                }
+                _ if self.done => vec![("Next", KeyCode::Enter)],
+                _ => vec![("Back", KeyCode::Esc), ("Next", KeyCode::Enter)],
+            }
+        };
+        let labels: Vec<String> = buttons.iter().map(|(l, _)| format!(" {l} ")).collect();
+        let used: usize = labels.iter().map(|l| l.chars().count() + 1).sum();
+        let name = if foot.width >= 110 {
+            " Ployrix Gateway installer "
+        } else {
+            " Installer "
+        };
+        let room = usize::from(foot.width).saturating_sub(name.chars().count() + used + 1);
+        let keys: String = if keys.chars().count() > room {
+            let mut k: String = keys.chars().take(room.saturating_sub(1)).collect();
+            k.push('…');
+            k
+        } else {
+            keys.to_owned()
+        };
+        let gap = room.saturating_sub(keys.chars().count());
+        let mut spans = vec![
+            Span::styled(name, Style::new().fg(brand::FG).bg(brand::BAR)),
+            Span::styled(format!(" {keys}"), Style::new().fg(brand::MUTED)),
+            Span::raw(" ".repeat(gap)),
+        ];
+        let mut x = foot.x.saturating_add(
+            u16::try_from(name.chars().count() + 1 + keys.chars().count() + gap)
+                .unwrap_or(u16::MAX),
+        );
+        let mut hits = self.hits.borrow_mut();
+        for (i, ((_, code), label)) in buttons.iter().zip(&labels).enumerate() {
+            let w = u16::try_from(label.chars().count()).unwrap_or(0);
+            let primary = i + 1 == buttons.len();
+            spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
+            spans.push(Span::styled(
+                label.clone(),
+                if primary {
+                    Style::new()
+                        .fg(brand::BG)
+                        .bg(brand::BRAND)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(brand::FG).bg(brand::BAR)
+                },
+            ));
+            hits.buttons.push((Rect::new(x, foot.y, w, 1), *code));
+            x = x.saturating_add(w);
+        }
+        drop(hits);
+        f.render_widget(Paragraph::new(Line::from(spans)), foot);
     }
 
     /// The steps on the sidebar's own ground: finished ones ticked (a click
@@ -1213,6 +1631,14 @@ impl App {
     }
 
     fn checks_text(&self) -> Vec<Line<'static>> {
+        // As wide as the longest name, so details line up.
+        let w = self
+            .checks
+            .iter()
+            .map(|c| c.name.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(16, 36);
         self.checks
             .iter()
             .map(|c| {
@@ -1224,7 +1650,7 @@ impl App {
                 Line::from(vec![
                     Span::styled(format!("[{mark}] "), Style::new().fg(color)),
                     Span::styled(
-                        format!("{:<26} ", c.name),
+                        format!("{:<w$} ", c.name),
                         Style::new().add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(c.detail.clone()),
@@ -1236,49 +1662,82 @@ impl App {
     /// Each field as its label over its value; the focused one's label in
     /// brand orange and its value on the selection grey with a cursor.
     fn fields_text(&self, from: usize, to: usize) -> Vec<(Line<'static>, Option<Hit>)> {
+        let cols = self.value_cols();
         let mut out = Vec::new();
         for (i, fld) in self.fields.iter().enumerate().take(to).skip(from) {
             let focused = self.field_index() == Some(i);
-            let hit = Some(Hit::Field(i));
             out.push((
-                Line::styled(
-                    fld.label.to_string(),
-                    if focused {
-                        Style::new()
-                            .fg(brand::BRAND_INK)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new().fg(brand::MUTED)
-                    },
-                ),
-                hit,
+                Line::from(vec![
+                    Span::styled(
+                        if focused { "› " } else { "  " },
+                        Style::new().fg(brand::BRAND_INK),
+                    ),
+                    Span::styled(
+                        fld.label.to_string(),
+                        if focused {
+                            Style::new()
+                                .fg(brand::BRAND_INK)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(brand::MUTED)
+                        },
+                    ),
+                ]),
+                Some(Hit::Field(i)),
             ));
-            let shown = fld.shown();
-            let pad = 40usize.saturating_sub(shown.chars().count() + 1);
-            let value = if focused {
-                vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!(" {shown}"),
-                        Style::new().fg(brand::FG).bg(brand::SELECTED),
-                    ),
-                    Span::styled("▏", Style::new().fg(brand::BRAND).bg(brand::SELECTED)),
-                    Span::styled(" ".repeat(pad), Style::new().bg(brand::SELECTED)),
-                ]
+            let at = if focused { fld.at() } else { fld.value.len() };
+            let v = input::view(&fld.value, at, cols, fld.masked);
+            let ground = if focused {
+                brand::SELECTED
             } else {
-                vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!(" {shown} "),
-                        Style::new().fg(brand::FG).bg(brand::STRIPE),
-                    ),
-                    Span::styled(" ".repeat(pad), Style::new().bg(brand::STRIPE)),
-                ]
+                brand::STRIPE
             };
-            out.push((Line::from(value), hit));
+            let base = Style::new().fg(brand::FG).bg(ground);
+            let mark = |on: bool, c: &'static str| {
+                Span::styled(
+                    if on { c } else { " " },
+                    Style::new().fg(brand::MUTED).bg(ground),
+                )
+            };
+            let mut spans = vec![Span::raw("  "), mark(v.left, "‹")];
+            if focused {
+                // The cursor is the reversed cell; a selected value is
+                // reversed and underlined as a whole.
+                let text_style = if fld.all_selected() {
+                    base.add_modifier(Modifier::REVERSED | Modifier::UNDERLINED)
+                } else {
+                    base
+                };
+                let (before, here, after) = split_at_column(&v.text, v.cursor);
+                spans.push(Span::styled(before, text_style));
+                let cursor = if here.is_empty() {
+                    " ".to_owned()
+                } else {
+                    here
+                };
+                spans.push(Span::styled(
+                    cursor,
+                    base.fg(brand::BRAND).add_modifier(Modifier::REVERSED),
+                ));
+                spans.push(Span::styled(after, text_style));
+            } else {
+                spans.push(Span::styled(v.text.clone(), base));
+            }
+            let used =
+                input::width(&v.text) + usize::from(focused && v.cursor >= input::width(&v.text));
+            spans.push(Span::styled(" ".repeat(cols.saturating_sub(used)), base));
+            spans.push(mark(v.right, "›"));
+            out.push((Line::from(spans), Some(Hit::Value(i))));
             out.push((Line::raw(""), None));
         }
         out
+    }
+
+    /// How many cells a field's value shows.
+    fn value_cols(&self) -> usize {
+        usize::from(self.room.get().0)
+            .saturating_sub(6)
+            .clamp(10, 64)
     }
 
     /// A checkbox the step asks to tick (terms, codes saved).
@@ -1443,10 +1902,7 @@ impl App {
                 l.tagged(self.fields_text(0, 1));
             }
             Step::Panel => {
-                l.push(Line::raw("With a hostname, the gateway serves the panel on HTTPS (port 443) for it; point its DNS"));
-                l.push(Line::raw(
-                    "record at this server. Without one, the panel listens on 127.0.0.1 only.",
-                ));
+                l.push(Line::raw("With a hostname, the gateway serves the panel on HTTPS (port 443) for it; point its DNS record at this server. Without one, the panel listens on 127.0.0.1 only."));
                 l.push(Line::raw(""));
                 l.tagged(self.fields_text(0, 2));
             }
@@ -1480,8 +1936,26 @@ impl App {
                 l.push(Line::raw("Scan this with an authenticator app (or type the key), then enter the code it shows."));
                 l.push(Line::raw(""));
                 if let Some((uri, key)) = &self.totp {
-                    l.extend(qr_lines(uri));
-                    l.push(Line::raw(format!("Key: {key}")));
+                    let qr = qr_lines(uri);
+                    // The code field must stay on screen: on a short
+                    // terminal the key is typed into the app instead.
+                    let rows = usize::from(self.room.get().1);
+                    if rows >= qr.len() + 6 {
+                        l.extend(qr);
+                    } else {
+                        l.push(Line::styled(
+                            format!(
+                                "The QR code needs {} rows and this terminal has {rows}: make it taller to scan it, or type the key below into the app.",
+                                qr.len() + 6
+                            ),
+                            Style::new().fg(WARN),
+                        ));
+                        l.push(Line::raw(""));
+                    }
+                    l.push(Line::from(vec![
+                        Span::raw("Key: "),
+                        Span::styled(key.clone(), Style::new().add_modifier(Modifier::BOLD)),
+                    ]));
                 }
                 l.push(Line::raw(""));
                 l.tagged(self.fields_text(0, 1));
@@ -1535,70 +2009,129 @@ impl App {
             }
             Step::Install => {
                 let a = &self.answers;
-                l.push(Line::raw("Ready to install:"));
+                l.push(Line::styled(
+                    "Ready to install:",
+                    Style::new().add_modifier(Modifier::BOLD),
+                ));
                 l.push(Line::raw(""));
-                l.push(Line::raw(format!("  Mode           {:?}", a.mode)));
-                l.push(Line::raw(format!("  Server name    {}", a.hostname)));
+                l.push(kv("Mode", format!("{:?}", a.mode)));
+                l.push(kv("Server name", a.hostname.clone()));
                 if self.panel() {
-                    l.push(Line::raw(format!("  Panel          {}", a.public_url())));
+                    l.push(kv("Panel", a.public_url()));
                     if let Some(Some(Ok(k))) = self.keeping().then_some(self.kept.as_ref()) {
-                        l.push(Line::raw(format!(
-                            "  Owner          kept existing accounts: {}",
-                            k.describe()
-                        )));
-                        l.push(Line::raw(format!(
-                            "  Sessions       {}",
+                        l.push(kv(
+                            "Owner",
+                            format!("kept existing accounts: {}", k.describe()),
+                        ));
+                        l.push(kv(
+                            "Sessions",
                             if self.revoke {
                                 "ended; API tokens, reset links and node invites revoked"
                             } else {
                                 "kept (they still work)"
                             }
-                        )));
-                        l.push(Line::raw("  Email          the kept settings"));
+                            .to_owned(),
+                        ));
+                        l.push(kv("Email", "the kept settings".to_owned()));
                     } else {
                         if self.fresh && self.applies(Step::Kept) {
-                            l.push(Line::raw(
-                                "  Kept data      moved aside to <folder>.old-<time> (start fresh)",
+                            l.push(kv(
+                                "Kept data",
+                                "moved aside to <folder>.old-<time> (start fresh)".to_owned(),
                             ));
                         }
-                        l.push(Line::raw(format!(
-                            "  Owner          {} (two-factor on)",
-                            a.admin_email
-                        )));
-                        l.push(Line::raw(format!(
-                            "  Email          {}",
-                            a.smtp.as_ref().map_or("off".to_owned(), |s| s.host.clone())
-                        )));
+                        l.push(kv("Owner", format!("{} (two-factor on)", a.admin_email)));
+                        l.push(kv(
+                            "Email",
+                            a.smtp.as_ref().map_or("off".to_owned(), |s| s.host.clone()),
+                        ));
                     }
-                    l.push(Line::raw(format!(
-                        "  Site uploads   {}",
+                    l.push(kv(
+                        "Site uploads",
                         if a.site_uploads {
                             plan::SITES_DIR
                         } else {
                             "off"
                         }
-                    )));
+                        .to_owned(),
+                    ));
                 }
-                if a.mode == Mode::Terminal {
-                    l.push(Line::raw(format!(
-                        "  Management     root's socket {} (no web panel, no port, no token)",
-                        plan::ROOT_SOCKET
-                    )));
+                match a.mode {
+                    Mode::Terminal => l.push(kv(
+                        "Management",
+                        format!(
+                            "root's socket {} (no web panel, no port, no token)",
+                            plan::ROOT_SOCKET
+                        ),
+                    )),
+                    Mode::Panel => l.push(kv(
+                        "Management",
+                        format!(
+                            "the panel, and root's socket {} (no token)",
+                            plan::ROOT_SOCKET
+                        ),
+                    )),
+                    Mode::Headless | Mode::Platform => {}
                 }
-                l.push(Line::raw(format!(
-                    "  Ports          {}",
+                l.push(kv(
+                    "Ports",
                     a.ports()
                         .iter()
                         .map(|(p, w)| format!("{p} ({w})"))
                         .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-                l.push(Line::raw(""));
-                l.push(Line::raw(
-                    "Press i to install. If any step fails, every change is undone.",
+                        .join(", "),
                 ));
-                for s in &self.log {
-                    l.push(Line::raw(format!("  … {s}")));
+                l.push(Line::raw(""));
+                if self.installing || !self.log.is_empty() {
+                    let secs = self.started.map_or(0, |t| t.elapsed().as_secs());
+                    let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                    let tick =
+                        usize::try_from(self.started.map_or(0, |t| t.elapsed().as_millis() / 100))
+                            .unwrap_or(0);
+                    l.push(Line::from(if self.installing {
+                        vec![
+                            Span::styled(
+                                format!("{} ", spin[tick % spin.len()]),
+                                Style::new().fg(brand::BRAND),
+                            ),
+                            // Why keys do nothing is on the footer.
+                            Span::styled(
+                                format!("Installing ({secs} s)"),
+                                Style::new().add_modifier(Modifier::BOLD),
+                            ),
+                        ]
+                    } else {
+                        vec![Span::styled(
+                            "The installation stopped:",
+                            Style::new().fg(BAD).add_modifier(Modifier::BOLD),
+                        )]
+                    }));
+                    let n = self.log.len();
+                    for (i, s) in self.log.iter().enumerate() {
+                        let last = i + 1 == n;
+                        let mark = if s.starts_with("WARNING") {
+                            Span::styled("  ! ", Style::new().fg(WARN))
+                        } else if last && self.installing {
+                            Span::styled("  › ", Style::new().fg(brand::BRAND))
+                        } else if last {
+                            // The step it stopped at.
+                            Span::styled("  ✗ ", Style::new().fg(BAD))
+                        } else {
+                            Span::styled("  ✓ ", Style::new().fg(OK))
+                        };
+                        l.push(Line::from(vec![mark, Span::raw(s.clone())]));
+                    }
+                    if !self.installing {
+                        l.push(Line::raw(""));
+                        l.push(Line::raw("Every change was undone. Fix what the message says, then press i to try again."));
+                    }
+                } else {
+                    l.extend(self.as_root());
+                    l.push(Line::raw(""));
+                    l.push(Line::from(vec![
+                        Span::styled("› ", Style::new().fg(brand::BRAND_INK).add_modifier(Modifier::BOLD)),
+                        Span::raw("Press i to install. Nothing has changed yet. If any step fails, every change is undone."),
+                    ]));
                 }
             }
             Step::Health => {
@@ -1607,7 +2140,17 @@ impl App {
                 ));
                 l.push(Line::raw(""));
                 for s in &self.log {
-                    l.push(Line::styled(format!("  ✓ {s}"), Style::new().fg(OK)));
+                    l.push(if s.starts_with("WARNING") {
+                        Line::from(vec![
+                            Span::styled("  ! ", Style::new().fg(WARN)),
+                            Span::styled(s.clone(), Style::new().fg(WARN)),
+                        ])
+                    } else {
+                        Line::from(vec![
+                            Span::styled("  ✓ ", Style::new().fg(OK)),
+                            Span::styled(s.clone(), Style::new().fg(OK)),
+                        ])
+                    });
                 }
             }
             Step::Summary => {
@@ -1646,6 +2189,9 @@ impl App {
                             a.panel_port
                         )));
                     }
+                    l.push(Line::raw(
+                        "  Or on this server, without the panel: sudo ployrix-gateway manage (no token)",
+                    ));
                 } else if a.mode == Mode::Terminal {
                     l.push(Line::raw(
                         "  Manage it on this server: sudo ployrix-gateway manage",
@@ -1673,6 +2219,34 @@ impl App {
 }
 
 /// A QR code with half blocks (two modules per character), dark on light.
+/// A summary row: the label in its column, the value after it (a long
+/// value wraps under itself).
+fn kv(label: &str, value: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("  {label:<15}"), Style::new().fg(brand::MUTED)),
+        Span::raw(value),
+    ])
+}
+
+/// `text` split at display column `col`: what comes before, the
+/// character drawn there (empty at the end) and what comes after.
+fn split_at_column(text: &str, col: usize) -> (String, String, String) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let (mut before, mut here, mut after) = (String::new(), String::new(), String::new());
+    let mut w = 0;
+    for g in text.graphemes(true) {
+        if w < col {
+            before.push_str(g);
+        } else if here.is_empty() && w == col {
+            here.push_str(g);
+        } else {
+            after.push_str(g);
+        }
+        w += input::width(g);
+    }
+    (before, here, after)
+}
+
 fn qr_lines(text: &str) -> Vec<Line<'static>> {
     let Ok(qr) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) else {
         return vec![Line::raw(
@@ -1704,11 +2278,101 @@ fn qr_lines(text: &str) -> Vec<Line<'static>> {
 }
 
 /// Runs the wizard in the terminal.
+/// What a key does while the installation runs.
+const RUNNING: &str = "the installation is running and cannot be stopped halfway; if a step fails, every change is undone";
+
+/// What an installation takes from the wizard; its secrets go with it to
+/// the thread that installs and come back if it fails.
+pub struct Job {
+    answers: Answers,
+    secrets: Secrets,
+    bundle: PathBuf,
+    reinstall: apply::Reinstall,
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Job(..)")
+    }
+}
+
+/// The smallest terminal the wizard draws in.
+const MIN_W: u16 = 50;
+const MIN_H: u16 = 16;
+
+/// The same transaction as the unattended install, on a runtime of its
+/// own; `progress` gets each step as it starts.
+fn run_job(
+    host: &Host,
+    trust: &apply::Trust,
+    job: &Job,
+    progress: apply::Progress<'_>,
+) -> Result<plan::Manifest, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(apply::install_with(
+            host,
+            &job.answers,
+            &job.secrets,
+            &job.bundle,
+            trust,
+            &Live,
+            progress,
+            job.reinstall,
+        ))
+}
+
+/// Runs the installation on a thread while the terminal draws its
+/// progress; keys meanwhile only get a note.
+fn install_live(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Result<(), String> {
+    let job = app.begin_install();
+    terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (result, job) = std::thread::scope(|sc| -> Result<_, String> {
+        let (host, trust) = (&app.host, &app.trust);
+        let worker = sc.spawn(move || {
+            let mut progress = |s: &str| {
+                let _ = tx.send(s.to_owned());
+            };
+            let r = run_job(host, trust, &job, &mut progress);
+            (r, job)
+        });
+        loop {
+            while let Ok(line) = rx.try_recv() {
+                app.log.push(line);
+            }
+            terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
+            if worker.is_finished() {
+                break;
+            }
+            if event::poll(std::time::Duration::from_millis(100)).map_err(|e| e.to_string())? {
+                // `app` is shared with the worker: a key only gets the note.
+                if let Event::Key(k) = event::read().map_err(|e| e.to_string())?
+                    && k.kind == KeyEventKind::Press
+                {
+                    app.note = Some(RUNNING.into());
+                }
+            }
+        }
+        worker
+            .join()
+            .map_err(|_| "the installation stopped unexpectedly; run the installer again (changes made so far were undone)".to_owned())
+    })?;
+    while let Ok(line) = rx.try_recv() {
+        app.log.push(line);
+    }
+    app.end_install(result, job);
+    Ok(())
+}
+
 pub fn run(host: Host, bundle: PathBuf, trust: apply::Trust) -> Result<(), String> {
     // Before the first question, not after the last one.
     trust.usable()?;
     let mut app = App::new(host, bundle);
     app.trust = trust;
+    brand::detect_depth();
     let mut terminal = ratatui::init();
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     let mut mouse = false;
@@ -1719,19 +2383,19 @@ pub fn run(host: Host, bundle: PathBuf, trust: apply::Trust) -> Result<(), Strin
                 crate::manage::mouse_capture(mouse);
             }
             terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
-            match event::read().map_err(|e| e.to_string())? {
-                Event::Mouse(m) => app.mouse(m),
-                Event::Key(k) => match app.key(k) {
-                    Action::Quit => return Ok(()),
-                    Action::Install => {
-                        app.log = vec!["installing…".into()];
-                        terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
-                        app.install(|_| {});
-                    }
-                    Action::None => {}
-                },
-                Event::Paste(t) => app.paste(&t),
-                _ => {}
+            let action = match event::read().map_err(|e| e.to_string())? {
+                Event::Mouse(m) if m.kind != MouseEventKind::Moved => app.mouse(m),
+                Event::Key(k) => app.key(k),
+                Event::Paste(t) => {
+                    app.paste(&t);
+                    Action::None
+                }
+                _ => Action::None,
+            };
+            match action {
+                Action::Quit => return Ok(()),
+                Action::Install => install_live(&mut app, &mut terminal)?,
+                Action::None => {}
             }
         }
     })();

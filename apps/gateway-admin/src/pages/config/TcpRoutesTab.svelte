@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { otherRows } from '../../lib/rows';
   import ConfirmDelete from '../../components/ConfirmDelete.svelte';
   import CheckGroup from '../../components/CheckGroup.svelte';
   import DataTable from '../../components/DataTable.svelte';
@@ -42,7 +43,7 @@
   const errors = $derived(
     validateTcpRoute(
       { ...f, sni },
-      { others: rows.filter((r) => r !== editing).map((r) => r.item), listeners: new Map(listeners.map((l) => [str(l, 'name'), str(l, 'protocol')])), upstreams },
+      { others: otherRows(rows, editing).map((r) => r.item), listeners: new Map(listeners.map((l) => [str(l, 'name'), str(l, 'protocol')])), upstreams },
     ),
   );
   const shown = $derived(tried ? errors : {});
@@ -79,8 +80,8 @@
 {#if !draft.usable}
   <Blocked {draft} />
 {:else}
-  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-    <h2 class="h2">TCP routes</h2>
+  <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <p class="text-[13px] text-muted tabular-nums">{rows.length === 1 ? '1 TCP route' : `${rows.length} TCP routes`}</p>
     {#if canWrite}<button class="btn btn-sm btn-primary" onclick={() => openForm(null)}>Add TCP route</button>{/if}
   </div>
   {#if tcpListeners.length === 0}

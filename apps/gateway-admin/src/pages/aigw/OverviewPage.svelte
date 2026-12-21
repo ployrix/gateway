@@ -63,7 +63,7 @@
   const stateOf = (id: string) => states.data?.providers.find((p) => p.id === id);
 </script>
 
-<PageHeader title="Overview" crumbs={[{ label: 'AI Gateway', href: '#/ai-gateway/overview' }]}
+<PageHeader title="AI summary" crumbs={[{ label: 'AI Gateway', href: '#/ai-gateway/overview' }]}
   description="One OpenAI-compatible endpoint in front of your AI providers: calls, tokens and estimated spend, and how the providers are doing.">
   {#snippet actions()}
     <div class="seg" role="group" aria-label="Time window">

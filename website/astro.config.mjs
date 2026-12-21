@@ -22,6 +22,17 @@ export default defineConfig({
         root: { label: 'English', lang: 'en' },
         tr: { label: 'Türkçe', lang: 'tr' },
       },
+      // Icons and the social card come from scripts/make-icons.mjs.
+      favicon: '/favicon.ico',
+      head: [
+        { tag: 'link', attrs: { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' } },
+        { tag: 'link', attrs: { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' } },
+        { tag: 'meta', attrs: { property: 'og:image', content: 'https://gateway.ployrix.com/og.png' } },
+        { tag: 'meta', attrs: { property: 'og:image:width', content: '1200' } },
+        { tag: 'meta', attrs: { property: 'og:image:height', content: '630' } },
+        { tag: 'meta', attrs: { property: 'og:image:alt', content: 'Ployrix Gateway: a reverse proxy and web host in one static Rust binary.' } },
+        { tag: 'meta', attrs: { name: 'twitter:image', content: 'https://gateway.ployrix.com/og.png' } },
+      ],
       social: [
         { icon: 'github', label: 'GitHub', href: 'https://github.com/ployrix/gateway' },
       ],

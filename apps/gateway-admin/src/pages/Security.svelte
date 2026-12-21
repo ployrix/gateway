@@ -26,7 +26,7 @@
     {#await import('./Waf.svelte')}<PageState kind="loading" />{:then m}<m.default />{:catch}<PageState kind="error" message="Could not load this page. Reload to try again." />{/await}
   {:else}<PageState kind="denied" />{/if}
 {:else}
-<PageHeader title="Security" description="Posture, accounts, sessions, API tokens and the audit log." />
+<PageHeader title="Users and access" description="Who can sign in to this panel, with which role, their sessions and API tokens, and the audit log. The web application firewall is a separate module." />
 <Tabs items={tabs} current={active} label="Security sections" prefix="sec" />
 
 <div id="sec-panel" role="tabpanel" aria-labelledby="sec-{active}">

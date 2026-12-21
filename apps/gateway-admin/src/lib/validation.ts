@@ -87,6 +87,50 @@ export function pathPrefixProblem(p: string): string | null {
   return null;
 }
 
+/** The statuses whose answer sends the client to `Location` (a `respond` route has none). */
+export const REDIRECT_STATUSES = [301, 302, 303, 307, 308] as const;
+/** What the `redirect` and `redirect_https` actions may send. */
+export const URL_REDIRECT_STATUSES = [301, 302, 307, 308] as const;
+export const MAX_REDIRECT_URL_LEN = 2048;
+
+/** An origin as the gateway reads it: http(s)://, a lower-case host or IP, an optional port. */
+export function originProblem(o: string): string | null {
+  const rest = o.startsWith('https://') ? o.slice(8) : o.startsWith('http://') ? o.slice(7) : null;
+  if (rest === null) return 'Must start with https:// or http://.';
+  let host: string | null;
+  let port: string | null = null;
+  if (rest.startsWith('[')) {
+    const end = rest.indexOf(']');
+    if (end < 0 || !isIpv6(rest.slice(1, end))) return 'Not a valid IPv6 address.';
+    host = null;
+    const after = rest.slice(end + 1);
+    if (after.startsWith(':')) port = after.slice(1);
+    else if (after !== '') return 'Not a valid IPv6 address.';
+  } else {
+    const c = rest.indexOf(':');
+    host = c < 0 ? rest : rest.slice(0, c);
+    if (c >= 0) port = rest.slice(c + 1);
+  }
+  if (host !== null && !IPV4.test(host) && !(isDnsName(host) && !host.includes('_'))) return 'The host must be a lower-case name or an IP address, such as example.com.';
+  if (port !== null && !(/^[1-9]\d{0,4}$/.test(port) && Number(port) <= 65535)) return 'The port must be 1 to 65535.';
+  return null;
+}
+
+/** A `redirect` action's target: the gateway's rules (crates/config `check_redirect_url`). */
+export function redirectUrlProblem(to: string): string | null {
+  if (!to) return 'Required: the address to send visitors to, such as https://example.com/new.';
+  if (new TextEncoder().encode(to).length > MAX_REDIRECT_URL_LEN) return `At most ${MAX_REDIRECT_URL_LEN} bytes.`;
+  if ([...to].some((c) => c.charCodeAt(0) <= 0x20 || c.charCodeAt(0) === 0x7f)) return 'No spaces or control characters.';
+  if (/[^\x21-\x7e]/.test(to)) return 'ASCII only: percent-encode other characters.';
+  if (to.includes('\\')) return 'No backslashes.';
+  const rest = to.startsWith('https://') ? to.slice(8) : to.startsWith('http://') ? to.slice(7) : null;
+  if (rest === null) return 'An absolute address starting with https:// or http://.';
+  const end = rest.search(/[/?#]/);
+  const authority = end < 0 ? rest : rest.slice(0, end);
+  if (authority.includes('@')) return 'No user name or password in the address.';
+  return originProblem(to.slice(0, to.length - rest.length + authority.length));
+}
+
 export function absolutePathProblem(p: string): string | null {
   if (!p) return 'Required.';
   return p.startsWith('/') ? null : 'Must be an absolute path.';
@@ -107,15 +151,18 @@ export interface RouteForm {
   hosts: string[];
   path_prefix: string;
   listeners: string[];
-  action: 'forward' | 'redirect_https' | 'respond' | 'static' | 'php' | string;
+  action: 'forward' | 'redirect_https' | 'redirect' | 'respond' | 'static' | 'php' | string;
   upstream: string;
   status: string;
+  /** The `redirect` action's target and whether the request's query goes along. */
+  to?: string;
+  keep_query?: boolean;
   root: string;
   fpm: string;
   /** The `ai` action's `models` (every model the route's tenant may use when empty). */
   ai_models?: string[];
 }
-export type RouteErrors = Errors<'id' | 'tenant' | 'hosts' | 'path_prefix' | 'listeners' | 'upstream' | 'status' | 'root' | 'fpm'>;
+export type RouteErrors = Errors<'id' | 'tenant' | 'hosts' | 'path_prefix' | 'listeners' | 'upstream' | 'status' | 'to' | 'keep_query' | 'root' | 'fpm'>;
 
 export function validateRoute(f: RouteForm, ctx: { otherIds: string[]; listeners: string[]; upstreams: string[] }): RouteErrors {
   const e: RouteErrors = {};
@@ -132,11 +179,18 @@ export function validateRoute(f: RouteForm, ctx: { otherIds: string[]; listeners
     if (!f.upstream) e.upstream = 'Pick an upstream.';
     else if (!ctx.upstreams.includes(f.upstream)) e.upstream = `There is no upstream '${f.upstream}'.`;
   }
-  if (f.action === 'respond' && f.status.trim() === '') e.status = 'Required.';
-  if (f.action === 'redirect_https' || f.action === 'respond') {
-    const n = Number(f.status);
-    if (f.status.trim() !== '' && !(Number.isInteger(n) && n >= 100 && n <= 599)) e.status = 'A status between 100 and 599.';
-    else if (f.action === 'redirect_https' && f.status.trim() !== '' && ![301, 302, 303, 307, 308].includes(n)) e.status = 'A redirect status: 301, 302, 303, 307 or 308.';
+  const n = Number(f.status);
+  const given = f.status.trim() !== '';
+  if (f.action === 'respond') {
+    if (!given) e.status = 'Required.';
+    else if (!(Number.isInteger(n) && n >= 200 && n <= 599)) e.status = 'A status between 200 and 599.';
+    else if ((REDIRECT_STATUSES as readonly number[]).includes(n)) e.status = `${n} is a redirect, and an answer sends no address to go to. Choose “Redirect to a URL” as the action.`;
+  }
+  if ((f.action === 'redirect_https' || f.action === 'redirect') && given && !(URL_REDIRECT_STATUSES as readonly number[]).includes(n)) e.status = 'A redirect status: 301, 302, 307 or 308.';
+  if (f.action === 'redirect') {
+    const to = (f.to ?? '').trim();
+    set(e, 'to', redirectUrlProblem(to));
+    if (!e.to && f.keep_query && to.includes('#')) e.keep_query = 'The query would land after the “#” part of the address. Remove the fragment or this option.';
   }
   if (f.action === 'static' || f.action === 'php') set(e, 'root', absolutePathProblem(f.root));
   if (f.action === 'php') set(e, 'fpm', f.fpm.trim() ? null : 'Required: unix:/run/php/fpm.sock or host:port.');

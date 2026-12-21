@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { HEALTH_BADGE, targetHealth } from '../../lib/health';
+  import { StatusPoll } from '../../lib/statuspoll.svelte';
+  import { otherRows } from '../../lib/rows';
   import ConfirmDelete from '../../components/ConfirmDelete.svelte';
   import DataTable from '../../components/DataTable.svelte';
   import Field from '../../components/Field.svelte';
@@ -35,7 +38,7 @@
   const snapshot = () => JSON.stringify(f);
   const dirty = $derived(open && opened !== '' && snapshot() !== opened);
 
-  const errors = $derived(validateUpstream(f, { otherIds: rows.filter((r) => r !== editing).map((r) => str(r.item, 'id')) }));
+  const errors = $derived(validateUpstream(f, { otherIds: otherRows(rows, editing).map((r) => str(r.item, 'id')) }));
   const shown = $derived(tried ? errors : {});
 
   function openForm(row: Row | null) {
@@ -54,9 +57,18 @@
   }
   const used = $derived(removing ? usedBy(doc, 'upstreams', str(removing.item, 'id')) : []);
 
+  // Live state of each target (from the running gateway), beside its address.
+  const poll = new StatusPoll();
+  $effect(() => poll.start());
+  function liveTarget(upstream: string, address: string) {
+    return poll.current?.upstreams.find((u) => u.id === upstream)?.targets.find((t) => t.address === address) ?? null;
+  }
+  const dot = { ok: 'bg-ok', warn: 'bg-warn', bad: 'bg-bad', neutral: 'bg-faint' } as const;
+
   const cols: Column<Row>[] = [
     { id: 'id', label: 'Upstream', sort: (r) => str(r.item, 'id') },
     { id: 'targets', label: 'Targets', sort: (r) => targetsOf(r.item).length },
+    { id: 'used', label: 'Used by', class: 'hidden xl:table-cell' },
     { id: 'balancing', label: 'Balancing', sort: (r) => str(r.item, 'balancing'), class: 'hidden md:table-cell whitespace-nowrap' },
     { id: 'health', label: 'Health check', class: 'hidden lg:table-cell whitespace-nowrap' },
     { id: 'actions', label: '', end: true },
@@ -66,14 +78,27 @@
 {#if !draft.usable}
   <Blocked {draft} />
 {:else}
-  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-    <h2 class="h2">Upstreams</h2>
+  <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <p class="text-[13px] text-muted tabular-nums">{rows.length === 1 ? '1 upstream' : `${rows.length} upstreams`}</p>
     {#if canWrite}<button class="btn btn-sm btn-primary" onclick={() => openForm(null)}>Add upstream</button>{/if}
   </div>
   <DataTable label="Upstreams" {rows} columns={cols} key={(r) => `${r.index}:${str(r.item, 'id')}`} text={(r) => `${str(r.item, 'id')} ${targetsOf(r.item).map((t) => str(t, 'address')).join(' ')}`} empty={{ title: 'No upstreams', text: 'An upstream is a group of backend addresses that routes forward to.' }}>
     {#snippet cell(r, c)}
       {#if c.id === 'id'}<span class="mono inline-block min-w-[5rem] break-words">{str(r.item, 'id')}</span>
-      {:else if c.id === 'targets'}<span class="mono inline-block min-w-[7.5rem] break-words">{targetsOf(r.item).map((t) => str(t, 'address')).join(', ') || '—'}</span>
+      {:else if c.id === 'targets'}
+        {#if targetsOf(r.item).length === 0}<span class="text-bad">No targets: requests get 502</span>{/if}
+        <ul class="flex min-w-[9rem] flex-col gap-0.5">
+          {#each targetsOf(r.item) as t (str(t, 'address'))}
+            {@const live = liveTarget(str(r.item, 'id'), str(t, 'address'))}
+            {@const b = live ? HEALTH_BADGE[targetHealth(live)] : null}
+            <li class="flex items-center gap-2">
+              <span class="size-1.5 shrink-0 rounded-full {b ? dot[b.tone] : 'bg-line-strong'}" aria-hidden="true"></span>
+              <span class="mono [overflow-wrap:anywhere]">{str(t, 'address')}</span>
+              <span class="text-[12px] text-muted">{b ? b.text : 'not running yet'}{t.weight !== undefined && Number(t.weight) !== 1 ? ` · weight ${String(t.weight)}` : ''}</span>
+            </li>
+          {/each}
+        </ul>
+      {:else if c.id === 'used'}{@const u = usedBy(doc, 'upstreams', str(r.item, 'id'))}<span class={u.length ? '' : 'text-muted'}>{u.length ? u.join(', ') : 'No route'}</span>
       {:else if c.id === 'balancing'}{BALANCING.find((b) => b.value === (str(r.item, 'balancing') || 'round_robin'))?.label ?? str(r.item, 'balancing')}
       {:else if c.id === 'health'}
         {#if r.item.health_check && typeof r.item.health_check === 'object'}<span class="mono">{str(r.item.health_check as Item, 'path')}</span>{:else}<span class="text-muted">none</span>{/if}

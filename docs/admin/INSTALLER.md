@@ -224,8 +224,20 @@ Building with a key is described in STANDALONE.md ("Checking a release").
 
 | Mode | What runs | Configuration |
 |---|---|---|
-| Gateway + Admin Panel | `ployrix-gateway`, `ployrix-gateway-admin` | applied from the panel; history and rollback there |
-| Gateway + terminal management | `ployrix-gateway`, `ployrix-gateway-admin serve --no-web` (API on loopback only) | `sudo ployrix-gateway manage` and the `ployrix-gateway` commands on this server; the same history, rollback and audit as the panel, no web panel |
+| Gateway + Admin Panel | `ployrix-gateway`, `ployrix-gateway-admin serve --root-socket …` | applied from the panel; history and rollback there; also `sudo ployrix-gateway manage` on this server, with no token |
+| Gateway + terminal management | `ployrix-gateway`, `ployrix-gateway-admin serve --root-socket … --no-web --listen off` (no TCP port) | `sudo ployrix-gateway manage` and the `ployrix-gateway` commands on this server; the same history, rollback and audit as the panel, no web panel |
+
+Both modes open root's socket; the only difference is that terminal mode
+adds `--no-web` and no TCP listener. On the server, `sudo ployrix-gateway
+manage` needs no token in either mode; an API token is for managing from
+elsewhere. `upgrade` and `repair` rewrite the admin unit, so an earlier
+panel installation gains the socket with either. A unit with changes of
+the operator's is kept as `ployrix-gateway-admin.service.bak`, and both
+say so at the end, naming the options the new unit has not; options of
+your own belong in a drop-in (`ployrix-gateway-admin.service.d/*.conf`),
+which the installer never rewrites. The last owner guards (disable, demote,
+remove) do not count the terminal-management account: the last person's
+owner stays.
 | Gateway only (headless) | `ployrix-gateway` | `/etc/ployrix-gateway/gateway.json`, `systemctl reload ployrix-gateway` |
 | Connect to Ployrix Platform | — | not done by this installer: add the server in the Ployrix dashboard (Servers → Add) and run the agent command it shows |
 
@@ -248,14 +260,15 @@ controls; what this mode removes is everything else (a port, a password, a
 token on disk that could be copied). The account shows under Security →
 Users and its changes are audited as `terminal@ployrix-gateway.local
 (root)`. Its address is reserved (no one else can be given it), the panel
-refuses any password for it, and the host's `user reset-password` and
-`reset-2fa` leave it alone. What needs a person signed in (new accounts,
+refuses any password for it, and the host's `user` commands
+(`reset-password`, `reset-2fa`, `disable`, `enable`, `remove`) leave it alone. What needs a person signed in (new accounts,
 new API tokens, downloading backups) is refused on the socket; use the
 host commands (`ployrix-gateway-admin user …`, `backup …`) as root
 instead. `repair` removes an earlier installation's
 `/etc/ployrix-gateway/terminal.json` and revokes any API token of the
-account. The security posture reports this as TRM-001. Steps 6 to 13 are
-skipped.
+account (in panel mode too, where the account exists for root's socket
+as well; it is never counted as a person's owner). The security posture
+reports this as TRM-001. In terminal mode steps 6 to 13 are skipped.
 
 ## The seventeen steps
 
@@ -269,12 +282,12 @@ skipped.
 8. Administrator email.
 9. Password: masked, pasting from a password manager works, long passphrases welcome; weak and common passwords are refused.
 10. Password confirmation.
-11. Two-factor enrollment: a QR code drawn in the terminal and the key; the code you type is checked before going on.
+11. Two-factor enrollment: a QR code drawn in the terminal and the key; the code you type is checked before going on. On a terminal too short for the QR code (it needs about 33 rows) the step says so and shows the key to type into the app, with the code field still on screen.
 12. Recovery codes: ten single-use codes, shown once; you confirm you saved them.
 13. Email (optional SMTP) for password resets and security notices.
 14. Firewall review: ufw, firewalld and nftables are inspected and the needed rules suggested. **The installer never changes the firewall.**
-15. Service installation (the only step that changes the system).
-16. Health checks: the gateway's `/healthz`, the panel's `/api/v1/health`, and, for a panel with a hostname, that the gateway routes to it: `GET /upstreams/ployrix-admin-panel` on the gateway's admin API has a target with `"healthy": true` whose `health` is neither `unhealthy` nor `failing` (`healthy` when its health check passed, `unchecked` for an upstream without one); until then the panel's address answers 503. Waited for at most 30 s in all, each question at most 2 s (an upgrade's rollback waits the same); `Installed` (and `Upgraded`, `Repaired`) is printed only after it.
+15. Service installation (the only step that changes the system). Before you press `i` the step lists what runs as root: the system accounts it creates (the services run as them, not as root), the programs it copies, the folders and systemd units it creates, and that the firewall, DNS and other services stay as they are. While it runs, each step shows as it starts with the time taken so far; keys (Ctrl+C included) only say that it cannot be stopped halfway, since a failure undoes every change on its own. After a failure the message names what to fix, the answers and secrets are kept, and `i` tries again.
+16. Health checks: the gateway's `/healthz`, the panel's `/api/v1/health` (in panel mode on its port and on root's socket), and, for a panel with a hostname, that the gateway routes to it: `GET /upstreams/ployrix-admin-panel` on the gateway's admin API has a target with `"healthy": true` whose `health` is neither `unhealthy` nor `failing` (`healthy` when its health check passed, `unchecked` for an upstream without one); until then the panel's address answers 503. Waited for at most 30 s in all, each question at most 2 s (an upgrade's rollback waits the same); `Installed` (and `Upgraded`, `Repaired`) is printed only after it.
 17. Summary: where to sign in, how to recover.
 
 The sidebar lists the steps: finished ones ticked, the current one in brand
@@ -283,7 +296,20 @@ orange, the ones this mode skips crossed out; the title says how far along
 click on a finished step goes back to it (answers kept), on an option, a
 field or the checkbox picks it, the wheel moves between options. Mouse
 reporting is off on the two-factor, recovery code and summary steps so their
-text can be selected and copied. Below 100 columns the sidebar is hidden.
+text can be selected and copied. Below 100 columns the sidebar is hidden;
+below 50×16 the wizard asks for a larger window instead of drawing a
+broken step. The footer names the keys the step takes and has buttons
+(Back, Next, Install) a click presses.
+
+Text fields edit like a shell's line: a field entered from the keyboard has
+its value selected (typing or a paste replaces it, Backspace clears it);
+←/→ (Alt or Ctrl for a word), Home/End and Ctrl+A/E move, Backspace,
+Delete, Ctrl+W, Ctrl+U and Ctrl+K delete, a click on the value puts the
+cursor there. Long values scroll sideways, with ‹ › marks. On steps with
+options as well as fields (certificate files, email), ←/→ change the option
+until you start editing a field. A step taller than the terminal scrolls
+with PgUp/PgDn or the wheel, keeps the focused field in view and says on
+its last row that there is more.
 `PLOYRIX_GATEWAY_THEME=light` and `NO_COLOR` work as in `manage`.
 
 In panel mode the installer also asks "Static site uploads" (off by
@@ -306,7 +332,7 @@ and points at `upgrade`, `repair` and `uninstall`.
 | `/var/lib/ployrix-gateway-host` | 0750 root:ployrix-gw-admin | the request status the panel reads; root's private work copy |
 | `/etc/ployrix-gateway/admin-token` | 0640 root:ployrix-gateway | the gateway's admin API token; the panel reads it through `SupplementaryGroups=` |
 | `/etc/ployrix-gateway/gateway.json` | 0644 | headless mode only |
-| `/run/ployrix-gateway-admin/root.sock` | 0600 panel account | terminal mode only: root's socket (created by the service; the kernel-reported peer must be root) |
+| `/run/ployrix-gateway-admin/root.sock` | 0600 panel account | panel and terminal mode: root's socket (created by the service; the kernel-reported peer must be root) |
 | `/etc/ployrix-gateway/tls/` | key 0600 | the panel certificate when you gave files |
 | `/etc/ployrix-gateway/install.json` | 0644 | installation record (no secrets) |
 | `/etc/systemd/system/ployrix-gateway{,-admin}.service` | 0644 | units |
@@ -975,10 +1001,21 @@ sudo ployrix-gateway-admin user reset-password <email> --data-dir /var/lib/ployr
 sudo ployrix-gateway-admin user reset-2fa <email> --data-dir /var/lib/ployrix-gateway-admin
 sudo ployrix-gateway-admin user revoke-sessions <email> --data-dir /var/lib/ployrix-gateway-admin
 sudo ployrix-gateway-admin user create <email> --role owner --data-dir /var/lib/ployrix-gateway-admin
+sudo ployrix-gateway-admin user disable <email> --data-dir /var/lib/ployrix-gateway-admin
+sudo ployrix-gateway-admin user enable <email> --data-dir /var/lib/ployrix-gateway-admin
+sudo ployrix-gateway-admin user remove <email> --data-dir /var/lib/ployrix-gateway-admin
 ```
 
-They print a one-time link (15 minutes) instead of taking a password, and
-each is written to the audit log as `local-cli`.
+`create` and `reset-password` print a one-time link (15 minutes) instead of
+taking a password. `disable` ends the account's sessions and revokes its API
+tokens; `enable` lets it sign in again (its tokens stay revoked). `remove`
+deletes the account with its sessions, tokens, recovery codes and passkeys; it
+asks you to type the address again, and off a terminal (a script) it needs
+`--yes`. As in the panel, the last enabled owner who is a person cannot be
+disabled or removed (add or enable another owner first); the
+terminal-management account is not counted and cannot be targeted. In
+terminal mode, where nobody signs in to the web panel, these are the way to
+lock an account out. Each command is written to the audit log as `local-cli`.
 
 ## Limits
 

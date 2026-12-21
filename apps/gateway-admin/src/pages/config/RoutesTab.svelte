@@ -1,5 +1,8 @@
 <script lang="ts">
   import ConfirmDelete from '../../components/ConfirmDelete.svelte';
+  import StatusBadge from '../../components/StatusBadge.svelte';
+  import { routeHealth, routeTls } from '../../lib/routeview';
+  import { StatusPoll } from '../../lib/statuspoll.svelte';
   import DataTable from '../../components/DataTable.svelte';
   import type { ConfigDraft } from '../../lib/draft.svelte';
   import { describeAction } from '../../lib/forms';
@@ -33,12 +36,18 @@
     open = true;
   }
 
+  // The running gateway's health, for the upstream column.
+  const poll = new StatusPoll();
+  $effect(() => poll.start());
+  const status = $derived(poll.current);
+
   const cols: Column<Row>[] = [
-    { id: 'id', label: 'Route', sort: (r) => str(r.item, 'id') },
-    { id: 'hosts', label: 'Hosts', sort: (r) => strs(r.item, 'hosts')[0] ?? '' },
-    { id: 'path', label: 'Path', sort: (r) => str(r.item, 'path_prefix'), class: 'hidden md:table-cell' },
-    { id: 'action', label: 'Action', sort: (r) => describeAction(r.item.action), class: 'hidden sm:table-cell' },
-    { id: 'mw', label: 'Middlewares', class: 'hidden lg:table-cell' },
+    { id: 'hosts', label: 'Host', sort: (r) => strs(r.item, 'hosts')[0] ?? '' },
+    { id: 'path', label: 'Path', sort: (r) => str(r.item, 'path_prefix'), class: 'hidden xl:table-cell' },
+    { id: 'action', label: 'Sends to', sort: (r) => describeAction(r.item.action), class: 'hidden sm:table-cell' },
+    { id: 'health', label: 'Upstream', class: 'hidden md:table-cell' },
+    { id: 'tls', label: 'TLS', class: 'hidden xl:table-cell' },
+    { id: 'mw', label: 'Middlewares', class: 'hidden 2xl:table-cell' },
     { id: 'listeners', label: 'Listeners', class: 'hidden whitespace-nowrap 2xl:table-cell' },
     { id: 'actions', label: '', end: true },
   ];
@@ -47,8 +56,8 @@
 {#if !draft.usable}
   <Blocked {draft} />
 {:else}
-  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-    <h2 class="h2">Routes</h2>
+  <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <p class="text-[13px] text-muted tabular-nums">{rows.length === 1 ? '1 route' : `${rows.length} routes`}</p>
     {#if canWrite}
       <div class="flex flex-wrap gap-2">
         <button class="btn btn-sm" onclick={() => (domainOpen = true)}>Add a domain</button>
@@ -60,8 +69,13 @@
   </div>
   <DataTable label="Routes" {rows} columns={cols} key={(r) => `${r.index}:${str(r.item, 'id')}`} text={(r) => `${str(r.item, 'id')} ${strs(r.item, 'hosts').join(' ')} ${describeAction(r.item.action)}`} empty={{ title: 'No routes', text: 'A route sends the requests for a host and path to an upstream, a redirect or files.' }}>
     {#snippet cell(r, c)}
-      {#if c.id === 'id'}<span class="mono inline-block min-w-[8rem] [overflow-wrap:anywhere]">{str(r.item, 'id')}</span>
-      {:else if c.id === 'hosts'}<span class="mono inline-block min-w-[10rem] [overflow-wrap:anywhere]">{strs(r.item, 'hosts').join(', ') || '—'}</span>
+      {#if c.id === 'hosts'}
+        <span class="block min-w-[11rem]">
+          <span class="block font-medium [overflow-wrap:anywhere]">{strs(r.item, 'hosts').join(', ') || 'Any host'}</span>
+          <span class="mono block text-[12px] text-muted [overflow-wrap:anywhere]">{str(r.item, 'id')}</span>
+        </span>
+      {:else if c.id === 'health'}{@const h = routeHealth(r.item, status)}{#if h}<span title={h.title}><StatusBadge tone={h.tone} text={h.text} /></span>{:else}<span class="text-faint-ink">—</span>{/if}
+      {:else if c.id === 'tls'}{@const t = routeTls(r.item, doc)}<span title={t.title}><StatusBadge tone={t.tone} text={t.text} /></span>
       {:else if c.id === 'path'}<span class="mono inline-block min-w-[5rem] [overflow-wrap:anywhere]">{str(r.item, 'path_prefix') || '/'}{r.item.path_exact === true ? ' (exact)' : ''}</span>
       {:else if c.id === 'action'}<span class="inline-block min-w-[9rem]">{describeAction(r.item.action)}</span>
       {:else if c.id === 'mw'}{@const extra = [middlewareSummary(r.item.middlewares), trafficSummary(r.item)].filter(Boolean).join(', ')}<span class={extra ? '' : 'text-muted'}>{extra || 'none'}</span>

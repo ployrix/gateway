@@ -121,7 +121,7 @@ ployrix-gateway-admin serve --listen 0.0.0.0:9443 --public-url https://admin.exa
 | `--tls-cert`, `--tls-key` | yok | HTTPS sunar. | |
 | `--allow <ip[/bits]>` | herkes | Yalnızca bu istemciler bağlanabilir. Tekrarlanabilir. | Kendi adresinizi dışarıda bırakmak. |
 | `--trusted-proxy <ip>` | yok | Bu vekil sunucudan gelen `X-Forwarded-For` başlığına güvenir. | Denetlemediğiniz bir vekil sunucu istemci adreslerini sahte gösterebilir. |
-| `--root-socket <path>` | yok | Root'un belirteç olmadan yönettiği bir Unix soketi (terminal kipi). | |
+| `--root-socket <path>` | yok | Root'un belirteç olmadan yönettiği bir Unix soketi (panel ve terminal kipi). | |
 | `--no-web` | kapalı | Web paneli olmadan yalnızca yönetim API'sini sunar. | |
 | `--breached-passwords <url or off>` | genel aralık (range) servisi | Parola sızıntı denetimi. | `off` parola denetimlerini zayıflatır. |
 

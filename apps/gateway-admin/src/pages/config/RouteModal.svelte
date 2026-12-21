@@ -8,7 +8,7 @@
   import RowsEditor from '../../components/RowsEditor.svelte';
   import { api, errorMessage } from '../../lib/api';
   import type { ConfigDraft } from '../../lib/draft.svelte';
-  import { ACTIONS, formToRoute, routeToForm } from '../../lib/forms';
+  import { ACTIONS, formToRoute, REDIRECT_CHOICES, routeToForm } from '../../lib/forms';
   import { commonTenant, list, merge, str, strs, upsert, type Item } from '../../lib/gwconfig';
   import { formToMiddlewares, matchFields, matchToForm, METHODS, middlewareSummary, middlewareToForm, validateMatch, validateMiddleware, type MatchForm, type MiddlewareForm } from '../../lib/middleware';
   import { formToRouteLimits, routeLimitPlaceholders, routeLimitsToForm, validateRouteLimits, type RouteLimitsForm } from '../../lib/routeLimits';
@@ -109,6 +109,9 @@
       if (f.action !== 'forward' && f.action !== 'php') e.cache = 'Only forward and PHP routes can be cached.';
       else if (!doc.cache) e.cache = 'Caching needs the top-level "cache" settings. Add them in the JSON tab first.';
     }
+    if (f.action === 'redirect') mw.response_headers.forEach((r, i) => {
+      if (r.name.trim().toLowerCase() === 'location') e[`res.${i}`] = 'A redirect route sets Location from its address; remove this header.';
+    });
     if (f.action === 'redirect_https' && middlewareSummary(formToMiddlewares(null, { ...mw, users: mw.users.map((u) => ({ ...u, hash: u.hash || 'x' })) }))) e.redirect = 'A route that redirects to HTTPS cannot have middlewares. Clear them or change the action.';
     return e;
   });
@@ -253,8 +256,23 @@
               {#if f.upstream && !upstreamIds.includes(f.upstream)}<option value={f.upstream}>{f.upstream} (missing)</option>{/if}
             </select>
           </Field>
+        {:else if f.action === 'redirect'}
+          <Field id="rt-to" label="Send visitors to" error={shownGeneral.to} hint="An absolute address, such as https://example.com/new. Nothing of the request goes into it except, if you choose, its query.">
+            <input id="rt-to" class="input mono" type="url" bind:value={f.to} autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="https://example.com/new" aria-invalid={!!shownGeneral.to} />
+          </Field>
+          <fieldset class="m-0 min-w-0 border-0 p-0">
+            <legend class="label">Status</legend>
+            <div class="mt-1 grid gap-1.5 sm:grid-cols-2">
+              {#each REDIRECT_CHOICES as c (c.value)}
+                <label class="flex items-start gap-2 text-[13.5px]"><input type="radio" name="rt-redirect-status" value={c.value} checked={(f.status || '302') === c.value} onchange={() => (f.status = c.value)} class="mt-0.5" /><span><span class="font-medium">{c.label}</span> <span class="text-muted">{c.hint}</span></span></label>
+              {/each}
+            </div>
+            {#if shownGeneral.status}<p class="field-error">{shownGeneral.status}</p>{/if}
+          </fieldset>
+          <label class="flex items-start gap-2"><input type="checkbox" bind:checked={f.keep_query} class="mt-0.5" aria-describedby={shownGeneral.keep_query ? 'rt-keep-query-error' : undefined} aria-invalid={!!shownGeneral.keep_query} /> <span>Keep the query string <span class="text-muted">(/old?ref=x goes to the address with ?ref=x added)</span></span></label>
+          {#if shownGeneral.keep_query}<p id="rt-keep-query-error" class="field-error">{shownGeneral.keep_query}</p>{/if}
         {:else if f.action === 'redirect_https' || f.action === 'respond'}
-          <Field id="rt-status" label="Status" error={shownGeneral.status} hint={f.action === 'redirect_https' ? 'Empty: 308.' : ''}><input id="rt-status" class="input mono" inputmode="numeric" bind:value={f.status} autocomplete="off" aria-invalid={!!shownGeneral.status} /></Field>
+          <Field id="rt-status" label="Status" error={shownGeneral.status} hint={f.action === 'redirect_https' ? 'Empty: 308.' : '200 to 599, for example 404, 410 or 503. To send visitors elsewhere, choose “Redirect to a URL”.'}><input id="rt-status" class="input mono" inputmode="numeric" bind:value={f.status} autocomplete="off" aria-invalid={!!shownGeneral.status} /></Field>
         {:else if f.action === 'ai'}
           <p class="flex items-start gap-2 rounded-lg border border-line bg-sunken px-3 py-2.5 text-[13px] text-muted">
             <span>The gateway answers OpenAI's API below the path prefix (<code class="mono">/chat/completions</code>, <code class="mono">/embeddings</code>, <code class="mono">/models</code>, with or without <code class="mono">/v1</code>). The route needs API key, JWT, token introspection or browser-login authentication (Middlewares): callers spend your money. No cache and no compression.</span>

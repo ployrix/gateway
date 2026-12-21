@@ -19,7 +19,7 @@ Bir belirtecin adım adım kurulumu için bkz. [CLI'yi API belirteciyle kullanma
 
 ## Bağlanma
 
-Yönetim komutları yönetim API'siyle konuşur (panelinkiyle ya da terminal kipinde root soketiyle). Bir API belirtecine ihtiyaç duyarlar.
+Yönetim komutları yönetim API'siyle konuşur (panelinkiyle ya da panel ve terminal kipinde sunucudaki root soketiyle). Root soketinde, root olarak belirteç gerekmez; başka yerden bir API belirtecine ihtiyaç duyarlar.
 
 | Seçenek | Anlamı | Varsayılan |
 |---|---|---|

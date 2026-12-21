@@ -59,12 +59,15 @@ pub struct Panel {
     pub browse_roots: Vec<std::path::PathBuf>,
     /// The static sites folder (`--sites-dir`); `None`: no uploads.
     pub sites: Option<std::sync::Arc<crate::sites::Sites>>,
-    /// Root's socket (`--root-socket`, terminal installations): requests
+    /// Root's socket (`--root-socket`, panel and terminal installations): requests
     /// on it act as the terminal account, without a token, when the kernel
     /// says the peer is `uid`; everyone else is refused on it.
     pub root_socket: Option<RootSocket>,
     /// Whether a TCP listener serves the API (`--listen off`: none).
     pub tcp: bool,
+    /// Whether the web panel is served (`--no-web`: not), so people sign
+    /// in to it.
+    pub web: bool,
 }
 
 /// Root's Unix socket: who may use it is the peer's uid as the kernel
@@ -950,6 +953,7 @@ mod tests {
             sites: None,
             root_socket: None,
             tcp: true,
+            web: true,
         };
         assert_eq!(p.origin(), "https://admin.example.com:8443");
         assert!(p.secure());

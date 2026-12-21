@@ -1209,6 +1209,166 @@ fn a_respond_body_is_refused_with_a_status_that_has_none() {
     doc.validate().expect("200 with a body is fine");
 }
 
+/// A `respond` action has no `Location`, so a redirect status there sent
+/// a redirect to nowhere: refused for new writes (the `redirect` action
+/// is the way), still loaded when stored.
+#[test]
+fn a_respond_route_cannot_answer_with_a_redirect_status() {
+    let mut doc = base();
+    for status in [301, 302, 303, 307, 308] {
+        doc.routes[0].action = RouteAction::Respond { status, body: None };
+        assert!(
+            messages(&doc)
+                .iter()
+                .any(|m| m.starts_with("routes[0].action.status")
+                    && m.contains("\"redirect\" action")),
+            "{status}: {:?}",
+            messages(&doc)
+        );
+        doc.validate_stored()
+            .unwrap_or_else(|e| panic!("{status}: a stored document loads: {e}"));
+    }
+    for status in [300, 304] {
+        doc.routes[0].action = RouteAction::Respond { status, body: None };
+        doc.validate().expect("no Location is needed");
+    }
+}
+
+#[test]
+fn a_respond_route_cannot_set_location() {
+    let mut doc = base();
+    doc.routes[0].action = RouteAction::Respond {
+        status: 200,
+        body: None,
+    };
+    doc.routes[0]
+        .middlewares
+        .response_headers
+        .insert("location".into(), "https://a.test\\@b.test".into());
+    assert!(
+        messages(&doc).iter().any(|m| m
+            .starts_with("routes[0].middlewares.response_headers.location")
+            && m.contains("\"redirect\" action")),
+        "{:?}",
+        messages(&doc)
+    );
+    doc.validate_stored().expect("a stored document loads");
+}
+
+#[test]
+fn a_stored_respond_route_with_a_redirect_status_loads_with_a_warning() {
+    let mut doc = base();
+    doc.routes[0].action = RouteAction::Respond {
+        status: 302,
+        body: None,
+    };
+    let bytes = serde_json::to_vec(&doc).expect("json");
+    assert!(GatewayConfig::from_json(&bytes).is_err());
+    let (c, _) = GatewayConfig::from_stored_json(&bytes).expect("loads");
+    let w = c.warnings();
+    assert!(
+        w.iter()
+            .any(|w| w.path == "routes[0].action.status" && w.message.contains("Location")),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn a_redirect_route_goes_to_one_fixed_absolute_url() {
+    let parsed: RouteAction = serde_json::from_value(serde_json::json!({
+        "type": "redirect", "to": "https://github.com/o/r/raw/main/install.sh"
+    }))
+    .expect("parses");
+    assert_eq!(
+        parsed,
+        RouteAction::Redirect {
+            to: "https://github.com/o/r/raw/main/install.sh".into(),
+            status: 302,
+            keep_query: false,
+        }
+    );
+    assert_eq!(parsed.kind(), "redirect");
+    // Defaults are not written back.
+    assert_eq!(
+        serde_json::to_value(&parsed).expect("json"),
+        serde_json::json!({"type": "redirect", "to": "https://github.com/o/r/raw/main/install.sh", "status": 302})
+    );
+
+    let mut doc = base();
+    let set = |doc: &mut GatewayConfig, to: &str, status: u16, keep_query: bool| {
+        doc.routes[0].action = RouteAction::Redirect {
+            to: to.into(),
+            status,
+            keep_query,
+        };
+    };
+    for good in [
+        "https://github.com/o/r/raw/main/install.sh",
+        "http://example.com",
+        "https://example.com:8443/a?b=c#top",
+        "https://10.0.0.1/x",
+        "https://[2001:db8::1]:443/x",
+    ] {
+        set(&mut doc, good, 302, false);
+        doc.validate().unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+    for status in [301, 307, 308] {
+        set(&mut doc, "https://example.com/", status, true);
+        doc.validate().expect("redirect status");
+    }
+    let refused = |doc: &GatewayConfig, field: &str| {
+        messages(doc)
+            .iter()
+            .any(|m| m.starts_with(&format!("routes[0].action.{field}")))
+    };
+    for status in [200, 300, 303, 304, 404] {
+        set(&mut doc, "https://example.com/", status, false);
+        assert!(refused(&doc, "status"), "{status}");
+    }
+    let long = format!("https://example.com/{}", "a".repeat(2048));
+    for bad in [
+        "",
+        "/local/path",
+        "//example.com/x",
+        "example.com/x",
+        "ftp://example.com/x",
+        "javascript:alert(1)",
+        "HTTPS://example.com/",
+        "https://",
+        "https:///x",
+        "https://Example.com/",
+        "https://user:pw@example.com/",
+        "https://example.com@evil.test/",
+        "https://example.com\\@evil.test/",
+        "https://example.com/a b",
+        "https://example.com/a\r\nSet-Cookie: x=1",
+        "https://example.com/\u{7f}",
+        "https://example.com/ü",
+        "https://example.com:0/",
+        "https://example.com:99999/",
+        long.as_str(),
+    ] {
+        set(&mut doc, bad, 302, false);
+        assert!(refused(&doc, "to"), "{bad:?}: {:?}", messages(&doc));
+    }
+    // The query goes after the URL's own query, never after a fragment.
+    set(&mut doc, "https://example.com/a#b", 302, true);
+    assert!(refused(&doc, "keep_query"));
+    // A route header cannot replace or remove the target.
+    set(&mut doc, "https://example.com/", 302, false);
+    doc.routes[0]
+        .middlewares
+        .response_headers
+        .insert("Location".into(), String::new());
+    assert!(
+        messages(&doc)
+            .iter()
+            .any(|m| m.starts_with("routes[0].middlewares.response_headers.Location")),
+        "{:?}",
+        messages(&doc)
+    );
+}
+
 #[test]
 fn a_respond_body_is_short_text_and_left_out_when_unset() {
     let mut doc = base();

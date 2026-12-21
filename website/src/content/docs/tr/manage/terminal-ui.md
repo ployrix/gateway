@@ -7,7 +7,7 @@ description: Bir gateway'i ployrix-gateway manage ile tam ekran terminalden yön
 
 ## Başlatma
 
-Terminal modunda kurulmuş bir sunucuda belirteç gerekmez:
+Sunucunun kendisinde, panel modunda da terminal modunda da belirteç gerekmez:
 
 ```bash
 sudo ployrix-gateway manage
@@ -15,7 +15,7 @@ sudo ployrix-gateway manage
 
 Bu, yalnızca root'u kabul eden root soketine, `/run/ployrix-gateway-admin/root.sock`, bağlanır.
 
-Başka bir bilgisayardan ya da panel modunda bir API belirteci kullanın ([nasıl alınır](/tr/guides/cli-token/)):
+Belirteç uzaktan kullanım içindir. Başka bir bilgisayardan bir API belirteci kullanın ([nasıl alınır](/tr/guides/cli-token/)):
 
 ```bash
 export PLOYRIX_GATEWAY_TOKEN_FILE=~/.config/ployrix/gateway.token   # mode 600

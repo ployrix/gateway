@@ -62,7 +62,7 @@ A route names:
 - the `listeners` it applies to,
 - the `hosts` it matches: an exact name (`example.com`), a one-level wildcard (`*.example.com`), or `*` for every host that no other route takes,
 - optionally a `path_prefix` (default `/`),
-- an `action`: what to do. The main ones are `forward` (send to an upstream), `redirect_https`, `respond` (a fixed status), `static` (files from a folder), `php` and `ai`.
+- an `action`: what to do. The main ones are `forward` (send to an upstream), `redirect_https`, `redirect` (to one fixed address), `respond` (a fixed status), `static` (files from a folder), `php` and `ai`.
 
 If several routes could match, the most specific one wins. See [Routing](/configure/routing/).
 

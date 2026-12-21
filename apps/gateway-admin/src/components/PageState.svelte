@@ -28,7 +28,7 @@
 </script>
 
 <div
-  class="card flex flex-col items-center gap-1.5 px-6 py-12 text-center"
+  class="card flex flex-col items-center gap-1 px-6 py-10 text-center"
   role={bad ? 'alert' : 'status'}
   aria-live="polite"
   aria-busy={kind === 'loading'}
@@ -36,11 +36,11 @@
   {#if kind === 'loading'}
     <span class="mb-2 size-6 animate-spin rounded-full border-2 border-line border-t-accent" aria-hidden="true"></span>
   {:else}
-    <span class="mb-2 grid size-11 place-items-center rounded-full {bad ? 'bg-bad-soft text-bad' : 'bg-sunken text-muted'}">
-      <Icon name={icons[kind] ?? 'inbox'} class="size-5" />
+    <span class="mb-2 grid size-9 place-items-center rounded-md {bad ? 'bg-bad-soft text-bad' : 'bg-sunken text-muted'}">
+      <Icon name={icons[kind] ?? 'inbox'} class="size-[18px]" />
     </span>
   {/if}
-  <p class="text-[16px] font-semibold {kind === 'loading' ? 'text-muted' : ''}">{title ?? defaults[kind]}</p>
+  <p class="text-[14px] font-semibold {kind === 'loading' ? 'text-muted' : ''}">{title ?? defaults[kind]}</p>
   {#if kind === 'denied' && !message}
     <p class="text-muted">Your account does not have permission to view this.</p>
   {/if}

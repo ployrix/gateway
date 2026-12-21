@@ -5,40 +5,28 @@
   import PageHeader from '../components/PageHeader.svelte';
   import PageState from '../components/PageState.svelte';
   import StatusBadge from '../components/StatusBadge.svelte';
+  import Icon from '../components/Icon.svelte';
   import { api, errorMessage } from '../lib/api';
-  import { routing, targets, type Discovery, type SeenContainer } from '../lib/containers';
-  import { ConfigDraft } from '../lib/draft.svelte';
+  import { routing, type Discovery, type SeenContainer } from '../lib/containers';
   import { relative } from '../lib/format';
   import { Loader } from '../lib/loader.svelte';
-  import { session } from '../lib/session.svelte';
   import type { Column } from '../lib/table';
 
   // What the gateway's Docker provider sees. Listing exposes nothing: a container is reached
   // only through a route the operator applies (domain wizard) or through labels the operator
   // adds and recreates the container with (label builder, text only).
   const found = new Loader<Discovery>(() => api.containers());
-  onMount(() => void found.run());
+  // Read again every few seconds: a recreated container shows its new routing without a reload.
+  onMount(() => {
+    void found.run();
+    const id = setInterval(() => void found.run(true), 5000);
+    return () => clearInterval(id);
+  });
 
-  const canWrite = $derived(session.can('config_write'));
-  const draft = new ConfigDraft();
-  let domainOpen = $state(false);
+  // While the Docker provider runs, the gateway takes its routes from container labels and
+  // refuses configuration from the panel, so a container is routed by labels, never by a form here.
   let labelsOpen = $state(false);
   let chosen = $state<SeenContainer | null>(null);
-  let target = $state('');
-  let loadError = $state('');
-
-  async function routeTo(c: SeenContainer) {
-    loadError = '';
-    try {
-      await draft.load();
-    } catch (e) {
-      loadError = errorMessage(e);
-      return;
-    }
-    chosen = c;
-    target = targets(c)[0] ?? '';
-    domainOpen = true;
-  }
 
   function labelsFor(c: SeenContainer) {
     chosen = c;
@@ -50,14 +38,14 @@
     { id: 'compose', label: 'Compose', sort: (r) => `${r.compose_project ?? ''}/${r.compose_service ?? ''}`, class: 'hidden md:table-cell' },
     { id: 'networks', label: 'Networks', class: 'hidden lg:table-cell' },
     { id: 'ports', label: 'Ports', sort: (r) => r.ports[0] ?? 0 },
-    { id: 'state', label: 'Routing', sort: (r) => routing(r).text },
+    { id: 'state', label: 'Routing', sort: (r) => routing(r).text, class: 'whitespace-nowrap' },
     { id: 'actions', label: '', end: true },
   ];
 </script>
 
-<PageHeader title="Containers" description="Containers the gateway's Docker provider sees. Nothing is exposed until you route a domain to one or label it yourself." />
+<PageHeader title="Containers" description="Running containers the gateway's Docker provider sees. A container gets traffic only once its labels ask for it." />
 
-{#if found.error}
+{#if found.error && !found.data}
   <ErrorBanner message={errorMessage(found.error)} />
 {:else if !found.data}
   <PageState kind="loading" />
@@ -72,8 +60,17 @@
     </span>
     <button class="btn btn-sm" onclick={() => void found.run()}>Reload</button>
   </div>
+  {#if found.error}<ErrorBanner message="Could not read the containers again: {errorMessage(found.error)}. Showing the last list." />{/if}
   {#if found.data.last_error}<p class="mb-2 text-sm text-bad" role="alert">{found.data.last_error}</p>{/if}
-  {#if loadError}<ErrorBanner message={loadError} />{/if}
+  <section class="card mb-4 p-4" aria-labelledby="ct-how">
+    <h2 id="ct-how" class="h2">Route a container in three steps</h2>
+    <ol class="mt-2 grid gap-3 text-muted md:grid-cols-3">
+      <li><span class="font-semibold text-fg">1. Build labels.</span> Choose <em>Route with labels</em> on the container and enter its host names.</li>
+      <li><span class="font-semibold text-fg">2. Recreate the container</span> with the labels, from your Compose file or <span class="mono">docker run</span>.</li>
+      <li><span class="font-semibold text-fg">3. Check it here.</span> Its routing turns to <em>routed by labels</em> within seconds.</li>
+    </ol>
+    <p class="mt-2 flex items-start gap-1.5 text-[13px] text-muted"><Icon name="info" class="mt-0.5 size-3.5 shrink-0" />While Docker discovery is on, routes come from labels: the gateway refuses configuration applied from the panel.</p>
+  </section>
   <DataTable label="Containers" rows={found.data.containers} columns={cols} key={(r) => r.id} text={(r) => `${r.name} ${r.compose_project ?? ''} ${r.compose_service ?? ''} ${Object.keys(r.networks).join(' ')}`} empty={{ title: 'No containers', text: 'The provider sees no running container.' }}>
     {#snippet cell(r, c)}
       {#if c.id === 'name'}<span class="mono break-all">{r.name}</span> <span class="mono text-xs text-muted">{r.id}</span>
@@ -83,17 +80,13 @@
       {:else if c.id === 'state'}<StatusBadge tone={routing(r).tone} text={routing(r).text} />
       {:else}
         <span class="inline-flex gap-1.5">
-          {#if canWrite}<button class="btn btn-sm" onclick={() => void routeTo(r)} aria-label="Route a domain to {r.name}">Route a domain</button>{/if}
-          <button class="btn btn-sm" onclick={() => labelsFor(r)} aria-label="Build labels for {r.name}">Labels</button>
+          <button class="btn btn-sm {r.opted_in ? '' : 'btn-primary'}" onclick={() => labelsFor(r)} aria-label="{r.opted_in ? 'Change the labels of' : 'Route with labels:'} {r.name}">{r.opted_in ? 'Change labels' : 'Route with labels'}</button>
         </span>
       {/if}
     {/snippet}
   </DataTable>
 {/if}
 
-{#if domainOpen && chosen}
-  {#await import('./config/DomainModal.svelte') then m}<m.default bind:open={domainOpen} {draft} {target} />{/await}
-{/if}
 {#if labelsOpen && chosen}
   {#await import('./LabelsModal.svelte') then m}<m.default bind:open={labelsOpen} container={chosen} />{/await}
 {/if}

@@ -100,6 +100,8 @@ ployrix-gateway-admin serve --listen 0.0.0.0:9443 --public-url https://admin.exa
   --tls-cert cert.pem --tls-key key.pem --gateway-token-file /etc/ployrix-gateway/admin-token
 ployrix-gateway-admin user list | create <email> --role owner|administrator|operator|viewer
 ployrix-gateway-admin user reset-password|reset-2fa|revoke-sessions <email>
+ployrix-gateway-admin user disable|enable <email>   # disable: sessions ended, API tokens revoked
+ployrix-gateway-admin user remove <email> [--yes]   # asks to type the address; --yes off a terminal
 ployrix-gateway-admin backup create|list|verify <file>|restore <file>    # restore: panel stopped
 ployrix-gateway-admin node invite <name> --address <host:port>           # single-use, 30 min
 ployrix-gateway-admin node add <name> --address <addr|unix:/path> --gateway-token-file <f>
@@ -107,6 +109,11 @@ ployrix-gateway-admin node remove <name>                                 # revok
 ployrix-gateway-admin gateway check --gateway-admin 127.0.0.1:9901 --gateway-token-file <f>
 ployrix-gateway-admin doctor [--config …] [--domain …]                   # read-only diagnostics
 ```
+
+`user disable`, `enable` and `remove` keep the panel's rule: the last enabled
+owner who is a person is neither disabled nor removed (the terminal-management
+account does not count, and none of the `user` commands change it). Each is
+written to the audit log as `local-cli`.
 
 Details: [INSTALLER.md](INSTALLER.md) (accounts, files and modes),
 [BACKUP.md](BACKUP.md), [HA.md](HA.md), [DOCTOR.md](../DOCTOR.md).

@@ -128,7 +128,7 @@ An installer built without a release key (a developer build) cannot verify anyth
 
 | Mode | What runs | How you configure |
 |---|---|---|
-| `panel` (Gateway + Admin Panel) | `ployrix-gateway` and `ployrix-gateway-admin` | In the panel, with history and rollback. |
+| `panel` (Gateway + Admin Panel) | `ployrix-gateway` and `ployrix-gateway-admin` (with root's socket too) | In the panel, with history and rollback; `sudo ployrix-gateway manage` on the server needs no token. |
 | `terminal` (Gateway + terminal management) | `ployrix-gateway` and the management API on a root-only socket | `sudo ployrix-gateway manage` and the CLI. No web panel, no accounts. |
 | `headless` (Gateway only) | `ployrix-gateway` | Edit `/etc/ployrix-gateway/gateway.json`, then `systemctl reload ployrix-gateway`. |
 

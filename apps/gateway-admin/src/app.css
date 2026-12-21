@@ -46,9 +46,8 @@
  * (default) and dark themes are defined in one place.
  */
 @theme inline {
-  /* Spacing scale: every spacing step is 1.125x Tailwind's, so a 32 px
-     control is 36 px; xs text is 13 px. */
-  --spacing: 0.28125rem;
+  /* Spacing: Tailwind's 4 px step. Controls are 32 px (h-8), table rows 40 px (h-10). */
+  --spacing: 0.25rem;
   --color-bg: var(--p-bg);
   --color-surface: var(--p-surface);
   --color-raised: var(--p-raised);
@@ -92,12 +91,13 @@
   --shadow-xs: var(--p-shadow-xs);
   --shadow-card: var(--p-shadow-card);
   --shadow-pop: var(--p-shadow-pop);
-  /* One radius scale, 4 to 8px: chips 4, controls 6, panels, menus and dialogs 8. */
+  /* One radius scale: chips 4, controls 6, panels, menus and dialogs 8. Nothing rounder. */
   --radius-sm: 4px;
-  --radius-md: 5px;
+  --radius-md: 6px;
   --radius-lg: 6px;
   --radius-xl: 8px;
   --radius-2xl: 8px;
+  --radius-3xl: 8px;
   /* The small size is 13px: 12px is kept for chips, table headers and eyebrows only. */
   --text-xs: 0.8125rem;
   --text-xs--line-height: 1.125rem;
@@ -107,35 +107,35 @@
 
 /*
  * Light is the product default; dark only when chosen (or "system" on a dark OS).
- * Neutral surfaces in three steps (page, panel, well) with a hairline lift. `accent` is the
- * Ployrix orange as an action: the primary button, the selected row, tab and option; `brand`
- * is the logo orange (focus ring, small marks). Status colours (ok, warn, bad, busy) only ever
- * mean live state, and orange never does.
+ * Neutral surfaces in three steps (page, panel, well) with hairline borders. `accent` is the
+ * interface blue: the primary action, the current navigation item, tabs, focus and selection.
+ * `brand` is the Ployrix orange of the logo only. Status colours (ok, warn, bad, busy) only ever
+ * mean live state. Every text pair here meets WCAG AA (4.5:1); see DESIGN.md.
  */
 :root {
   color-scheme: light;
   /* Chrome (sidebar and the gutter), the inset workspace, objects on it, overlays. */
-  --p-sidebar: #f3f3f5;
-  --p-bg: #fcfcfd;
+  --p-sidebar: #f6f7f9;
+  --p-bg: #fbfbfc;
   --p-surface: #ffffff;
   --p-raised: #ffffff;
-  --p-sunken: #f5f5f7;
-  --p-hover: #efeff2;
-  --p-selected: #e9e9ed;
-  --p-line: #e6e6ea;
-  --p-line-strong: #d6d6dd;
-  --p-fg: #15161a;
-  --p-muted: #5e616d;
-  --p-faint: #9a9da8;
-  --p-faint-ink: #6b6e7a;
+  --p-sunken: #f4f5f7;
+  --p-hover: #eff1f4;
+  --p-selected: #e7eaf0;
+  --p-line: #e3e5ea;
+  --p-line-strong: #d2d6dd;
+  --p-fg: #111318;
+  --p-muted: #565b66;
+  --p-faint: #9499a4;
+  --p-faint-ink: #686e7a;
   /* Ployrix orange: the primary action (dark text on it, 7.2:1) and the selected outline. */
-  --p-accent: var(--brand-custom, #ff782b);
-  --p-accent-hover: var(--brand-custom, #ff8a47);
-  --p-accent-ink: var(--brand-custom-ink-light, #c2410c);
-  --p-accent-hover-ink: #9a3412;
+  --p-accent: var(--brand-custom, #2563eb);
+  --p-accent-hover: var(--brand-custom, #1d4ed8);
+  --p-accent-ink: var(--brand-custom-ink-light, #1d4ed8);
+  --p-accent-hover-ink: #1e40af;
   --p-accent-fg: #ffffff;
-  --p-accent-soft: #fff2ea;
-  --p-link: #15161a;
+  --p-accent-soft: #eef3fe;
+  --p-link: #111318;
   --p-link-hover: #000000;
   --p-brand: var(--brand-custom, #ff782b);
   --p-brand-ink: var(--brand-custom-ink-light, #c2410c);
@@ -149,37 +149,37 @@
   --p-warn-soft: #fdf6e7;
   --p-bad: #c92a31;
   --p-bad-soft: #fdf0f0;
-  --p-busy: #2563eb;
-  --p-busy-soft: #edf3fe;
-  --p-shadow-xs: 0 1px 2px rgb(16 17 20 / 0.06);
-  --p-shadow-pop: 0 0 0 1px rgb(16 17 20 / 0.05), 0 12px 32px -12px rgb(16 17 20 / 0.24);
-  --p-shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 8px 24px -8px rgb(16 24 40 / 0.1);
+  --p-busy: #0e7490;
+  --p-busy-soft: #ecf8fb;
+  --p-shadow-xs: 0 1px 2px rgb(16 17 20 / 0.05);
+  --p-shadow-pop: 0 0 0 1px rgb(16 17 20 / 0.05), 0 12px 28px -10px rgb(16 17 20 / 0.22);
+  --p-shadow-card: 0 1px 2px rgb(16 24 40 / 0.04);
   --p-glow: transparent;
 }
 
 @media (prefers-color-scheme: dark) {
   :root[data-theme='system'] {
     color-scheme: dark;
-    --p-sidebar: #131419;
-    --p-bg: #15161b;
-    --p-surface: #1a1b21;
-    --p-raised: #1e2028;
-    --p-sunken: #101114;
-    --p-hover: #22242c;
-    --p-selected: #24262f;
-    --p-line: #292b33;
-    --p-line-strong: #363842;
-    --p-fg: #f1f2f4;
-    --p-muted: #a0a3ae;
-    --p-faint: #727683;
-    --p-faint-ink: #868a97;
-    --p-accent: var(--brand-custom, #ff782b);
-    --p-accent-hover: var(--brand-custom, #ff8a47);
-    --p-accent-ink: var(--brand-custom-ink-dark, #ff8a47);
-    --p-accent-hover-ink: #ffb183;
+    --p-sidebar: #0d0e11;
+    --p-bg: #101114;
+    --p-surface: #15171b;
+    --p-raised: #1a1c21;
+    --p-sunken: #0c0d10;
+    --p-hover: #1d2026;
+    --p-selected: #232731;
+    --p-line: #25282f;
+    --p-line-strong: #333741;
+    --p-fg: #eceef2;
+    --p-muted: #a0a6b1;
+    --p-faint: #6d737e;
+    --p-faint-ink: #878d99;
+    --p-accent: var(--brand-custom, #2563eb);
+    --p-accent-hover: var(--brand-custom, #1d4ed8);
+    --p-accent-ink: var(--brand-custom-ink-dark, #7ba7ff);
+    --p-accent-hover-ink: #a3c1ff;
     --p-accent-fg: #ffffff;
-    --p-accent-soft: #2a1a10;
-    --p-link: #f1f2f4;
+    --p-accent-soft: #142039;
+    --p-link: #eceef2;
     --p-link-hover: #ffffff;
     --p-brand: var(--brand-custom, #ff782b);
     --p-brand-ink: var(--brand-custom-ink-dark, #ff8a47);
@@ -193,11 +193,11 @@
     --p-warn-soft: #2a2316;
     --p-bad: #ef646b;
     --p-bad-soft: #2d1719;
-    --p-busy: #6ea8fe;
-    --p-busy-soft: #13213a;
+    --p-busy: #3fc6e0;
+    --p-busy-soft: #0d2329;
     --p-shadow-xs: 0 1px 2px rgb(0 0 0 / 0.3);
-    --p-shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.04), 0 16px 40px -12px rgb(0 0 0 / 0.7);
-    --p-shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.035), 0 1px 2px rgb(0 0 0 / 0.25);
+    --p-shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.05), 0 16px 40px -12px rgb(0 0 0 / 0.7);
+    --p-shadow-card: 0 0 0 0 transparent;
     --p-glow: transparent;
   }
 }
@@ -206,26 +206,26 @@
 :root[data-theme='dark'],
 .theme-dark {
   color-scheme: dark;
-  --p-sidebar: #131419;
-  --p-bg: #15161b;
-  --p-surface: #1a1b21;
-  --p-raised: #1e2028;
-  --p-sunken: #101114;
-  --p-hover: #22242c;
-  --p-selected: #24262f;
-  --p-line: #292b33;
-  --p-line-strong: #363842;
-  --p-fg: #f1f2f4;
-  --p-muted: #a0a3ae;
-  --p-faint: #727683;
-  --p-faint-ink: #868a97;
-  --p-accent: var(--brand-custom, #ff782b);
-  --p-accent-hover: var(--brand-custom, #ff8a47);
-  --p-accent-ink: var(--brand-custom-ink-dark, #ff8a47);
-  --p-accent-hover-ink: #ffb183;
+  --p-sidebar: #0d0e11;
+  --p-bg: #101114;
+  --p-surface: #15171b;
+  --p-raised: #1a1c21;
+  --p-sunken: #0c0d10;
+  --p-hover: #1d2026;
+  --p-selected: #232731;
+  --p-line: #25282f;
+  --p-line-strong: #333741;
+  --p-fg: #eceef2;
+  --p-muted: #a0a6b1;
+  --p-faint: #6d737e;
+  --p-faint-ink: #878d99;
+  --p-accent: var(--brand-custom, #2563eb);
+  --p-accent-hover: var(--brand-custom, #1d4ed8);
+  --p-accent-ink: var(--brand-custom-ink-dark, #7ba7ff);
+  --p-accent-hover-ink: #a3c1ff;
   --p-accent-fg: #ffffff;
-  --p-accent-soft: #2a1a10;
-  --p-link: #f1f2f4;
+  --p-accent-soft: #142039;
+  --p-link: #eceef2;
   --p-link-hover: #ffffff;
   --p-brand: var(--brand-custom, #ff782b);
   --p-brand-ink: var(--brand-custom-ink-dark, #ff8a47);
@@ -239,34 +239,17 @@
   --p-warn-soft: #2a2316;
   --p-bad: #ef646b;
   --p-bad-soft: #2d1719;
-  --p-busy: #6ea8fe;
-  --p-busy-soft: #13213a;
+  --p-busy: #3fc6e0;
+  --p-busy-soft: #0d2329;
   --p-shadow-xs: 0 1px 2px rgb(0 0 0 / 0.3);
-  --p-shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.04), 0 16px 40px -12px rgb(0 0 0 / 0.7);
-  --p-shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.035), 0 1px 2px rgb(0 0 0 / 0.25);
+  --p-shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.05), 0 16px 40px -12px rgb(0 0 0 / 0.7);
+  --p-shadow-card: 0 0 0 0 transparent;
   --p-glow: transparent;
 }
 
-/*
- * The sidebar skin: the product's design, the same in both themes. Colours were measured from
- * the reference: a violet-black that warms toward the bottom, raised cards, near-white text.
- */
+/* The sidebar uses the theme's own palette; the selected item is marked in AppSidebar. */
 .sidebar-skin {
-  --p-sidebar: #161421;
-  --p-surface: #211e2b;
-  --p-raised: #24212e;
-  --p-hover: #24202e;
-  --p-line: #2e2a3a;
-  --p-line-strong: #3d3849;
-  --p-fg: #f5f6f8;
-  --p-muted: #b4b0c2;
-  --p-faint: #8a8699;
-  --p-faint-ink: #a29eb1;
-  background: linear-gradient(180deg, #161421 0%, #1a1721 45%, #221a24 75%, #2b1c25 100%);
-}
-.sidebar-skin .nav-on {
-  background: #843a26;
-  box-shadow: inset 0 0 0 1px rgb(255 140 90 / 0.18);
+  background: var(--p-sidebar);
 }
 
 @layer base {
@@ -296,16 +279,16 @@
     text-wrap: pretty;
   }
   ::selection {
-    background: color-mix(in srgb, var(--p-brand) 22%, transparent);
+    background: color-mix(in srgb, var(--p-accent) 22%, transparent);
   }
   :focus-visible {
-    outline: 2px solid var(--p-brand);
+    outline: 2px solid var(--p-accent);
     outline-offset: 2px;
     border-radius: 4px;
   }
   /* A select styled as text inside a framed label: the frame shows the focus instead. */
   .select-wrap:has(select:focus-visible) {
-    outline: 2px solid var(--p-brand);
+    outline: 2px solid var(--p-accent);
     outline-offset: 2px;
   }
   button:not(:disabled),
@@ -322,7 +305,7 @@
     font-weight: 600;
   }
   dialog {
-    @apply rounded-xl border border-line bg-raised text-fg shadow-pop;
+    @apply rounded-lg border border-line bg-raised text-fg shadow-pop;
   }
   dialog::backdrop {
     background: rgb(9 9 11 / 0.5);
@@ -334,120 +317,92 @@
 }
 
 @layer components {
-  /* Controls: 32px high, 13px/500, 6px radius. */
   /*
-   * V6 buttons (design reference, 2026-12-06). One shape: 10 px corners, semibold labels.
-   *   .btn              secondary: white, hairline border
-   *   .btn-primary      orange gradient, white label
-   *   .btn-tertiary     soft orange, orange label
+   * Buttons. One shape: 6 px corners, 500-weight labels, flat fills (no gradients, no glow).
+   *   .btn              secondary: surface, hairline border
+   *   .btn-primary      the accent fill, white label (one per view)
+   *   .btn-tertiary     soft accent, accent label
    *   .btn-ghost        no frame until hovered
    *   .btn-destructive  soft red, red label (.btn-danger is the same)
-   * Sizes: .btn-sm 32 px, .btn 36 px, .btn-lg 44 px; .btn-icon makes any of them square.
-   * States: hover, :active (pressed), :focus-visible (orange ring), :disabled (grey),
-   * aria-busy="true" (loading: keeps its colour, no pointer).
+   * Sizes: .btn-sm 28 px, .btn 32 px, .btn-lg 40 px; .btn-icon makes any of them square.
+   * States: hover, :active, :focus-visible (accent ring), :disabled, aria-busy="true".
    */
   .btn {
-    --btn-fill: var(--brand-custom, #ee6326);
-    @apply inline-flex h-8 items-center justify-center gap-2 rounded-[10px] border border-line-strong bg-surface px-4 text-[14px] leading-5 font-semibold whitespace-nowrap text-fg disabled:cursor-not-allowed;
-    box-shadow: 0 1px 2px rgb(16 24 40 / 0.05);
+    --btn-fill: var(--p-accent);
+    @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-line-strong bg-surface px-3 text-[13.5px] leading-5 font-medium whitespace-nowrap text-fg disabled:cursor-not-allowed;
+    box-shadow: var(--p-shadow-xs);
     transition:
-      background-color 140ms cubic-bezier(0.23, 1, 0.32, 1),
-      border-color 140ms cubic-bezier(0.23, 1, 0.32, 1),
-      box-shadow 140ms cubic-bezier(0.23, 1, 0.32, 1),
-      color 140ms cubic-bezier(0.23, 1, 0.32, 1),
-      transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+      background-color 120ms ease,
+      border-color 120ms ease,
+      box-shadow 120ms ease,
+      color 120ms ease;
   }
   .btn :where(svg) {
     @apply size-4 shrink-0;
   }
   .btn:hover:not(:disabled) {
     background-color: var(--p-hover);
-    border-color: var(--p-faint);
   }
   .btn:active:not(:disabled) {
-    transform: translateY(0.5px);
     background-color: var(--p-selected);
   }
   .btn:focus-visible {
     outline: none;
     border-color: var(--btn-fill);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--btn-fill) 25%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--btn-fill) 28%, transparent);
   }
   .btn:disabled,
   .btn[aria-disabled='true'] {
     background: var(--p-sunken) !important;
-    border-color: transparent !important;
+    border-color: var(--p-line) !important;
     color: var(--p-faint-ink) !important;
     box-shadow: none !important;
-    text-shadow: none !important;
   }
   .btn[aria-busy='true'] {
     cursor: progress;
   }
   .btn-sm {
-    @apply h-7 gap-1.5 rounded-[9px] px-3 text-[13px];
+    @apply h-7 gap-1 px-2.5 text-[13px];
   }
   .btn-sm :where(svg) {
     @apply size-3.5;
   }
   .btn-lg {
-    @apply h-10 gap-2 rounded-xl px-5 text-[15px];
+    @apply h-10 px-4 text-[14px];
   }
   .btn-icon {
     @apply aspect-square px-0;
   }
-
-  /* The label is white, so the fill is the documented action orange (#CC4A0A, 4.6:1 with white)
-     and the gradient only darkens from it: the lighter #EE6326 fill gives 3.3:1. */
   .btn-primary {
-    --btn-fill: var(--brand-custom, #cc4a0a);
-    @apply text-white;
-    border-color: color-mix(in oklab, var(--btn-fill) 88%, black);
+    @apply text-accent-fg;
+    border-color: var(--btn-fill);
     background-color: var(--btn-fill);
-    background-image: linear-gradient(180deg, var(--btn-fill), color-mix(in oklab, var(--btn-fill) 88%, black));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.22),
-      0 1px 2px color-mix(in srgb, var(--btn-fill) 30%, transparent),
-      0 4px 12px -4px color-mix(in srgb, var(--btn-fill) 55%, transparent);
-    text-shadow: 0 1px 1px rgb(0 0 0 / 0.12);
   }
   .btn-primary:hover:not(:disabled) {
-    border-color: color-mix(in oklab, var(--btn-fill) 80%, black);
-    background-color: color-mix(in oklab, var(--btn-fill) 92%, black);
-    background-image: linear-gradient(180deg, color-mix(in oklab, var(--btn-fill) 94%, black), color-mix(in oklab, var(--btn-fill) 82%, black));
+    border-color: var(--p-accent-hover);
+    background-color: var(--p-accent-hover);
   }
   .btn-primary:active:not(:disabled) {
-    background-image: none;
-    background-color: color-mix(in oklab, var(--btn-fill) 82%, black);
-    box-shadow: inset 0 2px 4px rgb(0 0 0 / 0.18);
+    background-color: color-mix(in oklab, var(--btn-fill) 85%, black);
   }
   .btn-primary:focus-visible {
-    border-color: color-mix(in oklab, var(--btn-fill) 80%, black);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.22),
-      0 0 0 3px color-mix(in srgb, var(--btn-fill) 30%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--btn-fill) 35%, transparent);
   }
-
   .btn-tertiary {
-    @apply border-transparent bg-brand-soft text-brand;
+    @apply border-transparent bg-accent-soft text-accent;
     box-shadow: none;
   }
   .btn-tertiary:hover:not(:disabled) {
     border-color: transparent;
     background-color: color-mix(in srgb, var(--btn-fill) 16%, var(--p-surface));
   }
-  .btn-tertiary:active:not(:disabled) {
-    background-color: color-mix(in srgb, var(--btn-fill) 22%, var(--p-surface));
-  }
-
   .btn-ghost {
-    @apply border-transparent bg-transparent font-medium;
+    @apply border-transparent bg-transparent;
     box-shadow: none;
   }
   .btn-ghost:hover:not(:disabled) {
     @apply border-transparent bg-hover;
   }
-
   .btn-danger,
   .btn-destructive {
     @apply border-transparent bg-bad-soft text-bad;
@@ -458,10 +413,6 @@
     border-color: transparent;
     background-color: color-mix(in srgb, var(--p-bad) 16%, var(--p-surface));
   }
-  .btn-danger:active:not(:disabled),
-  .btn-destructive:active:not(:disabled) {
-    background-color: color-mix(in srgb, var(--p-bad) 22%, var(--p-surface));
-  }
   .btn-danger:focus-visible,
   .btn-destructive:focus-visible {
     border-color: var(--p-bad);
@@ -471,24 +422,23 @@
   .spinner {
     @apply inline-block size-4 shrink-0 animate-spin rounded-full border-2 border-current border-r-transparent;
   }
-  /* V6 panels: 16 px corners, a whisper of a border and a soft floating shadow. */
+  /* Panels: 8 px corners, a hairline border; elevation only for overlays. */
   .card {
-    @apply rounded-2xl border border-line bg-surface shadow-card;
+    @apply rounded-lg border border-line bg-surface shadow-card;
   }
-  /* A card that can be picked (a service in a list): orange edge and halo when chosen. */
   .card[data-selected='true'] {
-    border-color: var(--p-brand);
-    box-shadow:
-      0 0 0 3px color-mix(in srgb, var(--p-brand) 14%, transparent),
-      var(--p-shadow-card);
+    border-color: var(--p-accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--p-accent) 18%, transparent);
   }
-  /* A tinted square holding an icon (stat cards, list rows): data-tone picks the colour. */
+  /* A small square holding an icon beside a list row's title: data-tone picks the colour. */
   .icon-tile {
-    --tile: var(--p-brand);
-    @apply grid size-12 shrink-0 place-items-center rounded-xl;
+    --tile: var(--p-muted);
+    @apply grid size-8 shrink-0 place-items-center rounded-md;
     color: var(--tile);
-    background: color-mix(in srgb, var(--tile) 11%, var(--p-surface));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tile) 10%, transparent);
+    background: color-mix(in srgb, var(--tile) 10%, var(--p-surface));
+  }
+  .icon-tile > svg {
+    @apply size-4!;
   }
   .icon-tile[data-tone='ok'] {
     --tile: var(--p-ok);
@@ -503,64 +453,44 @@
     --tile: var(--p-busy);
   }
   .icon-tile[data-tone='violet'] {
-    --tile: #7c3aed;
+    --tile: var(--p-accent);
   }
   .icon-tile[data-tone='neutral'] {
     --tile: var(--p-muted);
   }
-  /* A keyboard shortcut beside an action. */
   .kbd {
-    @apply inline-flex h-5 items-center rounded-md border border-line bg-sunken px-1.5 font-mono text-[11.5px] text-muted;
+    @apply inline-flex h-5 items-center rounded-sm border border-line bg-sunken px-1.5 font-mono text-[11px] text-muted;
   }
   /* A panel's title bar: title left, actions right. */
   .panel-head {
-    @apply flex min-h-14 flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5;
+    @apply flex min-h-11 flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2;
   }
-  /*
-   * A padded panel whose first child is its title gets the same title bar as `.panel-head`:
-   * the title runs edge to edge with a rule under it.
-   */
   .card.p-4 > h2.h2:first-child,
   .card.p-4 > .panel-title:first-child {
     margin: calc(var(--spacing) * -4) calc(var(--spacing) * -4) calc(var(--spacing) * 4) !important;
-    padding: 0.75rem calc(var(--spacing) * 4);
+    padding: 0.625rem calc(var(--spacing) * 4);
     border-bottom: 1px solid var(--p-line);
   }
-  /* V4: figures are stat cards (real numbers only): bordered, 24 px values. Callers' grid
-     column utilities still apply; without them the cards fill the row. */
+  /*
+   * Figures: one framed strip, cells split by hairlines (not a row of separate cards).
+   * Real numbers only. Cells that are links lift their background on hover.
+   */
   .statbar {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
-    gap: 1rem;
+    grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
+    gap: 1px;
+    overflow: hidden;
+    @apply rounded-lg border border-line bg-line shadow-card;
   }
   .statbar > * {
-    @apply rounded-2xl border border-line bg-surface p-5 shadow-card;
-    transition:
-      border-color 140ms ease,
-      transform 140ms ease;
-  }
-  /* Five or more figures in a row are narrow: the icon tile sits above the words. */
-  .statbar:has(> :nth-child(5)) > * {
-    /* over the cards' own flex utilities */
-    flex-direction: column !important;
-    align-items: flex-start !important;
-    gap: 0.75rem !important;
-    padding: 1rem;
-  }
-  /* The words keep the card's width (and their ellipsis) in the stacked layout. */
-  .statbar:has(> :nth-child(5)) > * > div {
-    align-self: stretch;
-  }
-  .statbar:has(> :nth-child(5)) > * p:first-child {
-    /* over the label's own size utility */
-    font-size: 13px !important;
-  }
-  .statbar:has(> :nth-child(5)) .icon-tile {
-    @apply size-10 rounded-[10px];
+    @apply bg-surface px-4 py-3;
+    transition: background-color 120ms ease;
   }
   .statbar > a:hover {
-    border-color: var(--p-line-strong);
-    transform: translateY(-1px);
+    background: var(--p-hover);
+  }
+  .statbar .icon-tile {
+    display: none;
   }
   /* `.rail` once drew a status bar down a card's edge; state is now the dot and the word. */
   .rail {
@@ -568,20 +498,21 @@
   }
   /* Tables: 14px rows, quiet headers, tabular numbers. */
   .table {
-    @apply w-full text-left text-[14px];
+    @apply w-full text-left text-[13.5px];
     font-variant-numeric: tabular-nums;
   }
   .table th {
-    @apply sticky top-0 z-10 h-10 border-b border-line bg-sunken px-3 py-2 text-[12px] first:pl-4 last:pr-4 font-semibold tracking-[0.04em] whitespace-nowrap text-muted uppercase;
+    @apply sticky top-0 z-10 h-9 border-b border-line bg-surface px-3 py-1.5 text-[12.5px] first:pl-4 last:pr-4 font-medium whitespace-nowrap text-muted;
   }
   /* Sort buttons in a header read like the header. */
   .table th button {
+    min-height: 24px;
     font: inherit;
     letter-spacing: inherit;
     text-transform: inherit;
   }
   .table td {
-    @apply h-13 border-b border-line px-3 py-2.5 align-middle first:pl-4 last:pr-4;
+    @apply h-10 border-b border-line px-3 py-1.5 align-middle first:pl-4 last:pr-4;
   }
   .table tr:last-child td {
     @apply border-b-0;
@@ -640,7 +571,7 @@
   }
   /* V4 explorer: toolbar on the page, the table in one framed box. */
   .explorer .table-frame {
-    @apply overflow-hidden rounded-xl border border-line bg-surface shadow-card;
+    @apply overflow-hidden rounded-lg border border-line bg-surface shadow-card;
   }
   .explorer .table tr:last-child td {
     @apply border-b-0;
@@ -650,7 +581,7 @@
   }
   /* Key/value facts: label column muted, values in the foreground. */
   .facts {
-    @apply grid grid-cols-[minmax(7rem,max-content)_1fr] gap-x-5 gap-y-2.5 text-[14px];
+    @apply grid grid-cols-[minmax(7rem,max-content)_1fr] gap-x-6 gap-y-2 text-[13.5px];
   }
   .facts dt {
     @apply text-muted;
@@ -666,22 +597,22 @@
     background: var(--p-hover);
   }
   ul.card > li:first-child {
-    @apply rounded-t-[12px];
+    @apply rounded-t-[7px];
   }
   ul.card > li:last-child {
-    @apply rounded-b-[12px];
+    @apply rounded-b-[7px];
   }
   /* V6 form controls (design reference, 2026-12-06): 36 px fields on the surface, a soft
      shadow, an orange border and halo on focus, red with a red halo when invalid. */
   .input {
-    @apply h-8 w-full rounded-[10px] border border-line-strong bg-surface px-3.5 text-[14px] leading-5 text-fg shadow-xs transition-[border-color,box-shadow,background-color] placeholder:text-faint;
-    --field-fill: var(--brand-custom, #ee6326);
+    @apply h-8 w-full rounded-md border border-line-strong bg-surface px-2.5 text-[13.5px] leading-5 text-fg shadow-xs transition-[border-color,box-shadow,background-color] placeholder:text-faint;
+    --field-fill: var(--p-accent);
   }
   .input-sm {
-    @apply h-7 rounded-[9px] px-2.5 text-[13px];
+    @apply h-7 rounded-md px-2 text-[13px];
   }
   .input-lg {
-    @apply h-10 rounded-xl px-4 text-[15px];
+    @apply h-10 rounded-md px-3 text-[14px];
   }
   textarea.input,
   select.input[multiple] {
@@ -731,11 +662,11 @@
   /* Checkboxes and radios: 18 px, an orange fill with a white mark when chosen. */
   input[type='checkbox']:not([role='switch']),
   input[type='radio'] {
-    --field-fill: var(--brand-custom, #ee6326);
-    @apply m-0 inline-grid size-[18px] shrink-0 cursor-pointer appearance-none border-[1.5px] border-line-strong bg-surface align-middle shadow-xs transition-[background-color,border-color,box-shadow];
+    --field-fill: var(--p-accent);
+    @apply m-0 inline-grid size-4 shrink-0 cursor-pointer appearance-none border-[1.5px] border-line-strong bg-surface align-middle shadow-xs transition-[background-color,border-color,box-shadow];
   }
   input[type='checkbox']:not([role='switch']) {
-    border-radius: 5px;
+    border-radius: 4px;
   }
   input[type='radio'] {
     border-radius: 9999px;
@@ -750,7 +681,7 @@
     background-color: var(--field-fill);
     background-repeat: no-repeat;
     background-position: center;
-    background-size: 12px;
+    background-size: 11px;
   }
   input[type='checkbox']:not([role='switch']):checked {
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
@@ -760,7 +691,7 @@
   }
   input[type='radio']:checked {
     border-color: var(--field-fill);
-    background: radial-gradient(circle, var(--field-fill) 0 4px, var(--p-surface) 4.5px);
+    background: radial-gradient(circle, var(--field-fill) 0 3.5px, var(--p-surface) 4px);
   }
   input[type='checkbox']:focus-visible,
   input[type='radio']:focus-visible {
@@ -780,10 +711,10 @@
      or <input type="checkbox" role="switch">. Orange track when on, white thumb. */
   .switch,
   input[type='checkbox'][role='switch'] {
-    --field-fill: var(--brand-custom, #ee6326);
+    --field-fill: var(--p-accent);
     @apply relative inline-flex shrink-0 cursor-pointer appearance-none items-center rounded-full border-0 transition-colors duration-200;
-    width: 44px;
-    height: 24px;
+    width: 32px;
+    height: 18px;
     padding: 2px;
     background-color: color-mix(in srgb, var(--p-faint) 45%, var(--p-sunken));
   }
@@ -792,22 +723,22 @@
   }
   .switch-thumb {
     @apply block rounded-full bg-white transition-transform duration-200;
-    width: 20px;
-    height: 20px;
-    box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+    width: 14px;
+    height: 14px;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
   }
   .switch[aria-checked='true'] .switch-thumb {
-    transform: translateX(20px);
+    transform: translateX(14px);
   }
   input[type='checkbox'][role='switch'] {
-    background-image: radial-gradient(circle at 12px 50%, white 0 9px, transparent 9.5px);
+    background-image: radial-gradient(circle at 9px 50%, white 0 7px, transparent 7.5px);
     background-repeat: no-repeat;
     background-position: 0 0;
     transition: background-color 0.2s, background-position 0.2s;
   }
   input[type='checkbox'][role='switch']:checked {
     background-color: var(--field-fill);
-    background-position: 20px 0;
+    background-position: 14px 0;
   }
   .switch:focus-visible,
   input[type='checkbox'][role='switch']:focus-visible {
@@ -827,15 +758,15 @@
   }
   /* Code editor: a transparent textarea over a highlighted copy of its text. */
   .code {
-    @apply w-full overflow-auto rounded-lg border border-line-strong bg-sunken font-mono text-[13.5px] leading-5 text-fg transition-[border-color,box-shadow];
+    @apply w-full overflow-auto rounded-md border border-line-strong bg-sunken font-mono text-[13px] leading-5 text-fg transition-[border-color,box-shadow];
     min-height: 4.5rem;
   }
   .code:hover:not(:focus-within) {
     border-color: var(--p-faint);
   }
   .code:focus-within {
-    border-color: var(--p-brand);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--p-brand) 18%, transparent);
+    border-color: var(--p-accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--p-accent) 18%, transparent);
   }
   .code[data-invalid] {
     @apply border-bad;
@@ -907,13 +838,13 @@
     @apply text-muted;
   }
   .label {
-    @apply mb-1.5 block text-[13.5px] font-semibold text-fg;
+    @apply mb-1 block text-[13px] font-medium text-fg;
   }
   .field-hint {
-    @apply mt-1.5 text-[12.5px] text-muted;
+    @apply mt-1 text-[12.5px] text-muted;
   }
   .field-error {
-    @apply mt-1.5 flex items-center gap-1 text-[12.5px] font-medium text-bad;
+    @apply mt-1 flex items-center gap-1 text-[12.5px] font-medium text-bad;
   }
   .link {
     @apply font-medium text-link underline decoration-line-strong underline-offset-[3px] hover:decoration-current;
@@ -921,20 +852,20 @@
   /* Type scale: 11 · 12 · 13 · 14 · 20. Hierarchy from weight and colour first. */
   /* V4 type: bold page titles, section titles that read as headings. */
   .h1 {
-    @apply text-[28px] leading-9 font-bold tracking-[-0.025em];
+    @apply text-[20px] leading-7 font-semibold tracking-[-0.015em];
   }
   .h2 {
-    @apply text-[18px] leading-6 font-bold tracking-[-0.015em];
+    @apply text-[15px] leading-6 font-semibold tracking-[-0.005em];
   }
   .mono {
-    @apply font-mono text-[13.5px];
+    @apply font-mono text-[13px];
   }
   /* Small neutral label (kind, role, tag). */
   .chip {
-    @apply inline-flex items-center gap-1 rounded-lg bg-sunken px-2 py-0.5 text-[12.5px] leading-[18px] font-medium text-muted;
+    @apply inline-flex items-center gap-1 rounded-sm border border-line bg-sunken px-1.5 text-[12px] leading-[18px] font-medium text-muted;
   }
   .chip[data-tone='brand'] {
-    @apply bg-brand-soft text-brand;
+    @apply border-transparent bg-accent-soft text-accent;
   }
   /* Section title above grouped content. */
   /* Wordmark variants: dark lettering on light themes, white on dark ones. */
@@ -955,10 +886,10 @@
       display: block;
     }
   }
-  /* Thin brand line: top of the sign-in card, active navigation item. */
   /* The selected sidebar item: a deep orange fill, the same in both themes. */
   .nav-on {
-    background: color-mix(in oklab, var(--p-brand) 50%, black);
+    background: var(--p-selected);
+    color: var(--p-fg);
   }
   /* Compact sidebar: the label appears beside the icon on hover and focus. */
   .nav-tip::after {
@@ -970,9 +901,6 @@
   .nav-tip:focus-visible::after {
     visibility: visible;
     @apply opacity-100;
-  }
-  .brand-bar {
-    background: var(--p-brand);
   }
   /* Breadcrumbs read as location, not as calls to action. */
   nav[aria-label='Breadcrumb'] {
@@ -986,7 +914,7 @@
   }
   /* Section tabs under a page header: an underline for the current one. */
   .tabs {
-    @apply mb-5 flex items-center gap-1 border-b border-line;
+    @apply mb-4 flex items-center gap-0.5 border-b border-line;
   }
   /* The tab list scrolls sideways on narrow screens; the fade says there is more. */
   .tabs-scroll {
@@ -1001,7 +929,7 @@
     }
   }
   .tab {
-    @apply relative -mb-px inline-flex h-10 items-center gap-1.5 border-b-2 border-transparent px-3 text-[14px] font-medium whitespace-nowrap text-muted transition-colors;
+    @apply relative -mb-px inline-flex h-9 items-center gap-1.5 border-b-2 border-transparent px-2.5 text-[13.5px] font-medium whitespace-nowrap text-muted transition-colors;
   }
   .tab:hover {
     @apply text-fg;
@@ -1017,31 +945,31 @@
     @apply bg-hover;
   }
   .tabs-bar .tab[aria-selected='true'] {
-    @apply bg-brand-soft text-brand;
+    @apply bg-selected text-fg;
   }
   .tab[aria-selected='true'],
   .tab[aria-current='page'] {
-    @apply border-brand text-fg;
+    @apply border-accent text-fg;
   }
   /* V6 toggle (view and time-window switches): the chosen option is soft orange with an orange
      label. <div class="seg" role="group"><button class="seg-item" aria-pressed>…</button></div> */
   .seg {
-    @apply inline-flex shrink-0 gap-0.5 rounded-[10px] border border-line bg-surface p-[3px] shadow-xs;
+    @apply inline-flex shrink-0 gap-0.5 rounded-md border border-line bg-sunken p-0.5;
   }
   .seg-item {
-    @apply inline-flex h-6 items-center justify-center gap-1.5 rounded-[7px] px-2.5 text-[13px] font-semibold whitespace-nowrap text-muted transition-colors;
+    @apply inline-flex h-6 items-center justify-center gap-1.5 rounded-sm px-2 text-[12.5px] font-medium whitespace-nowrap text-muted transition-colors;
   }
   .seg-item:hover {
     @apply bg-hover text-fg;
   }
   .seg-item[aria-pressed='true'],
   .seg-item[aria-checked='true'] {
-    @apply bg-brand-soft text-brand;
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--p-brand) 25%, transparent);
+    @apply bg-surface text-fg;
+    box-shadow: var(--p-shadow-xs), inset 0 0 0 1px var(--p-line);
   }
   /* V6 status and tags: a soft rounded tag, a dot and a word (colour never alone). */
   .pill {
-    @apply inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[13px] leading-5 font-semibold whitespace-nowrap;
+    @apply inline-flex shrink-0 items-center gap-1.5 rounded-sm px-1.5 text-[12.5px] leading-5 font-medium whitespace-nowrap;
   }
   .pill[data-tone='ok'] {
     @apply bg-ok-soft text-ok;
@@ -1056,7 +984,7 @@
     @apply bg-busy-soft text-busy;
   }
   .pill[data-tone='brand'] {
-    @apply bg-brand-soft text-brand;
+    @apply bg-accent-soft text-accent;
   }
   .pill[data-tone='neutral'] {
     @apply bg-sunken text-muted;
@@ -1070,7 +998,7 @@
    * last row of buttons in the body (or in its form), so every dialog gets it without markup.
    */
   .modal {
-    @apply overflow-hidden rounded-xl border border-line bg-raised text-fg shadow-pop;
+    @apply overflow-hidden rounded-lg border border-line bg-raised text-fg shadow-pop;
   }
   /* A full-height panel from the right edge (details of a row). */
   .modal.drawer {
@@ -1105,10 +1033,10 @@
   }
   /* Menus that drop from a button. */
   .menu {
-    @apply z-40 min-w-44 rounded-xl border border-line bg-raised p-1 text-left text-[14px] shadow-pop;
+    @apply z-40 min-w-44 rounded-lg border border-line bg-raised p-1 text-left text-[13.5px] shadow-pop;
   }
   .menu-item {
-    @apply flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-fg;
+    @apply flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-fg;
   }
   .menu-item:hover:not(:disabled),
   .menu-item:focus-visible {

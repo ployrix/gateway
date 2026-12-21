@@ -22,7 +22,7 @@
   <div class="flex flex-col gap-2.5">
     <CodeEditor
       bind:this={editor}
-      id="cfg-json"
+      id="cfg-json-editor"
       label="Gateway configuration (JSON)"
       bind:value={draft.text}
       schema={draft.schema}

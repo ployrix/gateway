@@ -137,13 +137,192 @@ pub fn uncolour(buf: &mut Buffer) {
     }
 }
 
-/// Ends a frame: without colour if `NO_COLOR` is set, else in the theme.
+/// How many colours the terminal shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Depth {
+    /// 24-bit colour (`COLORTERM=truecolor` or `24bit`).
+    True,
+    /// The xterm 256-colour palette (`TERM=*-256color` without
+    /// `COLORTERM`: macOS Terminal, many SSH sessions and tmux setups).
+    Ansi256,
+    /// The 16 basic colours (the Linux console, `TERM=xterm`, `screen`).
+    Ansi16,
+}
+
+impl Depth {
+    /// From `PLOYRIX_GATEWAY_COLORS` (`truecolor`, `256`, `16`) if set,
+    /// else from `COLORTERM` and `TERM`.
+    pub fn detect(forced: Option<&str>, colorterm: Option<&str>, term: Option<&str>) -> Self {
+        match forced.map(str::trim) {
+            Some("truecolor" | "24bit") => return Self::True,
+            Some("256") => return Self::Ansi256,
+            Some("16" | "8") => return Self::Ansi16,
+            _ => {}
+        }
+        if colorterm
+            .is_some_and(|c| c.eq_ignore_ascii_case("truecolor") || c.eq_ignore_ascii_case("24bit"))
+        {
+            return Self::True;
+        }
+        match term {
+            Some(t) if t.contains("256") || t.contains("direct") => Self::Ansi256,
+            // Terminals known to show 24-bit colour, which some leave
+            // COLORTERM unset for (it is not passed through SSH).
+            Some(t)
+                if t.starts_with("xterm-kitty")
+                    || t.starts_with("wezterm")
+                    || t.starts_with("alacritty") =>
+            {
+                Self::True
+            }
+            _ => Self::Ansi16,
+        }
+    }
+}
+
+/// The terminal's colour depth, read once.
+static DEPTH: std::sync::OnceLock<Depth> = std::sync::OnceLock::new();
+
+/// Reads what the terminal shows from the environment, once; called by
+/// the programs that draw on a real terminal before their first frame.
+/// Until then (tests, `TestBackend`) frames stay in full colour.
+pub fn detect_depth() {
+    DEPTH.get_or_init(|| {
+        let v = |k| std::env::var(k).ok();
+        Depth::detect(
+            v("PLOYRIX_GATEWAY_COLORS").as_deref(),
+            v("COLORTERM").as_deref(),
+            v("TERM").as_deref(),
+        )
+    });
+}
+
+/// The colour depth frames are reduced to.
+pub fn depth() -> Depth {
+    DEPTH.get().copied().unwrap_or(Depth::True)
+}
+
+fn rgb_of_index(i: u8) -> (u8, u8, u8) {
+    const BASIC: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (205, 49, 49),
+        (13, 188, 121),
+        (229, 229, 16),
+        (36, 114, 200),
+        (188, 63, 188),
+        (17, 168, 205),
+        (229, 229, 229),
+        (102, 102, 102),
+        (241, 76, 76),
+        (35, 209, 139),
+        (245, 245, 67),
+        (59, 142, 234),
+        (214, 112, 214),
+        (41, 184, 219),
+        (255, 255, 255),
+    ];
+    match i {
+        0..=15 => BASIC[usize::from(i)],
+        16..=231 => {
+            let n = i - 16;
+            let step = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            (step(n / 36), step((n / 6) % 6), step(n % 6))
+        }
+        _ => {
+            let g = 8 + (i - 232) * 10;
+            (g, g, g)
+        }
+    }
+}
+
+fn distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
+    // Weighted for how the eye sees red, green and blue.
+    let d = |x: u8, y: u8| u32::from(x.abs_diff(y)).pow(2);
+    2 * d(a.0, b.0) + 4 * d(a.1, b.1) + 3 * d(a.2, b.2)
+}
+
+/// The nearest colour of `depth`'s palette to `c`.
+pub fn reduce(c: Color, depth: Depth) -> Color {
+    let Color::Rgb(r, g, b) = c else { return c };
+    let range = match depth {
+        Depth::True => return c,
+        Depth::Ansi256 => 16..=255u8,
+        Depth::Ansi16 => 0..=15u8,
+    };
+    let best = range
+        .min_by_key(|i| distance((r, g, b), rgb_of_index(*i)))
+        .unwrap_or(0);
+    if depth == Depth::Ansi16 {
+        const NAMED: [Color; 16] = [
+            Color::Black,
+            Color::Red,
+            Color::Green,
+            Color::Yellow,
+            Color::Blue,
+            Color::Magenta,
+            Color::Cyan,
+            Color::Gray,
+            Color::DarkGray,
+            Color::LightRed,
+            Color::LightGreen,
+            Color::LightYellow,
+            Color::LightBlue,
+            Color::LightMagenta,
+            Color::LightCyan,
+            Color::White,
+        ];
+        NAMED[usize::from(best)]
+    } else {
+        Color::Indexed(best)
+    }
+}
+
+/// Rewrites every colour of `buf` into `depth`'s palette. The 16-colour
+/// palette cannot tell the greys of the grounds apart: those go to the
+/// terminal's own ground, and the selected row is reversed instead.
+pub fn reduce_buffer(buf: &mut Buffer, depth: Depth) {
+    if depth == Depth::True {
+        return;
+    }
+    let mut cache: Vec<(Color, Color)> = Vec::with_capacity(32);
+    let mut map = |c: Color| {
+        if let Some((_, m)) = cache.iter().find(|(k, _)| *k == c) {
+            return *m;
+        }
+        let m = reduce(c, depth);
+        cache.push((c, m));
+        m
+    };
+    for cell in &mut buf.content {
+        if depth == Depth::Ansi16
+            && matches!(cell.bg, c if c == BG || c == SIDEBAR || c == STRIPE || c == BAR)
+        {
+            cell.bg = Color::Reset;
+        } else if depth == Depth::Ansi16 && matches!(cell.bg, c if c == SELECTED || c == ACCENT) {
+            cell.bg = Color::Reset;
+            cell.modifier |= Modifier::REVERSED;
+        } else {
+            cell.bg = map(cell.bg);
+        }
+        if depth == Depth::Ansi16 && matches!(cell.fg, c if c == FG || c == ACCENT) {
+            cell.fg = Color::Reset;
+        } else {
+            cell.fg = map(cell.fg);
+        }
+    }
+}
+
+/// Ends a frame: without colour if `NO_COLOR` is set, else in the theme,
+/// in as many colours as the terminal shows.
 pub fn finish(f: &mut Frame) {
     if no_color() {
         uncolour(f.buffer_mut());
-    } else if theme() == Theme::Light {
+        return;
+    }
+    if theme() == Theme::Light {
         lighten(f.buffer_mut());
     }
+    reduce_buffer(f.buffer_mut(), depth());
 }
 
 /// Normal text on the painted ground.
@@ -242,6 +421,59 @@ pub fn logo(product: &str, note: Option<&str>) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colour_depth_follows_the_terminal() {
+        assert_eq!(
+            Depth::detect(None, Some("truecolor"), Some("xterm-256color")),
+            Depth::True
+        );
+        assert_eq!(
+            Depth::detect(None, None, Some("xterm-256color")),
+            Depth::Ansi256
+        );
+        assert_eq!(Depth::detect(None, None, Some("screen")), Depth::Ansi16);
+        assert_eq!(Depth::detect(None, None, Some("linux")), Depth::Ansi16);
+        assert_eq!(Depth::detect(None, None, None), Depth::Ansi16);
+        assert_eq!(
+            Depth::detect(Some("256"), Some("truecolor"), None),
+            Depth::Ansi256
+        );
+        assert_eq!(Depth::detect(None, None, Some("xterm-kitty")), Depth::True);
+    }
+
+    #[test]
+    fn reduced_colours_stay_close_and_distinct() {
+        // The brand orange stays orange, the states stay apart.
+        assert!(matches!(
+            reduce(BRAND, Depth::Ansi256),
+            Color::Indexed(166 | 202 | 208)
+        ));
+        let states: Vec<Color> = [OK, WARN, BAD]
+            .iter()
+            .map(|c| reduce(*c, Depth::Ansi256))
+            .collect();
+        assert!(states[0] != states[1] && states[1] != states[2] && states[0] != states[2]);
+        let basic: Vec<Color> = [OK, WARN, BAD]
+            .iter()
+            .map(|c| reduce(*c, Depth::Ansi16))
+            .collect();
+        assert_eq!(basic, vec![Color::Green, Color::Yellow, Color::LightRed]);
+        assert_eq!(reduce(Color::Reset, Depth::Ansi16), Color::Reset);
+    }
+
+    #[test]
+    fn sixteen_colours_use_the_terminal_ground_and_reverse_the_selection() {
+        let mut b = Buffer::empty(Rect::new(0, 0, 2, 1));
+        b.content[0].set_bg(BG).set_fg(FG);
+        b.content[1].set_bg(SELECTED).set_fg(FG);
+        reduce_buffer(&mut b, Depth::Ansi16);
+        assert_eq!(
+            (b.content[0].bg, b.content[0].fg),
+            (Color::Reset, Color::Reset)
+        );
+        assert!(b.content[1].modifier.contains(Modifier::REVERSED));
+    }
 
     fn luminance(c: Color) -> f64 {
         let Color::Rgb(r, g, b) = c else {

@@ -31,6 +31,7 @@
 {:else}
   <Layout>
     {#if blocked}
+      <h1 class="sr-only">{blocked.module.title}</h1>
       <PageState kind="empty" title="{blocked.module.title} is {blocked.module.state === 'planned' ? 'not available yet' : blocked.module.state === 'not_compiled' ? 'not in this build' : 'disabled'}"
         message={blocked.module.state === 'planned' ? 'This section belongs to a module planned for a later version.' : blocked.module.state === 'not_compiled' ? 'This gateway was built without the module, so this section has nothing to show.' : 'This section belongs to a module that is switched off. Enable the module to use it again.'}>
         <a class="btn mt-3" href="#/settings/modules">Open Modules</a>

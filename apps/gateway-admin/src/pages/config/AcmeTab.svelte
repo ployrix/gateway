@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { otherRows } from '../../lib/rows';
   import { onMount } from 'svelte';
   import ConfirmDelete from '../../components/ConfirmDelete.svelte';
   import DataTable from '../../components/DataTable.svelte';
@@ -51,7 +52,7 @@
   let tried = $state(false);
 
   const hosts = $derived(splitList(hostsText));
-  const others = $derived(certs.filter((r) => r !== editing));
+  const others = $derived(otherRows(certs, editing));
   const errors = $derived(
     validateAcmeCert({ ...f, hosts }, { otherNames: others.map((r) => str(r.item, 'name')), fileNames: list(doc, 'certificates').map((c) => str(c, 'name')), fileHosts: list(doc, 'certificates').flatMap((c) => strs(c, 'hosts')), otherHosts: others.flatMap((r) => strs(r.item, 'hosts')), dnsConfigured: hasDns, hasHttpListener: hasHttp }),
   );

@@ -151,6 +151,87 @@ pub fn container_domain_request(c: &Value, fields: &Fields) -> Result<Value, Str
     Ok(r)
 }
 
+/// The domain engine's plan (`POST /domains/plan`) turned into a redirect:
+/// its routes for the domain (`domain-<name>`, `-to-https`, `-alias`)
+/// become one route answering every name of the domain, on plain HTTP and
+/// (with HTTPS) on HTTPS, with `action`, a single hop to the URL. The
+/// listeners, the conflict checks and the certificate stay the engine's;
+/// the stand-in upstream it made for a configuration without one is taken
+/// away. Returns the document and what it does, in plain words.
+pub fn domain_as_redirect(
+    planned: &Value,
+    request: &Value,
+    action: Value,
+    stand_in: bool,
+    plan_notes: &[String],
+) -> Result<(Value, Vec<String>), String> {
+    if !planned.is_object() {
+        return Err("the domain plan returned no configuration".into());
+    }
+    let given = request["domain"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let apex = given.strip_prefix("www.").unwrap_or(&given).to_owned();
+    let (canonical, alias) = match request["canonical"].as_str() {
+        Some("www") => (format!("www.{apex}"), Some(apex.clone())),
+        Some("none") => (given.clone(), None),
+        _ => (apex.clone(), Some(format!("www.{apex}"))),
+    };
+    let base = format!("domain-{}", canonical.replace('.', "-"));
+    let mut doc = planned.clone();
+    let routes = doc["routes"]
+        .as_array_mut()
+        .ok_or("the planned configuration has no routes")?;
+    let at = routes
+        .iter()
+        .position(|r| r["id"] == base.as_str())
+        .ok_or_else(|| format!("the plan made no route {base}"))?;
+    let tenant = routes[at]["tenant"].clone();
+    let https = request["https"] == true;
+    let listeners: Vec<Value> = arr(&planned["listeners"])
+        .filter(|l| l["protocol"] == "http" || (https && l["protocol"] == "https"))
+        .filter_map(|l| l["name"].as_str().map(|n| json!(n)))
+        .collect();
+    let mut hosts = vec![json!(canonical)];
+    hosts.extend(alias.iter().map(|a| json!(a)));
+    let to = action["to"].as_str().unwrap_or_default().to_owned();
+    let status = action["status"].as_u64().unwrap_or(302);
+    let keep = action["keep_query"] == true;
+    routes[at] = json!({"id": base, "tenant": tenant, "listeners": listeners,
+                        "hosts": hosts, "action": action});
+    let extra = [format!("{base}-to-https"), format!("{base}-alias")];
+    routes.retain(|r| !extra.iter().any(|x| r["id"] == x.as_str()));
+    if stand_in && let Some(ups) = doc["upstreams"].as_array_mut() {
+        ups.retain(|u| u["id"] != base.as_str());
+    }
+    let names: Vec<String> = std::iter::once(canonical).chain(alias).collect();
+    let scheme = if https { "http(s)" } else { "http" };
+    let mut notes = vec![format!(
+        "{} → {} ({status}, one hop; {})",
+        names
+            .iter()
+            .map(|n| format!("{scheme}://{n}/…"))
+            .collect::<Vec<_>>()
+            .join(" and "),
+        sanitize(&to),
+        if keep {
+            "the query string is appended"
+        } else {
+            "the path and query are not kept"
+        }
+    )];
+    notes.extend(
+        plan_notes
+            .iter()
+            .filter(|n| n.starts_with("certificate"))
+            .cloned(),
+    );
+    Ok((doc, notes))
+}
+
 /// The forward route a domain plan made for `domain` (or its `www.` name):
 /// the route the application preset step is offered for.
 pub fn forward_route_for(doc: &Value, domain: &str) -> Option<String> {
@@ -311,18 +392,37 @@ pub mod rf {
     pub const ACTION: usize = 6;
     pub const ROOT: usize = 7;
     pub const STATUS: usize = 8;
-    pub const RETRY: usize = 9;
-    pub const RETRY_ON: usize = 10;
-    pub const MIRROR: usize = 11;
-    pub const MIRROR_PERCENT: usize = 12;
-    pub const RATE: usize = 13;
-    pub const WAF: usize = 14;
-    pub const HEADERS: usize = 15;
+    /// The `redirect` action's URL and whether it keeps the query.
+    pub const TO: usize = 9;
+    pub const KEEP_QUERY: usize = 10;
+    pub const RETRY: usize = 11;
+    pub const RETRY_ON: usize = 12;
+    pub const MIRROR: usize = 13;
+    pub const MIRROR_PERCENT: usize = 14;
+    pub const RATE: usize = 15;
+    pub const WAF: usize = 16;
+    pub const HEADERS: usize = 17;
 }
 
 /// The actions the route form builds; other kinds (php, ai) are kept as
 /// they are and edited in the advanced editor.
-pub const ROUTE_ACTIONS: [&str; 4] = ["forward", "static", "redirect_https", "respond"];
+pub const ROUTE_ACTIONS: [&str; 5] = ["forward", "static", "redirect_https", "redirect", "respond"];
+
+/// The statuses the Status field offers for an action: the redirect
+/// statuses for the two redirects, and for `respond` common answers that
+/// are not redirects (a respond route sends no `Location`, so the API
+/// refuses 3xx there).
+pub fn status_choices(action: &str) -> Vec<String> {
+    let list: &[&str] = match action.trim().to_ascii_lowercase().as_str() {
+        "redirect_https" => &["308", "301", "302", "307"],
+        "redirect" => &["302", "301", "307", "308"],
+        "respond" => &[
+            "404", "403", "410", "421", "451", "500", "503", "200", "204",
+        ],
+        _ => &[],
+    };
+    list.iter().map(|x| (*x).to_owned()).collect()
+}
 
 /// `Name: value | Name: value` from a header map.
 pub fn headers_text(m: &Value) -> String {
@@ -380,12 +480,14 @@ pub fn rate_text(r: &Value) -> String {
 
 /// Values of the route form for `route` (the extra fields after the six
 /// the form always had).
-pub fn route_extra_values(route: Option<&Value>) -> [String; 10] {
+pub fn route_extra_values(route: Option<&Value>) -> [String; 12] {
     let Some(r) = route else {
         return [
             "forward".into(),
             String::new(),
             String::new(),
+            String::new(),
+            "no".into(),
             String::new(),
             String::new(),
             String::new(),
@@ -405,6 +507,8 @@ pub fn route_extra_values(route: Option<&Value>) -> [String; 10] {
             .as_u64()
             .map(|s| s.to_string())
             .unwrap_or_default(),
+        a["to"].as_str().unwrap_or_default().to_owned(),
+        if a["keep_query"] == true { "yes" } else { "no" }.into(),
         if retry.is_object() {
             retry["attempts"].as_u64().unwrap_or(2).to_string()
         } else {
@@ -509,10 +613,42 @@ pub fn apply_action(route: &mut Value, fields: &Fields, new: bool) -> Result<(),
                 None => remove_key(&mut route["action"], "status"),
             }
         }
+        "redirect" => {
+            let to = get(fields, rf::TO);
+            if to.is_empty() {
+                return Err("a redirect route needs the URL it sends to (https://…)".into());
+            }
+            ployrix_gateway_config::check_redirect_url(to)
+                .map_err(|why| format!("redirect to {}: {why}", sanitize(to)))?;
+            let s = status(get(fields, rf::STATUS))?;
+            if let Some(s) = s.filter(|s| ![301, 302, 307, 308].contains(s)) {
+                return Err(format!("redirect status {s}: 301, 302, 307 or 308"));
+            }
+            let keep = yes_no(get(fields, rf::KEEP_QUERY), "keep the query", false)?;
+            // The route's other settings stay; only the action is replaced.
+            let mut a = json!({"type": "redirect", "to": to});
+            if let Some(s) = s {
+                a["status"] = json!(s);
+            }
+            if keep {
+                a["keep_query"] = json!(true);
+            }
+            route["action"] = a;
+        }
         "respond" => {
             let s = status(get(fields, rf::STATUS))?
                 .ok_or("a respond route needs its status, such as 404")?;
+            if ployrix_gateway_config::is_redirect_status(s) {
+                return Err(format!(
+                    "a respond route sends no Location, so {s} would redirect nowhere; choose the redirect action and give its URL"
+                ));
+            }
+            // Its text stays when only the status changes.
+            let body = route["action"]["body"].clone();
             route["action"] = json!({"type": "respond", "status": s});
+            if same && body.is_string() {
+                route["action"]["body"] = body;
+            }
         }
         _ if same => {
             // A kind the form does not build (php, ai): kept, only its
@@ -524,7 +660,7 @@ pub fn apply_action(route: &mut Value, fields: &Fields, new: bool) -> Result<(),
         }
         other => {
             return Err(format!(
-                "action {}: forward, static, redirect_https or respond (other kinds: the advanced editor, E)",
+                "action {}: forward, static, redirect_https, redirect or respond (other kinds: the advanced editor, E)",
                 sanitize(other)
             ));
         }
@@ -1946,6 +2082,226 @@ mod tests {
             "/api/v1/browse?root=1&path=www/my%20site%26x%3D1"
         );
         assert_eq!(segment("a b/c"), "a%20b%2Fc");
+    }
+
+    #[test]
+    fn the_route_form_builds_a_redirect_and_refuses_a_respond_redirect() {
+        let doc = route_doc();
+        let mut f = route_fields(&doc, "site");
+        let mut r = doc["routes"][0].clone();
+        assert_eq!(f[rf::TO].1, "");
+        assert_eq!(f[rf::KEEP_QUERY].1, "no");
+        f[rf::ACTION].1 = "redirect".into();
+        assert!(apply_action(&mut r, &f, false).unwrap_err().contains("URL"));
+        for (bad, why) in [
+            ("ftp://x.example/", "https://"),
+            ("https://user@x.example/", "user name"),
+            ("https://x.example/a b", "spaces"),
+            ("https://x.example\\@evil/", "backslash"),
+        ] {
+            f[rf::TO].1 = bad.into();
+            let e = apply_action(&mut r, &f, false).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        f[rf::TO].1 = "https://github.com/ployrix/gateway".into();
+        apply_action(&mut r, &f, false).unwrap();
+        assert_eq!(
+            r["action"],
+            json!({"type": "redirect", "to": "https://github.com/ployrix/gateway"}),
+            "an empty status leaves the default (302)"
+        );
+        f[rf::STATUS].1 = "301".into();
+        f[rf::KEEP_QUERY].1 = "yes".into();
+        apply_action(&mut r, &f, false).unwrap();
+        assert_eq!(
+            r["action"],
+            json!({"type": "redirect", "to": "https://github.com/ployrix/gateway", "status": 301, "keep_query": true})
+        );
+        // The form shows it again as it was.
+        let mut edited = doc.clone();
+        edited["routes"][0] = r.clone();
+        let again = route_fields(&edited, "site");
+        assert_eq!(again[rf::ACTION].1, "redirect");
+        assert_eq!(again[rf::TO].1, "https://github.com/ployrix/gateway");
+        assert_eq!(
+            (
+                again[rf::STATUS].1.as_str(),
+                again[rf::KEEP_QUERY].1.as_str()
+            ),
+            ("301", "yes")
+        );
+        f[rf::STATUS].1 = "303".into();
+        assert!(
+            apply_action(&mut r, &f, false)
+                .unwrap_err()
+                .contains("301, 302, 307 or 308")
+        );
+        // respond: never a redirect status (it sends no Location).
+        f[rf::ACTION].1 = "respond".into();
+        for code in ["301", "302", "303", "307", "308"] {
+            f[rf::STATUS].1 = code.into();
+            let e = apply_action(&mut r, &f, false).unwrap_err();
+            assert!(e.contains("redirect action"), "{code}: {e}");
+        }
+        f[rf::STATUS].1 = "410".into();
+        apply_action(&mut r, &f, false).unwrap();
+        assert_eq!(r["action"], json!({"type": "respond", "status": 410}));
+        // The result is a document the gateway accepts.
+        edited["routes"][0] = r;
+        edited["routes"][0]["action"] =
+            json!({"type": "redirect", "to": "https://x.example/", "status": 307});
+        // Status choices follow the action.
+        assert_eq!(status_choices("redirect")[0], "302");
+        assert_eq!(status_choices("redirect_https")[0], "308");
+        assert!(
+            status_choices("respond")
+                .iter()
+                .all(|c| !c.starts_with('3'))
+        );
+        assert!(status_choices("forward").is_empty());
+    }
+
+    /// The domain engine of the panel, then the wizard's redirect.
+    fn planned_redirect(doc: &Value, values: [&str; 8]) -> (Value, Vec<String>) {
+        let fields: Vec<(&'static str, String)> = super::super::DOMAIN_FIELDS
+            .iter()
+            .copied()
+            .zip(values.map(String::from))
+            .collect();
+        let (request, action, stand_in) = super::super::domain_redirect(&fields, doc)
+            .unwrap()
+            .expect("a redirect");
+        let req: ployrix_gateway_admin::domains::Request =
+            serde_json::from_value(request.clone()).expect("the engine reads the request");
+        let plan = ployrix_gateway_admin::domains::plan(doc, &req).expect("plan");
+        let notes: Vec<String> = plan.notes.clone();
+        let (new, notes) =
+            domain_as_redirect(&plan.document, &request, action, stand_in, &notes).unwrap();
+        ployrix_gateway_config::GatewayConfig::from_json(new.to_string().as_bytes())
+            .unwrap_or_else(|e| panic!("{e}\n{new:#}"));
+        (new, notes)
+    }
+
+    fn domain_doc() -> Value {
+        json!({
+            "version": 1,
+            "listeners": [
+                {"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
+                {"name": "websecure", "address": "0.0.0.0:443", "protocol": "https"}
+            ],
+            "acme": {"directory_url": "https://acme.test/dir", "agree_to_terms": true,
+                     "storage_dir": "/var/lib/g/acme", "certificates": []},
+            "upstreams": [{"id": "app", "tenant": "t", "targets": [{"address": "127.0.0.1:8080"}]}],
+            "routes": [{"id": "other", "tenant": "t", "listeners": ["web"], "hosts": ["other.test"],
+                        "action": {"type": "forward", "upstream": "app"}}]
+        })
+    }
+
+    #[test]
+    fn the_domain_wizard_redirects_every_name_of_a_domain_in_one_hop() {
+        let doc = domain_doc();
+        let (new, notes) = planned_redirect(
+            &doc,
+            [
+                "old.example",
+                "www",
+                "yes",
+                "301",
+                "app",
+                "",
+                "https://new.example/welcome",
+                "yes",
+            ],
+        );
+        let routes: Vec<&Value> = arr(&new["routes"]).collect();
+        let mine: Vec<&&Value> = routes
+            .iter()
+            .filter(|r| r["id"].as_str().unwrap().starts_with("domain-"))
+            .collect();
+        assert_eq!(
+            mine.len(),
+            1,
+            "one route, no HTTP→HTTPS hop and no alias route: {new:#}"
+        );
+        let r = mine[0];
+        assert_eq!(r["id"], "domain-www-old-example");
+        assert_eq!(r["hosts"], json!(["www.old.example", "old.example"]));
+        assert_eq!(r["listeners"], json!(["web", "websecure"]));
+        assert_eq!(
+            r["action"],
+            json!({"type": "redirect", "to": "https://new.example/welcome", "status": 301, "keep_query": true})
+        );
+        assert_eq!(r["tenant"], "t");
+        // The upstream that existed is untouched; the certificate covers both names.
+        assert_eq!(new["upstreams"], doc["upstreams"]);
+        let cert = &new["acme"]["certificates"][0];
+        assert_eq!(cert["hosts"], json!(["www.old.example", "old.example"]));
+        assert!(
+            notes[0].contains("http(s)://www.old.example/… and http(s)://old.example/… → https://new.example/welcome (301"),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.starts_with("certificate")),
+            "{notes:?}"
+        );
+
+        // Plain HTTP, one name, no upstream in the configuration: the
+        // stand-in upstream the plan needed is gone again.
+        let mut bare = domain_doc();
+        bare["upstreams"] = json!([]);
+        bare["listeners"] = json!([{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}]);
+        bare.as_object_mut().unwrap().remove("acme");
+        bare["routes"][0]["action"] = json!({"type": "respond", "status": 404});
+        let (new, notes) = planned_redirect(
+            &bare,
+            [
+                "go.example",
+                "none",
+                "no",
+                "",
+                "",
+                "",
+                "https://github.com/ployrix",
+                "",
+            ],
+        );
+        assert_eq!(new["upstreams"], json!([]), "{new:#}");
+        let r = arr(&new["routes"])
+            .find(|r| r["id"] == "domain-go-example")
+            .expect("route");
+        assert_eq!(r["hosts"], json!(["go.example"]));
+        assert_eq!(r["listeners"], json!(["web"]));
+        assert_eq!(r["action"]["status"], 308, "the wizard's status field");
+        assert!(r["action"].get("keep_query").is_none());
+        assert!(
+            notes[0].contains("the path and query are not kept"),
+            "{notes:?}"
+        );
+
+        // Refusals before anything is asked.
+        let f = |to: &str, target: &str| -> Vec<(&'static str, String)> {
+            super::super::DOMAIN_FIELDS
+                .iter()
+                .copied()
+                .zip(["a.example", "www", "yes", "308", "app", target, to, "no"].map(String::from))
+                .collect()
+        };
+        assert!(
+            super::super::domain_redirect(&f("", ""), &doc)
+                .unwrap()
+                .is_none(),
+            "no URL: a plain domain"
+        );
+        assert!(
+            super::super::domain_redirect(&f("https://x.example", "10.0.0.1:80"), &doc)
+                .unwrap_err()
+                .contains("not both")
+        );
+        assert!(
+            super::super::domain_redirect(&f("javascript:alert(1)", ""), &doc)
+                .unwrap_err()
+                .contains("https://")
+        );
     }
 
     fn route_doc() -> Value {

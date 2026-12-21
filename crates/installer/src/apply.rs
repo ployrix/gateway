@@ -90,6 +90,11 @@ async fn api_health_within<H: Health>(
         Mode::Terminal => health.socket(plan::ROOT_SOCKET, "/api/v1/health").await,
         _ => {
             health.http(a.panel_port, "/api/v1/health").await?;
+            if a.mode == Mode::Panel {
+                // Root's socket too: `sudo ployrix-gateway manage` on this
+                // server needs it in both modes.
+                health.socket(plan::ROOT_SOCKET, "/api/v1/health").await?;
+            }
             if a.mode == Mode::Panel && a.panel_host.is_some() {
                 let api = gateway_api(host)?;
                 // Capped here whatever the check does, so neither an
@@ -488,9 +493,17 @@ impl<'h> Tx<'h> {
                 }
                 write_file(&bak, &old, mode_of(&p))
                     .map_err(|e| format!("{}: {e}", bak.display()))?;
-                Some(format!(
-                    "{path} had changes the installer did not make; it is rewritten, and the earlier file is kept as {bak_path}"
-                ))
+                let dropped = dropped_flags(&old, data);
+                Some(if dropped.is_empty() {
+                    format!(
+                        "{path} had changes the installer did not make; it is rewritten, and the earlier file is kept as {bak_path}"
+                    )
+                } else {
+                    format!(
+                        "{path} had changes the installer did not make; it is rewritten, and the earlier file is kept as {bak_path}. Options it had that the new one has not: {}. To keep options of your own, put them in a drop-in ({path}.d/*.conf, which the installer never rewrites) instead",
+                        dropped.join(", ")
+                    )
+                })
             }
             _ => None,
         };
@@ -1281,6 +1294,35 @@ fn geoip_dir(tx: &mut Tx<'_>) -> Result<(), String> {
 /// Whether `content` at `path` is what the installer wrote there, as the
 /// installation record or a plain uninstall's record (with its hash) says.
 /// Unreadable records count as no: the file is then kept as a copy.
+/// The command-line options (`--name` with its value, if any) in `old`
+/// that `new` has not: what an operator added to a unit by hand and a
+/// rewrite drops. Only words of the unit are compared; nothing is run.
+fn dropped_flags(old: &[u8], new: &[u8]) -> Vec<String> {
+    fn flags(b: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(b);
+        let words: Vec<&str> = text.split_whitespace().filter(|w| *w != "\\").collect();
+        let mut out = Vec::new();
+        for (i, w) in words.iter().enumerate() {
+            if w.starts_with("--") && w.len() > 2 {
+                match words.get(i + 1) {
+                    Some(v) if !v.starts_with("--") && !v.contains('=') => {
+                        out.push(format!("{w} {v}"));
+                    }
+                    _ => out.push((*w).to_owned()),
+                }
+            }
+        }
+        out
+    }
+    let new = flags(new);
+    let mut out: Vec<String> = flags(old)
+        .into_iter()
+        .filter(|f| !new.contains(f))
+        .collect();
+    out.dedup();
+    out
+}
+
 fn installer_wrote(host: &Host, path: &str, content: &[u8]) -> bool {
     let sha = sha256_hex(content);
     let mine = |o: &Owned| o.path == path && o.sha256 == sha;
@@ -2966,6 +3008,22 @@ async fn steps<H: Health>(
                 }
             }
             _ if kept.admin => {
+                // Root's socket is on in panel mode too: no API token of
+                // the terminal account belongs here either (the panel makes
+                // the account when it starts, so none is made here).
+                let has = s
+                    .user_by_email(TERMINAL_ACCOUNT)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+                let n = if has {
+                    revoke_terminal_tokens(&s).await?
+                } else {
+                    0
+                };
+                if n > 0 {
+                    progress(&format!("Revoked {n} API token(s) of the terminal account"));
+                }
                 // The kept accounts, passwords and second factors stay:
                 // credentials are never reset without being asked.
                 if let Some(acc) = &kept.accounts {
@@ -3310,6 +3368,22 @@ pub async fn upgrade<H: Health>(
     health: &H,
     progress: Progress<'_>,
 ) -> Result<(), String> {
+    upgrade_noting(host, bundle, trust, health, progress)
+        .await
+        .map(drop)
+}
+
+/// [`upgrade`], answering what the operator should know afterwards (an
+/// admin unit with changes of theirs rewritten: where the earlier file is
+/// kept and which of its options the new one has not).
+pub async fn upgrade_noting<H: Health>(
+    host: &Host,
+    bundle: &Path,
+    trust: &Trust,
+    health: &H,
+    progress: Progress<'_>,
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
     let mut m = read_manifest(host)?.ok_or_else(|| not_installed(host))?;
     let a = m.answers.clone();
     let release = load(bundle, trust, a.mode.has_api(), &mut *progress)?;
@@ -3370,6 +3444,19 @@ pub async fn upgrade<H: Health>(
         if let Some(b) = helper {
             tx.write(plan::BIN_INSTALLER, b, 0o755)?;
         }
+        // The admin service as this release writes it: an earlier panel
+        // installation gains root's socket (`sudo ployrix-gateway manage`
+        // without a token). Put back with the binaries if the upgrade fails.
+        if a.mode.has_api() {
+            progress("Rewriting the admin panel's service");
+            if let Some(n) =
+                tx.write_keeping(plan::UNIT_ADMIN, plan::admin_unit(&a).as_bytes(), 0o644)?
+            {
+                progress(&n);
+                notes.push(n);
+            }
+            tx.daemon_reload()?;
+        }
         restart_and_check(host, &m, health, progress).await?;
         if served_stored {
             health
@@ -3417,10 +3504,15 @@ pub async fn upgrade<H: Health>(
             m.release_version_unknown = release.version.is_none();
             m.release_version = release.version.clone();
             let text = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
-            write_file(&host.path(plan::MANIFEST), &text, 0o644).map_err(|e| e.to_string())
+            write_file(&host.path(plan::MANIFEST), &text, 0o644).map_err(|e| e.to_string())?;
+            Ok(notes)
         }
         Err(e) => {
             let left = tx.rollback();
+            if host.live && a.mode.has_api() {
+                // The rollback reloads before it puts the old unit back.
+                let _ = host.run("systemctl", &["daemon-reload"]);
+            }
             let _ = restart_and_check(host, &m, health, &mut |_| {}).await;
             Err(format!(
                 "{e}\nThe previous binaries were restored{}.",
@@ -3582,10 +3674,10 @@ async fn repair_record<H: Health>(
     if a.mode.has_api() {
         notes.extend(tx.write_keeping(plan::UNIT_ADMIN, plan::admin_unit(&a).as_bytes(), 0o644)?);
     }
-    if a.mode == Mode::Terminal {
+    if a.mode.has_api() {
         // No credential belongs on disk or in the store: an earlier
         // installation's token file goes, and every token of the terminal
-        // account is revoked (root's socket needs none).
+        // account is revoked (root's socket, on in both modes, needs none).
         let legacy = host.exists(plan::LEGACY_TERMINAL_ACCESS);
         if host.live {
             // The store is the running process's; it is restarted below.
@@ -4902,7 +4994,7 @@ mod account_tests {
         };
         let c = Checks::default();
         api_health(&c, &h, &a).await.expect("up");
-        assert_eq!(*c.asked.lock().expect("asked"), ["http", "route"]);
+        assert_eq!(*c.asked.lock().expect("asked"), ["http", "socket", "route"]);
         let c = Checks {
             route: Some("after 30 s, its health check has not passed the panel yet".into()),
             ..Checks::default()
@@ -4918,7 +5010,7 @@ mod account_tests {
         a.panel_host = None;
         let c = Checks::default();
         api_health(&c, &h, &a).await.expect("up");
-        assert_eq!(*c.asked.lock().expect("asked"), ["http"]);
+        assert_eq!(*c.asked.lock().expect("asked"), ["http", "socket"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -28,6 +28,10 @@ USAGE:
   ployrix-gateway-admin user reset-password <email>
   ployrix-gateway-admin user reset-2fa <email>
   ployrix-gateway-admin user revoke-sessions <email>
+  ployrix-gateway-admin user disable <email>   (sessions ended, API tokens revoked)
+  ployrix-gateway-admin user enable <email>
+  ployrix-gateway-admin user remove <email> [--yes]
+                              asks to type the address; --yes when not on a terminal
   ployrix-gateway-admin backup create|list
   ployrix-gateway-admin backup verify <file>
   ployrix-gateway-admin backup restore <file>   (stop the panel first)
@@ -145,6 +149,8 @@ struct Opts {
     browse_roots: Vec<PathBuf>,
     sites_dir: Option<PathBuf>,
     no_web: bool,
+    /// `user remove --yes`: no question asked.
+    yes: bool,
     rest: Vec<String>,
 }
 
@@ -157,6 +163,38 @@ fn terminal_untouched(email: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// `user remove` goes ahead with `--yes`, or once the address is typed
+/// again on a terminal; with neither (a script, a pipe) it is refused, so
+/// the account is never removed by a stray line on standard input.
+fn confirm_remove(
+    email: &str,
+    yes: bool,
+    tty: bool,
+    input: &mut impl std::io::BufRead,
+) -> Result<(), String> {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    if yes {
+        return Ok(());
+    }
+    if !tty {
+        return Err(format!(
+            "removing {email} cannot be undone; standard input is not a terminal, so add --yes"
+        ));
+    }
+    eprint!("Removing {email} cannot be undone. Type the address to confirm: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    input
+        .take(1024)
+        .read_line(&mut line)
+        .map_err(|e| format!("reading the confirmation: {e}"))?;
+    if line.trim() == email {
+        Ok(())
+    } else {
+        Err(format!("not confirmed; {email} is kept"))
+    }
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -191,6 +229,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         browse_roots: Vec::new(),
         sites_dir: None,
         no_web: false,
+        yes: false,
         rest: Vec::new(),
     };
     let mut it = args.iter();
@@ -301,6 +340,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 let r = val(a)?;
                 o.role = Some(Role::parse(&r).ok_or_else(|| format!("unknown role {r}"))?);
             }
+            "--yes" => o.yes = true,
             "--password" => {
                 return Err("passwords are never given on the command line; a one-time link is printed instead".into());
             }
@@ -445,6 +485,7 @@ async fn serve(o: Opts) -> Result<(), String> {
                 .clone()
                 .map(|path| web::RootSocket { path, uid: 0 }),
             tcp: !o.no_listen,
+            web: !o.no_web,
         },
         assets: if o.no_web { None } else { web::embedded() },
         passkeys: ployrix_gateway_admin::passkey::Passkeys::new(&public_url),
@@ -881,6 +922,76 @@ async fn user(o: Opts) -> Result<(), String> {
                 .map_err(e)?;
             println!("{n} sessions of {} ended.", u.email);
         }
+        Some("disable") => {
+            let u = find(email).await?;
+            terminal_untouched(&u.email)?;
+            // Refused, changing nothing, when no enabled person's owner
+            // would be left (as the panel's disable).
+            store.set_disabled(u.id, true).await.map_err(e)?;
+            let n = store.sessions_revoke(u.id, None).await.map_err(e)?;
+            let tokens = store.api_tokens_revoke(u.id).await.map_err(e)?;
+            store
+                .audit(
+                    "local-cli",
+                    "user.disabled",
+                    &u.email,
+                    serde_json::json!({"sessions_ended": n, "tokens_revoked": tokens}),
+                    "",
+                )
+                .await
+                .map_err(e)?;
+            println!(
+                "{} disabled: it cannot sign in; {n} sessions ended, {tokens} API tokens revoked.",
+                u.email
+            );
+        }
+        Some("enable") => {
+            let u = find(email).await?;
+            terminal_untouched(&u.email)?;
+            store.set_disabled(u.id, false).await.map_err(e)?;
+            store
+                .audit(
+                    "local-cli",
+                    "user.enabled",
+                    &u.email,
+                    serde_json::json!({}),
+                    "",
+                )
+                .await
+                .map_err(e)?;
+            println!(
+                "{} enabled. Its API tokens stay revoked; `user reset-password` sends a link if the password is not known.",
+                u.email
+            );
+        }
+        Some("remove") => {
+            let u = find(email).await?;
+            terminal_untouched(&u.email)?;
+            {
+                use std::io::IsTerminal;
+                let stdin = std::io::stdin();
+                let tty = stdin.is_terminal();
+                confirm_remove(&u.email, o.yes, tty, &mut stdin.lock())?;
+            }
+            // Refused, removing nothing, for the last enabled person's
+            // owner. Its sessions, API tokens, recovery codes and passkeys
+            // go with the row (foreign keys with ON DELETE CASCADE).
+            store.delete_user(u.id).await.map_err(e)?;
+            store
+                .audit(
+                    "local-cli",
+                    "user.deleted",
+                    &u.email,
+                    serde_json::json!({}),
+                    "",
+                )
+                .await
+                .map_err(e)?;
+            println!(
+                "{} removed, with its sessions, API tokens, recovery codes and passkeys.",
+                u.email
+            );
+        }
         _ => return Err(USAGE.into()),
     }
     drop(store);
@@ -1140,6 +1251,31 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn removing_an_account_needs_yes_or_the_address_typed_again() {
+        let email = "a@example.com";
+        let mut none: &[u8] = b"";
+        confirm_remove(email, true, false, &mut none).expect("--yes");
+        let e = confirm_remove(email, false, false, &mut &b"a@example.com\n"[..])
+            .expect_err("not a terminal: a line on stdin is no answer");
+        assert!(e.contains("--yes"), "{e}");
+        confirm_remove(email, false, true, &mut &b"  a@example.com\n"[..]).expect("typed");
+        for wrong in [&b"y\n"[..], b"yes\n", b"", b"b@example.com\n"] {
+            let e = confirm_remove(email, false, true, &mut &wrong[..]).expect_err("refused");
+            assert!(e.contains("is kept"), "{e}");
+        }
+        assert!(
+            parse(&args(&["user", "remove", email, "--yes"]))
+                .expect("parsed")
+                .yes
+        );
+        assert!(
+            !parse(&args(&["user", "remove", email]))
+                .expect("parsed")
+                .yes
+        );
     }
 
     #[test]

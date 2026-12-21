@@ -540,12 +540,12 @@ pub fn admin_unit(a: &Answers) -> String {
     } else {
         String::new()
     };
-    // Terminal mode: the API only, on root's socket; no TCP listener and
-    // nothing to open in a browser.
+    // Both modes: root's socket, so `sudo ployrix-gateway manage` on this
+    // server needs no token. Terminal mode adds only `--no-web` and no TCP
+    // listener: nothing to open in a browser.
+    proxy.push_str(&format!(" \\\n    --root-socket {ROOT_SOCKET}"));
     let listen = if a.mode == Mode::Terminal {
-        proxy.push_str(&format!(
-            " \\\n    --root-socket {ROOT_SOCKET} \\\n    --no-web"
-        ));
+        proxy.push_str(" \\\n    --no-web");
         "off".to_owned()
     } else {
         format!("127.0.0.1:{}", a.panel_port)
@@ -1209,6 +1209,50 @@ mod tests {
             ployrix_gateway_config::GatewayConfig::from_json(doc.to_string().as_bytes())
                 .unwrap_or_else(|e| panic!("{e}: {doc}"));
         }
+    }
+
+    /// Both modes give root its socket (`sudo ployrix-gateway manage` with
+    /// no token); terminal mode adds only `--no-web` and no TCP listener.
+    #[test]
+    fn panel_and_terminal_mode_both_open_roots_socket() {
+        let socket = format!("--root-socket {ROOT_SOCKET}");
+        for a in [
+            panel(),
+            Answers {
+                panel_host: None,
+                tls: None,
+                ..panel()
+            },
+        ] {
+            let u = admin_unit(&a);
+            assert!(u.contains(&socket), "{u}");
+            assert!(!u.contains("--no-web"), "{u}");
+            assert!(
+                u.contains(&format!("--listen 127.0.0.1:{}", a.panel_port)),
+                "{u}"
+            );
+        }
+        let terminal = Answers {
+            mode: Mode::Terminal,
+            panel_host: None,
+            tls: None,
+            smtp: None,
+            ..panel()
+        };
+        let t = admin_unit(&terminal);
+        assert!(t.contains(&socket) && t.contains("--no-web") && t.contains("--listen off"));
+        // Nothing else differs but those flags and the panel's own address.
+        let strip = |u: &str| {
+            u.replace(" \\\n    --no-web", "")
+                .replace("--listen off", "")
+                .replace(&format!("--listen 127.0.0.1:{}", terminal.panel_port), "")
+                .replace(&terminal.public_url(), "")
+        };
+        let mut p = panel();
+        p.panel_host = None;
+        p.tls = None;
+        let pu = admin_unit(&p).replace(&p.public_url(), "");
+        assert_eq!(strip(&t), strip(&pu));
     }
 
     #[test]

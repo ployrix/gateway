@@ -121,7 +121,7 @@ ployrix-gateway-admin serve --listen 0.0.0.0:9443 --public-url https://admin.exa
 | `--tls-cert`, `--tls-key` | none | Serve HTTPS. | |
 | `--allow <ip[/bits]>` | everyone | Only these clients may connect. Repeat it. | Locking out your own address. |
 | `--trusted-proxy <ip>` | none | Believe `X-Forwarded-For` from this proxy. | A proxy you do not control can fake client addresses. |
-| `--root-socket <path>` | none | A Unix socket where root manages with no token (terminal mode). | |
+| `--root-socket <path>` | none | A Unix socket where root manages with no token (panel and terminal mode). | |
 | `--no-web` | off | Serve the management API only, no web panel. | |
 | `--breached-passwords <url or off>` | the public range service | Password breach check. | `off` weakens password checks. |
 

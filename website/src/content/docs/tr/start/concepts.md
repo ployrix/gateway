@@ -62,7 +62,7 @@ Bir rota şunları belirtir:
 - geçerli olduğu `listeners`,
 - eşleştiği `hosts`: tam bir ad (`example.com`), tek seviyeli joker (`*.example.com`) ya da başka bir rotanın almadığı her host için `*`,
 - isteğe bağlı `path_prefix` (varsayılan `/`),
-- bir `action` (eylem): ne yapılacağı. Başlıcaları `forward` (bir upstream'e ilet), `redirect_https`, `respond` (sabit bir durum kodu), `static` (klasörden dosya), `php` ve `ai`.
+- bir `action` (eylem): ne yapılacağı. Başlıcaları `forward` (bir upstream'e ilet), `redirect_https`, `redirect` (sabit bir adrese), `respond` (sabit bir durum kodu), `static` (klasörden dosya), `php` ve `ai`.
 
 Birden çok rota uyabiliyorsa en özgül olan kazanır. Bkz. [Yönlendirme](/tr/configure/routing/).
 

@@ -104,9 +104,25 @@ If you strip a prefix and the application still builds links without it, pages w
 
 `redirect_https` answers with `308` by default and sends the visitor to the same host and path over HTTPS. `status` may be `301`, `302`, `307` or `308`. `301` and `302` may turn a `POST` into a `GET` in browsers. `307` and `308` keep the method.
 
-`{"type": "respond", "status": 503}` answers with that status and its standard reason phrase and no application. With `"body": "..."` (plain text, at most 1024 bytes) it sends that text instead.
+To send one path to one fixed address elsewhere, for example a download on a code host, use the `redirect` action:
 
-To send everything to another origin (for example `www` to the bare domain), use the `redirect` middleware: see [Redirect www and HTTP](/guides/redirects/).
+```json
+{"id": "get-gateway", "tenant": "me", "listeners": ["web"], "hosts": ["get.example.com"],
+ "path_prefix": "/gateway", "path_exact": true,
+ "action": {"type": "redirect", "to": "https://github.com/example/gateway/raw/main/install.sh"}}
+```
+
+| Field | Default | Rule |
+|---|---|---|
+| `to` | required | An absolute `https://` or `http://` address, at most 2048 bytes. The host is a lower-case name, an IPv4 address or a bracketed IPv6 address, with an optional port. Printable ASCII only (percent-encode the rest): no spaces, backslashes, user name or password. |
+| `status` | `302` | `301`, `302`, `307` or `308`. `301` and `308` are remembered by browsers: use them once the address is final. |
+| `keep_query` | `false` | Adds the request's query string to `to` (after `&` when `to` has a query). Not allowed when `to` has a `#` fragment. |
+
+The address is the configuration's, never the request's: nothing of the request but its query (with `keep_query`) goes into `Location`, so the route cannot be used as an open redirect. Middlewares apply, but `response_headers` may not set `Location`. In the panel, choose **Redirect to a URL** as the route's action.
+
+`{"type": "respond", "status": 503}` answers with that status and its standard reason phrase and no application. With `"body": "..."` (plain text, at most 1024 bytes) it sends that text instead. `status` is 200 to 599 and not a redirect status (`301`, `302`, `303`, `307`, `308`): a fixed answer has no `Location` to go to, so use the `redirect` action. A configuration saved by an earlier release with one still loads, with a warning.
+
+To send a whole host to another origin with its paths (for example `www` to the bare domain), use the `redirect` middleware: see [Redirect www and HTTP](/guides/redirects/).
 
 ## How the gateway reads paths
 

@@ -182,23 +182,24 @@
 <text x="302.4" y="121.5" textLength="520.8" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Open https://admin.example.com and sign in as ops@example.com.</text>
 <text x="25.2" y="139.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="139.5" textLength="117.6" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Port conflicts</text>
-<text x="302.4" y="139.5" textLength="336" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Status: ployrix-gateway-installer status</text>
+<text x="302.4" y="139.5" textLength="638.4" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Or on this server, without the panel: sudo ployrix-gateway manage (no token)</text>
 <text x="25.2" y="157.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="157.5" textLength="142.8" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Installation mode</text>
-<text x="302.4" y="157.5" textLength="646.8" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Locked out? On this server: ployrix-gateway-admin user reset-password &lt;email&gt;</text>
+<text x="302.4" y="157.5" textLength="336" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Status: ployrix-gateway-installer status</text>
 <text x="50.4" y="175.5" textLength="168" lengthAdjust="spacingAndGlyphs" fill="#8e8e97" text-decoration="line-through">Earlier installation</text>
+<text x="302.4" y="175.5" textLength="646.8" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">Locked out? On this server: ployrix-gateway-admin user reset-password &lt;email&gt;</text>
 <text x="25.2" y="193.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="193.5" textLength="201.6" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Installation directories</text>
-<text x="285.6" y="193.5" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">[ok  ]</text>
-<text x="344.4" y="193.5" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5" font-weight="700">Firewall</text>
-<text x="571.2" y="193.5" textLength="403.2" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">no active ufw, firewalld or nftables rules found</text>
 <text x="25.2" y="211.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="211.5" textLength="134.4" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Gateway hostname</text>
 <text x="285.6" y="211.5" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">[ok  ]</text>
-<text x="344.4" y="211.5" textLength="126" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5" font-weight="700">CA certificates</text>
-<text x="571.2" y="211.5" textLength="285.6" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">/etc/ssl/certs/ca-certificates.crt</text>
+<text x="344.4" y="211.5" textLength="67.2" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5" font-weight="700">Firewall</text>
+<text x="571.2" y="211.5" textLength="403.2" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">no active ufw, firewalld or nftables rules found</text>
 <text x="25.2" y="229.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="229.5" textLength="159.6" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">Admin panel address</text>
+<text x="285.6" y="229.5" textLength="50.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">[ok  ]</text>
+<text x="344.4" y="229.5" textLength="126" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5" font-weight="700">CA certificates</text>
+<text x="571.2" y="229.5" textLength="285.6" lengthAdjust="spacingAndGlyphs" fill="#f4f4f5">/etc/ssl/certs/ca-certificates.crt</text>
 <text x="25.2" y="247.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>
 <text x="50.4" y="247.5" textLength="126" lengthAdjust="spacingAndGlyphs" fill="#b4b4bd">TLS certificate</text>
 <text x="25.2" y="265.5" textLength="8.4" lengthAdjust="spacingAndGlyphs" fill="#3fb950">✓</text>

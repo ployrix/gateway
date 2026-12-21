@@ -3,6 +3,7 @@ import type { Schema } from './completion';
 import { docText } from './format';
 import { parseDoc, pretty, summarize, type Doc } from './gwconfig';
 import { syntaxError, type SyntaxProblem } from './jsonpath';
+import { isStaleBase } from './versions';
 
 /** A validation error at a path of the document (`routes[0].hosts`; empty for the whole document). */
 export type CheckError = { path: string; message: string };
@@ -107,7 +108,7 @@ export class ConfigDraft {
       await this.load();
       return r.version;
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) this.conflict = true;
+      if (e instanceof ApiError && isStaleBase(e)) this.conflict = true;
       else this.applyError = errorMessage(e);
       return null;
     } finally {

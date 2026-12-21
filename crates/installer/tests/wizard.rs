@@ -449,10 +449,23 @@ fn enter_and_tab_move_between_fields_before_leaving_a_step() {
     assert_eq!(app.focus, 0);
     press(app, KeyCode::Up);
     assert_eq!(app.focus, 1);
-    // Backspace edits the focused field only.
+    // A field entered from the keyboard has its value selected: Backspace
+    // clears it, as in any text field; End then Backspace edits it.
+    press(app, KeyCode::Backspace);
+    assert_eq!(app.fields[1].value.as_str(), "");
+    typed(app, "9443");
     press(app, KeyCode::Backspace);
     assert_eq!(app.fields[1].value.as_str(), "944");
-    assert_eq!(app.fields[0].value.as_str(), "");
+    press(app, KeyCode::Tab);
+    press(app, KeyCode::BackTab);
+    press(app, KeyCode::End);
+    typed(app, "3");
+    assert_eq!(app.fields[1].value.as_str(), "9443");
+    assert_eq!(
+        app.fields[0].value.as_str(),
+        "",
+        "only the focused field changed"
+    );
 }
 
 #[test]
@@ -1114,6 +1127,11 @@ fn smtp_settings_are_checked_and_off_forgets_them() {
     // Off forgets the settings and the password.
     next_back(app, Step::Smtp);
     set(app, 4, SMTP_PW);
+    // In the field being edited ← moves the cursor; Tab selects the next
+    // field's value, and there ← changes the choice.
+    press(app, KeyCode::Left);
+    assert_eq!(app.choice, 1, "← moved the cursor");
+    press(app, KeyCode::Tab);
     press(app, KeyCode::Left);
     next(app, Step::Sites);
     assert!(app.answers.smtp.is_none() && app.secrets.smtp_password.is_none());
@@ -1242,6 +1260,7 @@ fn the_preview_matches_the_answers_and_the_installation_record() {
         "Owner          owner@example.com (two-factor on)",
         "Email          smtp.example.com",
         "Ports          80 (HTTP), 443 (HTTPS), 9443 (admin panel, loopback)",
+        "Management     the panel, and root's socket /run/ployrix-gateway-admin/root.sock (no token)",
         "If any step fails, every change is undone.",
     ] {
         assert!(p.contains(line), "the preview lacks {line:?}:\n{p}");
@@ -1269,6 +1288,11 @@ fn the_preview_matches_the_answers_and_the_installation_record() {
     next(&mut w.app, Step::Summary);
     let s = screen(&w.app);
     assert!(s.contains("Open https://admin.example.com and sign in as owner@example.com."));
+    // Root's socket is on in panel mode too: the terminal UI needs no panel.
+    assert!(
+        s.contains("Or on this server, without the panel: sudo ployrix-gateway manage (no token)"),
+        "{s}"
+    );
 }
 
 #[test]
@@ -1523,4 +1547,283 @@ async fn a_service_that_does_not_start_is_undone_with_its_account() {
     );
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&b);
+}
+
+// ---- Editing, scrolling, buttons and the live installation ----
+
+fn screen_at(app: &App, w: u16, h: u16) -> (String, ratatui::buffer::Buffer) {
+    let backend = ratatui::backend::TestBackend::new(w, h);
+    let mut t = ratatui::Terminal::new(backend).expect("terminal");
+    t.draw(|f| app.draw(f)).expect("draw");
+    let buf = t.backend().buffer().clone();
+    let text = buf
+        .content()
+        .chunks(usize::from(w))
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, buf)
+}
+
+/// Where `needle` starts on screen (column, row).
+fn find_text(text: &str, needle: &str) -> Option<(u16, u16)> {
+    text.lines().enumerate().find_map(|(y, l)| {
+        l.find(needle).map(|b| {
+            (
+                u16::try_from(l[..b].chars().count()).expect("x"),
+                u16::try_from(y).expect("y"),
+            )
+        })
+    })
+}
+
+fn press_at(app: &mut App, x: u16, y: u16) -> Action {
+    app.mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn with(app: &mut App, code: KeyCode, m: KeyModifiers) {
+    app.key(KeyEvent::new(code, m));
+}
+
+#[test]
+fn a_field_edits_at_its_cursor_by_grapheme_and_word() {
+    let mut w = wizard("cursor");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Hostname);
+    assert_eq!(app.fields[0].value.as_str(), "node-from-etc");
+    assert!(
+        app.fields[0].all_selected(),
+        "entered with its value selected"
+    );
+    // Typing replaces the selected value.
+    typed(app, "gw-ğ1");
+    assert_eq!(app.fields[0].value.as_str(), "gw-ğ1");
+    // ← moves over the whole ğ; text goes in at the cursor.
+    press(app, KeyCode::Left);
+    press(app, KeyCode::Left);
+    typed(app, "x");
+    assert_eq!(app.fields[0].value.as_str(), "gw-xğ1");
+    press(app, KeyCode::Delete);
+    assert_eq!(app.fields[0].value.as_str(), "gw-x1");
+    press(app, KeyCode::Home);
+    typed(app, "a");
+    assert_eq!(app.fields[0].value.as_str(), "agw-x1");
+    with(app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+    with(app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(
+        app.fields[0].value.as_str(),
+        "agw-",
+        "Ctrl+W deletes the word before"
+    );
+    with(app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    with(app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    assert_eq!(app.fields[0].value.as_str(), "");
+    // A paste goes in at the cursor too.
+    typed(app, "gw1");
+    press(app, KeyCode::Left);
+    app.paste("-a");
+    assert_eq!(app.fields[0].value.as_str(), "gw-a1");
+    // The cursor shows on screen as a reversed cell at its place.
+    let (text, buf) = screen_at(app, 120, 40);
+    let (x, y) = find_text(&text, "gw-a1").expect("value on screen");
+    let cell = &buf[(x + 4, y)];
+    assert_eq!(cell.symbol(), "1");
+    assert!(
+        cell.modifier.contains(Modifier::REVERSED),
+        "the cursor is on the 1"
+    );
+    // A click on the value puts the cursor where it lands.
+    assert_eq!(press_at(app, x + 1, y), Action::None);
+    typed(app, "z");
+    assert_eq!(app.fields[0].value.as_str(), "gzw-a1");
+}
+
+#[test]
+fn a_secret_field_moves_its_cursor_without_showing_the_text() {
+    let mut w = wizard("secret-cursor");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Password);
+    app.paste("correct horse battery");
+    press(app, KeyCode::Home);
+    typed(app, "x");
+    assert_eq!(app.secrets.admin_password.as_str(), "");
+    assert_eq!(app.fields[0].value.as_str(), "xcorrect horse battery");
+    let (text, _) = screen_at(app, 120, 40);
+    assert!(!text.contains("correct"), "masked");
+    assert!(text.contains(&"•".repeat(22)), "one dot per character");
+}
+
+#[test]
+fn a_short_terminal_scrolls_to_the_focused_field_and_says_there_is_more() {
+    let mut w = wizard("scroll");
+    let s = Script {
+        smtp: true,
+        ..PANEL_HOST_ACME
+    };
+    let app = &mut w.app;
+    // Two-factor at 80×24: the QR code does not fit, the key and the code
+    // field stay on screen.
+    drive_to(app, s, Step::Totp);
+    let (text, _) = screen_at(app, 80, 24);
+    assert!(text.contains("Code from your authenticator app"), "{text}");
+    assert!(text.contains("Key: "), "{text}");
+    assert!(text.contains("type the key below"), "{text}");
+    // Tall enough: the QR code is drawn.
+    let (tall, _) = screen_at(app, 120, 60);
+    assert!(
+        tall.contains('█') || tall.contains('▀'),
+        "QR drawn:\n{tall}"
+    );
+    assert!(!tall.contains("type the key below"));
+    // Email settings at 80×20: six fields do not fit; Tab to the last one
+    // scrolls it into view and the bottom row says there is more above.
+    drive_to(app, s, Step::Smtp);
+    press(app, KeyCode::Right);
+    let (top, _) = screen_at(app, 80, 20);
+    assert!(top.contains("▼ more below"), "{top}");
+    for _ in 0..5 {
+        press(app, KeyCode::Tab);
+        screen_at(app, 80, 20);
+    }
+    let (end, _) = screen_at(app, 80, 20);
+    assert!(
+        end.contains(app.fields[5].label),
+        "last field in view:\n{end}"
+    );
+    assert!(end.contains("▲ more above"), "{end}");
+    // PgUp goes back up.
+    press(app, KeyCode::PageUp);
+    press(app, KeyCode::PageUp);
+    let (again, _) = screen_at(app, 80, 20);
+    assert!(again.contains("▼ more below"), "{again}");
+}
+
+#[test]
+fn a_terminal_too_small_says_so_instead_of_drawing_a_broken_step() {
+    let w = wizard("small");
+    let (text, _) = screen_at(&w.app, 40, 10);
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("needs at least 50×16"), "{text}");
+    assert!(flat.contains("nothing has changed"), "{text}");
+}
+
+#[test]
+fn the_footer_buttons_press_their_keys() {
+    let mut w = wizard("buttons");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Mode);
+    let (text, _) = screen_at(app, 120, 40);
+    let (x, y) = find_text(&text, " Next ").expect("Next button");
+    assert_eq!(press_at(app, x + 1, y), Action::None);
+    assert_eq!(app.step, Step::Dirs, "Next went on");
+    let (text, _) = screen_at(app, 120, 40);
+    let (x, y) = find_text(&text, " Back ").expect("Back button");
+    press_at(app, x + 1, y);
+    assert_eq!(app.step, Step::Mode, "Back went back");
+    drive_to(app, PANEL_HOST_ACME, Step::Install);
+    let (text, _) = screen_at(app, 120, 40);
+    let (x, y) = find_text(&text, " Install ").expect("Install button");
+    assert_eq!(press_at(app, x + 1, y), Action::Install);
+    // Steps without fields name no field keys.
+    drive_to(app, PANEL_HOST_ACME, Step::Install);
+    for step in [Step::Firewall, Step::Dirs] {
+        let mut w = wizard("hints");
+        drive_to(&mut w.app, PANEL_HOST_ACME, step);
+        let (text, _) = screen_at(&w.app, 120, 40);
+        assert!(!text.contains("field"), "{step:?} names fields:\n{text}");
+        assert!(text.contains("Enter next"), "{step:?}");
+    }
+}
+
+#[test]
+fn the_install_step_says_what_runs_as_root_before_anything_changes() {
+    let mut w = wizard("as-root");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Install);
+    let (text, _) = screen_at(app, 160, 60);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for want in [
+        "Run as root, the installer will:",
+        "create the system accounts ployrix-gateway and ployrix-gw-admin",
+        "the services run as them,",
+        "/usr/local/bin/ployrix-gateway",
+        "ployrix-gateway.service and ployrix-gateway-admin.service",
+        "leave the firewall, DNS and every other service as they are",
+        "Nothing has changed yet.",
+    ] {
+        assert!(text.contains(want), "lacks {want:?}:\n{text}");
+    }
+    // A long summary value wraps under itself, not under the labels.
+    let (narrow, _) = screen_at(app, 80, 60);
+    let at = narrow
+        .lines()
+        .position(|l| l.contains("Management"))
+        .expect("management row");
+    let next = narrow.lines().nth(at + 1).expect("its continuation");
+    assert!(
+        next.starts_with(&" ".repeat(2 + 2 + 15)),
+        "continuation indented under the value: {next:?}"
+    );
+}
+
+#[test]
+fn while_installing_keys_only_get_a_note_and_a_failure_keeps_the_secrets() {
+    let mut w = wizard("live");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Install);
+    let password = app.secrets.admin_password.as_str().to_owned();
+    let job = app.begin_install();
+    assert!(app.installing);
+    assert!(
+        app.secrets.admin_password.is_empty(),
+        "the secrets went with the job"
+    );
+    assert_eq!(
+        ctrl(app, 'c'),
+        Action::None,
+        "Ctrl+C does not stop it halfway"
+    );
+    assert_eq!(press(app, KeyCode::Esc), Action::None);
+    assert_eq!(app.step, Step::Install);
+    assert!(
+        app.note
+            .as_deref()
+            .unwrap_or("")
+            .contains("cannot be stopped halfway")
+    );
+    app.log.push("WARNING: unverified".into());
+    app.log.push("Checking the release".into());
+    let (text, _) = screen_at(app, 120, 40);
+    assert!(text.contains("Installing ("), "{text}");
+    assert!(text.contains("› Checking the release"), "{text}");
+    assert!(!text.contains(" Back "), "no buttons while it runs");
+    // A failure: the message's lines on their own rows, the secrets back
+    // for another try.
+    app.end_install(
+        Err("the bundle is missing\nNothing was changed.".into()),
+        job,
+    );
+    assert!(!app.installing);
+    assert_eq!(app.secrets.admin_password.as_str(), password);
+    let (text, _) = screen_at(app, 120, 40);
+    assert!(
+        text.lines()
+            .any(|l| l.trim_end().ends_with("✗ the bundle is missing")),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|l| l.trim() == "Nothing was changed."),
+        "{text}"
+    );
+    assert!(text.contains("press i to try again"), "{text}");
+    assert!(
+        text.contains("✗ Checking the release"),
+        "the step it stopped at:\n{text}"
+    );
+    assert!(text.contains("! WARNING: unverified"), "{text}");
 }

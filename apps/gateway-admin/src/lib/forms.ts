@@ -6,10 +6,19 @@ import type { CertificateForm, ListenerForm, RouteForm, UpstreamForm } from './v
 export const ACTIONS = [
   { value: 'forward', label: 'Forward to an upstream' },
   { value: 'redirect_https', label: 'Redirect to HTTPS' },
+  { value: 'redirect', label: 'Redirect to a URL' },
   { value: 'respond', label: 'Answer with a status' },
   { value: 'static', label: 'Serve static files' },
   { value: 'php', label: 'Run PHP (FastCGI)' },
   { value: 'ai', label: 'AI Gateway (OpenAI-compatible)' },
+] as const;
+
+/** The statuses a redirect to a URL may send, with what each one tells the browser. */
+export const REDIRECT_CHOICES = [
+  { value: '302', label: '302 Found', hint: 'temporary; the default' },
+  { value: '307', label: '307 Temporary', hint: 'temporary, keeps the method and body' },
+  { value: '301', label: '301 Moved permanently', hint: 'browsers remember it' },
+  { value: '308', label: '308 Permanent', hint: 'permanent, keeps the method and body' },
 ] as const;
 
 export const BALANCING = [
@@ -33,6 +42,8 @@ export function routeToForm(i: Item | null, d: { tenant: string; listeners: stri
     action: i ? (str(a, 'type') || 'forward') : 'forward',
     upstream: str(a, 'upstream'),
     status: numStr(a.status),
+    to: str(a, 'to'),
+    keep_query: a.keep_query === true,
     root: str(a, 'root'),
     fpm: str(a, 'fpm'),
     ai_models: strs(a, 'models'),
@@ -46,6 +57,11 @@ export function formToRoute(original: Item | null, f: RouteForm): Item {
   let next: Item;
   if (f.action === 'forward') next = merge(base, { type: 'forward', upstream: f.upstream });
   else if (f.action === 'redirect_https') next = merge(base, { type: 'redirect_https', status: optNum(f.status) });
+  else if (f.action === 'redirect') {
+    // 302 is the gateway's default: written only when the document already names a status.
+    const status = f.status.trim() === '302' && base.status === undefined ? undefined : optNum(f.status);
+    next = merge(base, { type: 'redirect', to: (f.to ?? '').trim(), status, keep_query: f.keep_query ? true : undefined });
+  }
   else if (f.action === 'respond') next = merge(base, { type: 'respond', status: Number(f.status) });
   else if (f.action === 'static') next = merge(base, { type: 'static', root: f.root.trim() });
   else if (f.action === 'ai') next = merge(base, { type: 'ai', models: f.ai_models?.length ? [...f.ai_models] : undefined });
@@ -104,6 +120,7 @@ export function describeAction(a: unknown): string {
   const t = str(a, 'type');
   if (t === 'forward') return `forward to ${str(a, 'upstream') || '—'}`;
   if (t === 'redirect_https') return `redirect to HTTPS (${numStr(a.status) || '308'})`;
+  if (t === 'redirect') return `redirect to ${str(a, 'to') || '—'} (${numStr(a.status) || '302'}${a.keep_query === true ? ', keeps the query' : ''})`;
   if (t === 'respond') return `answer ${numStr(a.status)}`;
   if (t === 'static') return `static files ${str(a, 'root')}`;
   if (t === 'php') return `PHP ${str(a, 'root')}`;

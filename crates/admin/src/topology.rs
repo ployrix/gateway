@@ -364,6 +364,11 @@ pub fn lines(v: &Value) -> Vec<Line> {
                                 Some(s) => format!("{kind} {s}"),
                                 None => kind.clone(),
                             },
+                            "redirect" => format!(
+                                "redirect {} {}",
+                                a["status"].as_u64().unwrap_or(302),
+                                text(&a["to"])
+                            ),
                             "" => "?".into(),
                             _ => kind.clone(),
                         },

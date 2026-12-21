@@ -3543,7 +3543,40 @@
           "additionalProperties": false
         },
         {
-          "description": "Answer with this status and its reason phrase (for example 500 for a Kubernetes route whose backends do not resolve).",
+          "description": "Redirect to one fixed absolute URL (another site, a file on a code host). The target is this document's: nothing of the request goes into it but, with `keep_query`, its query string.",
+          "type": "object",
+          "required": [
+            "to",
+            "type"
+          ],
+          "properties": {
+            "keep_query": {
+              "description": "Appends the request's query string to `to` (after `&` when `to` has a query). Not with a fragment in `to`.",
+              "type": "boolean"
+            },
+            "status": {
+              "description": "301, 302 (the default), 307 or 308. 307 and 308 keep the method and body.",
+              "default": 302,
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "to": {
+              "description": "`https://` or `http://`, a lower-case host or IP address, an optional port, path, query and fragment; printable ASCII without spaces or backslashes, at most [`bounds::MAX_REDIRECT_URL_LEN`] bytes.",
+              "type": "string",
+              "maxLength": 2048
+            },
+            "type": {
+              "type": "string",
+              "enum": [
+                "redirect"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Answer with this status and its reason phrase (for example 500 for a Kubernetes route whose backends do not resolve). Not a redirect status (301, 302, 303, 307, 308): those need the `redirect` action.",
           "type": "object",
           "required": [
             "status",

@@ -297,10 +297,16 @@ async fn upgrade<H: Health>(
         key: Some(public),
         ..apply::Trust::default()
     };
-    let r = apply::upgrade(host, &work, &trust, health, &mut log).await;
+    let r = apply::upgrade_noting(host, &work, &trust, health, &mut log).await;
     let _ = std::fs::remove_dir_all(&work);
     let _ = std::fs::remove_dir_all(host_dir.join(host::STAGING_DIR));
-    r.map(|()| format!("{installed} → {} installed and healthy", manifest.version))
+    r.map(|notes| {
+        let mut done = format!("{installed} → {} installed and healthy", manifest.version);
+        for n in notes {
+            done.push_str(&format!("; note: {n}"));
+        }
+        done
+    })
 }
 
 /// Changes the gateway's route sources. `from_panel`: the panel asked

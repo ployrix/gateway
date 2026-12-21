@@ -9,7 +9,8 @@
     "dev": "ASTRO_TELEMETRY_DISABLED=1 astro dev",
     "build": "node scripts/check-tr-links.mjs && ASTRO_TELEMETRY_DISABLED=1 astro build",
     "preview": "ASTRO_TELEMETRY_DISABLED=1 astro preview",
-    "check-tr-links": "node scripts/check-tr-links.mjs"
+    "check-tr-links": "node scripts/check-tr-links.mjs",
+    "make-icons": "node scripts/make-icons.mjs"
   },
   "dependencies": {
     "@astrojs/markdown-satteri": "0.5.0",

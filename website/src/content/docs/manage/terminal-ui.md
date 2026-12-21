@@ -7,7 +7,7 @@ description: Manage a gateway from a full-screen terminal with ployrix-gateway m
 
 ## Start it
 
-On a server installed in terminal mode, no token is needed:
+On the server itself, in panel mode and in terminal mode alike, no token is needed:
 
 ```bash
 sudo ployrix-gateway manage
@@ -15,7 +15,7 @@ sudo ployrix-gateway manage
 
 This connects to root's socket, `/run/ployrix-gateway-admin/root.sock`, which admits only root.
 
-From another computer, or in panel mode, use an API token ([how to get one](/guides/cli-token/)):
+A token is for remote use. From another computer, use an API token ([how to get one](/guides/cli-token/)):
 
 ```bash
 export PLOYRIX_GATEWAY_TOKEN_FILE=~/.config/ployrix/gateway.token   # mode 600

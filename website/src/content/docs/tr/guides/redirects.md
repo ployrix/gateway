@@ -13,6 +13,7 @@ HTTPS üzerinden bir site sunan bir gateway'e ihtiyacınız var ([Siteyi HTTPS a
 |---|---|---|
 | Aynı host'ta `http://...` adresinden `https://...` adresine | `redirect_https` eylemi | Varsayılan `308`. `status` değerini `301`, `302`, `307` ya da `308` yapabilirsiniz. |
 | Başka bir host ya da başka bir origin | `redirect` middleware'i | `to` yeni origin'i belirtir. Path ve sorgu korunur. |
+| Tek bir path'ten başka bir yerdeki sabit bir adrese (bir indirme, taşınmış bir sayfa) | `redirect` eylemi | `to` tam adrestir. Varsayılan `302`; `keep_query` ile yalnızca sorgu eklenir. Bkz. [Yönlendirme](/tr/configure/routing/#yönlendirme-ve-sabit-cevaplar). |
 
 Durum kodları arasındaki farklar: `301` ve `308` kalıcıdır; tarayıcılar ve arama motorları bunları hatırlar. `302` ve `307` geçicidir. `307` ve `308` istek yöntemini korur (`POST` yine `POST` kalır); `301` ve `302` bazı tarayıcılarda `POST`'u `GET`'e çevirebilir. Emin değilseniz varsayılan `308`'i kullanın.
 

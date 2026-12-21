@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { otherRows } from '../../lib/rows';
   import ConfirmDelete from '../../components/ConfirmDelete.svelte';
   import DataTable from '../../components/DataTable.svelte';
   import Field from '../../components/Field.svelte';
@@ -81,7 +82,7 @@
   const dirty = $derived(open && opened !== '' && snapshot() !== opened);
 
   const hosts = $derived(splitList(hostsText));
-  const others = $derived(rows.filter((r) => r !== editing));
+  const others = $derived(otherRows(rows, editing));
   const errors = $derived(validateCertificate({ ...f, hosts }, { otherNames: others.map((r) => str(r.item, 'name')), otherHosts: others.flatMap((r) => strs(r.item, 'hosts')) }));
   const shown = $derived(tried ? errors : {});
 

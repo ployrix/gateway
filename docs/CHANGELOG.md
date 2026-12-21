@@ -3,6 +3,37 @@
 ## 0.1.0-beta.1 (unreleased)
 First public release, a beta. The first part lists the latest changes; everything developed before the first tag follows, by area.
 
+### Host account commands
+- `ployrix-gateway-admin user disable|enable|remove <email>` on the panel's host, for terminal mode where nobody signs in to the web panel. They keep the panel's last-owner rule (the last enabled person's owner stays; the terminal account is not counted and cannot be targeted), `disable` ends the account's sessions and revokes its API tokens, `remove` asks for the address again or needs `--yes` off a terminal, and each is audited as `local-cli`.
+
+### Routes
+- A `respond` route's answer carries the route's `response_headers`, as forward, static and PHP answers do; CONFIGURATION.md says which answers get them (the access checks' refusals and an unreachable upstream get only `security_headers`).
+- New `redirect` action: one route sends a fixed 301, 302 (default), 307 or 308 to an absolute `https://` or `http://` URL (`{"type": "redirect", "to": "https://…", "keep_query": false}`), for example `get.example.com/gateway` to an install script on a code host. The URL is checked (absolute, lower-case host, printable ASCII, no backslash or user info, at most 2,048 bytes) and fixed by the document; only the query, with `keep_query`, comes from the request.
+- A `respond` action with a redirect status (301, 302, 303, 307, 308) is refused: it answered with no `Location`. A document stored by an earlier release still loads, with a warning that names the `redirect` action.
+
+### Terminal UI without the panel
+- Panel-mode installations open root's socket too (`ployrix-gateway-admin serve --root-socket /run/ployrix-gateway-admin/root.sock`), so `sudo ployrix-gateway manage` and the CLI work on the server with no API token in both modes; terminal mode differs only by `--no-web` and no TCP listener. A token is for managing from elsewhere. `upgrade` and `repair` rewrite the admin unit, so an earlier panel installation gains the socket with either; the installer's health check asks the panel on its port and on the socket. The installer's review, summary and `status` say so for panel mode.
+- The last-owner guards (disable, demote, remove) no longer count the terminal-management account: next to it, two owners disabling each other at once cannot both succeed. ACC-003 is critical when the web panel is on and no enabled person's owner is left; only in terminal mode (`--no-web`) is the terminal account alone ok.
+- `upgrade` names, at the end, an admin unit with changes of the operator's that it rewrote: the `.bak` copy and the options the new unit has not (`repair` names them too); options of your own belong in a drop-in.
+- The live traffic stream (`GET /api/v1/traffic/stream`, the terminal UI's Traffic screen) works on root's socket: it refused every request there with `the API token was refused` because it looked only for a session or a bearer token. The connection is the credential (the kernel reported root when it connected); while the stream is open it ends once the terminal account is gone, disabled or no longer grants `read`. Another uid on the socket is still refused. This affected terminal-mode installations of 0.1.0-beta.1 too.
+- `repair`, and a reinstall that keeps panel data, revoke any API token of the terminal-management account in panel mode as well. The security posture counts that account as no person's owner (ACC-003 still recommends a second owner when one person owns the panel), and TRM-001 judges panel installations with root's socket as it judges terminal ones.
+
+### Admin panel
+- Overview answers three questions first: is traffic flowing, does anything need attention, what changed last. Upstream health shows healthy, unhealthy and unchecked targets apart; unchecked is not a failure. Status cards lead to the filtered details, and live refresh keeps focus, filters and open panels.
+- Navigation groups everyday work under plain labels; API Gateway and WAF stay distinct; deep links and the search shortcut keep working.
+- Configuration edits show what will change before they go live; a refused document names the field or route and says the running version is still serving. Leaving Configuration with unapplied edits asks first, from a link, the command palette, Back or a typed address.
+- Editing an existing upstream, listener or certificate no longer fails as conflicting with itself; the first rollback entry no longer targets a version that was refused; with Docker discovery on, the panel no longer offers forms or Undo that the gateway would refuse.
+- The certificate count includes issued ACME certificates, so a server that uses ACME alone no longer warns that no certificate is loaded.
+- The route form offers the `redirect` action and refuses a `respond` status of 301, 302, 303, 307 or 308.
+
+### Terminal UI
+- Text fields edit like text fields: cursor movement, word moves, delete, cut and paste, Unicode by grapheme; typing over a selected value replaces it.
+- Mouse works inside dialogs, clicks outside a dialog no longer reach the screen behind it, and right-click opens a row's menu.
+- Ctrl-K opens a command palette with fuzzy search; it lists only what the credential may do and shows each command's key.
+- A form whose request the API refuses comes back with what was typed and the error; confirmations start on Cancel; help scrolls on short terminals; colours fall back to 256 colours, 16 colours or NO_COLOR.
+- The route form and domain wizard offer the `redirect` action; Overview counts issued ACME certificates.
+- The installer wizard edits like the rest of the terminal UI, scrolls long steps and shows live install progress.
+
 ### Installer fixes from a real systemd run
 - The installer's look at kept panel data (the summary and the install's read) reads `admin.key` only up to 64 KiB and copies `admin.db` and `admin.db-wal` only up to 1 GiB each, judged through the opened descriptor and bounded while copying (a file that grows past the limit is refused too); the refusal names the file, the limit and `--fresh`. Each of them must also have one name (no hard link) and belong to `ployrix-gw-admin` (when that account does not exist yet, the user id the uninstall recorded) or root.
 - A reuse hands each country database in `/var/lib/ployrix-gateway-geoip` back exactly as the panel's own download leaves it, `ployrix-gw-admin:ployrix-gw-admin` 0644: a file of the gateway's group with mode 0640 ended in the panel's group at 0640, which the gateway could not read.

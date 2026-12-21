@@ -26,7 +26,7 @@
   }
 </script>
 
-<PageHeader title="Overview" crumbs={[{ label: 'Web application firewall', href: '#/security/waf/overview' }]}
+<PageHeader title="Firewall status" crumbs={[{ label: 'Web application firewall', href: '#/security/waf/overview' }]}
   description="OWASP CRS through Ployrix's Coraza engine, as an optional hop in front of the routes you choose. The gateway itself inspects nothing; the WAF is its own container.">
   {#snippet actions()}
     <button class="btn btn-sm" onclick={() => void store.reload(false)} disabled={store.status.loading}><Icon name="refresh" class="size-3.5" />Reload</button>

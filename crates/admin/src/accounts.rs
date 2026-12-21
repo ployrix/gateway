@@ -32,6 +32,35 @@ pub fn is_terminal_account(email: &str) -> bool {
     email.trim().eq_ignore_ascii_case(TERMINAL_ACCOUNT)
 }
 
+/// After a change in `tx` (its write already made, so concurrent changes
+/// are serialized behind it): whether an enabled owner is left and, when
+/// the change was to a person's owner (`person`), an enabled owner account
+/// of a person. The terminal account (root's socket, in panel mode too)
+/// signs in to no panel, so two people demoting, disabling or removing
+/// each other cannot both succeed because it is there.
+pub async fn owners_left(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    person: bool,
+) -> Result<bool> {
+    let owners: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled = 0")
+            .fetch_one(&mut **tx)
+            .await?;
+    if owners == 0 {
+        return Ok(false);
+    }
+    if !person {
+        return Ok(true);
+    }
+    let people: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled = 0 AND lower(trim(email)) <> ?",
+    )
+    .bind(TERMINAL_ACCOUNT)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(people > 0)
+}
+
 /// A key that guards a secret (a password, a code) keeps its failures until
 /// it has been quiet this long or a success clears it. With the blocks
 /// below, a key that keeps failing gets about a hundred tries a day.
@@ -415,35 +444,57 @@ impl Store {
         Ok(())
     }
 
+    /// Disables or enables an account, held to [`owners_left`] as the
+    /// panel's disable is: the last enabled owner of a person is not
+    /// disabled. Sessions and tokens are the caller's to end.
+    pub async fn set_disabled(&self, user_id: i64, disabled: bool) -> Result<()> {
+        let person = self.is_persons_owner(user_id).await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE users SET disabled = ? WHERE id = ?")
+            .bind(i64::from(disabled))
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        if !owners_left(&mut tx, person).await? {
+            return Err(StoreError::Other(
+                "the last owner cannot be disabled".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn set_role(&self, user_id: i64, role: Role) -> Result<()> {
+        let person = self.is_persons_owner(user_id).await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE users SET role = ? WHERE id = ?")
             .bind(role.as_str())
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        let owners: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled = 0")
-                .fetch_one(&mut *tx)
-                .await?;
-        if owners == 0 {
+        if !owners_left(&mut tx, person).await? {
             return Err(StoreError::Other("the last owner cannot be demoted".into()));
         }
         tx.commit().await?;
         Ok(())
     }
 
+    /// Whether `user_id` is an enabled owner account of a person (not the
+    /// terminal account): changes to one are held to [`owners_left`].
+    pub async fn is_persons_owner(&self, user_id: i64) -> Result<bool> {
+        Ok(self.user(user_id).await?.is_some_and(|u| {
+            u.role == Role::Owner && !u.disabled && !is_terminal_account(&u.email)
+        }))
+    }
+
     pub async fn delete_user(&self, user_id: i64) -> Result<()> {
+        let person = self.is_persons_owner(user_id).await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        let owners: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled = 0")
-                .fetch_one(&mut *tx)
-                .await?;
-        if owners == 0 {
+        if !owners_left(&mut tx, person).await? {
             return Err(StoreError::Other("the last owner cannot be removed".into()));
         }
         tx.commit().await?;
@@ -1268,6 +1319,46 @@ mod tests {
         let r = s.revoke_every_way_in().await.expect("revoked");
         assert_eq!((r.sessions, r.resets, r.invites), (1, 1, 0));
         assert!(s.sessions_of(u.id).await.expect("q").is_empty());
+    }
+
+    /// The terminal account (root's socket, in panel mode too) is no
+    /// owner a person signs in with: the last person's owner cannot be
+    /// demoted or removed because it is there.
+    #[tokio::test]
+    async fn the_last_persons_owner_stays_next_to_the_terminal_account() {
+        let s = store("last-owner").await;
+        let a = s
+            .create_user("a@example.com", "a long enough password 1", Role::Owner)
+            .await
+            .expect("user");
+        s.ensure_terminal_account().await.expect("terminal");
+        let e = s.set_role(a.id, Role::Viewer).await.expect_err("demote");
+        assert!(e.to_string().contains("last owner"), "{e}");
+        let e = s.delete_user(a.id).await.expect_err("delete");
+        assert!(e.to_string().contains("last owner"), "{e}");
+        assert_eq!(
+            s.user(a.id).await.expect("q").expect("kept").role,
+            Role::Owner
+        );
+        // With a second person's owner, one of them may go.
+        let b = s
+            .create_user("b@example.com", "a long enough password 2", Role::Owner)
+            .await
+            .expect("user");
+        s.set_role(a.id, Role::Viewer).await.expect("demoted");
+        s.set_role(b.id, Role::Viewer)
+            .await
+            .expect_err("now the last");
+        s.delete_user(a.id).await.expect("removed");
+        // Changes to others stay possible with no person's owner involved.
+        let c = s
+            .create_user("c@example.com", "a long enough password 3", Role::Viewer)
+            .await
+            .expect("user");
+        s.set_role(c.id, Role::Operator)
+            .await
+            .expect("not an owner");
+        s.delete_user(c.id).await.expect("not an owner");
     }
 
     async fn store(tag: &str) -> Store {

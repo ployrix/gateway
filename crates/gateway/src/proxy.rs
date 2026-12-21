@@ -842,7 +842,7 @@ async fn act<'a>(
 ) -> Outcome<'a> {
     match &*route.action {
         Action::Respond(code) => (
-            without_forbidden_body(status(*code), req.method()),
+            without_forbidden_body(with_response_headers(status(*code), route), req.method()),
             rid,
             None,
             None,
@@ -861,7 +861,7 @@ async fn act<'a>(
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             );
-            let r = without_forbidden_body(r, req.method());
+            let r = without_forbidden_body(with_response_headers(r, route), req.method());
             (r, rid, None, None, Some(&route.metrics))
         }
         Action::RedirectHttps { status: code } => {
@@ -872,6 +872,40 @@ async fn act<'a>(
                     *r.status_mut() = *code;
                     r.headers_mut().insert(header::LOCATION, loc);
                     r
+                }
+                Err(_) => status(StatusCode::BAD_REQUEST),
+            };
+            (resp, rid, None, None, Some(&route.metrics))
+        }
+        Action::Redirect {
+            status: code,
+            location,
+            keep_query,
+        } => {
+            // Only the query can come from the request, and only after the
+            // document's own URL: the target's scheme, host and path are
+            // fixed, so the route cannot be used as an open redirect.
+            let loc = match req.uri().query().filter(|q| *keep_query && !q.is_empty()) {
+                None => Ok(location.clone()),
+                Some(q) => {
+                    let sep = if location.as_bytes().contains(&b'?') {
+                        '&'
+                    } else {
+                        '?'
+                    };
+                    let mut v = Vec::with_capacity(location.len() + 1 + q.len());
+                    v.extend_from_slice(location.as_bytes());
+                    v.push(sep as u8);
+                    v.extend_from_slice(q.as_bytes());
+                    HeaderValue::from_bytes(&v)
+                }
+            };
+            let resp = match loc {
+                Ok(loc) => {
+                    let mut r = Response::new(empty());
+                    *r.status_mut() = *code;
+                    r.headers_mut().insert(header::LOCATION, loc);
+                    with_response_headers(r, route)
                 }
                 Err(_) => status(StatusCode::BAD_REQUEST),
             };
@@ -1086,6 +1120,20 @@ pub(crate) async fn execute(
         }
         _ => (status(StatusCode::NOT_IMPLEMENTED), None, None),
     }
+}
+
+/// A response the route's action made itself (`respond`, `redirect`) with
+/// the route's `response_headers`, as every other action's response has
+/// them. Applied over the gateway's defaults, so a route can replace
+/// them; the security headers come later, in `route_tail`.
+fn with_response_headers(
+    mut resp: Response<Body>,
+    route: &crate::router::CompiledRoute,
+) -> Response<Body> {
+    if let Some(mw) = &route.middlewares {
+        mw.apply_response_headers(resp.headers_mut());
+    }
+    resp
 }
 
 /// What a route does to its action's response: its error pages, its

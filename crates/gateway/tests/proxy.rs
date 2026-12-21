@@ -1224,6 +1224,97 @@ async fn head_on_a_respond_route_announces_the_get_length() {
     }
 }
 
+/// A `respond` route's answers carry its `response_headers` (set and
+/// removed) and its security headers, with and without a body, and an
+/// error status keeps them on its error page too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn respond_routes_get_their_response_headers() {
+    let mw = json!({"response_headers": {"X-Served-By": "edge", "Cache-Control": "public, max-age=60"},
+                    "security_headers": {"profile": "standard"}});
+    let (_gw, client) = start(json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "routes": [
+            {"id": "text", "tenant": "t", "listeners": ["web"], "hosts": ["text.test"],
+             "middlewares": mw, "action": {"type": "respond", "status": 200, "body": "hi\n"}},
+            {"id": "plain", "tenant": "t", "listeners": ["web"], "hosts": ["plain.test"],
+             "middlewares": mw, "action": {"type": "respond", "status": 200}},
+            {"id": "down", "tenant": "t", "listeners": ["web"], "hosts": ["down.test"],
+             "middlewares": mw, "action": {"type": "respond", "status": 503}},
+            {"id": "bare", "tenant": "t", "listeners": ["web"], "hosts": ["bare.test"],
+             "middlewares": {"response_headers": {"X-Content-Type-Options": ""}},
+             "action": {"type": "respond", "status": 200, "body": "hi\n"}}
+        ]
+    }))
+    .await;
+    for host in ["text.test", "plain.test"] {
+        let (code, _, h) = client.get(host, "/").await;
+        assert_eq!(code, StatusCode::OK, "{host}");
+        assert_eq!(h["x-served-by"], "edge", "{host}");
+        assert_eq!(h["cache-control"], "public, max-age=60", "{host}");
+        assert_eq!(h["x-frame-options"], "SAMEORIGIN", "{host}");
+    }
+    let (code, _, h) = client.get("down.test", "/").await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(h["x-served-by"], "edge");
+    assert_eq!(h["x-frame-options"], "SAMEORIGIN");
+    // An error page is never cached, whatever the route asks.
+    assert_eq!(h["cache-control"], "no-store");
+    let (code, body, h) = client.get("bare.test", "/").await;
+    assert_eq!((code, body.as_str()), (StatusCode::OK, "hi\n"));
+    assert!(h.get("x-content-type-options").is_none(), "{h:?}");
+}
+
+/// A `redirect` route sends its fixed URL as `Location` with its status,
+/// whatever the request's path, host header or query asks; with
+/// `keep_query` the request's query is appended, after the URL's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_route_sends_its_fixed_url() {
+    let (_gw, client) = start(json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "routes": [
+            {"id": "get", "tenant": "t", "listeners": ["web"], "hosts": ["get.test"],
+             "path_prefix": "/gateway", "path_exact": true,
+             "middlewares": {"response_headers": {"X-Served-By": "edge"}},
+             "action": {"type": "redirect", "to": "https://github.com/o/r/raw/main/install.sh"}},
+            {"id": "keep", "tenant": "t", "listeners": ["web"], "hosts": ["keep.test"],
+             "action": {"type": "redirect", "to": "https://example.com/s?x=1",
+                        "status": 308, "keep_query": true}},
+            {"id": "keep-bare", "tenant": "t", "listeners": ["web"], "hosts": ["bare.test"],
+             "action": {"type": "redirect", "to": "http://example.com", "status": 301,
+                        "keep_query": true}}
+        ]
+    }))
+    .await;
+    let install = "https://github.com/o/r/raw/main/install.sh";
+    for path in ["/gateway", "/gateway?to=https://evil.test/"] {
+        let (code, body, h) = client.get("get.test", path).await;
+        assert_eq!(code, StatusCode::FOUND, "{path}");
+        assert_eq!(h["location"], install, "{path}");
+        assert_eq!(h["x-served-by"], "edge");
+        assert!(body.is_empty(), "{body}");
+    }
+    // Another path of the host is not this route.
+    let (code, _, h) = client.get("get.test", "/gateway/x").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert!(h.get("location").is_none());
+    let (code, _, h) = client
+        .send("get.test", Method::HEAD, "/gateway", Bytes::new(), &[])
+        .await;
+    assert_eq!(code, StatusCode::FOUND);
+    assert_eq!(h["location"], install);
+
+    let (code, _, h) = client.get("keep.test", "/any/path?a=1&b=%2F").await;
+    assert_eq!(code, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(h["location"], "https://example.com/s?x=1&a=1&b=%2F");
+    let (_, _, h) = client.get("keep.test", "/").await;
+    assert_eq!(h["location"], "https://example.com/s?x=1");
+    let (code, _, h) = client.get("bare.test", "/p?q=2").await;
+    assert_eq!(code, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(h["location"], "http://example.com?q=2");
+}
+
 /// A stored document whose listener trusts every peer as a proxy without
 /// `trust_all_peers` (refused for new writes) is served trusting none:
 /// a client cannot name an address its allow list accepts.

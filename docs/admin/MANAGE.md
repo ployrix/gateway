@@ -13,15 +13,18 @@ ployrix-gateway manage                                              # http://127
 ployrix-gateway manage --url https://gw-admin.example.com --ca-file ca.pem
 ```
 
-On a server installed in terminal mode (INSTALLER.md, "Modes") nothing
-needs setting up: `sudo ployrix-gateway manage` connects to root's socket,
-`/run/ployrix-gateway-admin/root.sock`, with no token; the panel admits the
-connection because the kernel reports the peer is root. The socket is used
+On the server itself nothing needs setting up, in panel mode and in
+terminal mode alike (INSTALLER.md, "Modes"): `sudo ployrix-gateway manage`
+connects to root's socket, `/run/ployrix-gateway-admin/root.sock`, with no
+token; the panel admits the connection because the kernel reports the peer
+is root, and acts as the terminal-management account. The socket is used
 only when no `--url`, `--token-file`, `$PLOYRIX_GATEWAY_URL`,
 `$PLOYRIX_GATEWAY_TOKEN` or `$PLOYRIX_GATEWAY_TOKEN_FILE` is given. Without
-sudo the socket refuses the connection.
+sudo the socket refuses the connection, and so it does for the panel's own
+service account.
 
-Elsewhere, create the token in the panel under Security → API tokens. Give it only the
+A token is for managing from elsewhere (another machine, or the panel's
+address through an SSH tunnel): create it in the panel under Security → API tokens. Give it only the
 scopes you need: `read` shows the screens, `config_write` allows route edits
 and rollbacks, `audit`, `users` and `settings` add those sections. A token
 changes in the configuration what its scopes allow, whoever made it: the
@@ -77,10 +80,17 @@ lists. Status words are coloured: green healthy/`ok`/`yes`, amber warning,
 unknown or expiring, red `DOWN`, critical, expired, `no` and any non-zero
 5xx count; passed Doctor checks are dimmed and listed after the findings
 that need attention. Times are UTC dates (`YYYY-MM-DD HH:MM`). The
-colours are the admin panel's: the logo heads the sidebar on terminals of
-at least 22 rows and 110 columns. Between 60 and 110 columns the sidebar
-narrows to a rail of keys and initials (the main area's title names the
-screen); below 60 the screens are one line at the top. The sidebar has its own ground with white entries; the
+colours are the admin panel's. A header line names the panel's address,
+whether it answers (`● connected`, `▲ stale N s`, `✕ unreachable`), the
+gateway's state and revision, and `⏸ PAUSED` while refreshing is paused;
+every state is a word as well as a colour. The logo heads the sidebar on
+terminals of at least 22 rows and 110 columns; from 76 to 110 columns the
+sidebar lists the screens by name without it, from 56 to 76 it narrows to
+a rail of keys and initials (the main area's title names the screen), and
+below 56 the screens are one line at the top. From 151 columns a details
+panel beside the table shows every column of the selected row and the
+screen's actions. Below 40×10 the screen says it is too small instead of
+drawing a cut-off layout. The sidebar has its own ground with white entries; the
 selected screen is a brand-orange row. Tables have a header row on its own
 ground, every other row striped, numbers aligned on the right, and an
 orange mark beside the selected row. The screens paint the panel's
@@ -89,6 +99,12 @@ themes; every text colour meets WCAG AA (4.5:1) on it.
 `PLOYRIX_GATEWAY_THEME=light` draws on a light ground instead, with colours
 that meet the same ratio. With `NO_COLOR` set the screens use no colour at all
 and show the selection reversed, failures bold and warnings underlined.
+Colours follow what the terminal shows: 24-bit with `COLORTERM=truecolor`
+(or a terminal known for it: kitty, WezTerm, Alacritty), the 256-colour
+palette for `TERM=*-256color` without it (macOS Terminal, most SSH
+sessions and tmux), and the 16 basic colours otherwise, where the grounds
+are the terminal's own and the selection is reversed.
+`PLOYRIX_GATEWAY_COLORS=truecolor|256|16` overrides the guess.
 
 Only the screen in front is refreshed, with one request in flight at a time
 (the Traffic screen's stream is open only while that screen is in front).
@@ -98,29 +114,59 @@ When a refresh fails, the last good data stays on screen, marked
 ## Keys
 
 `?` (or `F1`) shows every key of the screen in front and the keys that work
-everywhere; any key closes it. The footer lists the screen's most used keys
-that fit, from the same table (`crates/installer/src/manage/keys.rs`).
+everywhere. On a short terminal the list scrolls (`↑↓`, `PgUp`/`PgDn`,
+`Home`/`End`, the wheel; the title says which lines are shown); any other
+key or a click closes it. The footer lists the screen's most
+used keys that fit, from the same table (`crates/installer/src/manage/keys.rs`);
+a message there gives way to them again after a few seconds.
 
-`Tab`/`←→` or `1`–`0` switch screens, and a screen you come back to keeps
-its selected row. `↑↓` (or `j`/`k`) select, `PgUp`/`PgDn` move a page,
-`Home`/`End` (or `g`/`G`) go to the first or last row. `Enter` acts on the
-selected row where a screen has one obvious action: edit the route or
-upstream, fix the Doctor finding, route a domain to the container, serve
-the site release. `/` filters rows, `:` or `Ctrl-P` opens the command
-palette, `r` refreshes, `q` or `Ctrl-C` quits. An empty screen says what
-to press to fill it.
+`←→` or `1`–`0` switch screens, and a screen you come back to keeps its
+selected row. `Tab` moves the keys to the sidebar (its entry is marked `›`):
+there `↑↓` pick a screen and `Enter`, `→`, `Esc` or `Tab` come back. `↑↓` (or
+`j`/`k`) select, `PgUp`/`PgDn` move a page, `Home`/`End` (or `g`/`G`) go to
+the first or last row. `Enter` acts on the selected row where a screen has
+one obvious action (edit the route or upstream, fix the Doctor finding,
+route a domain to the container, serve the site release); elsewhere it
+opens the whole row as text to read and copy (an audit entry, a version, a
+certificate). `.` opens the screen's actions as a menu. `/` filters rows,
+`Ctrl-K`, `:` or `Ctrl-P` opens the command palette, `r` refreshes, `Space`
+pauses refreshing the screen in front (live readings too) and resumes it,
+`q` or `Ctrl-C` quits. An empty screen says what to press to fill it.
+
+The command palette matches what is typed as a fuzzy search ("dmn" finds
+"Add a domain"), best match first, with the key that runs each command on
+its screen; `↑↓` select, `Enter` runs, `Ctrl-U` clears the search, `Esc`
+closes. Commands that change the configuration open the same previews and
+confirmations as their keys. The palette asks the panel what the
+credential in use may do (a token's scopes, a signed-in account's role,
+the terminal account on root's socket): a command it may not run is
+listed after the others, greyed, with the permission it needs in place of
+its key (`needs config_write`), and `Enter` on it only says so. This is a
+guide: the API checks every request, and a key pressed on a screen is
+still sent and answered by it.
 
 Tables sort: `>`/`<` pick the next or previous column (left of the first
 is the screen's own order), `S` flips the direction, and a click on a
 header sorts by that column. Numbers sort as numbers, and ▲ or ▼ marks the
 sorted column.
 
-The mouse works too: a click picks a screen in the sidebar or a row, a
-second click on the selected row acts like `Enter`, and the wheel moves
-the selection. While the mouse is read the terminal cannot select text,
-so `M` turns it off and on, and it is off on its own while text meant to
-be copied (labels, an invite code) is shown.
-Routes: `n` new, `a` add a domain, `p` set the selected route up for an
+The mouse works everywhere a key does: a click picks a screen in the
+sidebar or a row, a second click on the selected row acts like `Enter`, a
+right click on a row selects it and opens its actions, the wheel moves the
+selection. In dialogs a click focuses a form field and puts the cursor
+where it lands, a click on `◂`/`▸` (or on the value of a choice field in
+focus) changes the choice, and the buttons (`Preview`, `Apply`, `Cancel`,
+`Choose`) are pressed with a click; the wheel moves between fields, entries
+or preview lines. While a dialog is open only it gets the mouse: a click
+beside it does nothing. Where the terminal reports where a click lands is
+read from the frame just drawn, so it stays right after a resize. While
+the mouse is read the terminal cannot select text, so `M` turns it off and
+on, and it is off on its own while text meant to be copied (labels, an
+invite code, a row) is shown.
+Routes: `n` new, `a` add a domain (served by an upstream or a new target,
+or redirected to a URL: every name of the domain, `www` and the apex
+included, then answers one redirect to that URL in a single hop, while the
+domain engine still lays out the listeners and the certificate), `p` set the selected route up for an
 application, `e` edit, `o` order its middlewares (see
 [MIDDLEWARE_ORDER.md](MIDDLEWARE_ORDER.md)), `d` delete. Certificates: `i`
 imports a PEM pair, `n` renews the selected ACME certificate now (after a
@@ -149,12 +195,29 @@ configuration on other screens) in `$EDITOR`. Inspector: `i` (or `Enter`)
 asks a question, `r` asks it again. Screens after the tenth have no digit:
 reach them with `Tab` or the palette.
 
-In forms, `Tab`/`↑↓` move between fields, `←→` cycle a field's choices
-(fields marked `◂▸`; typing a value works too), `Ctrl-O` opens the folder
-picker on fields that take a server folder, `Enter` previews, `Esc`
-cancels. Long forms scroll with the cursor. When `Enter` is refused (a
-check of the form, or the API's answer for the label builder), the reason
-is shown in red inside the form, which keeps what was typed.
+In forms, `Tab`/`↑↓` move between fields. A field entered that way has its
+value selected (drawn reversed and underlined): typing or a paste replaces
+it, `Backspace` or `Delete` clears it, and `←`/`Home` or `→`/`End` keep it
+and put the cursor at its start or end; a click puts the cursor where it
+lands. In a text field `←→` move the
+cursor (by word with `Ctrl` or `Alt`), `Home`/`End` (or `Ctrl-A`/`Ctrl-E`)
+go to either end, `Backspace`/`Delete` remove a character either side,
+`Ctrl-W` (or `Alt-Backspace`) the word before, `Ctrl-U` everything before
+the cursor and `Ctrl-K` everything after; a paste goes in at the cursor
+(line breaks left out). The cursor moves by whole characters as they are
+drawn (accents, emoji and CJK take the cells they show in), and a long
+value scrolls sideways (`‹`/`›` mark hidden text). Fields with choices
+(marked `◂▸`) cycle with `←→` and `Space` flips yes/no; typing a value
+works too. `Ctrl-O` opens the folder picker on fields that take a server
+folder, `Enter` previews, `Esc` cancels. Long forms scroll with the
+cursor. Secrets are typed into a masked field (one `•` per character)
+and never shown or logged.
+
+What was typed is never lost: when `Enter` is refused, by a check of the
+form or by the API (an invalid value, a refused plan, a 409 because
+another client changed the configuration), the form comes back as it was
+typed with the reason in red inside it. `Esc` on a preview opened from a
+form goes back to that form to change it; `n` drops the change.
 
 ## Changing the configuration
 
@@ -164,8 +227,12 @@ example pipeline).
 
 Every change is previewed before it is applied: added values in green
 (`+`), removed ones in red (`-`), changed ones in amber as `old → new`;
-secrets are shown redacted. Arrows scroll a long preview, `y` applies it
-and any other key cancels.
+secrets are shown redacted. Arrows, `PgUp`/`PgDn`, `Home`/`End` and the
+wheel scroll a long preview. `y` (or the `Apply` button) applies it; `Esc`
+or `n` (or `Cancel`) does not. `Tab` or `←→` move between the two buttons,
+`Enter` presses the one marked `▸`, which is `Cancel` when the dialog
+opens. Other keys do nothing, so a stray key neither applies nor drops a
+change.
 
 A route form edits a copy of the configuration fetched with its version. It
 shows ID, hosts, path prefix, upstream, tenant and listeners; everything
@@ -561,9 +628,9 @@ Security → Posture lists the panel's own posture. It names accounts, so it nee
 | PNL-004 | the gateway control channel (Unix socket or loopback) |
 | ACC-001 | active accounts without a second factor |
 | ACC-002 | passwords found in breach lists at sign-in |
-| ACC-003 | a single owner (recovery depends on the host); ok when it is the terminal-management account |
+| ACC-003 | a single owner (recovery depends on the host); critical when the web panel is on and no enabled person's owner is left (nobody can sign in as an owner); ok in terminal mode when the owner is the terminal-management account, which never counts as a person's owner |
 | TOK-001 | tokens with write access unused for 30 days (a token of the terminal account is reported as TRM-001 instead) |
-| TRM-001 | terminal installations only: ok with root's socket and no token; warning when the socket is off or the terminal account has a live API token |
+| TRM-001 | installations with the terminal-management account (terminal mode, and panel mode with root's socket): ok with root's socket and no token; warning when the socket is off or the terminal account has a live API token |
 | TOK-002 | tokens expiring within 7 days |
 | SGN-001 | failed sign-ins in the last 24 hours (warning from 20) |
 
@@ -623,7 +690,7 @@ it.
 | Folder picker for server folders (route document root for static and PHP routes, preset document root): lists only what the API returns; links shown, never followed | `Ctrl-O` in such a field; `↑↓`, `Enter` open, `Backspace` up, `c` choose, `Esc` | `GET /browse/roots`, `GET /browse` |
 | Topology: listener, host, route, middlewares, upstream, targets with health | Topology screen; *Go to Topology* | `GET /config`, `GET /gateway/status` |
 | Live traffic per route (aggregated), with LIVE / POLLING / STALE | Traffic screen | `GET /traffic/stream`, `GET /traffic/routes` |
-| Route form: action (`forward`, `static`, `redirect_https`, `respond`), static root, status, retry attempts and conditions, mirroring (upstream, share), rate limit, WAF mode, response headers; fields the form does not show are kept | Routes `n`, `e` | `POST /config/validate`, `PUT /config` |
+| Route form: action (`forward`, `static`, `redirect_https`, `redirect` to a fixed `https://` or `http://` URL with its status and whether the query is kept, `respond`), static root, status (the choices follow the action; `respond` offers and accepts no redirect status, since it sends no `Location`), retry attempts and conditions, mirroring (upstream, share), rate limit, WAF mode, response headers; fields the form does not show are kept | Routes `n`, `e` | `POST /config/validate`, `PUT /config` |
 | Middleware builder: rate limit, response or request headers, origin redirect, basic auth, address allow-list, compression, response cache, WAF; or remove one. Then the order editor | Routes or Middleware `m`; *Add, change or remove a middleware of the selected route* | basic auth: `POST /config/basic-auth-hash` |
 | Advanced editor: the selected route, upstream, route middlewares or the whole document as JSON in `$VISUAL`/`$EDITOR` (`vi` if neither is set) | `E`; *Edit the selected route, upstream or middlewares in $EDITOR*, *Edit the whole configuration in $EDITOR* | `GET /config`, `POST /config/validate`, `PUT /config` |
 | Export the configuration to a new file; import one (a document or `{version, document}`) | *Export the configuration to a file*, *Import a configuration file (validated, previewed)* | `GET /config`, `POST /config/validate`, `PUT /config` |

@@ -238,6 +238,7 @@ async fn doctor_routes_enforce_scopes_before_gateway_access() {
             sites: None,
             root_socket: None,
             tcp: true,
+            web: true,
         },
         assets: None,
         passkeys: crate::passkey::Passkeys::new(url),

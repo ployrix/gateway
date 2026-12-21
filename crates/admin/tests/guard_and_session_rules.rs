@@ -736,6 +736,7 @@ async fn start(trusted_proxies: Vec<IpAddr>) -> Env {
             sites: None,
             root_socket: None,
             tcp: true,
+            web: true,
         },
         assets: None,
         passkeys: ployrix_gateway_admin::passkey::Passkeys::new(&public_url),

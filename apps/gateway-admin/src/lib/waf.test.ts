@@ -268,23 +268,23 @@ describe('WAF navigation and permissions', () => {
   const all = () => true;
   it('is a group while the module runs and hidden when it is off', () => {
     const g = navGroups(navVisible(all, hiddenSections(mod('enabled')))).find((x) => x.title === 'Web application firewall');
-    expect(g?.items.map((i) => i.label)).toEqual(['Overview', 'Policies', 'Events', 'WAF endpoint']);
+    expect(g?.items.map((i) => i.label)).toEqual(['Firewall status', 'Policies', 'Events', 'WAF endpoint']);
     expect(navVisible(all, hiddenSections(mod('disabled'))).some((n) => n.href.startsWith('/security/waf'))).toBe(false);
     expect(navVisible(all, hiddenSections(mod('disabled'))).some((n) => n.href === '/security')).toBe(true);
   });
   it('shows viewers the read pages only; the endpoint needs the settings permission', () => {
     const viewer = (p: string) => p === 'read';
     const labels = navVisible(viewer, []).filter((n) => n.group === 'Web application firewall').map((n) => n.label);
-    expect(labels).toEqual(['Overview', 'Policies', 'Events']);
+    expect(labels).toEqual(['Firewall status', 'Policies', 'Events']);
     expect(navVisible(() => false, []).some((n) => n.href.startsWith('/security/waf'))).toBe(false);
   });
-  it('marks the current page; the Security entry does not light up beside it', () => {
+  it('marks the current page; the Users and access entry does not light up beside it', () => {
     const items = navVisible(all, []);
     const active = (path: string[]) => items.filter((i) => navActive(i, path)).map((i) => `${i.group ?? ''}/${i.label}`);
     expect(active(['security', 'waf', 'policies'])).toEqual(['Web application firewall/Policies']);
-    expect(active(['security', 'waf'])).toEqual(['Web application firewall/Overview']);
-    expect(active(['security', 'tokens'])).toEqual(['/Security']);
-    expect(active(['security'])).toEqual(['/Security']);
-    expect(active(['ai-gateway'])).toEqual(['AI Gateway/Overview']);
+    expect(active(['security', 'waf'])).toEqual(['Web application firewall/Firewall status']);
+    expect(active(['security', 'tokens'])).toEqual(['/Users and access']);
+    expect(active(['security'])).toEqual(['/Users and access']);
+    expect(active(['ai-gateway'])).toEqual(['AI Gateway/AI summary']);
   });
 });

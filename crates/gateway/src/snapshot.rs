@@ -260,6 +260,27 @@ impl Snapshot {
                         None => Action::Respond(code),
                     }
                 }
+                RouteAction::Redirect {
+                    to,
+                    status,
+                    keep_query,
+                } => match (
+                    http::StatusCode::from_u16(*status),
+                    http::HeaderValue::from_str(to),
+                ) {
+                    (Ok(status), Ok(location)) => Action::Redirect {
+                        status,
+                        location,
+                        keep_query: *keep_query,
+                    },
+                    // Validation rules both out; should one get here, the
+                    // route answers an error rather than a redirect with
+                    // no target.
+                    _ => {
+                        tracing::error!(route = %r.id, "redirect route does not compile; it answers 500");
+                        Action::Respond(http::StatusCode::INTERNAL_SERVER_ERROR)
+                    }
+                },
                 RouteAction::RedirectHttps { status } => Action::RedirectHttps {
                     status: http::StatusCode::from_u16(*status)
                         .unwrap_or(http::StatusCode::PERMANENT_REDIRECT),

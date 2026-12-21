@@ -100,6 +100,7 @@ async fn start_full(
         sites: None,
         root_socket: None,
         tcp: true,
+        web: true,
     };
     let state = Arc::new(State {
         store,
@@ -354,6 +355,7 @@ async fn start_behind_socket(tag: &str) -> (Env, PathBuf, PathBuf) {
         sites: None,
         root_socket: None,
         tcp: true,
+        web: true,
     };
     let state = Arc::new(State {
         store,

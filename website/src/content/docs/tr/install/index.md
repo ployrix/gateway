@@ -128,7 +128,7 @@ Sürüm anahtarı olmadan derlenmiş bir kurulum programı (geliştirici sürüm
 
 | Mod | Ne çalışır | Nasıl yapılandırılır |
 |---|---|---|
-| `panel` (Gateway + Yönetim Paneli) | `ployrix-gateway` ve `ployrix-gateway-admin` | Panelde, geçmiş ve geri alma ile. |
+| `panel` (Gateway + Yönetim Paneli) | `ployrix-gateway` ve `ployrix-gateway-admin` (root soketiyle birlikte) | Panelde, geçmiş ve geri alma ile; sunucuda `sudo ployrix-gateway manage` belirteç istemez. |
 | `terminal` (Gateway + terminal yönetimi) | `ployrix-gateway` ve yalnızca root'un erişebildiği bir soket üzerinde yönetim API'si | `sudo ployrix-gateway manage` ve CLI. Web paneli ve hesap yok. |
 | `headless` (Yalnızca Gateway) | `ployrix-gateway` | `/etc/ployrix-gateway/gateway.json` dosyasını düzenleyin, sonra `systemctl reload ployrix-gateway`. |
 
