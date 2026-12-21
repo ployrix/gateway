@@ -277,10 +277,7 @@ async fn answers_are_counted_per_target_across_weight_changes() {
     let (one, two) = (upstream("one").await, upstream("two").await);
     // `/health` answers 500 from an unhealthy backend.
     two.healthy.store(false, Ordering::SeqCst);
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr");
+    let closed = free_port();
     let cfg = |w1: u32, w2: u32| {
         json!({
             "version": 1,
@@ -408,10 +405,7 @@ async fn all_targets_unhealthy_returns_503() {
 async fn connect_failure_fails_over_for_bodyless_requests() {
     let one = upstream("one").await;
     // A port with nothing listening.
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr");
+    let dead = free_port();
     let (_gw, c) = start(json!({
         "version": 1,
         "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
@@ -946,10 +940,7 @@ async fn access_log_file_uses_traefik_field_names_and_follows_rotation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn passive_health_ejects_a_target_that_stops_answering() {
     let one = upstream("one").await;
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr");
+    let dead = free_port();
     let (_gw, c) = start(json!({
         "version": 1,
         "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],

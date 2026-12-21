@@ -25,7 +25,7 @@ use ployrix_gateway::Gateway;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use serde_json::json;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -60,14 +60,6 @@ impl Drop for Containers {
             let _ = docker(&["rm", "-f", name]);
         }
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("0.0.0.0:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
 }
 
 async fn wait_tcp(addr: SocketAddr) -> bool {
@@ -192,7 +184,7 @@ async fn pebble(tag: &str, validity_seconds: Option<u64>) -> Option<Pebble> {
     .expect("dns ip");
 
     // Pebble validating HTTP-01 on the gateway's http port.
-    let http_port = free_port();
+    let http_port = free_port().port();
     let mut pebble_cfg = json!({"pebble": {
         "listenAddress": "0.0.0.0:14000",
         "managementListenAddress": "0.0.0.0:15000",

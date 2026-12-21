@@ -33,14 +33,6 @@ fn backend() -> SocketAddr {
         .expect("PGW_TEST_BACKEND is ip:port")
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
-}
-
 fn gw_api(version: &str, kind: &str) -> ApiResource {
     ApiResource::from_gvk(&GroupVersionKind::gvk(
         "gateway.networking.k8s.io",
@@ -156,7 +148,7 @@ async fn gateway_api_objects_are_served_and_get_status() {
 
     let be = backend();
     let ip = be.ip();
-    let (http_port, https_port) = (free_port(), free_port());
+    let (http_port, https_port) = (free_port().port(), free_port().port());
     let dir = TempDir::new("k8s");
     let cert = self_signed(dir.path(), "wild", &["*.pgw.test"]);
 
@@ -416,7 +408,7 @@ async fn tcp_and_tls_passthrough_routes_are_served_and_get_status() {
     let tls_ar = gw_api("v1alpha2", "TLSRoute");
 
     let be = backend();
-    let (tcp_port, tls_port) = (free_port(), free_port());
+    let (tcp_port, tls_port) = (free_port().port(), free_port().port());
     k.apply(
         &ns_ar,
         None,

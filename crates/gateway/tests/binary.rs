@@ -12,13 +12,6 @@ use std::time::Duration;
 
 const TOKEN: &str = "test-token-0123456789abcdef0123456789";
 
-fn free_port() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-}
-
 struct Proc(Child);
 
 impl Drop for Proc {
@@ -54,7 +47,7 @@ fn spawn(dir: &TempDir, admin: SocketAddr) -> Proc {
         .arg("5")
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("start the gateway binary");
     Proc(child)
@@ -131,9 +124,8 @@ async fn admin_try(admin: SocketAddr, path: &str, token: &str) -> Option<String>
 /// document. `command` gets the folder (with `gateway.json` and `token`
 /// written), and the web and admin addresses.
 ///
-/// The two ports are found by binding port 0 and letting go, and the
-/// gateway binds them a moment later: on a busy machine something else
-/// (another test's listener) can be given one of them in between. The
+/// The gateway binds the two ports a moment after they were found free:
+/// something else on the machine can take one of them in between. The
 /// gateway then stops at start, or starts while a stranger answers on
 /// the other port, and a request sent on the word of whoever answered at
 /// the admin address meets a process that is going away (a connection
@@ -188,15 +180,7 @@ async fn wait_ready(admin: SocketAddr) {
         )
         .await
         {
-            // With nothing listening yet, Linux can connect a socket to
-            // itself when the kernel picks the free port as the source
-            // port (TCP simultaneous open); that is not the gateway.
-            let own = s.local_addr().ok() == s.peer_addr().ok();
             drop(s);
-            if own {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                continue;
-            }
             if admin_get(admin, "/readyz", None).await.0 == StatusCode::OK {
                 return;
             }
@@ -554,7 +538,7 @@ async fn requests_of_a_route_this_build_cannot_run_reach_no_other_route() {
             .arg(&token)
             .env("RUST_LOG", "off")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("start the gateway binary"),
     );
@@ -783,7 +767,7 @@ async fn one_flag_serves_a_site_without_a_configuration_file() {
     ])
     .arg(&state)
     .stdout(Stdio::null())
-    .stderr(Stdio::null())
+    .stderr(Stdio::inherit())
     .spawn()
     .expect("start the gateway binary");
     let _p = Proc(child);
@@ -918,7 +902,7 @@ async fn with_docker_labels_the_admin_api_refuses_a_pushed_configuration() {
     .arg(&state)
     .env("RUST_LOG", "warn,ployrix_gateway=info")
     .stdout(Stdio::piped())
-    .stderr(Stdio::null())
+    .stderr(Stdio::inherit())
     .spawn()
     .expect("start");
     let log = child.stdout.take().expect("stdout");
@@ -1237,7 +1221,7 @@ async fn the_healthcheck_mode_reports_a_running_gateway_and_a_missing_one() {
             .arg(dir.path().join("token"))
             .env("RUST_LOG", "warn")
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::inherit());
         cmd
     })
     .await;

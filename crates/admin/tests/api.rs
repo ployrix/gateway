@@ -1,6 +1,9 @@
 //! The management API end to end: a real gateway behind its real admin API,
 //! the admin process on a loopback port, and a small cookie-aware client.
 
+#[path = "../../gateway/tests/common/ports.rs"]
+mod ports;
+
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -2577,11 +2580,7 @@ async fn breached_passwords_are_refused_and_flagged_at_sign_in() {
 
 #[actix_web::test]
 async fn an_unreachable_breach_service_is_audited_not_silently_passed() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port();
+    let port = ports::free_port().port();
     let breach =
         ployrix_gateway_admin::breached::Breach::new(&format!("http://127.0.0.1:{port}/range/"))
             .expect("url");

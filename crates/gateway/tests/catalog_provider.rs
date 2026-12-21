@@ -88,7 +88,7 @@ async fn gateway(
     HttpClient,
     tokio::task::JoinHandle<()>,
 ) {
-    let web = free_addr();
+    let web = free_port();
     let base = json!({
         "version": 1,
         "listeners": [{"name": "web", "address": web.to_string(), "protocol": "http"}]
@@ -115,11 +115,6 @@ async fn gateway(
         gw.clone(),
     ));
     (gw, HttpClient::new(web), task)
-}
-
-fn free_addr() -> std::net::SocketAddr {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup");
-    l.local_addr().expect("test setup")
 }
 
 async fn served(c: &HttpClient, host: &str, want: &str, gw: &Gateway) {
@@ -315,7 +310,7 @@ async fn services_are_routed_on_a_stored_base_that_new_writes_would_refuse() {
     });
     let url = fake(answer, "x-consul-token").await;
     let state = TempDir::new("consul-stored-base");
-    let web = free_addr();
+    let web = free_port();
     let base = json!({
         "version": 1,
         "listeners": [{"name": "web", "address": web.to_string(), "protocol": "http"}],
@@ -382,7 +377,7 @@ async fn a_stored_base_keeps_its_left_out_parts_while_services_are_routed() {
     });
     let url = fake(answer, "x-consul-token").await;
     let state = TempDir::new("consul-stored-left-out");
-    let web = free_addr();
+    let web = free_port();
     let stored = serde_json::to_vec(&json!({
         "version": 1,
         "listeners": [{"name": "web", "address": web.to_string(), "protocol": "http",
@@ -456,7 +451,7 @@ async fn a_new_base_drops_the_left_out_parts_of_the_stored_one() {
     });
     let url = fake(answer, "x-consul-token").await;
     let state = TempDir::new("consul-new-base");
-    let web = free_addr();
+    let web = free_port();
     let stored = serde_json::to_vec(&json!({
         "version": 1,
         "listeners": [{"name": "web", "address": web.to_string(), "protocol": "http",

@@ -12,7 +12,7 @@
 - schemars 1.2 generates the configuration's JSON Schema; the published file keeps draft 7 and describes the same document.
 - The weekly fuzz job runs again: newer rustup refuses to link a toolchain under the name `nightly`, so `scripts/fuzz.sh` takes the dated toolchain from `FUZZ_TOOLCHAIN`. The Docker label target compiles again, and CI checks on every push that all targets do.
 - The release starts the arm64 binary on an arm64 machine, and the image test also asks port 80.
-- A test no longer takes a socket connected to itself for a ready gateway.
+- Tests that start the gateway on a port chosen beforehand take it from below the kernel's own range: another test could be given the same port first, and the gateway then did not start (seen in CI).
 - The roadmap matches the code again and names the next features: forward authentication, CORS and IP deny lists, client certificates, sticky sessions, routing by query parameter.
 
 ## 0.1.0-beta.1

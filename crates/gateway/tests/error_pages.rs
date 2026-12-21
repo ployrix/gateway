@@ -65,20 +65,14 @@ async fn app() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, hits)
 }
 
-/// A port nothing listens on (bound, then released).
-fn closed_port() -> SocketAddr {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr")
-}
-
 fn doc(app: SocketAddr, extra: serde_json::Value) -> serde_json::Value {
     let mut d = json!({
         "version": 1,
         "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
         "upstreams": [
             {"id": "app", "tenant": "a", "targets": [{"address": app.to_string()}]},
-            {"id": "down", "tenant": "a", "targets": [{"address": closed_port().to_string()}]},
-            {"id": "down-b", "tenant": "b", "targets": [{"address": closed_port().to_string()}]}
+            {"id": "down", "tenant": "a", "targets": [{"address": free_port().to_string()}]},
+            {"id": "down-b", "tenant": "b", "targets": [{"address": free_port().to_string()}]}
         ],
         "routes": [
             {"id": "pages", "tenant": "a", "listeners": ["web"], "hosts": ["pages.test"],

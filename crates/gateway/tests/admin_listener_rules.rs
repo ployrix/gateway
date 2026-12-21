@@ -10,18 +10,14 @@
 
 #![cfg(unix)]
 
+#[path = "common/ports.rs"]
+mod ports;
+
+use ports::free_port;
 use std::io::Write;
-use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
-
-fn free_port() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-}
 
 struct Proc(Child);
 impl Drop for Proc {
@@ -73,7 +69,7 @@ async fn a_world_readable_admin_token_file_is_refused() {
         .arg(&token)
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn");
     let _proc = Proc(child);
@@ -87,12 +83,9 @@ async fn a_world_readable_admin_token_file_is_refused() {
         )
         .await
         {
-            // A socket connected to itself (Linux, nothing listening, the
-            // kernel picked this port as the source) is not the gateway.
-            if s.local_addr().ok() != s.peer_addr().ok() {
-                ready = true;
-                break;
-            }
+            drop(s);
+            ready = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -189,15 +182,13 @@ async fn a_loopback_admin_listener_starts_without_a_token() {
         .arg(admin.to_string())
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn");
     let _proc = Proc(child);
     let mut ready = false;
     for _ in 0..100 {
-        if let Ok(s) = tokio::net::TcpStream::connect(admin).await
-            && s.local_addr().ok() != s.peer_addr().ok()
-        {
+        if tokio::net::TcpStream::connect(admin).await.is_ok() {
             ready = true;
             break;
         }

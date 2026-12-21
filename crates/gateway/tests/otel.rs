@@ -77,10 +77,7 @@ fn hex(b: &[u8]) -> String {
 async fn spans_are_exported_and_continue_the_clients_trace() {
     let (collector, exports) = recorder().await;
     let (backend, upstream_seen) = recorder().await;
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr");
+    let dead = free_port();
 
     let gw = Gateway::new(None);
     gw.apply(config(json!({

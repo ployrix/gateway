@@ -2,6 +2,9 @@
 //! document files, against a real gateway behind its admin API, and
 //! against a local site for the domain probes.
 
+#[path = "../../gateway/tests/common/ports.rs"]
+mod ports;
+
 use ployrix_gateway::Gateway;
 use ployrix_gateway::admin::{self, AdminToken};
 use serde_json::{Value, json};
@@ -360,11 +363,7 @@ async fn domain_probes_run_against_a_local_site() {
             });
         }
     });
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port();
+    let closed = ports::free_port().port();
     let base: Vec<String> = [
         "--domain",
         "localhost",

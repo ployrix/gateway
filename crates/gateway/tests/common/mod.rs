@@ -2,6 +2,10 @@
 //! 127.0.0.1 port 0 and lives only as long as the test.
 #![allow(dead_code)]
 
+pub mod ports;
+#[allow(unused_imports)]
+pub use ports::free_port;
+
 #[allow(unused_imports)]
 pub use ployrix_mmdb_test as mmdb;
 

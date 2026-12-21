@@ -6,6 +6,9 @@
 //! `api` test target stays untouched. Everything runs on loopback with
 //! throwaway accounts; no external host, no real mail, no docker.
 
+#[path = "../../gateway/tests/common/ports.rs"]
+mod ports;
+
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -1363,10 +1366,7 @@ async fn the_mail_test_is_limited_and_tells_a_non_owner_no_details() {
     let env = start().await;
     let (mut o, _) = owner(&env).await;
     // A closed port on this machine.
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr").port()
-    };
+    let closed = ports::free_port().port();
     let (s, v) = o
         .put(
             "/api/v1/settings/email",

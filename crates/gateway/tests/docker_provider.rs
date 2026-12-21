@@ -168,7 +168,7 @@ async fn labelled_containers_are_routed_and_conflicts_reported() {
         &[on("ployrix.gateway.hosts", "plain.lan")],
     );
 
-    let web = free_addr();
+    let web = free_port();
     let base = json!({
         "version": 1,
         "listeners": [{"name": "web", "address": web.to_string(), "protocol": "http"}]
@@ -389,7 +389,7 @@ async fn a_tcp_endpoint_is_read_like_the_socket() {
     ])
     .expect("socat address");
 
-    let web = free_addr();
+    let web = free_port();
     let base = json!({"version": 1, "listeners": [{"name": "web", "address": web.to_string(), "protocol": "http"}]});
     let gw = Gateway::new(None);
     gw.apply(config(base.clone())).await.expect("base");
@@ -442,11 +442,4 @@ fn rand_suffix() -> u32 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() % 100_000)
         .unwrap_or(0)
-}
-
-fn free_addr() -> std::net::SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
 }
