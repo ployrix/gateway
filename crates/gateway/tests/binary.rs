@@ -944,6 +944,48 @@ async fn with_docker_labels_the_admin_api_refuses_a_pushed_configuration() {
     assert_eq!(code, StatusCode::UNAUTHORIZED);
 }
 
+/// The controller applies only when the cluster changes, so a pushed
+/// document would stay live: it is refused, also before the cluster has
+/// been read (here it never answers).
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn with_a_cluster_the_admin_api_refuses_a_pushed_configuration() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let dir = TempDir::new("cluster-owner");
+    let token = dir.path().join("token");
+    std::fs::write(&token, TOKEN).expect("token");
+    let kubeconfig = dir.path().join("kubeconfig");
+    std::fs::write(
+        &kubeconfig,
+        json!({
+            "apiVersion": "v1", "kind": "Config", "current-context": "c",
+            "clusters": [{"name": "c", "cluster":
+                {"server": format!("http://{}", silent.local_addr().expect("addr"))}}],
+            "users": [{"name": "u", "user": {}}],
+            "contexts": [{"name": "c", "context": {"cluster": "c", "user": "u"}}]
+        })
+        .to_string(),
+    )
+    .expect("kubeconfig");
+    let mut child = quick(&["--kubernetes-controller", "example.test/gateway"])
+        .args(["--admin", "127.0.0.1:0", "--admin-token-file"])
+        .arg(&token)
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .env("KUBECONFIG", &kubeconfig)
+        .env("RUST_LOG", "warn,ployrix_gateway=info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("start");
+    let log = child.stdout.take().expect("stdout");
+    let _p = Proc(child);
+    let admin = admin_address_from(log).await;
+    let (code, body) = admin_put(admin, &json!({"version": 1})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("Kubernetes cluster"), "{body}");
+}
+
 #[test]
 fn docker_flags_are_checked_before_anything_starts() {
     for (args, says) in [

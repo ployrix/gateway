@@ -55,6 +55,9 @@ pub struct Store {
     /// One configuration change at a time: base check, record, push and
     /// mark happen under it (see [`Store::lock_apply`]).
     apply_lock: tokio::sync::Mutex<()>,
+    /// The small writes of a sign-in, first come, first served (see
+    /// [`Store::write_turn`]).
+    write_turns: tokio::sync::Mutex<()>,
     /// A single opt-in post-apply observation per panel, independent of ordinary edits.
     pub(crate) health_slot: std::sync::Arc<tokio::sync::Semaphore>,
     /// The panel's sites folder (`--sites-dir`), whose releases rollouts
@@ -561,6 +564,7 @@ impl Store {
             dir: dir.to_path_buf(),
             limits: crate::limits::Limits::default(),
             apply_lock: tokio::sync::Mutex::new(()),
+            write_turns: tokio::sync::Mutex::new(()),
             health_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             sites: std::sync::OnceLock::new(),
             _copy: None,
@@ -661,6 +665,7 @@ impl Store {
             dir: dir.to_path_buf(),
             limits: crate::limits::Limits::default(),
             apply_lock: tokio::sync::Mutex::new(()),
+            write_turns: tokio::sync::Mutex::new(()),
             health_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             sites: std::sync::OnceLock::new(),
             _copy: copy,
@@ -776,6 +781,7 @@ impl Store {
         detail: serde_json::Value,
         ip: &str,
     ) -> Result<()> {
+        let _turn = self.write_turn().await;
         sqlx::query(
             "INSERT INTO audit (at, actor, action, target, detail, ip) VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -812,6 +818,21 @@ impl Store {
     /// result and is told to reload instead of overwriting it.
     pub async fn lock_apply(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.apply_lock.lock().await
+    }
+
+    /// A turn to write, for the single statements every sign-in makes (its
+    /// counters, its audit entry, its session). SQLite lets one connection
+    /// write at a time and does not queue the others: with many sign-ins at
+    /// once on a slow disk some were passed over until the busy timeout and
+    /// answered 500. Held for one statement, never across a transaction or
+    /// another call that takes a turn.
+    /// After 30 s without a turn the write goes ahead without one, so a
+    /// flood of sign-ins does not hold up an administrator's change.
+    pub(crate) async fn write_turn(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        tokio::time::timeout(WAIT, self.write_turns.lock())
+            .await
+            .ok()
     }
 
     pub async fn setting(&self, key: &str) -> Result<Option<String>> {

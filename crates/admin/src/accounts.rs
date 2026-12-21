@@ -616,6 +616,7 @@ impl Store {
         let Some(step) = sec::totp::verify(&secret, code, now()) else {
             return Ok(false);
         };
+        let _turn = self.write_turn().await;
         let r = sqlx::query("UPDATE users SET totp_last_step = ? WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)")
             .bind(step)
             .bind(user_id)
@@ -627,6 +628,7 @@ impl Store {
 
     /// Uses a recovery code (each works once).
     pub async fn recovery_use(&self, user_id: i64, code: &str) -> Result<bool> {
+        let _turn = self.write_turn().await;
         let r = sqlx::query("UPDATE recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL")
             .bind(now())
             .bind(user_id)
@@ -719,6 +721,8 @@ impl Store {
     }
 
     async fn attempt_within(&self, key: &str, memory: i64) -> Result<i64> {
+        // Before the clock is read: the wait must not shorten a block.
+        let turn = self.write_turn().await;
         let t = now();
         // SET expressions see the old row, so the new count (the CASE) is
         // spelled out where the block needs it.
@@ -738,6 +742,7 @@ impl Store {
             .bind(MAX_BLOCK_SECS)
             .fetch_optional(&self.pool)
             .await?;
+        drop(turn);
         if counted.is_some() {
             return Ok(0);
         }
@@ -753,6 +758,7 @@ impl Store {
     /// count so far (this one included). Same memory as [`Store::attempt`];
     /// a success clears it with [`Store::login_succeeded`].
     pub async fn attempt_count(&self, key: &str) -> Result<i64> {
+        let _turn = self.write_turn().await;
         let t = now();
         Ok(sqlx::query_scalar(
             "INSERT INTO login_throttle (key, failures, last_at, blocked_until) VALUES (?1, 1, ?2, 0)
@@ -769,6 +775,7 @@ impl Store {
     }
 
     pub async fn login_succeeded(&self, key: &str) -> Result<()> {
+        let _turn = self.write_turn().await;
         sqlx::query("DELETE FROM login_throttle WHERE key = ?")
             .bind(key)
             .execute(&self.pool)
@@ -788,6 +795,7 @@ impl Store {
     ) -> Result<(String, String)> {
         let token = sec::random_token().map_err(|_| rng())?;
         let csrf = sec::random_token().map_err(|_| rng())?;
+        let _turn = self.write_turn().await;
         let t = now();
         let life = if mfa_passed {
             ABSOLUTE_SECS
@@ -836,6 +844,7 @@ impl Store {
         };
         let disabled = r.try_get::<i64, _>("disabled")? != 0;
         if disabled || t >= s.expires_at || t - s.last_seen > IDLE_SECS {
+            let _turn = self.write_turn().await;
             sqlx::query("DELETE FROM sessions WHERE id_hash = ?")
                 .bind(&id_hash)
                 .execute(&self.pool)
@@ -843,6 +852,7 @@ impl Store {
             return Ok(None);
         }
         if t - s.last_seen >= 60 {
+            let _turn = self.write_turn().await;
             sqlx::query("UPDATE sessions SET last_seen = ? WHERE id_hash = ?")
                 .bind(t)
                 .bind(&id_hash)
@@ -886,6 +896,7 @@ impl Store {
     }
 
     pub async fn session_delete(&self, id_hash: &str) -> Result<()> {
+        let _turn = self.write_turn().await;
         sqlx::query("DELETE FROM sessions WHERE id_hash = ?")
             .bind(id_hash)
             .execute(&self.pool)

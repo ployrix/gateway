@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+### Configuration from Docker labels or a cluster
+- With `--kubernetes-controller`, `PUT /config` is refused (409), as the guide already said. It was applied, and stayed live until the cluster led to another configuration.
+- With `--docker`, the refusal holds from the admin API's first request on: one that came in while the gateway was starting could still be applied. Both needed the admin token.
+
 ### Container image
 - The release image could not start (`exec: "/ployrix-gateway": permission denied`): the release workflow brings the binary through an artifact download, which drops the execute bit, and the Dockerfile kept the mode it was given. The Dockerfile now sets the binary's mode itself (not the CA bundle's: `--chmod` would also give `/etc` that mode, and the gateway could no longer read its configuration). Local `scripts/build-image.sh` builds were not affected.
 - The release builds the amd64 image first and runs it before anything is pushed: it must report the tag's version, then, unprivileged with `deploy/examples/minimal.json` mounted, pass its own health check.
+
+### Admin panel
+- Many sign-ins at once on a slow disk are no longer answered 500: their writes to the panel's database now take turns, in the order they came.
+- The panel test of queued sign-ins no longer depends on the speed of the disk.
 
 ### Dependencies and project checks
 - rustls 0.23.49, tokio 1.55, actix-web 4.23, hyper-util 0.1.22, h3 0.0.9 with h3-quinn 0.0.12 (HTTP/3), and the panel's build tools and icons.

@@ -1556,6 +1556,23 @@ async fn queued_guesses_do_not_keep_the_holder_out_of_a_slowed_account() {
             login_via(&sock, &ip, "o@example.com", "wrong one here").await
         });
     }
+    // Each guess is counted on disk three times before it queues, for the
+    // account last: with a slow disk that takes seconds, which is not what
+    // is measured below.
+    let store = Store::open(&env.store_dir).await.expect("store");
+    let counted = async || -> i64 {
+        sqlx::query_scalar("SELECT failures FROM login_throttle WHERE key = 'user:o@example.com'")
+            .fetch_one(&store.pool)
+            .await
+            .expect("count")
+    };
+    for _ in 0..3000 {
+        if counted().await >= 25 + 60 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(counted().await, 25 + 60, "every guess was counted");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let started = std::time::Instant::now();
     let again = login_via(&sock, "198.51.100.60", "o@example.com", "wrong one here").await;

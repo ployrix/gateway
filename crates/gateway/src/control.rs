@@ -430,7 +430,8 @@ pub struct Gateway {
     ai_loaded: std::sync::atomic::AtomicBool,
     node_id: std::sync::OnceLock<String>,
     /// Set when the configuration comes from a provider of this process
-    /// (Docker labels): `PUT /config` is then refused with this reason.
+    /// (Docker labels, a Kubernetes cluster): `PUT /config` is then refused
+    /// with this reason.
     config_owner: std::sync::OnceLock<String>,
     /// Providers' reports for `GET /providers`, by provider name.
     providers: std::sync::Mutex<std::collections::BTreeMap<&'static str, serde_json::Value>>,
@@ -749,7 +750,8 @@ impl Gateway {
     }
 
     /// Makes a provider of this process the configuration's only source:
-    /// `PUT /config` is refused with `reason`.
+    /// `PUT /config` is refused with `reason`. Call it before the admin API
+    /// listens, or a request in between is still applied.
     pub fn set_config_owner(&self, reason: String) {
         let _ = self.config_owner.set(reason);
     }

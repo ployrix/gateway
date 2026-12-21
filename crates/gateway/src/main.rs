@@ -1209,8 +1209,26 @@ async fn run(
             gw.apply(config).await
         };
         applied.map_err(|e| format!("initial configuration: {e}"))?;
+    } else if args.docker.is_some() {
+        tracing::info!("no configuration yet; waiting for the containers' labels");
+    } else if args.kubernetes.is_some() {
+        tracing::info!("no configuration yet; waiting for the cluster");
     } else {
         tracing::info!("no configuration yet; waiting for PUT /config on the admin API");
+    }
+
+    // Before the admin API listens: from its first request on, a pushed
+    // configuration is refused.
+    if args.docker.is_some() {
+        gw.set_config_owner(
+            "the configuration comes from Docker labels (--docker) on top of --config or --proxy; change those instead"
+                .into(),
+        );
+    } else if args.kubernetes.is_some() {
+        gw.set_config_owner(
+            "the configuration comes from the Kubernetes cluster (--kubernetes-controller); change its Gateway API resources instead"
+                .into(),
+        );
     }
 
     if let Some(addr) = args.admin {
@@ -1248,10 +1266,6 @@ async fn run(
     #[cfg(feature = "docker")]
     let docker_base_tx = match (docker, docker_base) {
         (Some(endpoint), Some(base)) => {
-            gw.set_config_owner(
-                "the configuration comes from Docker labels (--docker) on top of --config or --proxy; change those instead"
-                    .into(),
-            );
             let (tx, rx) = tokio::sync::watch::channel(base);
             tokio::spawn(ployrix_gateway::docker::provider::run(
                 ployrix_gateway::docker::provider::Provider {
