@@ -153,9 +153,9 @@
     loading={store.loader.loading && !store.loader.data} error={store.loader.data ? '' : store.loader.message} onretry={() => store.loader.run()}
     empty={{ icon: 'server', title: 'No AI providers', text: owner ? 'Add a provider: the API it speaks, its address and the file with its API key.' : 'An owner adds AI providers.' }}>
     {#snippet cell(p, c)}
-      {@const st = stateOf(p.id)}
-      {@const h = providerHealth(st)}
-      {@const res = tests[p.id]}
+      {const st = $derived(stateOf(p.id))}
+      {const h = $derived(providerHealth(st))}
+      {const res = $derived(tests[p.id])}
       {#if c.id === 'id'}
         <span class="mono block font-medium text-fg">{p.id}</span>
         <span class="block text-[13px] text-muted">{kindLabel(p.kind)}{#if p.allow_private_addresses} · <span class="text-warn">private addresses allowed</span>{/if}</span>
@@ -181,7 +181,7 @@
           </div>
           {#if res}
             {#if 'ok' in res}
-              {@const s = testSummary(res)}
+              {const s = $derived(testSummary(res))}
               <div class="max-w-[24rem] text-right text-[13px]" role="status">
                 <span class={s.tone === 'ok' ? 'text-ok' : 'text-bad'}>{s.text}</span>
                 <span class="block {res.billable ? 'text-warn' : 'text-muted'}">{s.billing}</span>

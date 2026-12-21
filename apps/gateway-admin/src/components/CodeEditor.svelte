@@ -193,13 +193,13 @@
 </script>
 
 <div class="relative" bind:this={box}>
-  <div class="code {klass}" class:code-readonly={readonly} data-invalid={invalid || undefined} onscroll={() => (pop = null)}>
+  <div class={['code', klass, readonly && 'code-readonly']} data-invalid={invalid || undefined} onscroll={() => (pop = null)}>
     <div class="code-inner">
       <div class="code-gutter" aria-hidden="true" bind:this={gutter}>
-        {#each lines as _, i (i)}<span class:gut-bad={problemLine === i + 1}>{i + 1}</span>{/each}
+        {#each lines as _, i (i)}<span class={{ 'gut-bad': problemLine === i + 1 }}>{i + 1}</span>{/each}
       </div>
       <div class="code-body">
-        <pre aria-hidden="true">{#each lines as line, i (i)}<div class:line-bad={problemLine === i + 1}>{#each line as tok, j (j)}{#if tok.c}<span class="tk-{tok.c}">{tok.t}</span>{:else}{tok.t}{/if}{/each}</div>{/each}</pre>
+        <pre aria-hidden="true">{#each lines as line, i (i)}<div class={{ 'line-bad': problemLine === i + 1 }}>{#each line as tok, j (j)}{#if tok.c}<span class="tk-{tok.c}">{tok.t}</span>{:else}{tok.t}{/if}{/each}</div>{/each}</pre>
         <textarea
           {id}
           bind:this={ta}

@@ -154,7 +154,7 @@
       {#if tab === 'overview'}
         <div class="mb-4 flex flex-wrap gap-2" aria-label="Filter by status" role="group">
           {#each levels as level (level)}
-            <button class="btn gap-3" class:bg-sunken={level === severity} aria-pressed={severity === level} onclick={() => (severity = severity === level ? '' : level)}>
+            <button class={['btn gap-3', level === severity && 'bg-sunken']} aria-pressed={severity === level} onclick={() => (severity = severity === level ? '' : level)}>
               <StatusBadge tone={tone[level]} text={labels[level]} /><span class="mono">{report.summary[level]}</span>
             </button>
           {/each}

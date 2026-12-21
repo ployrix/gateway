@@ -135,7 +135,7 @@
         <span class="mono block font-medium text-fg">{m.name}</span>
         <span class="block text-[13px] text-muted">max {(m.max_output_tokens ?? 4096).toLocaleString('en-US')} output tokens</span>
       {:else if c.id === 'targets'}
-        {@const sh = weightShares(m.targets)}
+        {const sh = $derived(weightShares(m.targets))}
         <ul class="flex flex-col gap-0.5 text-[13px]">
           {#each m.targets as t, j (j)}
             <li><span class="mono text-fg">{t.provider}</span><span class="text-faint"> / </span><span class="mono">{t.model}</span>{#if m.targets.length > 1}<span class="text-muted tabular-nums"> · {Math.round((sh[j] ?? 0) * 100)}%</span>{/if}</li>

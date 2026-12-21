@@ -190,7 +190,7 @@
     </div>
 
     {#if draft.dirty}
-      {@const bad = !!draft.problem || draft.check.state === 'bad'}
+      {const bad = $derived(!!draft.problem || draft.check.state === 'bad')}
       <div class="sticky bottom-3 z-20 rounded-xl border bg-raised px-4 py-3 shadow-pop {bad ? 'border-bad/40' : 'border-line-strong'}" role="region" aria-label="Unsaved changes">
         <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <div class="min-w-0">

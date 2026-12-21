@@ -33,7 +33,7 @@
     {/if}
     <ul class="flex flex-col gap-px" aria-labelledby={g.title && !compact ? `nav-group-${gi}` : undefined} aria-label={g.title && compact ? g.title : undefined}>
       {#each g.items as item (item.href)}
-        {@const active = navActive(item, router.path)}
+        {const active = $derived(navActive(item, router.path))}
         <li>
           <a href={'#' + item.href} aria-current={active ? 'page' : undefined} data-tip={compact ? (g.title ? `${g.title}: ${item.label}` : item.label) : undefined}
             class="group relative flex h-8 items-center rounded-md text-[13.5px] transition-colors duration-100 {compact ? 'nav-tip justify-center' : 'gap-2.5 px-2.5'} {active

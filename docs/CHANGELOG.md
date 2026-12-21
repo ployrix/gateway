@@ -8,6 +8,8 @@
 
 ### Dependencies and project checks
 - rustls 0.23.49, tokio 1.55, actix-web 4.23, hyper-util 0.1.22, h3 0.0.9 with h3-quinn 0.0.12 (HTTP/3), and the panel's build tools and icons.
+- The panel runs on Svelte 5.63 and uses its declaration tags instead of the older `{@const}`.
+- schemars 1.2 generates the configuration's JSON Schema; the published file keeps draft 7 and describes the same document.
 - The weekly fuzz job runs again: newer rustup refuses to link a toolchain under the name `nightly`, so `scripts/fuzz.sh` takes the dated toolchain from `FUZZ_TOOLCHAIN`. The Docker label target compiles again, and CI checks on every push that all targets do.
 - The release starts the arm64 binary on an arm64 machine, and the image test also asks port 80.
 - A test no longer takes a socket connected to itself for a ready gateway.

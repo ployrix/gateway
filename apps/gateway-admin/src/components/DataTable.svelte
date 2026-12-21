@@ -174,7 +174,7 @@
           <tr class="table-note"><td colspan={span} class="py-8! text-center text-muted">Nothing matches “{query.trim()}”. <button class="link" onclick={() => setQuery('')}>Clear search</button></td></tr>
         {:else}
           {#each view.rows as row (key(row))}
-            {@const k = key(row)}
+            {const k = $derived(key(row))}
             <tr class={selected.has(k) ? 'bg-hover' : ''}>
               {#if bulk}
                 <td class="w-9 pr-0!"><input type="checkbox" aria-label="Select row" checked={selected.has(k)} onchange={() => (selected.has(k) ? selected.delete(k) : selected.add(k))} /></td>

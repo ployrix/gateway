@@ -146,7 +146,7 @@
       ? { icon: 'wallet', title: `No budget for ${consumer}`, text: canWrite ? 'Add one to limit what this consumer can spend per day or month.' : 'Its calls are not limited by an AI budget.' }
       : { icon: 'wallet', title: 'No budgets', text: 'Without budgets AI calls are limited only by API quotas and rate limits. Add a budget to cap spend or tokens per consumer, key or tenant.' }}>
     {#snippet cell(b, c)}
-      {@const u = useOf(b.id)}
+      {const u = $derived(useOf(b.id))}
       {#if c.id === 'id'}
         <span class="mono block font-medium text-fg">{b.id}</span>
         <span class="block text-[13px] text-muted">{budgetSummary(b, currency)}</span>

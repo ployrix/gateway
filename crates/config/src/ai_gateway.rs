@@ -112,10 +112,10 @@ impl<'de> Deserialize<'de> for Money {
 
 #[cfg(feature = "schema")]
 impl schemars::JsonSchema for Money {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "Money".into()
     }
-    fn json_schema(g: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    fn json_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
         String::json_schema(g)
     }
 }

@@ -88,7 +88,7 @@
     {:else if c.id === 'note'}<span class="[overflow-wrap:anywhere]">{v.note || '—'}</span>
       {#if versionState(v).detail}<p class="mt-0.5 text-[13px] text-bad [overflow-wrap:anywhere]">{versionState(v).detail}</p>{/if}
     {:else if c.id === 'result'}
-      {@const st = versionState(v)}
+      {const st = $derived(versionState(v))}
       <StatusBadge tone={st.tone} text={st.text} />
     {:else}
       <span class="inline-flex flex-wrap justify-end gap-1.5">

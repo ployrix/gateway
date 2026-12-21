@@ -110,8 +110,8 @@
 </script>
 
 {#if nodes.data && (nodes.data.nodes.length > 0 || nodes.data.invites.length > 0 || canManage)}
-  {@const list = nodes.data.nodes}
-  {@const invites = nodes.data.invites}
+  {const list = $derived(nodes.data.nodes)}
+  {const invites = $derived(nodes.data.invites)}
   <Panel title="Gateway nodes" flush>
     {#snippet actions()}
       <span class="text-[13px] text-muted">Running version {nodes.data?.version ?? '—'}</span>
@@ -126,19 +126,19 @@
             <span class="ml-1 text-[12px] text-muted">{r.kind === 'remote' ? 'remote · mTLS' : 'local'}</span>
           {:else if c.id === 'address'}<span class="mono">{r.address}</span>
           {:else if c.id === 'state'}
-            {@const st = nodeState(r)}
+            {const st = $derived(nodeState(r))}
             <StatusBadge tone={st.tone} text={st.text} />
             {#if r.error}<span class="ml-1 text-[13px] text-muted">{r.error}</span>{/if}
             {#each r.warnings as w (w)}<div class="text-[13px] text-warn">{w}</div>{/each}
           {:else if c.id === 'revision'}<span class="mono">{r.revision ?? '—'}</span>
           {:else if c.id === 'content'}
-            {@const cs = contentState(r)}
+            {const cs = $derived(contentState(r))}
             {#if cs}
               <StatusBadge tone={cs.tone} text={cs.text} />
               {#if cs.detail}<div class="mono text-[13px] text-muted">{cs.detail}</div>{/if}
             {:else}<span class="text-muted">—</span>{/if}
           {:else if c.id === 'cert'}
-            {@const cert = certificate(r)}
+            {const cert = $derived(certificate(r))}
             {#if cert}<StatusBadge tone={cert.tone} text={cert.text} />{:else}<span class="text-muted">—</span>{/if}
           {:else if canManage}
             <button class="btn btn-sm btn-ghost" aria-label="Remove node {r.name}" onclick={() => remove(r.name, r.kind === 'remote' ? 'remote' : 'local')}>Remove</button>

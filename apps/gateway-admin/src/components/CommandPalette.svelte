@@ -100,7 +100,7 @@
       {#each groups as g (g.group)}
         <li role="presentation" class="eyebrow px-2 pt-2.5 pb-1">{g.group}</li>
         {#each g.items as r (r.entry.id)}
-          {@const i = position(r)}
+          {const i = $derived(position(r))}
           <li id="palette-{i}" data-index={i} role="option" aria-selected={i === active}>
             <button type="button" tabindex="-1" class="flex h-9 w-full items-center gap-2.5 rounded-lg px-2 text-left {i === active ? 'bg-accent-soft' : ''}" onmousemove={() => (active = i)} onclick={() => run(r.entry)}>
               <span class="grid size-5 shrink-0 place-items-center {i === active ? 'text-accent' : 'text-faint'}"><Icon name={(r.entry.icon ?? 'search') as IconName} /></span>

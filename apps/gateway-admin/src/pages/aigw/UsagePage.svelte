@@ -147,7 +147,7 @@
         searchPlaceholder="Search…" storageKey="aigw-usage-cols-{isTotal ? 'total' : 'window'}"
         empty={{ icon: 'chart', title: 'No rows', text: 'Nothing was counted in this window.' }}>
         {#snippet cell(r, c)}
-          {@const name = rowName(r, filter.group_by)}
+          {const name = $derived(rowName(r, filter.group_by))}
           {#if c.id === 'name'}
             <span class={name === '_other' || name === '-' ? 'text-muted' : 'mono text-fg'}>{nameLabel(name)}</span>
             {#if filter.group_by === 'consumer' && name !== '-' && name !== '_other'}<a class="block text-[13px] text-muted hover:text-fg" href="#/ai-gateway/budgets?consumer={encodeURIComponent(name)}">Budget</a>{/if}

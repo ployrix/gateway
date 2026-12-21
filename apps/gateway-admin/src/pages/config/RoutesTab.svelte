@@ -74,11 +74,11 @@
           <span class="block font-medium [overflow-wrap:anywhere]">{strs(r.item, 'hosts').join(', ') || 'Any host'}</span>
           <span class="mono block text-[12px] text-muted [overflow-wrap:anywhere]">{str(r.item, 'id')}</span>
         </span>
-      {:else if c.id === 'health'}{@const h = routeHealth(r.item, status)}{#if h}<span title={h.title}><StatusBadge tone={h.tone} text={h.text} /></span>{:else}<span class="text-faint-ink">—</span>{/if}
-      {:else if c.id === 'tls'}{@const t = routeTls(r.item, doc)}<span title={t.title}><StatusBadge tone={t.tone} text={t.text} /></span>
+      {:else if c.id === 'health'}{const h = $derived(routeHealth(r.item, status))}{#if h}<span title={h.title}><StatusBadge tone={h.tone} text={h.text} /></span>{:else}<span class="text-faint-ink">—</span>{/if}
+      {:else if c.id === 'tls'}{const t = $derived(routeTls(r.item, doc))}<span title={t.title}><StatusBadge tone={t.tone} text={t.text} /></span>
       {:else if c.id === 'path'}<span class="mono inline-block min-w-[5rem] [overflow-wrap:anywhere]">{str(r.item, 'path_prefix') || '/'}{r.item.path_exact === true ? ' (exact)' : ''}</span>
       {:else if c.id === 'action'}<span class="inline-block min-w-[9rem]">{describeAction(r.item.action)}</span>
-      {:else if c.id === 'mw'}{@const extra = [middlewareSummary(r.item.middlewares), trafficSummary(r.item)].filter(Boolean).join(', ')}<span class={extra ? '' : 'text-muted'}>{extra || 'none'}</span>
+      {:else if c.id === 'mw'}{const extra = $derived([middlewareSummary(r.item.middlewares), trafficSummary(r.item)].filter(Boolean).join(', '))}<span class={extra ? '' : 'text-muted'}>{extra || 'none'}</span>
       {:else if c.id === 'listeners'}<span class="mono">{strs(r.item, 'listeners').join(', ') || '—'}</span>
       {:else if canWrite}
         <span class="inline-flex gap-1.5">

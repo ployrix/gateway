@@ -3,9 +3,6 @@
   "title": "GatewayConfig",
   "description": "A complete gateway configuration document.",
   "type": "object",
-  "required": [
-    "version"
-  ],
   "properties": {
     "acme": {
       "description": "Certificates the gateway obtains and renews itself (HTTP-01).",
@@ -19,7 +16,7 @@
       ]
     },
     "ai_gateway": {
-      "description": "AI providers, models, prices and budgets (the `ai_gateway` module); routes serve them with the `ai` action.",
+      "description": "AI providers, models, prices and budgets (the `ai_gateway`\nmodule); routes serve them with the `ai` action.",
       "anyOf": [
         {
           "$ref": "#/definitions/AiGatewaySettings"
@@ -30,7 +27,7 @@
       ]
     },
     "api_gateway": {
-      "description": "Consumers, API keys and JWT issuers (the `api_gateway` module); routes use them with `middlewares.api_key` and `middlewares.jwt`.",
+      "description": "Consumers, API keys and JWT issuers (the `api_gateway` module);\nroutes use them with `middlewares.api_key` and `middlewares.jwt`.",
       "anyOf": [
         {
           "$ref": "#/definitions/ApiGatewaySettings"
@@ -52,14 +49,14 @@
       ]
     },
     "certificate_watch_interval_ms": {
-      "description": "How often the certificate and key files of `certificates` are checked for changes (modification time, size, file identity); a changed pair is loaded and served to new connections, a broken one is reported and the loaded certificate kept. 0 turns it off.",
+      "description": "How often the certificate and key files of `certificates` are\nchecked for changes (modification time, size, file identity); a\nchanged pair is loaded and served to new connections, a broken one\nis reported and the loaded certificate kept. 0 turns it off.",
       "type": "integer",
       "format": "uint64",
-      "minimum": 0.0
+      "minimum": 0
     },
     "certificates": {
-      "default": [],
       "type": "array",
+      "default": [],
       "items": {
         "$ref": "#/definitions/Certificate"
       }
@@ -95,6 +92,11 @@
       ]
     },
     "limits": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/Limits"
+        }
+      ],
       "default": {
         "client_write_timeout_ms": 60000,
         "idle_connection_timeout_ms": 75000,
@@ -108,54 +110,50 @@
         "request_header_timeout_ms": 10000,
         "tls_handshake_timeout_ms": 10000,
         "tunnel_idle_timeout_ms": 300000
-      },
-      "allOf": [
-        {
-          "$ref": "#/definitions/Limits"
-        }
-      ]
+      }
     },
     "listeners": {
-      "default": [],
       "type": "array",
+      "default": [],
       "items": {
         "$ref": "#/definitions/Listener"
       }
     },
     "modules": {
-      "description": "Capability modules switched off (or, later, on): `{\"http_cache\": {\"enabled\": false}}`. Unlisted modules keep their default (see [`modules`]).",
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/definitions/ModuleSwitch"
-      }
+      "description": "Capability modules switched off (or, later, on): `{\"http_cache\":\n{\"enabled\": false}}`. Unlisted modules keep their default (see\n[`modules`]).",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Modules"
+        }
+      ]
     },
     "resolver": {
-      "default": {
-        "refresh_ms": 5000,
-        "timeout_ms": 2000
-      },
       "allOf": [
         {
           "$ref": "#/definitions/Resolver"
         }
-      ]
+      ],
+      "default": {
+        "refresh_ms": 5000,
+        "timeout_ms": 2000
+      }
     },
     "revision": {
-      "description": "Opaque label chosen by the producer (for example a hash or a counter). The gateway echoes it back in its status so the producer can tell which document is live.",
+      "description": "Opaque label chosen by the producer (for example a hash or a counter).\nThe gateway echoes it back in its status so the producer can tell\nwhich document is live.",
       "type": [
         "string",
         "null"
       ]
     },
     "routes": {
-      "default": [],
       "type": "array",
+      "default": [],
       "items": {
         "$ref": "#/definitions/Route"
       }
     },
     "security_headers": {
-      "description": "Security headers for routes without their own `middlewares.security_headers`. Absent: none.",
+      "description": "Security headers for routes without their own\n`middlewares.security_headers`. Absent: none.",
       "anyOf": [
         {
           "$ref": "#/definitions/SecurityHeaders"
@@ -173,8 +171,8 @@
       }
     },
     "upstreams": {
-      "default": [],
       "type": "array",
+      "default": [],
       "items": {
         "$ref": "#/definitions/Upstream"
       }
@@ -183,10 +181,10 @@
       "description": "Schema version; must equal [`SCHEMA_VERSION`].",
       "type": "integer",
       "format": "uint32",
-      "minimum": 0.0
+      "minimum": 0
     },
     "waf": {
-      "description": "Where the web application firewall is (the `waf` module); routes opt in with their `waf` policy.",
+      "description": "Where the web application firewall is (the `waf` module); routes\nopt in with their `waf` policy.",
       "anyOf": [
         {
           "$ref": "#/definitions/WafEndpoint"
@@ -198,9 +196,12 @@
     }
   },
   "additionalProperties": false,
+  "required": [
+    "version"
+  ],
   "definitions": {
     "AccessStep": {
-      "description": "A check of a route's access phase (see [`Middlewares::order`]). Each one either lets the request on or answers it (403, 429, a redirect) without serving content, so no order can expose what a later phase protects.",
+      "description": "A check of a route's access phase (see [`Middlewares::order`]). Each\none either lets the request on or answers it (403, 429, a redirect)\nwithout serving content, so no order can expose what a later phase\nprotects.",
       "type": "string",
       "enum": [
         "ip_allowlist",
@@ -211,28 +212,23 @@
       ]
     },
     "Acme": {
-      "description": "Automatic certificates from an ACME certificate authority. The default challenge is HTTP-01, answered on the gateway's `http` listeners. Wildcard names need the `dns-01` challenge, with a `dns_hook` or a `dns_provider` to publish the TXT records.",
+      "description": "Automatic certificates from an ACME certificate authority. The default\nchallenge is HTTP-01, answered on the gateway's `http` listeners.\nWildcard names need the `dns-01` challenge, with a `dns_hook` or a\n`dns_provider` to publish the TXT records.",
       "type": "object",
-      "required": [
-        "agree_to_terms",
-        "directory_url",
-        "storage_dir"
-      ],
       "properties": {
         "agree_to_terms": {
           "description": "Must be true: the operator agrees to the CA's terms of service.",
           "type": "boolean"
         },
         "ca_bundle": {
-          "description": "PEM file of the roots trusted for the CA's own HTTPS endpoint (a private CA): every certificate in it, and with it only those. The system roots are used when it is absent.",
+          "description": "PEM file of the roots trusted for the CA's own HTTPS endpoint (a\nprivate CA): every certificate in it, and with it only those. The\nsystem roots are used when it is absent.",
           "type": [
             "string",
             "null"
           ]
         },
         "certificates": {
-          "default": [],
           "type": "array",
+          "default": [],
           "items": {
             "$ref": "#/definitions/AcmeCertificate"
           }
@@ -245,11 +241,11 @@
           }
         },
         "directory_url": {
-          "description": "The CA's directory URL (`https://`), for example Let's Encrypt's `https://acme-v02.api.letsencrypt.org/directory`.",
+          "description": "The CA's directory URL (`https://`), for example Let's Encrypt's\n`https://acme-v02.api.letsencrypt.org/directory`.",
           "type": "string"
         },
         "dns_hook": {
-          "description": "Where DNS-01 TXT records are published (needed by `dns-01` certificates).",
+          "description": "Where DNS-01 TXT records are published (needed by `dns-01`\ncertificates).",
           "anyOf": [
             {
               "$ref": "#/definitions/DnsHook"
@@ -260,7 +256,7 @@
           ]
         },
         "dns_provider": {
-          "description": "A DNS provider's API the gateway calls itself to publish DNS-01 records (instead of `dns_hook`).",
+          "description": "A DNS provider's API the gateway calls itself to publish DNS-01\nrecords (instead of `dns_hook`).",
           "anyOf": [
             {
               "$ref": "#/definitions/DnsProvider"
@@ -272,33 +268,34 @@
         },
         "renew_before_days": {
           "description": "Renew when the certificate expires within this many days.",
-          "default": 30,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 30,
+          "minimum": 0
         },
         "storage_dir": {
-          "description": "Absolute directory for the account key and issued certificates (created with owner-only permissions).",
+          "description": "Absolute directory for the account key and issued certificates\n(created with owner-only permissions).",
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "directory_url",
+        "agree_to_terms",
+        "storage_dir"
+      ]
     },
     "AcmeCertificate": {
       "description": "One certificate to obtain, for every listed host name.",
       "type": "object",
-      "required": [
-        "hosts",
-        "name"
-      ],
       "properties": {
         "challenge": {
-          "default": "http-01",
           "allOf": [
             {
               "$ref": "#/definitions/AcmeChallenge"
             }
-          ]
+          ],
+          "default": "http-01"
         },
         "hosts": {
           "type": "array",
@@ -310,7 +307,11 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "hosts"
+      ]
     },
     "AcmeChallenge": {
       "description": "How the CA validates control of a certificate's names.",
@@ -318,27 +319,18 @@
         {
           "description": "A file served on the gateway's `http` listeners (no wildcards).",
           "type": "string",
-          "enum": [
-            "http-01"
-          ]
+          "const": "http-01"
         },
         {
           "description": "A TXT record published through `acme.dns_hook` (wildcards allowed).",
           "type": "string",
-          "enum": [
-            "dns-01"
-          ]
+          "const": "dns-01"
         }
       ]
     },
     "AiBudget": {
       "description": "`ai_gateway.budgets[]`.",
       "type": "object",
-      "required": [
-        "id",
-        "scope",
-        "subject"
-      ],
       "properties": {
         "daily_spend": {
           "anyOf": [
@@ -356,7 +348,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "id": {
           "type": "string"
@@ -377,7 +369,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "scope": {
           "$ref": "#/definitions/BudgetScope"
@@ -387,7 +379,12 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "scope",
+        "subject"
+      ]
     },
     "AiGatewaySettings": {
       "description": "The top-level `ai_gateway` section.",
@@ -400,15 +397,15 @@
           }
         },
         "currency": {
-          "description": "The currency of every price and budget (ISO 4217 code; amounts are never converted).",
-          "default": "USD",
-          "type": "string"
+          "description": "The currency of every price and budget (ISO 4217 code; amounts are\nnever converted).",
+          "type": "string",
+          "default": "USD"
         },
         "flush_seconds": {
           "description": "How often changed spend is written (5-3600 seconds).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "limits": {
           "$ref": "#/definitions/AiLimits"
@@ -420,7 +417,7 @@
           }
         },
         "persist": {
-          "description": "Save the day's and month's spend in the state directory (`--state-dir`), so a restart does not reset budgets.",
+          "description": "Save the day's and month's spend in the state directory\n(`--state-dir`), so a restart does not reset budgets.",
           "type": "boolean"
         },
         "pricing": {
@@ -445,31 +442,31 @@
       "properties": {
         "max_event_bytes": {
           "description": "Largest server-sent event read from a provider (1 KiB - 8 MiB).",
-          "default": 1048576,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 1048576,
+          "minimum": 0
         },
         "max_request_bytes": {
           "description": "Largest request body (1 KiB - 32 MiB).",
-          "default": 4194304,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 4194304,
+          "minimum": 0
         },
         "max_response_bytes": {
           "description": "Largest non-streamed answer read from a provider (1 KiB - 64 MiB).",
-          "default": 16777216,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 16777216,
+          "minimum": 0
         },
         "max_series": {
-          "description": "Analytics series kept (tenant × consumer × key × model × provider); further ones are counted as `_other` (10-20000).",
-          "default": 1000,
+          "description": "Analytics series kept (tenant × consumer × key × model × provider);\nfurther ones are counted as `_other` (10-20000).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 1000,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -477,11 +474,6 @@
     "AiModel": {
       "description": "`ai_gateway.models[]`: a name clients use.",
       "type": "object",
-      "required": [
-        "capabilities",
-        "name",
-        "targets"
-      ],
       "properties": {
         "capabilities": {
           "type": "array",
@@ -490,18 +482,18 @@
           }
         },
         "fallbacks": {
-          "description": "Other models tried, in order, when no target answers (only those with every capability the request needs).",
+          "description": "Other models tried, in order, when no target answers (only those\nwith every capability the request needs).",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "max_output_tokens": {
-          "description": "The output limit sent upstream when the request sets none, and the largest the request may set (1-10000000).",
-          "default": 4096,
+          "description": "The output limit sent upstream when the request sets none, and\nthe largest the request may set (1-10000000).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 4096,
+          "minimum": 0
         },
         "name": {
           "description": "The name in requests (`model`) and in `GET /v1/models`.",
@@ -522,29 +514,30 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "capabilities",
+        "targets"
+      ]
     },
     "AiProvider": {
       "description": "`ai_gateway.providers[]`.",
       "type": "object",
-      "required": [
-        "id",
-        "kind"
-      ],
       "properties": {
         "allow_private_addresses": {
-          "description": "Allow loopback, private and other non-public addresses (local servers such as Ollama).",
+          "description": "Allow loopback, private and other non-public addresses (local\nservers such as Ollama).",
           "type": "boolean"
         },
         "api_key_file": {
-          "description": "A file holding the API key (regular file, mode 0600 or 0400, read without following links). Required for openai, anthropic and gemini.",
+          "description": "A file holding the API key (regular file, mode 0600 or 0400, read\nwithout following links). Required for openai, anthropic and gemini.",
           "type": [
             "string",
             "null"
           ]
         },
         "base_url": {
-          "description": "The API's root (`…/v1`); the kind's default when absent (required for `openai_compatible`). `https://`, or `http://` only with `allow_private_addresses` (and then only to non-public addresses).",
+          "description": "The API's root (`…/v1`); the kind's default when absent\n(required for `openai_compatible`). `https://`, or `http://` only\nwith `allow_private_addresses` (and then only to non-public\naddresses).",
           "type": [
             "string",
             "null"
@@ -559,40 +552,44 @@
         },
         "connect_timeout_ms": {
           "description": "TCP and TLS connection (100-60000 ms).",
-          "default": 5000,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 5000,
+          "minimum": 0
         },
         "first_byte_timeout_ms": {
           "description": "Until the answer's headers (1000-600000 ms).",
-          "default": 120000,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 120000,
+          "minimum": 0
         },
         "id": {
           "type": "string"
         },
         "idle_timeout_ms": {
           "description": "Between two chunks of the answer's body (1000-600000 ms).",
-          "default": 120000,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 120000,
+          "minimum": 0
         },
         "kind": {
           "$ref": "#/definitions/AiProviderKind"
         },
         "max_concurrency": {
-          "description": "Calls in flight to this provider (1-10000); a full provider is skipped like an unavailable one.",
-          "default": 64,
+          "description": "Calls in flight to this provider (1-10000); a full provider is\nskipped like an unavailable one.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 64,
+          "minimum": 0
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind"
+      ]
     },
     "AiProviderKind": {
       "description": "What kind of API a provider speaks.",
@@ -600,37 +597,27 @@
         {
           "description": "OpenAI's API (`https://api.openai.com/v1`).",
           "type": "string",
-          "enum": [
-            "openai"
-          ]
+          "const": "openai"
         },
         {
           "description": "Anthropic's Messages API (`https://api.anthropic.com/v1`).",
           "type": "string",
-          "enum": [
-            "anthropic"
-          ]
+          "const": "anthropic"
         },
         {
           "description": "Google's Gemini API (`https://generativelanguage.googleapis.com/v1beta`).",
           "type": "string",
-          "enum": [
-            "gemini"
-          ]
+          "const": "gemini"
         },
         {
           "description": "Ollama's OpenAI-compatible API (`http://127.0.0.1:11434/v1`).",
           "type": "string",
-          "enum": [
-            "ollama"
-          ]
+          "const": "ollama"
         },
         {
           "description": "Any server with OpenAI's Chat Completions and Embeddings API.",
           "type": "string",
-          "enum": [
-            "openai_compatible"
-          ]
+          "const": "openai_compatible"
         }
       ]
     },
@@ -639,21 +626,21 @@
       "type": "object",
       "properties": {
         "max_consumers": {
-          "description": "Distinct consumers tracked; later ones are counted as `_other` (10-10000).",
-          "default": 500,
+          "description": "Distinct consumers tracked; later ones are counted as `_other`\n(10-10000).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 500,
+          "minimum": 0
         },
         "max_series": {
-          "description": "Series (route × consumer × key) kept with their minute and hour buckets, about 5 KiB each; further ones are counted in their route's `_other` series (100-20000).",
-          "default": 1000,
+          "description": "Series (route × consumer × key) kept with their minute and hour\nbuckets, about 5 KiB each; further ones are counted in their\nroute's `_other` series (100-20000).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 1000,
+          "minimum": 0
         },
         "prometheus_consumer_label": {
-          "description": "Export `gateway_api_consumer_requests_total` with a `consumer` label (tracked consumers only, the rest as `_other`). Off: the Prometheus output has no per-consumer series.",
+          "description": "Export `gateway_api_consumer_requests_total` with a `consumer`\nlabel (tracked consumers only, the rest as `_other`). Off: the\nPrometheus output has no per-consumer series.",
           "type": "boolean"
         }
       },
@@ -679,7 +666,7 @@
           }
         },
         "introspection_providers": {
-          "description": "OAuth 2.0 authorization servers asked whether an opaque token is active (RFC 7662), for routes with `middlewares.introspection`.",
+          "description": "OAuth 2.0 authorization servers asked whether an opaque token is\nactive (RFC 7662), for routes with `middlewares.introspection`.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/IntrospectionProvider"
@@ -711,12 +698,8 @@
       "additionalProperties": false
     },
     "ApiKey": {
-      "description": "An API key, by its id and the SHA-256 of the whole key. The key itself is shown once, when it is issued, and never stored.",
+      "description": "An API key, by its id and the SHA-256 of the whole key. The key itself\nis shown once, when it is issued, and never stored.",
       "type": "object",
-      "required": [
-        "hash",
-        "id"
-      ],
       "properties": {
         "created_at": {
           "description": "Unix seconds.",
@@ -725,7 +708,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "expires_at": {
           "description": "Unix seconds; from then on the key is refused.",
@@ -734,7 +717,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "hash": {
           "description": "`sha256:` and 64 lower-case hex characters.",
@@ -773,28 +756,32 @@
           }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "hash"
+      ]
     },
     "ApiKeyAuth": {
-      "description": "`middlewares.api_key`: the request must carry an active API key of an enabled consumer, with every scope listed here.",
+      "description": "`middlewares.api_key`: the request must carry an active API key of an\nenabled consumer, with every scope listed here.",
       "type": "object",
       "properties": {
         "consumer_header": {
-          "description": "Send the consumer's id upstream in this header; any copy the client sent is removed first.",
+          "description": "Send the consumer's id upstream in this header; any copy the client\nsent is removed first.",
           "type": [
             "string",
             "null"
           ]
         },
         "header": {
-          "description": "The header that carries the key. Without it, `Authorization: Bearer <key>` or `X-API-Key: <key>` (both at once is refused). `authorization` means the Bearer form.",
+          "description": "The header that carries the key. Without it, `Authorization:\nBearer <key>` or `X-API-Key: <key>` (both at once is refused).\n`authorization` means the Bearer form.",
           "type": [
             "string",
             "null"
           ]
         },
         "query_parameter": {
-          "description": "Also accept the key in this query parameter. Off unless set: URLs end up in logs, histories and `Referer` headers.",
+          "description": "Also accept the key in this query parameter. Off unless set: URLs\nend up in logs, histories and `Referer` headers.",
           "type": [
             "string",
             "null"
@@ -815,44 +802,32 @@
         {
           "description": "`.css` as `text/css`.",
           "type": "string",
-          "enum": [
-            "css"
-          ]
+          "const": "css"
         },
         {
           "description": "`.js`, `.mjs` as JavaScript.",
           "type": "string",
-          "enum": [
-            "js"
-          ]
+          "const": "js"
         },
         {
           "description": "`.woff`, `.woff2`, `.ttf`, `.otf`, `.eot` as fonts.",
           "type": "string",
-          "enum": [
-            "font"
-          ]
+          "const": "font"
         },
         {
-          "description": "`.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`, `.avif`, `.ico`, `.bmp` as images.",
+          "description": "`.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`, `.avif`, `.ico`,\n`.bmp` as images.",
           "type": "string",
-          "enum": [
-            "image"
-          ]
+          "const": "image"
         },
         {
-          "description": "Audio and video (`.mp4`, `.webm`, `.ogv`, `.mp3`, `.ogg`, `.oga`, `.wav`, `.m4a`, `.flac`, `.aac`).",
+          "description": "Audio and video (`.mp4`, `.webm`, `.ogv`, `.mp3`, `.ogg`, `.oga`,\n`.wav`, `.m4a`, `.flac`, `.aac`).",
           "type": "string",
-          "enum": [
-            "media"
-          ]
+          "const": "media"
         },
         {
           "description": "`.wasm`, `.webmanifest` and source maps (`.map` as JSON).",
           "type": "string",
-          "enum": [
-            "other"
-          ]
+          "const": "other"
         }
       ]
     },
@@ -861,33 +836,23 @@
         {
           "description": "Smooth weighted round robin (plain round robin when weights are equal).",
           "type": "string",
-          "enum": [
-            "round_robin"
-          ]
+          "const": "round_robin"
         },
         {
-          "description": "The target with the fewest requests in flight relative to its weight; ties rotate.",
+          "description": "The target with the fewest requests in flight relative to its\nweight; ties rotate.",
           "type": "string",
-          "enum": [
-            "least_connections"
-          ]
+          "const": "least_connections"
         },
         {
-          "description": "Rendezvous (highest random weight) hashing of the client address: a client stays on one target while it is available, and adding or removing a target moves only the clients that must move. Weights scale each target's share.",
+          "description": "Rendezvous (highest random weight) hashing of the client address:\na client stays on one target while it is available, and adding or\nremoving a target moves only the clients that must move. Weights\nscale each target's share.",
           "type": "string",
-          "enum": [
-            "consistent_hash"
-          ]
+          "const": "consistent_hash"
         }
       ]
     },
     "BasicAuthUser": {
       "description": "A basic-auth user with a bcrypt hash (`$2a$`, `$2b$` or `$2y$`).",
       "type": "object",
-      "required": [
-        "hash",
-        "username"
-      ],
       "properties": {
         "hash": {
           "type": "string"
@@ -896,26 +861,30 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "username",
+        "hash"
+      ]
     },
     "BrowserCache": {
-      "description": "A browser cache policy (route `middlewares.browser_cache`): the `Cache-Control` and `Expires` a static asset gets when its response has no caching policy of its own. See CONFIGURATION.md for the exact rules; in short:\n\n- only `GET`/`HEAD` answered with 200 or 206 (and the gateway's own 304s for files and cached pages) are considered; - the asset class must agree twice: the path's extension *and* the response's `Content-Type` (HTML, JSON and anything else unlisted is never touched); - versioned assets (a content hash in the file name, or a listed version query parameter) get `max-age` of `versioned_ttl_seconds` and `immutable`; others get `ttl_seconds` (or the class's own); - a response that sets a cookie or varies by cookie or authorization is never touched; a request with credentials (or a cookie listed in `private_cookies`) gets `private` instead of `public`.",
+      "description": "A browser cache policy (route `middlewares.browser_cache`): the\n`Cache-Control` and `Expires` a static asset gets when its response has\nno caching policy of its own. See CONFIGURATION.md for the exact rules;\nin short:\n\n- only `GET`/`HEAD` answered with 200 or 206 (and the gateway's own 304s\n  for files and cached pages) are considered;\n- the asset class must agree twice: the path's extension *and* the\n  response's `Content-Type` (HTML, JSON and anything else unlisted is\n  never touched);\n- versioned assets (a content hash in the file name, or a listed\n  version query parameter) get `max-age` of `versioned_ttl_seconds` and\n  `immutable`; others get `ttl_seconds` (or the class's own);\n- a response that sets a cookie or varies by cookie or authorization is\n  never touched; a request with credentials (or a cookie listed in\n  `private_cookies`) gets `private` instead of `public`.",
       "type": "object",
       "properties": {
         "bypass_query": {
-          "description": "Query parameter names that make the policy leave a request alone (`preview`).",
+          "description": "Query parameter names that make the policy leave a request alone\n(`preview`).",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "class_ttl_seconds": {
-          "description": "`max-age` of unversioned assets of one class, instead of `ttl_seconds` (`0` leaves that class's unversioned assets alone).",
+          "description": "`max-age` of unversioned assets of one class, instead of\n`ttl_seconds` (`0` leaves that class's unversioned assets alone).",
           "type": "object",
           "additionalProperties": {
             "type": "integer",
             "format": "uint32",
-            "minimum": 0.0
+            "minimum": 0
           }
         },
         "classes": {
@@ -926,7 +895,7 @@
           }
         },
         "debug_header": {
-          "description": "Say what the policy did in `X-Ployrix-Browser-Cache` (`immutable`, `ttl`, `upstream`, `bypass`).",
+          "description": "Say what the policy did in `X-Ployrix-Browser-Cache` (`immutable`,\n`ttl`, `upstream`, `bypass`).",
           "type": "boolean"
         },
         "exclude_paths": {
@@ -952,7 +921,7 @@
           }
         },
         "preset": {
-          "description": "Defaults for an application; fields set here override the preset's values, lists are added to the preset's.",
+          "description": "Defaults for an application; fields set here override the preset's\nvalues, lists are added to the preset's.",
           "anyOf": [
             {
               "$ref": "#/definitions/BrowserCachePreset"
@@ -963,56 +932,52 @@
           ]
         },
         "private_cookies": {
-          "description": "Cookie name prefixes that mark a visitor as signed in: such requests get `private` instead of `public`.",
+          "description": "Cookie name prefixes that mark a visitor as signed in: such\nrequests get `private` instead of `public`.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "ttl_seconds": {
-          "description": "`max-age` of unversioned assets. Default 2592000 (30 days); `0` leaves unversioned assets alone.",
+          "description": "`max-age` of unversioned assets. Default 2592000 (30 days); `0`\nleaves unversioned assets alone.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "version_query": {
-          "description": "Query parameters that version an asset (`ver` for WordPress: `style.css?ver=6.4.2`). A request with one of them, holding 1 to 64 characters of `A-Z a-z 0-9 . _ -`, counts as versioned.",
+          "description": "Query parameters that version an asset (`ver` for WordPress:\n`style.css?ver=6.4.2`). A request with one of them, holding 1 to 64\ncharacters of `A-Z a-z 0-9 . _ -`, counts as versioned.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "versioned_ttl_seconds": {
-          "description": "`max-age` of versioned assets, sent with `immutable`. Default 31536000 (365 days).",
+          "description": "`max-age` of versioned assets, sent with `immutable`. Default\n31536000 (365 days).",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         }
       },
       "additionalProperties": false
     },
     "BrowserCacheMode": {
-      "description": "What a [`BrowserCache`] does with a response that has its own caching policy (`Cache-Control`, `Expires` or `Pragma`).",
+      "description": "What a [`BrowserCache`] does with a response that has its own caching\npolicy (`Cache-Control`, `Expires` or `Pragma`).",
       "oneOf": [
         {
           "description": "Keep it, whatever it says.",
           "type": "string",
-          "enum": [
-            "keep"
-          ]
+          "const": "keep"
         },
         {
-          "description": "Replace it, unless it says `no-store` or `private` (those always stay).",
+          "description": "Replace it, unless it says `no-store` or `private` (those always\nstay).",
           "type": "string",
-          "enum": [
-            "override"
-          ]
+          "const": "override"
         }
       ]
     },
@@ -1020,18 +985,14 @@
       "description": "Applications with known asset layouts.",
       "oneOf": [
         {
-          "description": "Every static asset class on every path, 30 days; content-hashed file names a year.",
+          "description": "Every static asset class on every path, 30 days; content-hashed\nfile names a year.",
           "type": "string",
-          "enum": [
-            "static"
-          ]
+          "const": "static"
         },
         {
-          "description": "Static files under `/wp-content` and `/wp-includes` only, with `?ver=` counted as a version; admin, login, REST and previews are never touched and signed-in visitors get `private`.",
+          "description": "Static files under `/wp-content` and `/wp-includes` only, with\n`?ver=` counted as a version; admin, login, REST and previews are\nnever touched and signed-in visitors get `private`.",
           "type": "string",
-          "enum": [
-            "wordpress"
-          ]
+          "const": "wordpress"
         }
       ]
     },
@@ -1041,32 +1002,26 @@
         {
           "description": "An `api_gateway.consumers` id: all its keys and tokens.",
           "type": "string",
-          "enum": [
-            "consumer"
-          ]
+          "const": "consumer"
         },
         {
           "description": "An API key id.",
           "type": "string",
-          "enum": [
-            "key"
-          ]
+          "const": "key"
         },
         {
           "description": "A tenant: every AI route of it.",
           "type": "string",
-          "enum": [
-            "tenant"
-          ]
+          "const": "tenant"
         }
       ]
     },
     "CachePolicy": {
-      "description": "How a route uses the cache. Only `GET` and `HEAD` requests without `Authorization` or `Range` are answered from it; only responses that allow shared caching (no `private`, `no-store`, `no-cache` or `Set-Cookie`, a known freshness) are stored.",
+      "description": "How a route uses the cache. Only `GET` and `HEAD` requests without\n`Authorization` or `Range` are answered from it; only responses that\nallow shared caching (no `private`, `no-store`, `no-cache` or\n`Set-Cookie`, a known freshness) are stored.",
       "type": "object",
       "properties": {
         "bypass_cookies": {
-          "description": "Requests with a cookie whose name starts with one of these bypass the cache. Without a list (and without a preset) any cookie does.",
+          "description": "Requests with a cookie whose name starts with one of these bypass\nthe cache. Without a list (and without a preset) any cookie does.",
           "type": [
             "array",
             "null"
@@ -1076,7 +1031,7 @@
           }
         },
         "bypass_headers": {
-          "description": "Request headers that carry a caller's credential: a request with one of them bypasses the cache, as one with `Authorization` does (its answer is neither stored nor served from the shared cache). Absent: [`CREDENTIAL_HEADERS`]. A list replaces the built-in names (an empty one switches the rule off).",
+          "description": "Request headers that carry a caller's credential: a request with\none of them bypasses the cache, as one with `Authorization` does\n(its answer is neither stored nor served from the shared cache).\nAbsent: [`CREDENTIAL_HEADERS`]. A list replaces the built-in names\n(an empty one switches the rule off).",
           "type": [
             "array",
             "null"
@@ -1100,14 +1055,14 @@
           }
         },
         "default_ttl_seconds": {
-          "description": "Freshness for responses that state none (`0`: such responses are not stored).",
-          "default": 0,
+          "description": "Freshness for responses that state none (`0`: such responses are\nnot stored).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 0,
+          "minimum": 0
         },
         "ignore_query": {
-          "description": "Query parameter names left out of the cache key (the upstream still receives them), so tracking links share one entry. A trailing `*` makes an entry a name prefix (`utm_*`). Added to the preset's list.",
+          "description": "Query parameter names left out of the cache key (the upstream still\nreceives them), so tracking links share one entry. A trailing `*`\nmakes an entry a name prefix (`utm_*`). Added to the preset's list.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1115,10 +1070,10 @@
         },
         "max_ttl_seconds": {
           "description": "Upper bound on any freshness.",
-          "default": 86400,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 86400,
+          "minimum": 0
         },
         "preset": {
           "description": "Bypass rules for an application, added to the lists below.",
@@ -1132,42 +1087,42 @@
           ]
         },
         "private": {
-          "description": "Also keep pages of visitors with a bypass cookie (logged-in users) in a private tier: memory only, one entry set per visitor (keyed by all their cookies), and only for responses that say so with `X-Ployrix-Cache-Control: private, max-age=N`.",
+          "description": "Also keep pages of visitors with a bypass cookie (logged-in users)\nin a private tier: memory only, one entry set per visitor (keyed by\nall their cookies), and only for responses that say so with\n`X-Ployrix-Cache-Control: private, max-age=N`.",
           "type": "boolean"
         },
         "private_max_ttl_seconds": {
           "description": "Upper bound on the `max-age` of a private entry.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "soft_purge": {
-          "description": "Purge by URL or tag from the upstream (`X-Ployrix-Cache-Purge`) marks pages stale instead of removing them: the next visitor gets the old page at once and the gateway refreshes it in the background (and right away, for up to 64 pages). `*`, `private` and `user-<id>` items and the private tier are always removed. Absent: on with a preset, off without; an explicit `false` always wins.",
+          "description": "Purge by URL or tag from the upstream (`X-Ployrix-Cache-Purge`) marks\npages stale instead of removing them: the next visitor gets the old\npage at once and the gateway refreshes it in the background (and\nright away, for up to 64 pages). `*`, `private` and `user-<id>`\nitems and the private tier are always removed. Absent: on with a\npreset, off without; an explicit `false` always wins.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "stale_if_error_seconds": {
-          "description": "Serve a stale response when the upstream fails, when the response does not say (`stale-if-error`).",
-          "default": 0,
+          "description": "Serve a stale response when the upstream fails, when the response\ndoes not say (`stale-if-error`).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 0,
+          "minimum": 0
         },
         "stale_while_revalidate_seconds": {
-          "description": "Serve a stale response while it is refreshed in the background, when the response does not say (`stale-while-revalidate`).",
-          "default": 0,
+          "description": "Serve a stale response while it is refreshed in the background,\nwhen the response does not say (`stale-while-revalidate`).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 0,
+          "minimum": 0
         },
         "vary_device": {
-          "description": "Keep separate entries for mobile and desktop browsers (by `User-Agent`), for sites that render differently for each.",
+          "description": "Keep separate entries for mobile and desktop browsers (by\n`User-Agent`), for sites that render differently for each.",
           "type": "boolean"
         },
         "warm": {
-          "description": "Pages the gateway fetches itself so visitors find them cached: after start, after this rule changes and after a purge of everything. Absent: a preset warms `/` and `/wp-sitemap.xml`; none without one. An empty `paths` with no `sitemap` switches it off.",
+          "description": "Pages the gateway fetches itself so visitors find them cached: after\nstart, after this rule changes and after a purge of everything.\nAbsent: a preset warms `/` and `/wp-sitemap.xml`; none without one.\nAn empty `paths` with no `sitemap` switches it off.",
           "anyOf": [
             {
               "$ref": "#/definitions/CacheWarm"
@@ -1186,16 +1141,12 @@
         {
           "description": "Logged-in users, previews, admin, login, REST and cron bypass.",
           "type": "string",
-          "enum": [
-            "wordpress"
-          ]
+          "const": "wordpress"
         },
         {
           "description": "WordPress plus carts, checkout, accounts and store sessions.",
           "type": "string",
-          "enum": [
-            "woocommerce"
-          ]
+          "const": "woocommerce"
         }
       ]
     },
@@ -1204,7 +1155,7 @@
       "type": "object",
       "properties": {
         "disk": {
-          "description": "A second tier on disk: every stored response is also written there, survives restarts, and answers when memory has evicted it.",
+          "description": "A second tier on disk: every stored response is also written\nthere, survives restarts, and answers when memory has evicted it.",
           "anyOf": [
             {
               "$ref": "#/definitions/DiskCache"
@@ -1216,17 +1167,17 @@
         },
         "max_object_bytes": {
           "description": "Larger responses are passed through without being stored.",
-          "default": 8388608,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 8388608,
+          "minimum": 0
         },
         "memory_bytes": {
           "description": "Memory for cached responses (headers and bodies).",
-          "default": 67108864,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 67108864,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -1237,17 +1188,17 @@
       "properties": {
         "concurrency": {
           "description": "Requests at once (default 2, at most 8).",
-          "default": 2,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 2,
+          "minimum": 0
         },
         "max_urls": {
           "description": "Most pages warmed per run (default 200, at most 2000).",
-          "default": 200,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 200,
+          "minimum": 0
         },
         "paths": {
           "description": "Absolute paths (with an optional query), at most 64.",
@@ -1257,7 +1208,7 @@
           }
         },
         "sitemap": {
-          "description": "A sitemap (or sitemap index) of the route's own site, as a path such as `/wp-sitemap.xml`; its `<loc>` URLs on the route's host are warmed.",
+          "description": "A sitemap (or sitemap index) of the route's own site, as a path such\nas `/wp-sitemap.xml`; its `<loc>` URLs on the route's host are warmed.",
           "type": [
             "string",
             "null"
@@ -1282,29 +1233,21 @@
         {
           "description": "`response_format` JSON modes.",
           "type": "string",
-          "enum": [
-            "json"
-          ]
+          "const": "json"
         }
       ]
     },
     "Certificate": {
-      "description": "A certificate chain and private key in PEM files. The gateway picks the certificate for a TLS connection by matching SNI against `hosts` (exact names first, then single-label wildcards). When loading, the gateway checks that the certificate is really valid for every listed host and that the key belongs to the certificate.",
+      "description": "A certificate chain and private key in PEM files. The gateway picks the\ncertificate for a TLS connection by matching SNI against `hosts` (exact\nnames first, then single-label wildcards). When loading, the gateway\nchecks that the certificate is really valid for every listed host and\nthat the key belongs to the certificate.",
       "type": "object",
-      "required": [
-        "cert_path",
-        "hosts",
-        "key_path",
-        "name"
-      ],
       "properties": {
         "cert_path": {
           "type": "string"
         },
         "default": {
-          "description": "When true, this certificate answers handshakes whose SNI matches no certificate (or that send no SNI). At most one may be the default.",
-          "default": false,
-          "type": "boolean"
+          "description": "When true, this certificate answers handshakes whose SNI matches no\ncertificate (or that send no SNI). At most one may be the default.",
+          "type": "boolean",
+          "default": false
         },
         "hosts": {
           "description": "Host names (or `*.` wildcards) this certificate serves.",
@@ -1320,7 +1263,13 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "hosts",
+        "cert_path",
+        "key_path"
+      ]
     },
     "ClientAuth": {
       "description": "How a confidential client authenticates (RFC 6749 §2.3.1).",
@@ -1328,25 +1277,21 @@
         {
           "description": "`Authorization: Basic` (`client_secret_basic`).",
           "type": "string",
-          "enum": [
-            "basic"
-          ]
+          "const": "basic"
         },
         {
-          "description": "`client_id` and `client_secret` in the form body (`client_secret_post`).",
+          "description": "`client_id` and `client_secret` in the form body\n(`client_secret_post`).",
           "type": "string",
-          "enum": [
-            "post"
-          ]
+          "const": "post"
         }
       ]
     },
     "ClusterSettings": {
-      "description": "Several gateway nodes behind one name: a CA's HTTP-01 validation may reach any of them, while only the node that ordered the certificate knows the answer.",
+      "description": "Several gateway nodes behind one name: a CA's HTTP-01 validation may\nreach any of them, while only the node that ordered the certificate\nknows the answer.",
       "type": "object",
       "properties": {
         "challenge_peers": {
-          "description": "HTTP listener addresses of the other nodes. A challenge this node does not know is asked of them in turn (plain HTTP, the client's Host kept, 2 s each); a request already forwarded by a node is never forwarded again. A peer may answer a CA for any host this node serves: the list is the gateway owner's to set.",
+          "description": "HTTP listener addresses of the other nodes. A challenge this node\ndoes not know is asked of them in turn (plain HTTP, the client's\nHost kept, 2 s each); a request already forwarded by a node is\nnever forwarded again. A peer may answer a CA for any host this\nnode serves: the list is the gateway owner's to set.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1358,10 +1303,6 @@
     "Consumer": {
       "description": "A consumer of the APIs and its credentials.",
       "type": "object",
-      "required": [
-        "id",
-        "name"
-      ],
       "properties": {
         "api_keys": {
           "type": "array",
@@ -1377,7 +1318,7 @@
           "type": "string"
         },
         "jwt_subjects": {
-          "description": "JWT subjects that are this consumer: `(provider, claim value)`; the provider is a `jwt_providers` or `introspection_providers` id.",
+          "description": "JWT subjects that are this consumer: `(provider, claim value)`;\nthe provider is a `jwt_providers` or `introspection_providers` id.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/JwtSubject"
@@ -1388,7 +1329,7 @@
           "type": "string"
         },
         "quota": {
-          "description": "Requests this consumer may make, all routes and keys together (routes with their own `quota` aside).",
+          "description": "Requests this consumer may make, all routes and keys together\n(routes with their own `quota` aside).",
           "anyOf": [
             {
               "$ref": "#/definitions/Quota"
@@ -1399,7 +1340,7 @@
           ]
         },
         "rate_limit": {
-          "description": "Rate limit of this consumer over all routes with API authentication (GCRA, as `middlewares.rate_limit`; `key` is ignored).",
+          "description": "Rate limit of this consumer over all routes with API\nauthentication (GCRA, as `middlewares.rate_limit`; `key` is\nignored).",
           "anyOf": [
             {
               "$ref": "#/definitions/RateLimit"
@@ -1416,17 +1357,21 @@
           }
         },
         "tenant": {
-          "description": "The tenant this consumer belongs to. A consumer with a tenant is accepted only on routes of that tenant (others answer 401, as for an unknown key); without one it is accepted on any route that uses `api_key` or `jwt`, and `scopes` are the only separation.",
+          "description": "The tenant this consumer belongs to. A consumer with a tenant is\naccepted only on routes of that tenant (others answer 401, as for an\nunknown key); without one it is accepted on any route that uses\n`api_key` or `jwt`, and `scopes` are the only separation.",
           "type": [
             "string",
             "null"
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ]
     },
     "Countries": {
-      "description": "Country filter of a route. The client address is the one the IP allow list sees (the connection's peer, or the address a trusted proxy forwarded). `deny` wins; with a non-empty `allow` only those countries pass. Private, loopback and unlisted addresses have no country and follow `unknown`.",
+      "description": "Country filter of a route. The client address is the one the IP allow\nlist sees (the connection's peer, or the address a trusted proxy\nforwarded). `deny` wins; with a non-empty `allow` only those countries\npass. Private, loopback and unlisted addresses have no country and\nfollow `unknown`.",
       "type": "object",
       "properties": {
         "allow": {
@@ -1443,7 +1388,7 @@
           }
         },
         "unknown": {
-          "description": "What to do with an address whose country is not known. Default: `deny` when `allow` is set, `allow` otherwise.",
+          "description": "What to do with an address whose country is not known. Default:\n`deny` when `allow` is set, `allow` otherwise.",
           "anyOf": [
             {
               "$ref": "#/definitions/UnknownCountry"
@@ -1459,42 +1404,37 @@
     "DiskCache": {
       "description": "The cache's disk tier.",
       "type": "object",
-      "required": [
-        "path"
-      ],
       "properties": {
         "max_bytes": {
-          "default": 1073741824,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 1073741824,
+          "minimum": 0
         },
         "path": {
           "description": "A directory only the gateway uses (created with mode 0700).",
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
     },
     "DnsHook": {
-      "description": "An HTTP endpoint that publishes DNS-01 records, in the form of lego's `httpreq` provider (the endpoint Ployrix serves for Traefik today): `POST <endpoint>/present` and `POST <endpoint>/cleanup` with the JSON body `{\"fqdn\": \"_acme-challenge.<name>.\", \"value\": \"<digest>\"}` and HTTP basic authentication.",
+      "description": "An HTTP endpoint that publishes DNS-01 records, in the form of lego's\n`httpreq` provider (the endpoint Ployrix serves for Traefik today):\n`POST <endpoint>/present` and `POST <endpoint>/cleanup` with the JSON\nbody `{\"fqdn\": \"_acme-challenge.<name>.\", \"value\": \"<digest>\"}` and\nHTTP basic authentication.",
       "type": "object",
-      "required": [
-        "endpoint",
-        "password_file",
-        "username"
-      ],
       "properties": {
         "endpoint": {
           "description": "`http://` or `https://` base URL without credentials.",
           "type": "string"
         },
         "password_file": {
-          "description": "Absolute path of a file holding the password; read for every call, so a rotated password needs no reload.",
+          "description": "Absolute path of a file holding the password; read for every call,\nso a rotated password needs no reload.",
           "type": "string"
         },
         "propagation_check": {
-          "description": "Look the records up on the zone's authoritative nameservers before asking the CA to validate, instead of a fixed wait (feature `dns-check`).",
+          "description": "Look the records up on the zone's authoritative nameservers before\nasking the CA to validate, instead of a fixed wait (feature\n`dns-check`).",
           "anyOf": [
             {
               "$ref": "#/definitions/PropagationCheck"
@@ -1505,32 +1445,33 @@
           ]
         },
         "propagation_seconds": {
-          "description": "Wait after publishing before asking the CA to validate; with `propagation_check`, the longest wait for the records to show.",
-          "default": 10,
+          "description": "Wait after publishing before asking the CA to validate; with\n`propagation_check`, the longest wait for the records to show.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 10,
+          "minimum": 0
         },
         "username": {
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "endpoint",
+        "username",
+        "password_file"
+      ]
     },
     "DnsProvider": {
       "description": "A DNS provider's API, called by the gateway (`acme.dns_provider`).",
       "type": "object",
-      "required": [
-        "api_token_file",
-        "provider"
-      ],
       "properties": {
         "api_token_file": {
           "description": "Absolute path of a file holding the API token; read for every call.",
           "type": "string"
         },
         "api_url": {
-          "description": "The API's base URL (default: the provider's public API); `https://`, or `http://` to a loopback address for tests.",
+          "description": "The API's base URL (default: the provider's public API); `https://`,\nor `http://` to a loopback address for tests.",
           "type": [
             "string",
             "null"
@@ -1548,103 +1489,87 @@
         },
         "propagation_seconds": {
           "description": "As in `dns_hook`.",
-          "default": 10,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 10,
+          "minimum": 0
         },
         "provider": {
           "$ref": "#/definitions/DnsProviderKind"
         },
         "zone": {
-          "description": "The zone (its apex name, e.g. `example.com`) that holds the records; found from the record's name through the API when absent.",
+          "description": "The zone (its apex name, e.g. `example.com`) that holds the\nrecords; found from the record's name through the API when absent.",
           "type": [
             "string",
             "null"
           ]
         },
         "zone_id": {
-          "description": "Cloudflare only: the zone's id; found from the record's name when absent.",
+          "description": "Cloudflare only: the zone's id; found from the record's name when\nabsent.",
           "type": [
             "string",
             "null"
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "api_token_file"
+      ]
     },
     "DnsProviderKind": {
       "description": "DNS APIs the gateway can publish DNS-01 records through.",
       "oneOf": [
         {
-          "description": "Cloudflare's API v4 with an API token (permissions: Zone:Read and DNS:Edit on the zones concerned).",
+          "description": "Cloudflare's API v4 with an API token (permissions: Zone:Read and\nDNS:Edit on the zones concerned).",
           "type": "string",
-          "enum": [
-            "cloudflare"
-          ]
+          "const": "cloudflare"
         },
         {
-          "description": "DigitalOcean's API v2 with a personal access token (domain read and write).",
+          "description": "DigitalOcean's API v2 with a personal access token (domain read\nand write).",
           "type": "string",
-          "enum": [
-            "digitalocean"
-          ]
+          "const": "digitalocean"
         },
         {
-          "description": "Hetzner's Cloud API (DNS in Hetzner Console) with a project API token (read and write).",
+          "description": "Hetzner's Cloud API (DNS in Hetzner Console) with a project API\ntoken (read and write).",
           "type": "string",
-          "enum": [
-            "hetzner"
-          ]
+          "const": "hetzner"
         },
         {
           "description": "deSEC with an API token.",
           "type": "string",
-          "enum": [
-            "desec"
-          ]
+          "const": "desec"
         },
         {
-          "description": "Gandi LiveDNS v5 with a personal access token (manage domain technical configurations).",
+          "description": "Gandi LiveDNS v5 with a personal access token (manage domain\ntechnical configurations).",
           "type": "string",
-          "enum": [
-            "gandi"
-          ]
+          "const": "gandi"
         },
         {
           "description": "Vultr's API v2 with an API key.",
           "type": "string",
-          "enum": [
-            "vultr"
-          ]
+          "const": "vultr"
         },
         {
-          "description": "Linode (Akamai) API v4 with a personal access token (Domains read and write). Linode publishes zone changes every few minutes: give a `propagation_check`.",
+          "description": "Linode (Akamai) API v4 with a personal access token (Domains read\nand write). Linode publishes zone changes every few minutes: give\na `propagation_check`.",
           "type": "string",
-          "enum": [
-            "linode"
-          ]
+          "const": "linode"
         },
         {
           "description": "Porkbun's API v3; the file holds `API_KEY:SECRET_API_KEY`.",
           "type": "string",
-          "enum": [
-            "porkbun"
-          ]
+          "const": "porkbun"
         },
         {
-          "description": "Hostinger's DNS API v1 with an API token. Hostinger tokens carry every permission of the user who made them (no scopes): make one with an expiry, as a user given access to the domain only.",
+          "description": "Hostinger's DNS API v1 with an API token. Hostinger tokens carry\nevery permission of the user who made them (no scopes): make one\nwith an expiry, as a user given access to the domain only.",
           "type": "string",
-          "enum": [
-            "hostinger"
-          ]
+          "const": "hostinger"
         },
         {
-          "description": "Amazon Route 53; the file holds `ACCESS_KEY_ID:SECRET_ACCESS_KEY` of a user allowed `route53:ListHostedZonesByName`, `route53:ListResourceRecordSets`, `route53:ChangeResourceRecordSets` and `route53:GetChange`.",
+          "description": "Amazon Route 53; the file holds `ACCESS_KEY_ID:SECRET_ACCESS_KEY`\nof a user allowed `route53:ListHostedZonesByName`,\n`route53:ListResourceRecordSets`, `route53:ChangeResourceRecordSets`\nand `route53:GetChange`.",
           "type": "string",
-          "enum": [
-            "route53"
-          ]
+          "const": "route53"
         }
       ]
     },
@@ -1653,26 +1578,26 @@
       "type": "object",
       "properties": {
         "branding": {
-          "description": "Show the Ployrix logo and the \"Served by Ployrix Gateway\" link. `false` gives a neutral page (white label).",
-          "default": true,
-          "type": "boolean"
+          "description": "Show the Ployrix logo and the \"Served by Ployrix Gateway\" link.\n`false` gives a neutral page (white label).",
+          "type": "boolean",
+          "default": true
         }
       },
       "additionalProperties": false
     },
     "ErrorPages": {
-      "description": "Custom error pages of a route (Traefik's `errors` middleware, without a separate error service). A page is looked up by the exact code (`\"404\"`), then by its class (`\"4xx\"`, `\"5xx\"`), then the built-in page is used. Pages are HTML; `{{status}}`, `{{reason}}`, `{{request_id}}` and `{{host}}` are replaced with HTML-escaped values. Clients that ask for JSON or plain text get the built-in JSON or text answer.",
+      "description": "Custom error pages of a route (Traefik's `errors` middleware, without\na separate error service). A page is looked up by the exact code\n(`\"404\"`), then by its class (`\"4xx\"`, `\"5xx\"`), then the built-in page\nis used. Pages are HTML; `{{status}}`, `{{reason}}`, `{{request_id}}`\nand `{{host}}` are replaced with HTML-escaped values. Clients that ask\nfor JSON or plain text get the built-in JSON or text answer.",
       "type": "object",
       "properties": {
         "dir": {
-          "description": "A directory of `<key>.html` files (`404.html`, `5xx.html`), read when the configuration is applied, not per request. Links and anything but regular files are refused.",
+          "description": "A directory of `<key>.html` files (`404.html`, `5xx.html`), read\nwhen the configuration is applied, not per request. Links and\nanything but regular files are refused.",
           "type": [
             "string",
             "null"
           ]
         },
         "intercept_upstream": {
-          "description": "Replace the upstream's own responses whose status is in `status` (the upstream's body and headers are dropped). Never for `HEAD` bodies, `101`, `304` or a response already being sent.",
+          "description": "Replace the upstream's own responses whose status is in `status`\n(the upstream's body and headers are dropped). Never for `HEAD`\nbodies, `101`, `304` or a response already being sent.",
           "type": "boolean"
         },
         "pages": {
@@ -1683,7 +1608,7 @@
           }
         },
         "status": {
-          "description": "Upstream status codes replaced when `intercept_upstream` is on: single codes (`\"404\"`) or ranges (`\"500-599\"`), all within 400-599.",
+          "description": "Upstream status codes replaced when `intercept_upstream` is on:\nsingle codes (`\"404\"`) or ranges (`\"500-599\"`), all within 400-599.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1705,33 +1630,27 @@
         {
           "description": "Not sent.",
           "type": "string",
-          "enum": [
-            "off"
-          ]
+          "const": "off"
         }
       ]
     },
     "GeoIp": {
-      "description": "The IP-to-country database (MaxMind DB format: GeoLite2-Country, DB-IP Country Lite, IPinfo country). The gateway does not ship one; the operator downloads it under the provider's licence.",
+      "description": "The IP-to-country database (MaxMind DB format: GeoLite2-Country,\nDB-IP Country Lite, IPinfo country). The gateway does not ship one;\nthe operator downloads it under the provider's licence.",
       "type": "object",
-      "required": [
-        "database"
-      ],
       "properties": {
         "database": {
-          "description": "Absolute path of the `.mmdb` file. It is read again on every configuration apply, so replacing the file and applying the same document loads the new data.",
+          "description": "Absolute path of the `.mmdb` file. It is read again on every\nconfiguration apply, so replacing the file and applying the same\ndocument loads the new data.",
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "database"
+      ]
     },
     "HeaderMatch": {
-      "description": "A request header condition: the name (case-insensitive) must carry exactly `value` (case-sensitive).",
+      "description": "A request header condition: the name (case-insensitive) must carry\nexactly `value` (case-sensitive).",
       "type": "object",
-      "required": [
-        "name",
-        "value"
-      ],
       "properties": {
         "name": {
           "type": "string"
@@ -1740,20 +1659,21 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value"
+      ]
     },
     "HealthCheck": {
-      "description": "Active HTTP health check. While an upstream has one, a target receives traffic only after it passed `healthy_threshold` consecutive checks.",
+      "description": "Active HTTP health check. While an upstream has one, a target receives\ntraffic only after it passed `healthy_threshold` consecutive checks.",
       "type": "object",
-      "required": [
-        "path"
-      ],
       "properties": {
         "healthy_threshold": {
-          "default": 1,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 1,
+          "minimum": 0
         },
         "host": {
           "description": "Host header sent with the check; defaults to the target address.",
@@ -1763,10 +1683,10 @@
           ]
         },
         "interval_ms": {
-          "default": 5000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 5000,
+          "minimum": 0
         },
         "path": {
           "type": "string"
@@ -1778,57 +1698,56 @@
             "null"
           ],
           "format": "uint16",
-          "minimum": 0.0
+          "maximum": 65535,
+          "minimum": 0
         },
         "timeout_ms": {
-          "default": 2000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 2000,
+          "minimum": 0
         },
         "unhealthy_threshold": {
-          "default": 2,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 2,
+          "minimum": 0
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
     },
     "Http3": {
       "type": "object",
       "properties": {
         "advertise_port": {
-          "description": "The UDP port clients reach, when it differs from the listener's (port mapping in front of the gateway).",
+          "description": "The UDP port clients reach, when it differs from the listener's\n(port mapping in front of the gateway).",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint16",
-          "minimum": 0.0
+          "maximum": 65535,
+          "minimum": 0
         }
       },
       "additionalProperties": false
     },
     "IntrospectionProvider": {
-      "description": "An OAuth 2.0 token introspection endpoint (RFC 7662) and the client the gateway authenticates to it as.",
+      "description": "An OAuth 2.0 token introspection endpoint (RFC 7662) and the client\nthe gateway authenticates to it as.",
       "type": "object",
-      "required": [
-        "client_id",
-        "client_secret_file",
-        "id",
-        "introspection_url"
-      ],
       "properties": {
         "accept_any_audience": {
-          "description": "Accept active tokens whatever their `aud` (only when the authorization server issues tokens for this API alone). Not together with `audiences`.",
+          "description": "Accept active tokens whatever their `aud` (only when the\nauthorization server issues tokens for this API alone). Not\ntogether with `audiences`.",
           "type": "boolean"
         },
         "allow_private_addresses": {
           "type": "boolean"
         },
         "audiences": {
-          "description": "The answer's `aud` must contain one of these. Required unless `accept_any_audience`: an authorization server answers `active` for tokens of every resource it serves.",
+          "description": "The answer's `aud` must contain one of these. Required unless\n`accept_any_audience`: an authorization server answers `active`\nfor tokens of every resource it serves.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1841,14 +1760,14 @@
           ]
         },
         "cache_seconds": {
-          "description": "Longest an active answer is reused, and never past the token's `exp` (0-3600; 0 asks every time).",
-          "default": 60,
+          "description": "Longest an active answer is reused, and never past the token's\n`exp` (0-3600; 0 asks every time).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 60,
+          "minimum": 0
         },
         "client_auth": {
-          "description": "How the client authenticates: HTTP basic (default) or in the form body.",
+          "description": "How the client authenticates: HTTP basic (default) or in the form\nbody.",
           "allOf": [
             {
               "$ref": "#/definitions/ClientAuth"
@@ -1859,13 +1778,13 @@
           "type": "string"
         },
         "client_secret_file": {
-          "description": "Absolute path of a file holding the client secret (read again at most once a minute; never part of the document).",
+          "description": "Absolute path of a file holding the client secret (read again at\nmost once a minute; never part of the document).",
           "type": "string"
         },
         "consumer_claim": {
-          "description": "The field that names the consumer (`jwt_subjects`): `sub` or `client_id` for client-credentials tokens.",
-          "default": "sub",
-          "type": "string"
+          "description": "The field that names the consumer (`jwt_subjects`): `sub` or\n`client_id` for client-credentials tokens.",
+          "type": "string",
+          "default": "sub"
         },
         "id": {
           "type": "string"
@@ -1883,28 +1802,28 @@
         },
         "leeway_seconds": {
           "description": "Clock skew allowed for `exp` and `nbf` (0-300).",
-          "default": 30,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 30,
+          "minimum": 0
         },
         "max_cache_entries": {
           "description": "Answers kept (100-100000).",
-          "default": 10000,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 10000,
+          "minimum": 0
         },
         "negative_cache_seconds": {
           "description": "How long an inactive answer is reused (0-30).",
-          "default": 5,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 5,
+          "minimum": 0
         },
         "scope_claim": {
-          "default": "scope",
-          "type": "string"
+          "type": "string",
+          "default": "scope"
         },
         "tenant": {
           "description": "As for `jwt_providers`: only this tenant's routes may use it.",
@@ -1914,14 +1833,20 @@
           ]
         },
         "timeout_ms": {
-          "description": "One introspection call, connection included (100-10000 ms); a request is answered 503 when it runs out.",
-          "default": 3000,
+          "description": "One introspection call, connection included (100-10000 ms); a\nrequest is answered 503 when it runs out.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 3000,
+          "minimum": 0
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "introspection_url",
+        "client_id",
+        "client_secret_file"
+      ]
     },
     "JwtAlgorithm": {
       "description": "JWS algorithms with public keys (RFC 7518 §3, RFC 8037).",
@@ -1939,21 +1864,18 @@
       ]
     },
     "JwtAuth": {
-      "description": "`middlewares.jwt`: the request must carry `Authorization: Bearer <JWT>` signed by the provider's keys, for one of its audiences, current, with every scope listed here.",
+      "description": "`middlewares.jwt`: the request must carry `Authorization: Bearer <JWT>`\nsigned by the provider's keys, for one of its audiences, current, with\nevery scope listed here.",
       "type": "object",
-      "required": [
-        "provider"
-      ],
       "properties": {
         "consumer_header": {
-          "description": "Send the consumer's id upstream in this header; for a subject that is no consumer's, `jwt:<provider id>:<subject>` (never a bare subject, which could equal a consumer's id). Any copy the client sent, with `_` read as `-`, is removed first.",
+          "description": "Send the consumer's id upstream in this header; for a subject that\nis no consumer's, `jwt:<provider id>:<subject>` (never a bare\nsubject, which could equal a consumer's id). Any copy the client\nsent, with `_` read as `-`, is removed first.",
           "type": [
             "string",
             "null"
           ]
         },
         "forward_token": {
-          "description": "Keep `Authorization` on the request sent upstream. Off: the token is removed once it is verified.",
+          "description": "Keep `Authorization` on the request sent upstream. Off: the token\nis removed once it is verified.",
           "type": "boolean"
         },
         "provider": {
@@ -1961,7 +1883,7 @@
           "type": "string"
         },
         "require_consumer": {
-          "description": "Refuse (403) tokens whose subject is not a consumer's `jwt_subjects`.",
+          "description": "Refuse (403) tokens whose subject is not a consumer's\n`jwt_subjects`.",
           "type": "boolean"
         },
         "scopes": {
@@ -1971,29 +1893,27 @@
           }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "provider"
+      ]
     },
     "JwtProvider": {
       "description": "An issuer of JWTs and where its public keys are published.",
       "type": "object",
-      "required": [
-        "audiences",
-        "id",
-        "issuer"
-      ],
       "properties": {
         "algorithms": {
-          "description": "Accepted signature algorithms. HMAC algorithms and `none` do not exist here.",
+          "description": "Accepted signature algorithms. HMAC algorithms and `none` do not\nexist here.",
+          "type": "array",
           "default": [
             "RS256"
           ],
-          "type": "array",
           "items": {
             "$ref": "#/definitions/JwtAlgorithm"
           }
         },
         "allow_private_addresses": {
-          "description": "Let `jwks_url` resolve to loopback, private, link-local or other non-public addresses. Off by default (no requests into the gateway's own network on a document's say-so).",
+          "description": "Let `jwks_url` resolve to loopback, private, link-local or other\nnon-public addresses. Off by default (no requests into the\ngateway's own network on a document's say-so).",
           "type": "boolean"
         },
         "audiences": {
@@ -2004,7 +1924,7 @@
           }
         },
         "ca_bundle": {
-          "description": "PEM roots that alone are trusted for `jwks_url` (a private CA); without it, the system's roots.",
+          "description": "PEM roots that alone are trusted for `jwks_url` (a private CA);\nwithout it, the system's roots.",
           "type": [
             "string",
             "null"
@@ -2012,8 +1932,8 @@
         },
         "consumer_claim": {
           "description": "The claim that names the consumer (`jwt_subjects`).",
-          "default": "sub",
-          "type": "string"
+          "type": "string",
+          "default": "sub"
         },
         "id": {
           "type": "string"
@@ -2023,7 +1943,7 @@
           "type": "string"
         },
         "jwks_url": {
-          "description": "The JWKS document: `https://` only. Without it, the `jwks_uri` of the issuer's OpenID Connect discovery document (`<issuer>/.well-known/openid-configuration`, whose `issuer` must be exactly `issuer`).",
+          "description": "The JWKS document: `https://` only. Without it, the `jwks_uri` of\nthe issuer's OpenID Connect discovery document\n(`<issuer>/.well-known/openid-configuration`, whose `issuer` must\nbe exactly `issuer`).",
           "type": [
             "string",
             "null"
@@ -2031,53 +1951,54 @@
         },
         "leeway_seconds": {
           "description": "Clock skew allowed for `exp`, `nbf` and `iat` (0-300).",
-          "default": 30,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 30,
+          "minimum": 0
         },
         "max_stale_seconds": {
-          "description": "While the JWKS cannot be fetched, the last keys stay in use this long after they were fetched; then tokens are refused with 503 (60-604800, at least `refresh_seconds`).",
-          "default": 86400,
+          "description": "While the JWKS cannot be fetched, the last keys stay in use this\nlong after they were fetched; then tokens are refused with 503\n(60-604800, at least `refresh_seconds`).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 86400,
+          "minimum": 0
         },
         "min_refetch_seconds": {
-          "description": "A token with an unknown `kid` makes the gateway fetch the keys at most this often (1-3600).",
-          "default": 30,
+          "description": "A token with an unknown `kid` makes the gateway fetch the keys at\nmost this often (1-3600).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 30,
+          "minimum": 0
         },
         "refresh_seconds": {
           "description": "How often the keys are fetched again (60-86400).",
-          "default": 3600,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 3600,
+          "minimum": 0
         },
         "scope_claim": {
-          "description": "The claim with the token's scopes: a space-separated string or an array of strings (`scope`, `scp`).",
-          "default": "scope",
-          "type": "string"
+          "description": "The claim with the token's scopes: a space-separated string or an\narray of strings (`scope`, `scp`).",
+          "type": "string",
+          "default": "scope"
         },
         "tenant": {
-          "description": "The tenant whose routes may use this provider; without one, any route may. A route of another tenant that names it is refused when the document is validated.",
+          "description": "The tenant whose routes may use this provider; without one, any\nroute may. A route of another tenant that names it is refused when\nthe document is validated.",
           "type": [
             "string",
             "null"
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "issuer",
+        "audiences"
+      ]
     },
     "JwtSubject": {
       "type": "object",
-      "required": [
-        "provider",
-        "subject"
-      ],
       "properties": {
         "provider": {
           "description": "A `jwt_providers` id.",
@@ -2088,89 +2009,93 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "subject"
+      ]
     },
     "Limits": {
-      "description": "Resource limits of the data plane. Connection limits apply to running listeners when a configuration is applied (a lowered one admits nobody new until enough connections closed); the others apply to new connections and requests.",
+      "description": "Resource limits of the data plane. Connection limits apply to running\nlisteners when a configuration is applied (a lowered one admits nobody\nnew until enough connections closed); the others apply to new\nconnections and requests.",
       "type": "object",
       "properties": {
         "client_write_timeout_ms": {
-          "description": "Longest a piece of a response may wait for the client to take it (a client that stops reading, or keeps its HTTP/2 window shut); then the connection is dropped, and the upstream connections its responses were reading are released. 0 turns it off.",
-          "default": 60000,
+          "description": "Longest a piece of a response may wait for the client to take it\n(a client that stops reading, or keeps its HTTP/2 window shut);\nthen the connection is dropped, and the upstream connections its\nresponses were reading are released. 0 turns it off.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 60000,
+          "minimum": 0
         },
         "idle_connection_timeout_ms": {
-          "description": "How long an HTTP/1.1 keep-alive or HTTP/2 connection may stay open with no request in flight before it is closed (HTTP/2 with a GOAWAY), freeing its listener slot; 0 turns it off. Requests in flight, including long responses and upgraded tunnels, are never cut by it.",
-          "default": 75000,
+          "description": "How long an HTTP/1.1 keep-alive or HTTP/2 connection may stay open\nwith no request in flight before it is closed (HTTP/2 with a\nGOAWAY), freeing its listener slot; 0 turns it off. Requests in\nflight, including long responses and upgraded tunnels, are never\ncut by it.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 75000,
+          "minimum": 0
         },
         "max_connections": {
-          "description": "Open connections across all listeners (HTTP, HTTPS, TCP and HTTP/3); unset or 0: no total beyond the per-listener limits. At the limit TCP listeners stop accepting (the kernel backlog holds new connections) and HTTP/3 refuses.",
+          "description": "Open connections across all listeners (HTTP, HTTPS, TCP and\nHTTP/3); unset or 0: no total beyond the per-listener limits. At\nthe limit TCP listeners stop accepting (the kernel backlog holds\nnew connections) and HTTP/3 refuses.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "max_connections_per_client": {
-          "description": "Open connections one client (an IPv4 address or an IPv6 /64) may hold across the gateway's listeners (HTTP/3 included); 0 turns the limit off. Trusted proxies are not counted, the clients they name in a PROXY header are.",
-          "default": 256,
+          "description": "Open connections one client (an IPv4 address or an IPv6 /64) may\nhold across the gateway's listeners (HTTP/3 included); 0 turns the\nlimit off. Trusted proxies are not counted, the clients they name\nin a PROXY header are.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 256,
+          "minimum": 0
         },
         "max_connections_per_listener": {
-          "default": 10000,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 10000,
+          "minimum": 0
         },
         "max_in_flight_per_tenant": {
-          "description": "Requests one tenant may have in flight at once across all its routes (fair share between tenants); unset or 0: no limit. Over it: 503 with `Retry-After`, no queue.",
+          "description": "Requests one tenant may have in flight at once across all its\nroutes (fair share between tenants); unset or 0: no limit. Over\nit: 503 with `Retry-After`, no queue.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "max_request_body_bytes": {
-          "default": 104857600,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 104857600,
+          "minimum": 0
         },
         "max_request_head_bytes": {
-          "description": "Largest HTTP/1 request head (request line and headers) in bytes, over it 431; also the HTTP/2 header list limit. Unset: HTTP/1 uses hyper's read buffer limit (417,792 bytes), HTTP/2 64 KiB. The URI is part of the head, so this bounds it too (hyper answers 414 only past its fixed 65,534 bytes).",
+          "description": "Largest HTTP/1 request head (request line and headers) in bytes,\nover it 431; also the HTTP/2 header list limit. Unset: HTTP/1 uses\nhyper's read buffer limit (417,792 bytes), HTTP/2 64 KiB. The URI\nis part of the head, so this bounds it too (hyper answers 414 only\npast its fixed 65,534 bytes).",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "max_request_headers": {
-          "default": 100,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 100,
+          "minimum": 0
         },
         "max_requests_per_client": {
-          "description": "Requests one client may have in flight at once (HTTP/2 streams included); 0 turns the limit off. Over the limit: 429. Unset: off, or 256 under a protection profile (see [`Limits::effective_max_requests_per_client`]).",
+          "description": "Requests one client may have in flight at once (HTTP/2 streams\nincluded); 0 turns the limit off. Over the limit: 429. Unset: off,\nor 256 under a protection profile (see\n[`Limits::effective_max_requests_per_client`]).",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "memory_shedding": {
-          "description": "Refuse new requests while memory is nearly exhausted (cgroup v2 `memory.current` against `memory.max`, else the resident set against the host's memory). Absent: off.",
+          "description": "Refuse new requests while memory is nearly exhausted (cgroup v2\n`memory.current` against `memory.max`, else the resident set\nagainst the host's memory). Absent: off.",
           "anyOf": [
             {
               "$ref": "#/definitions/MemoryShedding"
@@ -2181,20 +2106,20 @@
           ]
         },
         "min_request_body_rate": {
-          "description": "Slowest average request body rate tolerated after the first 10 seconds, in bytes per second; 0 turns the check off.",
-          "default": 1024,
+          "description": "Slowest average request body rate tolerated after the first 10\nseconds, in bytes per second; 0 turns the check off.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 1024,
+          "minimum": 0
         },
         "min_response_rate": {
-          "description": "Slowest rate, in bytes per second, at which a client may take responses while the gateway has data waiting for it, measured over each 10 seconds of such waiting; a client under it is dropped like a slow reader. 0 (the default) turns the check off.",
+          "description": "Slowest rate, in bytes per second, at which a client may take\nresponses while the gateway has data waiting for it, measured over\neach 10 seconds of such waiting; a client under it is dropped like\na slow reader. 0 (the default) turns the check off.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "protection": {
-          "description": "Protection profile for the overload limits left unset here and on routes and upstreams (`off`, `standard`, `adaptive`).",
+          "description": "Protection profile for the overload limits left unset here and on\nroutes and upstreams (`off`, `standard`, `adaptive`).",
           "allOf": [
             {
               "$ref": "#/definitions/Protection"
@@ -2203,45 +2128,45 @@
         },
         "request_body_idle_timeout_ms": {
           "description": "Longest wait for the next piece of a request body.",
-          "default": 30000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 30000,
+          "minimum": 0
         },
         "request_body_timeout_ms": {
           "description": "Longest a request body may take in all.",
-          "default": 600000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 600000,
+          "minimum": 0
         },
         "request_header_timeout_ms": {
-          "default": 10000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 10000,
+          "minimum": 0
         },
         "tenant_in_flight": {
-          "description": "Per-tenant exceptions to `max_in_flight_per_tenant` (0: that tenant has no limit).",
+          "description": "Per-tenant exceptions to `max_in_flight_per_tenant` (0: that tenant\nhas no limit).",
           "type": "object",
           "additionalProperties": {
             "type": "integer",
             "format": "uint32",
-            "minimum": 0.0
+            "minimum": 0
           }
         },
         "tls_handshake_timeout_ms": {
-          "default": 10000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 10000,
+          "minimum": 0
         },
         "tunnel_idle_timeout_ms": {
-          "description": "How long an upgraded tunnel (WebSocket) may pass no byte in either direction before it is closed; 0 turns it off.",
-          "default": 300000,
+          "description": "How long an upgraded tunnel (WebSocket) may pass no byte in either\ndirection before it is closed; 0 turns it off.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 300000,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -2249,17 +2174,12 @@
     "Listener": {
       "description": "A socket the data plane accepts connections on.",
       "type": "object",
-      "required": [
-        "address",
-        "name",
-        "protocol"
-      ],
       "properties": {
         "address": {
           "type": "string"
         },
         "http3": {
-          "description": "Also serve HTTP/3 over QUIC on the same UDP port (https listeners, gateways built with the `http3` feature). HTTPS responses on TCP advertise it with `Alt-Svc`.",
+          "description": "Also serve HTTP/3 over QUIC on the same UDP port (https listeners,\ngateways built with the `http3` feature). HTTPS responses on TCP\nadvertise it with `Alt-Svc`.",
           "anyOf": [
             {
               "$ref": "#/definitions/Http3"
@@ -2280,59 +2200,58 @@
           "type": "boolean"
         },
         "trust_all_peers": {
-          "description": "Says that `trusted_proxies` is meant to cover every address: whoever connects then chooses the client address the gateway sees (rate limits, IP rules, logs and what backends are told). Only for a listener that nothing but the proxy in front can reach. Refused when no entry is that wide.",
+          "description": "Says that `trusted_proxies` is meant to cover every address:\nwhoever connects then chooses the client address the gateway sees\n(rate limits, IP rules, logs and what backends are told). Only for\na listener that nothing but the proxy in front can reach. Refused\nwhen no entry is that wide.",
           "type": "boolean"
         },
         "trusted_proxies": {
-          "description": "Peers (addresses or CIDR ranges) whose `X-Forwarded-*` headers are believed and, with `proxy_protocol`, whose PROXY header names the client. Empty: nobody is trusted. A range that covers every address, or most of them (an IPv4 prefix shorter than 8, an IPv6 prefix shorter than 7; `0.0.0.0/0`, `::/0`), is refused unless `trust_all_peers` is set.",
+          "description": "Peers (addresses or CIDR ranges) whose `X-Forwarded-*` headers are\nbelieved and, with `proxy_protocol`, whose PROXY header names the\nclient. Empty: nobody is trusted. A range that covers every\naddress, or most of them (an IPv4 prefix shorter than 8, an IPv6\nprefix shorter than 7; `0.0.0.0/0`, `::/0`), is refused unless\n`trust_all_peers` is set.",
           "type": "array",
           "items": {
             "type": "string"
           }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "address",
+        "protocol"
+      ]
     },
     "ListenerProtocol": {
       "oneOf": [
         {
           "description": "Plain HTTP/1.1 (and h2c prior knowledge).",
           "type": "string",
-          "enum": [
-            "http"
-          ]
+          "const": "http"
         },
         {
           "description": "TLS with ALPN `h2` and `http/1.1`; certificates chosen by SNI.",
           "type": "string",
-          "enum": [
-            "https"
-          ]
+          "const": "https"
         },
         {
-          "description": "Raw TCP for `tcp_routes`: bytes are relayed as they are. When a route on the listener names server names, connections must start with a TLS ClientHello, which picks the route (TLS passthrough; the gateway never terminates that TLS).",
+          "description": "Raw TCP for `tcp_routes`: bytes are relayed as they are. When a\nroute on the listener names server names, connections must start\nwith a TLS ClientHello, which picks the route (TLS passthrough; the\ngateway never terminates that TLS).",
           "type": "string",
-          "enum": [
-            "tcp"
-          ]
+          "const": "tcp"
         }
       ]
     },
     "LoginGuard": {
-      "description": "Brute-force protection for login endpoints. Every `POST` to a counted path is an attempt, and so is a basic-auth request with wrong credentials; right basic-auth credentials clear the client's count.",
+      "description": "Brute-force protection for login endpoints. Every `POST` to a counted\npath is an attempt, and so is a basic-auth request with wrong\ncredentials; right basic-auth credentials clear the client's count.",
       "type": "object",
       "properties": {
         "ban_seconds": {
-          "default": 900,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 900,
+          "minimum": 0
         },
         "max_failures": {
-          "default": 10,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 10,
+          "minimum": 0
         },
         "paths": {
           "description": "Login paths (`/login`), compared after percent-decoding.",
@@ -2352,10 +2271,10 @@
           ]
         },
         "window_seconds": {
-          "default": 300,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 300,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -2364,49 +2283,49 @@
       "description": "Login paths of known applications.",
       "oneOf": [
         {
-          "description": "Counts `/wp-login.php`; a refused client is also kept from `/xmlrpc.php` (whose calls carry passwords).",
+          "description": "Counts `/wp-login.php`; a refused client is also kept from\n`/xmlrpc.php` (whose calls carry passwords).",
           "type": "string",
-          "enum": [
-            "wordpress"
-          ]
+          "const": "wordpress"
         }
       ]
     },
     "MemoryShedding": {
-      "description": "Memory-aware load shedding. The gateway samples its memory use every `interval_ms`; at `high_percent` of the limit it starts refusing new requests with 503 (ACME challenges and the admin API are never refused; health checks are the gateway's own outbound requests) and stops admitting responses to the cache, and it resumes only once use is back at `low_percent` (hysteresis, so it does not flap).",
+      "description": "Memory-aware load shedding. The gateway samples its memory use every\n`interval_ms`; at `high_percent` of the limit it starts refusing new\nrequests with 503 (ACME challenges and the admin API are never refused;\nhealth checks are the gateway's own outbound requests) and stops\nadmitting responses to the cache, and it resumes only once use is back\nat `low_percent` (hysteresis, so it does not flap).",
       "type": "object",
       "properties": {
         "enabled": {
           "description": "`false` keeps the settings but turns shedding off.",
-          "default": true,
-          "type": "boolean"
+          "type": "boolean",
+          "default": true
         },
         "high_percent": {
-          "default": 90,
           "type": "integer",
           "format": "uint8",
-          "minimum": 0.0
+          "default": 90,
+          "maximum": 255,
+          "minimum": 0
         },
         "interval_ms": {
-          "default": 1000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 1000,
+          "minimum": 0
         },
         "limit_bytes": {
-          "description": "The limit to measure against instead of the cgroup's or the host's (bytes).",
+          "description": "The limit to measure against instead of the cgroup's or the\nhost's (bytes).",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "low_percent": {
-          "default": 80,
           "type": "integer",
           "format": "uint8",
-          "minimum": 0.0
+          "default": 80,
+          "maximum": 255,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -2436,11 +2355,11 @@
       ]
     },
     "Middlewares": {
-      "description": "Per-route middlewares, for every action but `redirect_https`; `cache` needs a `forward` or `php` route.",
+      "description": "Per-route middlewares, for every action but `redirect_https`; `cache`\nneeds a `forward` or `php` route.",
       "type": "object",
       "properties": {
         "api_key": {
-          "description": "Require an API key of a consumer (needs the top-level `api_gateway`); refused requests get 401 or, without a needed scope, 403.",
+          "description": "Require an API key of a consumer (needs the top-level\n`api_gateway`); refused requests get 401 or, without a needed\nscope, 403.",
           "anyOf": [
             {
               "$ref": "#/definitions/ApiKeyAuth"
@@ -2457,7 +2376,7 @@
           }
         },
         "browser_cache": {
-          "description": "`Cache-Control` and `Expires` for static assets (CSS, scripts, fonts, images, media) whose response carries no caching policy of its own: what browsers keep, separate from the response cache.",
+          "description": "`Cache-Control` and `Expires` for static assets (CSS, scripts,\nfonts, images, media) whose response carries no caching policy of\nits own: what browsers keep, separate from the response cache.",
           "anyOf": [
             {
               "$ref": "#/definitions/BrowserCache"
@@ -2468,7 +2387,7 @@
           ]
         },
         "cache": {
-          "description": "Answer from and fill the response cache (needs the top-level `cache`).",
+          "description": "Answer from and fill the response cache (needs the top-level\n`cache`).",
           "anyOf": [
             {
               "$ref": "#/definitions/CachePolicy"
@@ -2479,11 +2398,11 @@
           ]
         },
         "compress": {
-          "description": "Compress text-like responses with Brotli or gzip. Off by default: a page that reflects input next to a secret can leak the secret through its compressed size (BREACH).",
+          "description": "Compress text-like responses with Brotli or gzip. Off by default:\na page that reflects input next to a secret can leak the secret\nthrough its compressed size (BREACH).",
           "type": "boolean"
         },
         "countries": {
-          "description": "Allow or block clients by country (needs the top-level `geoip`); refused clients get 403.",
+          "description": "Allow or block clients by country (needs the top-level `geoip`);\nrefused clients get 403.",
           "anyOf": [
             {
               "$ref": "#/definitions/Countries"
@@ -2494,14 +2413,14 @@
           ]
         },
         "disabled": {
-          "description": "Middlewares kept in the document but switched off: the route runs as if they were not set.",
+          "description": "Middlewares kept in the document but switched off: the route runs\nas if they were not set.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/MiddlewareKind"
           }
         },
         "errors": {
-          "description": "The route's own error pages, for the gateway's errors on the route and (with `intercept_upstream`) for the upstream's.",
+          "description": "The route's own error pages, for the gateway's errors on the route\nand (with `intercept_upstream`) for the upstream's.",
           "anyOf": [
             {
               "$ref": "#/definitions/ErrorPages"
@@ -2512,7 +2431,7 @@
           ]
         },
         "introspection": {
-          "description": "Require an opaque OAuth 2.0 access token that an `api_gateway.introspection_providers` server says is active (RFC 7662).",
+          "description": "Require an opaque OAuth 2.0 access token that an\n`api_gateway.introspection_providers` server says is active\n(RFC 7662).",
           "anyOf": [
             {
               "$ref": "#/definitions/JwtAuth"
@@ -2523,7 +2442,7 @@
           ]
         },
         "ip_allowlist": {
-          "description": "Client addresses or CIDR ranges allowed (`10.0.0.0/8`, `2001:db8::1`); others get 403. The client is the connection's peer address.",
+          "description": "Client addresses or CIDR ranges allowed (`10.0.0.0/8`, `2001:db8::1`);\nothers get 403. The client is the connection's peer address.",
           "type": "array",
           "items": {
             "type": "string"
@@ -2541,7 +2460,7 @@
           ]
         },
         "login_guard": {
-          "description": "Refuse clients that try to log in too often (429 on the login paths and basic auth for a while).",
+          "description": "Refuse clients that try to log in too often (429 on the login\npaths and basic auth for a while).",
           "anyOf": [
             {
               "$ref": "#/definitions/LoginGuard"
@@ -2552,7 +2471,7 @@
           ]
         },
         "oidc": {
-          "description": "Require a browser session of an `api_gateway.oidc_clients` login (OpenID Connect authorization code with PKCE); visitors without one are sent to the identity provider.",
+          "description": "Require a browser session of an `api_gateway.oidc_clients` login\n(OpenID Connect authorization code with PKCE); visitors without\none are sent to the identity provider.",
           "anyOf": [
             {
               "$ref": "#/definitions/OidcAuth"
@@ -2563,14 +2482,14 @@
           ]
         },
         "order": {
-          "description": "The order of the route's access checks, which answer from the client's address and the request line before anything else runs. Listed checks run first, in this order; the others follow in the canonical order (`ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect`). Authentication, authorization, quotas, limits, the cache, the WAF and the upstream always follow, in a fixed order no setting changes.",
+          "description": "The order of the route's access checks, which answer from the\nclient's address and the request line before anything else runs.\nListed checks run first, in this order; the others follow in the\ncanonical order (`ip_allowlist`, `countries`, `rate_limit`,\n`login_guard`, `redirect`). Authentication, authorization, quotas,\nlimits, the cache, the WAF and the upstream always follow, in a\nfixed order no setting changes.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/AccessStep"
           }
         },
         "quota": {
-          "description": "Request quota on this route, per consumer, instead of the consumers' and keys' own quotas (an empty one exempts the route).",
+          "description": "Request quota on this route, per consumer, instead of the\nconsumers' and keys' own quotas (an empty one exempts the route).",
           "anyOf": [
             {
               "$ref": "#/definitions/Quota"
@@ -2615,7 +2534,7 @@
           }
         },
         "security_headers": {
-          "description": "Security headers (HSTS, nosniff, ...) added to responses that do not carry them; beats the document's `security_headers`.",
+          "description": "Security headers (HSTS, nosniff, ...) added to responses that do\nnot carry them; beats the document's `security_headers`.",
           "anyOf": [
             {
               "$ref": "#/definitions/SecurityHeaders"
@@ -2629,57 +2548,53 @@
       "additionalProperties": false
     },
     "MirrorPolicy": {
-      "description": "A copy of sampled requests of a route sent to a second upstream of the same tenant, for testing a new version with real traffic. The primary answer is the only one the client sees and is never delayed by the mirror; the mirror's answer is read and thrown away. Copies carry `X-Ployrix-Mirror: 1` and a request that already has it is never mirrored again (no loops). Credentials (`Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key`, `X-Auth-Token`) are never copied.",
+      "description": "A copy of sampled requests of a route sent to a second upstream of the\nsame tenant, for testing a new version with real traffic. The primary\nanswer is the only one the client sees and is never delayed by the\nmirror; the mirror's answer is read and thrown away. Copies carry\n`X-Ployrix-Mirror: 1` and a request that already has it is never\nmirrored again (no loops). Credentials (`Authorization`, `Cookie`,\n`Proxy-Authorization`, `X-Api-Key`, `X-Auth-Token`) are never copied.",
       "type": "object",
-      "required": [
-        "percent",
-        "upstream"
-      ],
       "properties": {
         "allow_writes": {
-          "description": "Allows methods other than GET, HEAD and OPTIONS: the mirror will receive writes. Off by default.",
-          "default": false,
-          "type": "boolean"
+          "description": "Allows methods other than GET, HEAD and OPTIONS: the mirror will\nreceive writes. Off by default.",
+          "type": "boolean",
+          "default": false
         },
         "body": {
-          "description": "Copies the request body (at most `max_body_bytes`, known length only). The primary request's body is then read before it is sent. Off by default: copies have no body.",
-          "default": false,
-          "type": "boolean"
+          "description": "Copies the request body (at most `max_body_bytes`, known length\nonly). The primary request's body is then read before it is sent.\nOff by default: copies have no body.",
+          "type": "boolean",
+          "default": false
         },
         "exclude_headers": {
           "description": "Further request headers not copied (lower case).",
-          "default": [],
           "type": "array",
+          "default": [],
           "items": {
             "type": "string"
           }
         },
         "include_query": {
-          "description": "Keep the query string in the copy (off by default: it may carry tokens).",
-          "default": false,
-          "type": "boolean"
+          "description": "Keep the query string in the copy (off by default: it may carry\ntokens).",
+          "type": "boolean",
+          "default": false
         },
         "max_body_bytes": {
-          "description": "Largest body copied (1-1048576, default 65536); a larger or unknown-length body is not mirrored.",
-          "default": 65536,
+          "description": "Largest body copied (1-1048576, default 65536); a larger or\nunknown-length body is not mirrored.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 65536,
+          "minimum": 0
         },
         "max_in_flight": {
           "description": "Copies in flight at once; more are dropped (1-1024, default 32).",
-          "default": 32,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 32,
+          "minimum": 0
         },
         "methods": {
-          "description": "Methods copied. Default GET and HEAD; others (writes) need `allow_writes`.",
+          "description": "Methods copied. Default GET and HEAD; others (writes) need\n`allow_writes`.",
+          "type": "array",
           "default": [
             "GET",
             "HEAD"
           ],
-          "type": "array",
           "items": {
             "type": "string"
           }
@@ -2688,30 +2603,29 @@
           "description": "Share of the matching requests copied (1-100).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "timeout_ms": {
           "description": "Longest time for one copy (100-30000, default 2000).",
-          "default": 2000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 2000,
+          "minimum": 0
         },
         "upstream": {
           "description": "An upstream of the route's tenant (not the route's own).",
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "upstream",
+        "percent"
+      ]
     },
     "ModelPricing": {
       "description": "`ai_gateway.pricing[]`.",
       "type": "object",
-      "required": [
-        "model",
-        "provider",
-        "versions"
-      ],
       "properties": {
         "model": {
           "description": "The provider's model name.",
@@ -2721,22 +2635,23 @@
           "type": "string"
         },
         "versions": {
-          "description": "Price versions; the one with the latest `since` not after a request's time prices it.",
+          "description": "Price versions; the one with the latest `since` not after a\nrequest's time prices it.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/PriceVersion"
           }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model",
+        "versions"
+      ]
     },
     "ModelTarget": {
       "description": "One place a model runs.",
       "type": "object",
-      "required": [
-        "model",
-        "provider"
-      ],
       "properties": {
         "model": {
           "description": "The provider's name for the model.",
@@ -2746,70 +2661,76 @@
           "type": "string"
         },
         "weight": {
-          "default": 1,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 1,
+          "minimum": 0
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model"
+      ]
     },
     "ModuleSwitch": {
       "type": "object",
-      "required": [
-        "enabled"
-      ],
       "properties": {
         "enabled": {
           "type": "boolean"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "enabled"
+      ]
+    },
+    "Modules": {
+      "description": "The document's `modules` section: switches by module name. A module\nthat is not listed keeps its default (on, unless planned).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/ModuleSwitch"
+      }
     },
     "Money": {
       "type": "string"
     },
     "OidcAuth": {
-      "description": "`middlewares.oidc`: a browser session of `client` (an `oidc_clients` id) is required; requests without one are sent to the provider to log in (GET and HEAD) or refused with 401.",
+      "description": "`middlewares.oidc`: a browser session of `client` (an `oidc_clients`\nid) is required; requests without one are sent to the provider to log\nin (GET and HEAD) or refused with 401.",
       "type": "object",
-      "required": [
-        "client"
-      ],
       "properties": {
         "client": {
           "type": "string"
         },
         "consumer_header": {
-          "description": "Send the session's subject upstream in this header, as `oidc:<client id>:<sub>` (or the consumer's id when the subject is a consumer's); any copy the client sent is removed first.",
+          "description": "Send the session's subject upstream in this header, as\n`oidc:<client id>:<sub>` (or the consumer's id when the subject is\na consumer's); any copy the client sent is removed first.",
           "type": [
             "string",
             "null"
           ]
         },
         "email_header": {
-          "description": "Send the ID token's `email` upstream in this header (removed from the client's request in any case).",
+          "description": "Send the ID token's `email` upstream in this header (removed from\nthe client's request in any case).",
           "type": [
             "string",
             "null"
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "client"
+      ]
     },
     "OidcClient": {
-      "description": "An OpenID Connect client for browser logins: the provider is found through `issuer`'s discovery document; the login is the authorization code flow with PKCE (S256), `state` and `nonce`; the session is a cookie signed by the gateway that names a session kept in memory.",
+      "description": "An OpenID Connect client for browser logins: the provider is found\nthrough `issuer`'s discovery document; the login is the authorization\ncode flow with PKCE (S256), `state` and `nonce`; the session is a\ncookie signed by the gateway that names a session kept in memory.",
       "type": "object",
-      "required": [
-        "client_id",
-        "id",
-        "issuer"
-      ],
       "properties": {
         "algorithms": {
+          "type": "array",
           "default": [
             "RS256"
           ],
-          "type": "array",
           "items": {
             "$ref": "#/definitions/JwtAlgorithm"
           }
@@ -2830,14 +2751,14 @@
           "type": "string"
         },
         "client_secret_file": {
-          "description": "Absolute path of the client secret file; without one the client is public (PKCE only).",
+          "description": "Absolute path of the client secret file; without one the client is\npublic (PKCE only).",
           "type": [
             "string",
             "null"
           ]
         },
         "cookie_key_file": {
-          "description": "Absolute path of a file (a regular file, mode 0600 or 0400) with 32-4096 bytes: the session cookie's HMAC-SHA256 key and, derived with HKDF, the login cookie's AES-256-GCM key. Without one, a random key per process: sessions end when the gateway restarts.",
+          "description": "Absolute path of a file (a regular file, mode 0600 or 0400) with\n32-4096 bytes: the session cookie's HMAC-SHA256 key and, derived\nwith HKDF, the login cookie's AES-256-GCM key. Without one, a random\nkey per process: sessions end when the gateway restarts.",
           "type": [
             "string",
             "null"
@@ -2847,69 +2768,69 @@
           "type": "string"
         },
         "issuer": {
-          "description": "`https://` issuer; `<issuer>/.well-known/openid-configuration` must name exactly this issuer.",
+          "description": "`https://` issuer; `<issuer>/.well-known/openid-configuration` must\nname exactly this issuer.",
           "type": "string"
         },
         "leeway_seconds": {
-          "default": 30,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 30,
+          "minimum": 0
         },
         "logout_path": {
-          "description": "The path that ends the session: a POST from the site itself only (`Origin`, or `Sec-Fetch-Site: same-origin`).",
-          "default": "/_oidc/logout",
-          "type": "string"
+          "description": "The path that ends the session: a POST from the site itself only\n(`Origin`, or `Sec-Fetch-Site: same-origin`).",
+          "type": "string",
+          "default": "/_oidc/logout"
         },
         "max_pending": {
-          "description": "Used logins remembered so a replayed callback is refused (10-10000, ten minutes each). Logins in progress are not kept by the gateway: they travel in the browser's sealed login cookie.",
-          "default": 1000,
+          "description": "Used logins remembered so a replayed callback is refused (10-10000,\nten minutes each). Logins in progress are not kept by the gateway:\nthey travel in the browser's sealed login cookie.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 1000,
+          "minimum": 0
         },
         "max_sessions": {
-          "description": "Sessions kept (10-100000). When full, expired ones go; when it is still full of live sessions, a new login is refused (503) rather than ending another user's session.",
-          "default": 10000,
+          "description": "Sessions kept (10-100000). When full, expired ones go; when it is\nstill full of live sessions, a new login is refused (503) rather\nthan ending another user's session.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 10000,
+          "minimum": 0
         },
         "max_sessions_per_subject": {
-          "description": "Sessions one subject may have (1-100); a further login ends that subject's oldest session.",
-          "default": 5,
+          "description": "Sessions one subject may have (1-100); a further login ends that\nsubject's oldest session.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 5,
+          "minimum": 0
         },
         "post_logout_path": {
-          "description": "Where the browser goes after logout: a path on the same host. Without one, `/`.",
+          "description": "Where the browser goes after logout: a path on the same host.\nWithout one, `/`.",
           "type": [
             "string",
             "null"
           ]
         },
         "redirect_path": {
-          "description": "The path the provider sends the browser back to (registered there as `https://<host><redirect_path>`).",
-          "default": "/_oidc/callback",
-          "type": "string"
+          "description": "The path the provider sends the browser back to (registered there\nas `https://<host><redirect_path>`).",
+          "type": "string",
+          "default": "/_oidc/callback"
         },
         "scopes": {
           "description": "Requested scopes; must contain `openid`.",
+          "type": "array",
           "default": [
             "openid"
           ],
-          "type": "array",
           "items": {
             "type": "string"
           }
         },
         "session_seconds": {
-          "description": "How long a session lasts after login (300-604800 seconds). The ID token is only checked at login; it is not refreshed, so a user the provider disables keeps the session until it ends or they log out.",
-          "default": 28800,
+          "description": "How long a session lasts after login (300-604800 seconds). The ID\ntoken is only checked at login; it is not refreshed, so a user the\nprovider disables keeps the session until it ends or they log out.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 28800,
+          "minimum": 0
         },
         "tenant": {
           "type": [
@@ -2918,7 +2839,12 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "issuer",
+        "client_id"
+      ]
     },
     "OpenerPolicy": {
       "description": "`Cross-Origin-Opener-Policy`.",
@@ -2932,46 +2858,47 @@
     "OriginRedirect": {
       "description": "Sends every request to another origin, keeping path and query.",
       "type": "object",
-      "required": [
-        "to"
-      ],
       "properties": {
         "permanent": {
           "description": "301 when true, 302 otherwise (when `status` is not set).",
-          "default": false,
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         },
         "status": {
-          "description": "The status code: 301, 302, 307 or 308. 307 and 308 keep the method and body. Overrides `permanent`, which must not contradict it.",
+          "description": "The status code: 301, 302, 307 or 308. 307 and 308 keep the method\nand body. Overrides `permanent`, which must not contradict it.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint16",
-          "minimum": 0.0
+          "maximum": 65535,
+          "minimum": 0
         },
         "to": {
           "description": "`https://host[:port]` or `http://host[:port]`, no path.",
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "to"
+      ]
     },
     "PassiveHealth": {
-      "description": "Passive health: a target whose requests fail `max_failures` times in a row (connection refused or reset, no response headers in time, a broken response) gets no traffic for `ejection_seconds`. Then one trial request is let through: success closes the breaker, failure ejects the target again for twice as long (at most 64 times `ejection_seconds`, capped at one hour). HTTP status codes never count: a 503 from the application is its answer, not a broken target.",
+      "description": "Passive health: a target whose requests fail `max_failures` times in a\nrow (connection refused or reset, no response headers in time, a broken\nresponse) gets no traffic for `ejection_seconds`. Then one trial request\nis let through: success closes the breaker, failure ejects the target\nagain for twice as long (at most 64 times `ejection_seconds`, capped at\none hour). HTTP status codes never count: a 503 from the application is\nits answer, not a broken target.",
       "type": "object",
       "properties": {
         "ejection_seconds": {
-          "default": 30,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 30,
+          "minimum": 0
         },
         "max_failures": {
-          "default": 5,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 5,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -2980,55 +2907,46 @@
       "description": "How the upstream path is derived from the request path.",
       "oneOf": [
         {
-          "description": "Every request goes to this fixed path (for example a maintenance or suspension page).",
+          "description": "Every request goes to this fixed path (for example a maintenance or\nsuspension page).",
           "type": "object",
-          "required": [
-            "path",
-            "type"
-          ],
           "properties": {
             "path": {
               "type": "string"
             },
             "type": {
               "type": "string",
-              "enum": [
-                "replace"
-              ]
+              "const": "replace"
             }
           },
-          "additionalProperties": false
-        },
-        {
-          "description": "The route's `path_prefix` is replaced by `with`: with prefix `/api`, `with: \"/\"` sends `/api/x` as `/x` (strip prefix) and `with: \"/v1\"` sends it as `/v1/x`. The removed prefix goes upstream in `X-Forwarded-Prefix`.",
-          "type": "object",
+          "additionalProperties": false,
           "required": [
             "type",
-            "with"
-          ],
+            "path"
+          ]
+        },
+        {
+          "description": "The route's `path_prefix` is replaced by `with`: with prefix `/api`,\n`with: \"/\"` sends `/api/x` as `/x` (strip prefix) and `with: \"/v1\"`\nsends it as `/v1/x`. The removed prefix goes upstream in\n`X-Forwarded-Prefix`.",
+          "type": "object",
           "properties": {
             "type": {
               "type": "string",
-              "enum": [
-                "replace_prefix"
-              ]
+              "const": "replace_prefix"
             },
             "with": {
               "type": "string"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "with"
+          ]
         }
       ]
     },
     "PriceVersion": {
       "description": "Prices per million tokens.",
       "type": "object",
-      "required": [
-        "input",
-        "output",
-        "since"
-      ],
       "properties": {
         "cached_input": {
           "description": "Cached prompt tokens; `input` when absent.",
@@ -3058,10 +2976,15 @@
           "description": "Unix seconds from which this version applies.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "since",
+        "input",
+        "output"
+      ]
     },
     "PropagationCheck": {
       "description": "Where the DNS-01 records are looked up.",
@@ -3069,10 +2992,11 @@
       "properties": {
         "nameserver_port": {
           "description": "The port of the zone's nameservers (53).",
-          "default": 53,
           "type": "integer",
           "format": "uint16",
-          "minimum": 0.0
+          "default": 53,
+          "maximum": 65535,
+          "minimum": 0
         },
         "nameservers": {
           "description": "Ask these (`ip:port`) instead of the zone's own nameservers.",
@@ -3082,7 +3006,7 @@
           }
         },
         "resolvers": {
-          "description": "Recursive resolvers that find a record's zone and its nameservers (`ip:port`); empty: the `nameserver` lines of `/etc/resolv.conf`.",
+          "description": "Recursive resolvers that find a record's zone and its nameservers\n(`ip:port`); empty: the `nameserver` lines of `/etc/resolv.conf`.",
           "type": "array",
           "items": {
             "type": "string"
@@ -3092,28 +3016,22 @@
       "additionalProperties": false
     },
     "Protection": {
-      "description": "A protection profile: values for the overload limits a document leaves unset. Precedence, highest first: an explicit field (0 turns that limit off), the route's or upstream's `limits.protection`, the global `limits.protection`, then off.",
+      "description": "A protection profile: values for the overload limits a document leaves\nunset. Precedence, highest first: an explicit field (0 turns that limit\noff), the route's or upstream's `limits.protection`, the global\n`limits.protection`, then off.",
       "oneOf": [
         {
           "description": "No limits beyond the fields that are set.",
           "type": "string",
-          "enum": [
-            "off"
-          ]
+          "const": "off"
         },
         {
-          "description": "Static limits sized well above one host's normal load, so they bind only under overload: route 2048 in flight (queue 256), upstream 1024 (queue 512), tenant 4096, 50,000 connections in total.",
+          "description": "Static limits sized well above one host's normal load, so they bind\nonly under overload: route 2048 in flight (queue 256), upstream 1024\n(queue 512), tenant 4096, 50,000 connections in total.",
           "type": "string",
-          "enum": [
-            "standard"
-          ]
+          "const": "standard"
         },
         {
-          "description": "`standard` plus memory shedding at its defaults. (Adaptive concurrency, which learns limits from latency, is later work.)",
+          "description": "`standard` plus memory shedding at its defaults. (Adaptive\nconcurrency, which learns limits from latency, is later work.)",
           "type": "string",
-          "enum": [
-            "adaptive"
-          ]
+          "const": "adaptive"
         }
       ]
     },
@@ -3125,7 +3043,7 @@
       ]
     },
     "Quota": {
-      "description": "Requests allowed per calendar window (UTC): the current minute, hour, day and month. Unset windows are unlimited.",
+      "description": "Requests allowed per calendar window (UTC): the current minute, hour,\nday and month. Unset windows are unlimited.",
       "type": "object",
       "properties": {
         "per_day": {
@@ -3134,7 +3052,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "per_hour": {
           "type": [
@@ -3142,7 +3060,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "per_minute": {
           "type": [
@@ -3150,7 +3068,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "per_month": {
           "type": [
@@ -3158,7 +3076,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -3169,38 +3087,34 @@
       "properties": {
         "flush_seconds": {
           "description": "How often changed counters are written (5-3600).",
-          "default": 30,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 30,
+          "minimum": 0
         },
         "persist": {
-          "description": "Save the day and month counters in the gateway's state directory (`--state-dir`), so a restart does not reset them. At most `flush_seconds` of counts are lost on a crash.",
+          "description": "Save the day and month counters in the gateway's state directory\n(`--state-dir`), so a restart does not reset them. At most\n`flush_seconds` of counts are lost on a crash.",
           "type": "boolean"
         }
       },
       "additionalProperties": false
     },
     "RateLimit": {
-      "description": "Token bucket per client address: `average` requests per `period_seconds`, bursts up to `burst`. Excess requests get 429.",
+      "description": "Token bucket per client address: `average` requests per\n`period_seconds`, bursts up to `burst`. Excess requests get 429.",
       "type": "object",
-      "required": [
-        "average",
-        "burst"
-      ],
       "properties": {
         "average": {
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "burst": {
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "key": {
-          "description": "Who shares one bucket: the client address (default), or, on a route with API authentication, the consumer, the API key or the token's subject (checked after authentication).",
+          "description": "Who shares one bucket: the client address (default), or, on a\nroute with API authentication, the consumer, the API key or the\ntoken's subject (checked after authentication).",
           "allOf": [
             {
               "$ref": "#/definitions/RateLimitKey"
@@ -3208,13 +3122,17 @@
           ]
         },
         "period_seconds": {
-          "default": 1,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 1,
+          "minimum": 0
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "average",
+        "burst"
+      ]
     },
     "RateLimitKey": {
       "description": "What a [`RateLimit`] counts by.",
@@ -3222,48 +3140,40 @@
         {
           "description": "The client address (IPv6 by its /64).",
           "type": "string",
-          "enum": [
-            "ip"
-          ]
+          "const": "ip"
         },
         {
-          "description": "The authenticated consumer (a token's subject when it maps to no consumer).",
+          "description": "The authenticated consumer (a token's subject when it maps to no\nconsumer).",
           "type": "string",
-          "enum": [
-            "consumer"
-          ]
+          "const": "consumer"
         },
         {
           "description": "The API key's id (`api_key` routes only).",
           "type": "string",
-          "enum": [
-            "api_key"
-          ]
+          "const": "api_key"
         },
         {
           "description": "The token's subject (`jwt`, `introspection` and `oidc` routes).",
           "type": "string",
-          "enum": [
-            "subject"
-          ]
+          "const": "subject"
         }
       ]
     },
     "Resolver": {
-      "description": "How target names (`app:8080`) are turned into addresses. Names are resolved by the control path when a document is applied and again every `refresh_ms`; requests only ever see the resolved addresses.",
+      "description": "How target names (`app:8080`) are turned into addresses. Names are\nresolved by the control path when a document is applied and again every\n`refresh_ms`; requests only ever see the resolved addresses.",
       "type": "object",
       "properties": {
         "refresh_ms": {
-          "default": 5000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 5000,
+          "minimum": 0
         },
         "timeout_ms": {
-          "default": 2000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 2000,
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -3278,74 +3188,74 @@
       ]
     },
     "RetryPolicy": {
-      "description": "Retries of a forwarded request. Only requests without a body and with one of `methods` are retried (a body that may have been streamed is never replayed), only before anything of the response reached the client, and only while the route's retry budget allows (retries are at most `budget_percent` of its requests, or `min_retries_per_second`), so a failing upstream does not get its load multiplied. Each retry picks another target when the upstream has one, and the upstream's circuit breaker and concurrency limit apply to every attempt.",
+      "description": "Retries of a forwarded request. Only requests without a body and with\none of `methods` are retried (a body that may have been streamed is never\nreplayed), only before anything of the response reached the client, and\nonly while the route's retry budget allows (retries are at most\n`budget_percent` of its requests, or `min_retries_per_second`), so a\nfailing upstream does not get its load multiplied. Each retry picks\nanother target when the upstream has one, and the upstream's circuit\nbreaker and concurrency limit apply to every attempt.",
       "type": "object",
       "properties": {
         "attempts": {
           "description": "Attempts in all, the first included (2-5).",
-          "default": 2,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 2,
+          "minimum": 0
         },
         "backoff_ms": {
-          "description": "Wait before the first retry, doubled for each next one, with jitter (0-5000, default 25).",
-          "default": 25,
+          "description": "Wait before the first retry, doubled for each next one, with jitter\n(0-5000, default 25).",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 25,
+          "minimum": 0
         },
         "budget_percent": {
-          "description": "Retries allowed per 10 seconds, as a share of the route's requests (1-100, default 20).",
-          "default": 20,
+          "description": "Retries allowed per 10 seconds, as a share of the route's requests\n(1-100, default 20).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 20,
+          "minimum": 0
         },
         "deadline_ms": {
-          "description": "Longest time for all attempts together (100-300000); the upstream's `timeouts.total_ms`, when shorter, wins.",
+          "description": "Longest time for all attempts together (100-300000); the upstream's\n`timeouts.total_ms`, when shorter, wins.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "max_backoff_ms": {
           "description": "Longest wait between attempts (default 250, at most 10000).",
-          "default": 250,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 250,
+          "minimum": 0
         },
         "methods": {
-          "description": "Methods that may be retried: idempotent ones only (GET, HEAD, OPTIONS, PUT, DELETE). Default GET, HEAD, OPTIONS.",
+          "description": "Methods that may be retried: idempotent ones only (GET, HEAD,\nOPTIONS, PUT, DELETE). Default GET, HEAD, OPTIONS.",
+          "type": "array",
           "default": [
             "GET",
             "HEAD",
             "OPTIONS"
           ],
-          "type": "array",
           "items": {
             "type": "string"
           }
         },
         "min_retries_per_second": {
-          "description": "Retries always allowed per second, whatever the share (0-1000, default 3).",
-          "default": 3,
+          "description": "Retries always allowed per second, whatever the share (0-1000,\ndefault 3).",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 3,
+          "minimum": 0
         },
         "on_connect_failure": {
-          "description": "Retry when the target could not be reached or closed the connection before answering (default on).",
-          "default": true,
-          "type": "boolean"
+          "description": "Retry when the target could not be reached or closed the connection\nbefore answering (default on).",
+          "type": "boolean",
+          "default": true
         },
         "on_timeout": {
-          "description": "Retry when an attempt gave no response headers within `per_try_timeout_ms` (needs it).",
-          "default": false,
-          "type": "boolean"
+          "description": "Retry when an attempt gave no response headers within\n`per_try_timeout_ms` (needs it).",
+          "type": "boolean",
+          "default": false
         },
         "per_try_timeout_ms": {
           "description": "Longest wait for one attempt's response headers (100-60000).",
@@ -3354,16 +3264,17 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "statuses": {
-          "description": "Response statuses that are retried (429 and 500-599 only); the answer of the last attempt is returned as it is.",
-          "default": [],
+          "description": "Response statuses that are retried (429 and 500-599 only); the\nanswer of the last attempt is returned as it is.",
           "type": "array",
+          "default": [],
           "items": {
             "type": "integer",
             "format": "uint16",
-            "minimum": 0.0
+            "maximum": 65535,
+            "minimum": 0
           }
         }
       },
@@ -3372,26 +3283,19 @@
     "Route": {
       "description": "Matches requests and says what to do with them.",
       "type": "object",
-      "required": [
-        "action",
-        "hosts",
-        "id",
-        "listeners",
-        "tenant"
-      ],
       "properties": {
         "action": {
           "$ref": "#/definitions/RouteAction"
         },
         "headers": {
-          "description": "Request headers that must all be present with exactly these values. Among routes with the same host, priority and prefix, one with more header conditions is tried first.",
+          "description": "Request headers that must all be present with exactly these values.\nAmong routes with the same host, priority and prefix, one with more\nheader conditions is tried first.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/HeaderMatch"
           }
         },
         "hosts": {
-          "description": "Exact host names or single-label wildcards (`*.example.com`). `*` alone matches any host that no exact or wildcard route takes (a catch-all, as Kubernetes routes without host names are); it has no owner, so it is the operator's to hand out.",
+          "description": "Exact host names or single-label wildcards (`*.example.com`). `*`\nalone matches any host that no exact or wildcard route takes (a\ncatch-all, as Kubernetes routes without host names are); it has no\nowner, so it is the operator's to hand out.",
           "type": "array",
           "items": {
             "type": "string"
@@ -3401,7 +3305,7 @@
           "type": "string"
         },
         "limits": {
-          "description": "How many requests of this route may be in flight at once, and how many may wait for a place (overload protection).",
+          "description": "How many requests of this route may be in flight at once, and how\nmany may wait for a place (overload protection).",
           "anyOf": [
             {
               "$ref": "#/definitions/RouteLimits"
@@ -3419,14 +3323,14 @@
           }
         },
         "methods": {
-          "description": "Request methods this route takes (`GET`, `POST`, ...; exact, upper case after normalizing). Empty: every method. Among routes with the same host, priority, path and headers, one with methods is tried first; a request whose method it does not list goes on to the next.",
+          "description": "Request methods this route takes (`GET`, `POST`, ...; exact, upper\ncase after normalizing). Empty: every method. Among routes with the\nsame host, priority, path and headers, one with methods is tried\nfirst; a request whose method it does not list goes on to the next.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "middlewares": {
-          "description": "Checks and changes applied to matched requests, in a fixed order: IP allow list, rate limit, redirect, basic auth, API key or JWT, then (after the path rewrite) request and response headers.",
+          "description": "Checks and changes applied to matched requests, in a fixed order:\nIP allow list, rate limit, redirect, basic auth, API key or JWT,\nthen (after the path rewrite) request and response headers.",
           "allOf": [
             {
               "$ref": "#/definitions/Middlewares"
@@ -3434,7 +3338,7 @@
           ]
         },
         "mirror": {
-          "description": "A copy of sampled requests to a second upstream, whose answers are thrown away (off when unset; `forward` only).",
+          "description": "A copy of sampled requests to a second upstream, whose answers are\nthrown away (off when unset; `forward` only).",
           "anyOf": [
             {
               "$ref": "#/definitions/MirrorPolicy"
@@ -3445,19 +3349,19 @@
           ]
         },
         "path_exact": {
-          "description": "`path_prefix` must equal the whole path. Exact paths are tried before prefixes of the same priority.",
+          "description": "`path_prefix` must equal the whole path. Exact paths are tried\nbefore prefixes of the same priority.",
           "type": "boolean"
         },
         "path_prefix": {
-          "description": "Path prefix on segment boundaries: `/api` matches `/api` and `/api/x`, not `/apix`. Defaults to `/`.",
-          "default": "/",
-          "type": "string"
+          "description": "Path prefix on segment boundaries: `/api` matches `/api` and\n`/api/x`, not `/apix`. Defaults to `/`.",
+          "type": "string",
+          "default": "/"
         },
         "priority": {
-          "description": "Higher wins among routes for the same host kind (see the routing order in the gateway's ARCHITECTURE.md).",
-          "default": 0,
+          "description": "Higher wins among routes for the same host kind (see the routing\norder in the gateway's ARCHITECTURE.md).",
           "type": "integer",
-          "format": "int32"
+          "format": "int32",
+          "default": 0
         },
         "retry": {
           "description": "Retries of a forwarded request (off when unset; `forward` only).",
@@ -3474,7 +3378,7 @@
           "type": "string"
         },
         "waf": {
-          "description": "Requests go through the web application firewall first (the `waf` module; needs the top-level `waf` section and a `forward` action).",
+          "description": "Requests go through the web application firewall first (the `waf`\nmodule; needs the top-level `waf` section and a `forward` action).",
           "anyOf": [
             {
               "$ref": "#/definitions/WafPolicy"
@@ -3485,17 +3389,20 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "tenant",
+        "listeners",
+        "hosts",
+        "action"
+      ]
     },
     "RouteAction": {
       "oneOf": [
         {
           "description": "Proxy to an upstream of the same tenant.",
           "type": "object",
-          "required": [
-            "type",
-            "upstream"
-          ],
           "properties": {
             "rewrite": {
               "description": "Changes the path sent upstream; the query is kept.",
@@ -3510,81 +3417,77 @@
             },
             "type": {
               "type": "string",
-              "enum": [
-                "forward"
-              ]
+              "const": "forward"
             },
             "upstream": {
               "type": "string"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "upstream"
+          ]
         },
         {
           "description": "Redirect to the same host and path over HTTPS.",
           "type": "object",
-          "required": [
-            "type"
-          ],
           "properties": {
             "status": {
-              "default": 308,
               "type": "integer",
               "format": "uint16",
-              "minimum": 0.0
+              "default": 308,
+              "maximum": 65535,
+              "minimum": 0
             },
             "type": {
               "type": "string",
-              "enum": [
-                "redirect_https"
-              ]
+              "const": "redirect_https"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
         },
         {
-          "description": "Redirect to one fixed absolute URL (another site, a file on a code host). The target is this document's: nothing of the request goes into it but, with `keep_query`, its query string.",
+          "description": "Redirect to one fixed absolute URL (another site, a file on a code\nhost). The target is this document's: nothing of the request goes\ninto it but, with `keep_query`, its query string.",
           "type": "object",
-          "required": [
-            "to",
-            "type"
-          ],
           "properties": {
             "keep_query": {
-              "description": "Appends the request's query string to `to` (after `&` when `to` has a query). Not with a fragment in `to`.",
+              "description": "Appends the request's query string to `to` (after `&` when\n`to` has a query). Not with a fragment in `to`.",
               "type": "boolean"
             },
             "status": {
-              "description": "301, 302 (the default), 307 or 308. 307 and 308 keep the method and body.",
-              "default": 302,
+              "description": "301, 302 (the default), 307 or 308. 307 and 308 keep the\nmethod and body.",
               "type": "integer",
               "format": "uint16",
-              "minimum": 0.0
+              "default": 302,
+              "maximum": 65535,
+              "minimum": 0
             },
             "to": {
-              "description": "`https://` or `http://`, a lower-case host or IP address, an optional port, path, query and fragment; printable ASCII without spaces or backslashes, at most [`bounds::MAX_REDIRECT_URL_LEN`] bytes.",
+              "description": "`https://` or `http://`, a lower-case host or IP address, an\noptional port, path, query and fragment; printable ASCII\nwithout spaces or backslashes, at most\n[`bounds::MAX_REDIRECT_URL_LEN`] bytes.",
               "type": "string",
               "maxLength": 2048
             },
             "type": {
               "type": "string",
-              "enum": [
-                "redirect"
-              ]
+              "const": "redirect"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "to"
+          ]
         },
         {
-          "description": "Answer with this status and its reason phrase (for example 500 for a Kubernetes route whose backends do not resolve). Not a redirect status (301, 302, 303, 307, 308): those need the `redirect` action.",
+          "description": "Answer with this status and its reason phrase (for example 500 for a\nKubernetes route whose backends do not resolve). Not a redirect\nstatus (301, 302, 303, 307, 308): those need the `redirect` action.",
           "type": "object",
-          "required": [
-            "status",
-            "type"
-          ],
           "properties": {
             "body": {
-              "description": "Plain text sent instead of the reason phrase (at most [`bounds::MAX_RESPOND_BODY_BYTES`]). An error status with a body is sent as it is: no error page replaces it. Not with 204, 205 or 304, whose responses have no body.",
+              "description": "Plain text sent instead of the reason phrase (at most\n[`bounds::MAX_RESPOND_BODY_BYTES`]). An error status with a\nbody is sent as it is: no error page replaces it. Not with 204,\n205 or 304, whose responses have no body.",
               "type": [
                 "string",
                 "null"
@@ -3594,24 +3497,23 @@
             "status": {
               "type": "integer",
               "format": "uint16",
-              "minimum": 0.0
+              "maximum": 65535,
+              "minimum": 0
             },
             "type": {
               "type": "string",
-              "enum": [
-                "respond"
-              ]
+              "const": "respond"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "status"
+          ]
         },
         {
-          "description": "Files under `root`, addressed by the full request path (`root` semantics, like Nginx). Nothing outside `root` is reachable: paths are resolved beneath an open directory handle, so neither `..` nor a symbolic link can leave it. Hidden files (a segment starting with `.`) are never served, `/.well-known/` excepted.",
+          "description": "Files under `root`, addressed by the full request path (`root`\nsemantics, like Nginx). Nothing outside `root` is reachable: paths\nare resolved beneath an open directory handle, so neither `..` nor\na symbolic link can leave it. Hidden files (a segment starting with\n`.`) are never served, `/.well-known/` excepted.",
           "type": "object",
-          "required": [
-            "root",
-            "type"
-          ],
           "properties": {
             "cache_control": {
               "description": "`Cache-Control` sent with every file.",
@@ -3621,7 +3523,7 @@
               ]
             },
             "fallback": {
-              "description": "Served (200) when nothing matches, for single-page apps, e.g. `/index.html`. Without it a miss is 404.",
+              "description": "Served (200) when nothing matches, for single-page apps, e.g.\n`/index.html`. Without it a miss is 404.",
               "type": [
                 "string",
                 "null"
@@ -3629,10 +3531,10 @@
             },
             "index": {
               "description": "Files tried, in order, for a directory.",
+              "type": "array",
               "default": [
                 "index.html"
               ],
-              "type": "array",
               "items": {
                 "type": "string"
               }
@@ -3643,21 +3545,18 @@
             },
             "type": {
               "type": "string",
-              "enum": [
-                "static"
-              ]
+              "const": "static"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "root"
+          ]
         },
         {
-          "description": "A PHP site: existing `.php` files run in PHP-FPM over FastCGI (PHP never runs in the gateway); other files are served like a static site; anything else goes to the front controller.",
+          "description": "A PHP site: existing `.php` files run in PHP-FPM over FastCGI\n(PHP never runs in the gateway); other files are served like a\nstatic site; anything else goes to the front controller.",
           "type": "object",
-          "required": [
-            "fpm",
-            "root",
-            "type"
-          ],
           "properties": {
             "cache_control": {
               "description": "`Cache-Control` for static files.",
@@ -3671,14 +3570,14 @@
               "type": "string"
             },
             "fpm_root": {
-              "description": "Document root as PHP-FPM sees it (`SCRIPT_FILENAME`), when it differs (another container). Defaults to `root`.",
+              "description": "Document root as PHP-FPM sees it (`SCRIPT_FILENAME`), when it\ndiffers (another container). Defaults to `root`.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "front_controller": {
-              "description": "Script that handles paths with no file (WordPress, Laravel: `/index.php`). Without it a miss is 404.",
+              "description": "Script that handles paths with no file (WordPress, Laravel:\n`/index.php`). Without it a miss is 404.",
               "type": [
                 "string",
                 "null"
@@ -3686,23 +3585,23 @@
             },
             "index": {
               "description": "Files tried, in order, for a directory.",
+              "type": "array",
               "default": [
                 "index.php",
                 "index.html"
               ],
-              "type": "array",
               "items": {
                 "type": "string"
               }
             },
             "max_connections": {
-              "description": "Most connections to PHP-FPM at once; at most the pool's `pm.max_children`. When set, connections are kept open and reused (FastCGI keep-conn), and requests beyond it wait for a free one. Unset: a new connection per request and no limit here.",
+              "description": "Most connections to PHP-FPM at once; at most the pool's\n`pm.max_children`. When set, connections are kept open and reused\n(FastCGI keep-conn), and requests beyond it wait for a free one.\nUnset: a new connection per request and no limit here.",
               "type": [
                 "integer",
                 "null"
               ],
               "format": "uint32",
-              "minimum": 0.0
+              "minimum": 0
             },
             "no_php_under": {
               "description": "Path prefixes where `.php` files are never run (uploads).",
@@ -3712,34 +3611,34 @@
               }
             },
             "root": {
-              "description": "Document root as the gateway sees it (existence checks and static files), with the same confinement as a static site.",
+              "description": "Document root as the gateway sees it (existence checks and static\nfiles), with the same confinement as a static site.",
               "type": "string"
             },
             "timeout_ms": {
               "description": "Longest wait for PHP's response headers.",
-              "default": 60000,
               "type": "integer",
               "format": "uint64",
-              "minimum": 0.0
+              "default": 60000,
+              "minimum": 0
             },
             "type": {
               "type": "string",
-              "enum": [
-                "php"
-              ]
+              "const": "php"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "root",
+            "fpm"
+          ]
         },
         {
-          "description": "The AI Gateway: an OpenAI-compatible API (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models` below the route's path) over the `ai_gateway` section's providers. Needs API authentication on the route.",
+          "description": "The AI Gateway: an OpenAI-compatible API (`/v1/chat/completions`,\n`/v1/embeddings`, `/v1/models` below the route's path) over the\n`ai_gateway` section's providers. Needs API authentication on the\nroute.",
           "type": "object",
-          "required": [
-            "type"
-          ],
           "properties": {
             "models": {
-              "description": "The model names this route serves; every model the route's tenant may use when empty.",
+              "description": "The model names this route serves; every model the route's tenant\nmay use when empty.",
               "type": "array",
               "items": {
                 "type": "string"
@@ -3747,17 +3646,18 @@
             },
             "type": {
               "type": "string",
-              "enum": [
-                "ai"
-              ]
+              "const": "ai"
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
         }
       ]
     },
     "RouteLimits": {
-      "description": "Concurrency of one route. A request holds its place from when it passed the route's checks until its response body is sent (upgraded tunnels give it back at the switch). Over the limit a request waits in a bounded queue for at most `queue_timeout_ms`; with the queue full or the wait over it gets 503 with `Retry-After`. Other routes are not affected. Unset fields are off (0).",
+      "description": "Concurrency of one route. A request holds its place from when it\npassed the route's checks until its response body is sent (upgraded\ntunnels give it back at the switch). Over the limit a request waits in\na bounded queue for at most `queue_timeout_ms`; with the queue full or\nthe wait over it gets 503 with `Retry-After`. Other routes are not\naffected. Unset fields are off (0).",
       "type": "object",
       "properties": {
         "max_in_flight": {
@@ -3767,7 +3667,7 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "max_queue": {
           "description": "Requests that may wait for a place; 0: none wait (503 at once).",
@@ -3776,7 +3676,7 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "protection": {
           "description": "Profile for the fields left unset (beats `limits.protection`).",
@@ -3796,17 +3696,14 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         }
       },
       "additionalProperties": false
     },
     "SecurityHeaders": {
-      "description": "Security headers added to responses that do not carry them already. The fields after `profile` are for `custom` only (each changes the `standard` value it names; an empty text removes that header).",
+      "description": "Security headers added to responses that do not carry them already.\nThe fields after `profile` are for `custom` only (each changes the\n`standard` value it names; an empty text removes that header).",
       "type": "object",
-      "required": [
-        "profile"
-      ],
       "properties": {
         "content_security_policy": {
           "type": [
@@ -3864,10 +3761,10 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "hsts_preload": {
-          "description": "Asks to be put on the browsers' preload list: hard to undo, so it needs `hsts_include_subdomains` and a `max-age` of a year or more.",
+          "description": "Asks to be put on the browsers' preload list: hard to undo, so it\nneeds `hsts_include_subdomains` and a `max-age` of a year or more.",
           "type": [
             "boolean",
             "null"
@@ -3890,7 +3787,10 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "profile"
+      ]
     },
     "SecurityProfile": {
       "description": "Which headers a response gets.",
@@ -3898,41 +3798,30 @@
         {
           "description": "None (a route uses this to opt out of the document's default).",
           "type": "string",
-          "enum": [
-            "disabled"
-          ]
+          "const": "disabled"
         },
         {
-          "description": "`X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`, and on HTTPS `Strict-Transport-Security: max-age=31536000`.",
+          "description": "`X-Content-Type-Options: nosniff`, `Referrer-Policy:\nstrict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`,\nand on HTTPS `Strict-Transport-Security: max-age=31536000`.",
           "type": "string",
-          "enum": [
-            "standard"
-          ]
+          "const": "standard"
         },
         {
-          "description": "`standard` with `Strict-Transport-Security: max-age=63072000; includeSubDomains` and `Permissions-Policy: browsing-topics=()`.",
+          "description": "`standard` with `Strict-Transport-Security: max-age=63072000;\nincludeSubDomains` and `Permissions-Policy: browsing-topics=()`.",
           "type": "string",
-          "enum": [
-            "strict"
-          ]
+          "const": "strict"
         },
         {
-          "description": "`standard`, changed by the fields set next to the profile; the only profile that can send CSP, COOP and CORP.",
+          "description": "`standard`, changed by the fields set next to the profile; the only\nprofile that can send CSP, COOP and CORP.",
           "type": "string",
-          "enum": [
-            "custom"
-          ]
+          "const": "custom"
         }
       ]
     },
     "Target": {
       "type": "object",
-      "required": [
-        "address"
-      ],
       "properties": {
         "address": {
-          "description": "`ip:port`, `[ipv6]:port`, `name:port` or `unix:/absolute/path`. Names are resolved by the control path, never per request.",
+          "description": "`ip:port`, `[ipv6]:port`, `name:port` or `unix:/absolute/path`.\nNames are resolved by the control path, never per request.",
           "allOf": [
             {
               "$ref": "#/definitions/TargetAddress"
@@ -3940,40 +3829,37 @@
           ]
         },
         "weight": {
-          "default": 1,
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "default": 1,
+          "minimum": 0
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "address"
+      ]
     },
     "TargetAddress": {
       "description": "ip:port, host:port or unix:/absolute/path",
+      "type": "string",
       "examples": [
         "127.0.0.1:8080"
-      ],
-      "type": "string"
+      ]
     },
     "TcpRoute": {
       "description": "Sends a connection on a `tcp` listener to an upstream, byte for byte.",
       "type": "object",
-      "required": [
-        "id",
-        "listeners",
-        "tenant",
-        "upstream"
-      ],
       "properties": {
         "id": {
           "type": "string"
         },
         "idle_timeout_seconds": {
           "description": "Closes the connection after this long without a byte either way.",
-          "default": 3600,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 3600,
+          "minimum": 0
         },
         "listeners": {
           "description": "`tcp` listeners this route is attached to.",
@@ -3994,7 +3880,7 @@
           ]
         },
         "sni": {
-          "description": "TLS server names (exact or `*.` wildcards) read from the ClientHello. Empty: the listener's catch-all, for connections whose name matches no route (and every connection on a listener without named routes).",
+          "description": "TLS server names (exact or `*.` wildcards) read from the ClientHello.\nEmpty: the listener's catch-all, for connections whose name matches\nno route (and every connection on a listener without named routes).",
           "type": "array",
           "items": {
             "type": "string"
@@ -4008,7 +3894,13 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "tenant",
+        "listeners",
+        "upstream"
+      ]
     },
     "UnknownCountry": {
       "type": "string",
@@ -4020,22 +3912,17 @@
     "Upstream": {
       "description": "A group of interchangeable backends.",
       "type": "object",
-      "required": [
-        "id",
-        "targets",
-        "tenant"
-      ],
       "properties": {
         "balancing": {
-          "default": "round_robin",
           "allOf": [
             {
               "$ref": "#/definitions/Balancing"
             }
-          ]
+          ],
+          "default": "round_robin"
         },
         "fallback": {
-          "description": "An upstream of the same tenant that takes the traffic while no target of this one may receive it (all unhealthy or ejected). It cannot have a fallback itself.",
+          "description": "An upstream of the same tenant that takes the traffic while no\ntarget of this one may receive it (all unhealthy or ejected). It\ncannot have a fallback itself.",
           "type": [
             "string",
             "null"
@@ -4055,7 +3942,7 @@
           "type": "string"
         },
         "limits": {
-          "description": "How many requests (and tcp-route connections) the upstream may have at once across its targets, and how many may wait (backend isolation).",
+          "description": "How many requests (and tcp-route connections) the upstream may have\nat once across its targets, and how many may wait (backend\nisolation).",
           "anyOf": [
             {
               "$ref": "#/definitions/UpstreamLimits"
@@ -4077,7 +3964,7 @@
           ]
         },
         "protocol": {
-          "description": "How requests reach the targets. Active health checks always use HTTP/1.1.",
+          "description": "How requests reach the targets. Active health checks always use\nHTTP/1.1.",
           "allOf": [
             {
               "$ref": "#/definitions/UpstreamProtocol"
@@ -4091,26 +3978,31 @@
           }
         },
         "tenant": {
-          "description": "Owner of the upstream. Routes may only send traffic to upstreams of their own tenant.",
+          "description": "Owner of the upstream. Routes may only send traffic to upstreams of\ntheir own tenant.",
           "type": "string"
         },
         "timeouts": {
-          "default": {
-            "connect_ms": 5000,
-            "response_body_idle_ms": 300000,
-            "response_header_ms": 60000
-          },
           "allOf": [
             {
               "$ref": "#/definitions/UpstreamTimeouts"
             }
-          ]
+          ],
+          "default": {
+            "connect_ms": 5000,
+            "response_body_idle_ms": 300000,
+            "response_header_ms": 60000
+          }
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "tenant",
+        "targets"
+      ]
     },
     "UpstreamLimits": {
-      "description": "Concurrency toward one upstream: requests in flight from when they are sent until their response body is read (upgraded tunnels give the place back at the switch), plus open tcp-route connections. Over the limit a request waits in a bounded queue for at most `queue_timeout_ms` (and never past `timeouts.total_ms`); then 503 with `Retry-After`. Other upstreams are not affected. Unset fields are off (0).",
+      "description": "Concurrency toward one upstream: requests in flight from when they are\nsent until their response body is read (upgraded tunnels give the place\nback at the switch), plus open tcp-route connections. Over the limit a\nrequest waits in a bounded queue for at most `queue_timeout_ms` (and\nnever past `timeouts.total_ms`); then 503 with `Retry-After`. Other\nupstreams are not affected. Unset fields are off (0).",
       "type": "object",
       "properties": {
         "max_connections": {
@@ -4120,7 +4012,7 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "max_queue": {
           "description": "Requests that may wait for a place; 0: none wait.",
@@ -4129,7 +4021,7 @@
             "null"
           ],
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "protection": {
           "description": "Profile for the fields left unset (beats `limits.protection`).",
@@ -4149,7 +4041,7 @@
             "null"
           ],
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -4159,16 +4051,12 @@
         {
           "description": "HTTP/1.1 (WebSocket upgrades work).",
           "type": "string",
-          "enum": [
-            "http1"
-          ]
+          "const": "http1"
         },
         {
           "description": "HTTP/2 without TLS, prior knowledge (gRPC backends). No upgrades.",
           "type": "string",
-          "enum": [
-            "h2c"
-          ]
+          "const": "h2c"
         }
       ]
     },
@@ -4176,30 +4064,30 @@
       "type": "object",
       "properties": {
         "connect_ms": {
-          "default": 5000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 5000,
+          "minimum": 0
         },
         "response_body_idle_ms": {
-          "description": "Longest the gateway waits for the next piece of a response body from the target once it is ready for more; 0 turns it off. Only the target's own stall counts: time the gateway spends waiting for a slow client to read is not measured.",
-          "default": 300000,
+          "description": "Longest the gateway waits for the next piece of a response body\nfrom the target once it is ready for more; 0 turns it off. Only the\ntarget's own stall counts: time the gateway spends waiting for a\nslow client to read is not measured.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 300000,
+          "minimum": 0
         },
         "response_header_ms": {
           "description": "Time allowed from sending the request to receiving response headers.",
-          "default": 60000,
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "default": 60000,
+          "minimum": 0
         },
         "total_ms": {
-          "description": "Budget for one request from when it is handed to the upstream until response headers, across every attempt (connects, a second attempt, sending the body, waiting); 0 turns it off. Within it each attempt keeps its own `connect_ms` and `response_header_ms`.",
+          "description": "Budget for one request from when it is handed to the upstream until\nresponse headers, across every attempt (connects, a second attempt,\nsending the body, waiting); 0 turns it off. Within it each attempt\nkeeps its own `connect_ms` and `response_header_ms`.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -4217,12 +4105,9 @@
     "WafEndpoint": {
       "description": "Where the WAF is and how protected routes reach it.",
       "type": "object",
-      "required": [
-        "address"
-      ],
       "properties": {
         "address": {
-          "description": "The WAF's sites listener: `ip:port` or `name:port` (a container name, resolved like target names). Never a Unix socket.",
+          "description": "The WAF's sites listener: `ip:port` or `name:port` (a container\nname, resolved like target names). Never a Unix socket.",
           "allOf": [
             {
               "$ref": "#/definitions/TargetAddress"
@@ -4230,13 +4115,13 @@
           ]
         },
         "check_interval_ms": {
-          "description": "How often the gateway checks the WAF's health port. The WAF counts as down after three failed checks in a row, and as up again after two passed ones.",
+          "description": "How often the gateway checks the WAF's health port. The WAF counts\nas down after three failed checks in a row, and as up again after\ntwo passed ones.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0
         },
         "fail_mode": {
-          "description": "What a blocking route does while the WAF is down, unless the route says otherwise: `closed` answers 503, `open` sends requests to the application uninspected. Detection always fails open.",
+          "description": "What a blocking route does while the WAF is down, unless the route\nsays otherwise: `closed` answers 503, `open` sends requests to the\napplication uninspected. Detection always fails open.",
           "allOf": [
             {
               "$ref": "#/definitions/WafFailMode"
@@ -4247,31 +4132,31 @@
           "description": "Port of its health listener on the same address.",
           "type": "integer",
           "format": "uint16",
-          "minimum": 0.0
+          "maximum": 65535,
+          "minimum": 0
         },
         "site_header": {
-          "description": "The header that names the route to the WAF. Set by the gateway after removing any client value (and every `_` spelling of it).",
+          "description": "The header that names the route to the WAF. Set by the gateway after\nremoving any client value (and every `_` spelling of it).",
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "address"
+      ]
     },
     "WafFailMode": {
-      "description": "What the gateway does with a protected route's requests while the WAF is down. Detection always fails open.",
+      "description": "What the gateway does with a protected route's requests while the WAF\nis down. Detection always fails open.",
       "oneOf": [
         {
           "description": "Answer 503: nothing reaches the application uninspected.",
           "type": "string",
-          "enum": [
-            "closed"
-          ]
+          "const": "closed"
         },
         {
           "description": "Send requests straight to the application.",
           "type": "string",
-          "enum": [
-            "open"
-          ]
+          "const": "open"
         }
       ]
     },
@@ -4287,9 +4172,6 @@
     "WafPolicy": {
       "description": "A route's WAF policy: requests go through the WAF hop.",
       "type": "object",
-      "required": [
-        "mode"
-      ],
       "properties": {
         "detection_paranoia": {
           "description": "Detection paranoia level, `paranoia..=4`; unset = `paranoia`.",
@@ -4298,7 +4180,8 @@
             "null"
           ],
           "format": "uint8",
-          "minimum": 0.0
+          "maximum": 255,
+          "minimum": 0
         },
         "exclusions": {
           "type": "array",
@@ -4307,7 +4190,7 @@
           }
         },
         "fail_mode": {
-          "description": "With `block`: what happens while the WAF is down; unset = the document's `waf.fail_mode`.",
+          "description": "With `block`: what happens while the WAF is down; unset = the\ndocument's `waf.fail_mode`.",
           "anyOf": [
             {
               "$ref": "#/definitions/WafFailMode"
@@ -4321,10 +4204,11 @@
           "description": "Inbound anomaly score threshold, 1-100 (CRS's default 5).",
           "type": "integer",
           "format": "uint16",
-          "minimum": 0.0
+          "maximum": 65535,
+          "minimum": 0
         },
         "mode": {
-          "description": "`detect` (log, never block), `block`, or `off` (kept in the document, no hop).",
+          "description": "`detect` (log, never block), `block`, or `off` (kept in the\ndocument, no hop).",
           "allOf": [
             {
               "$ref": "#/definitions/WafMode"
@@ -4335,13 +4219,17 @@
           "description": "Blocking paranoia level, 1-4.",
           "type": "integer",
           "format": "uint8",
-          "minimum": 0.0
+          "maximum": 255,
+          "minimum": 0
         },
         "profile": {
           "$ref": "#/definitions/WafProfile"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ]
     },
     "WafProfile": {
       "description": "A CRS application plugin (rule exclusions for a known application).",
@@ -4352,11 +4240,8 @@
       ]
     },
     "WafRuleExclusion": {
-      "description": "One rule exclusion: remove `rule_id`, or remove `target` from it, for the whole route or under `path_prefix` (the path the application gets, after any rewrite).",
+      "description": "One rule exclusion: remove `rule_id`, or remove `target` from it, for\nthe whole route or under `path_prefix` (the path the application gets,\nafter any rewrite).",
       "type": "object",
-      "required": [
-        "rule_id"
-      ],
       "properties": {
         "comment": {
           "description": "Why (for people); never reaches the engine.",
@@ -4371,7 +4256,7 @@
         "rule_id": {
           "type": "integer",
           "format": "uint32",
-          "minimum": 0.0
+          "minimum": 0
         },
         "target": {
           "anyOf": [
@@ -4384,15 +4269,14 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "rule_id"
+      ]
     },
     "WafTarget": {
       "description": "One variable a rule no longer looks at: `ARGS:<name>` and so on.",
       "type": "object",
-      "required": [
-        "collection",
-        "name"
-      ],
       "properties": {
         "collection": {
           "$ref": "#/definitions/WafCollection"
@@ -4402,7 +4286,11 @@
           "type": "string"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "collection",
+        "name"
+      ]
     }
   }
 }

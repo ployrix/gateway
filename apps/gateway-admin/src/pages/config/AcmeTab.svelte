@@ -133,7 +133,7 @@
           {:else if c.id === 'hosts'}<span class="mono inline-block min-w-[7.5rem] break-words">{strs(r.item, 'hosts').join(', ')}</span>
           {:else if c.id === 'challenge'}{str(r.item, 'challenge') || 'http-01'}
           {:else if c.id === 'state'}
-            {@const a = live.get(str(r.item, 'name'))}
+            {const a = $derived(live.get(str(r.item, 'name')))}
             {#if a}
               <StatusBadge tone={tone(a)} text={a.state} />
               {#if a.not_after_unix !== undefined}<span class="ml-1.5 text-[13px] text-muted" title={dateTime(a.not_after_unix)}>expires {relative(a.not_after_unix)}</span>{/if}

@@ -67,10 +67,10 @@
 {/snippet}
 
 {#snippet moduleRow(m: ModuleReport, all: ModuleReport[])}
-  {@const state = stateBadge(m)}
-  {@const health = healthBadge(m)}
-  {@const target = nextSwitch(m)}
-  {@const live = m.state === 'enabled' || m.state === 'not_compiled'}
+  {const state = $derived(stateBadge(m))}
+  {const health = $derived(healthBadge(m))}
+  {const target = $derived(nextSwitch(m))}
+  {const live = $derived(m.state === 'enabled' || m.state === 'not_compiled')}
   <li class="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between sm:gap-6" aria-labelledby="mod-{m.id}">
     <div class="min-w-0 flex-1">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -126,9 +126,9 @@
   {/if}
   <PanelState loader={modules.loader} what="the modules">
     {#snippet children(report)}
-      {@const available = report.modules.filter((m) => m.availability !== 'planned')}
-      {@const planned = report.modules.filter((m) => m.availability === 'planned')}
-      {@const on = available.filter((m) => m.state === 'enabled').length}
+      {const available = $derived(report.modules.filter((m) => m.availability !== 'planned'))}
+      {const planned = $derived(report.modules.filter((m) => m.availability === 'planned'))}
+      {const on = $derived(available.filter((m) => m.state === 'enabled').length)}
       <Panel title="Modules" description="What this gateway runs. {on} of {available.length} on · gateway {report.version} · panel {report.panel_version}{report.revision ? ` · revision ${report.revision}` : ''}" flush>
         {#snippet actions()}
           <button class="btn btn-sm" onclick={() => modules.refresh()} disabled={modules.loader.loading}>Reload</button>

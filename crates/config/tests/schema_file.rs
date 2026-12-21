@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 #[test]
 fn published_json_schema_matches_gateway_config() {
-    let schema = schemars::schema_for!(ployrix_gateway_config::GatewayConfig);
+    let schema = ployrix_gateway_config::json_schema();
     let expected = serde_json::to_string_pretty(&schema).expect("serialize schema") + "\n";
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schemas/gateway-config.schema.json");

@@ -109,7 +109,7 @@
     loading={store.loader.loading && !store.loader.data} error={store.loader.data ? '' : store.loader.message} onretry={() => store.loader.run()}
     empty={{ icon: 'key', title: 'No JWT providers', text: owner ? 'Add your identity provider (Keycloak, Auth0, Entra ID…) to accept its tokens on routes.' : 'An owner adds identity providers.' }}>
     {#snippet cell(r, c)}
-      {@const st = statusOf(str(r.item, 'id'))}
+      {const st = $derived(statusOf(str(r.item, 'id')))}
       {#if c.id === 'id'}
         <span class="mono block font-medium text-fg">{str(r.item, 'id')}</span>
         <span class="block text-[13px] text-muted">{str(r.item, 'jwks_url') ? 'Fixed JWKS URL' : 'OpenID discovery'}{r.item.allow_private_addresses === true ? ' · ' : ''}{#if r.item.allow_private_addresses === true}<span class="text-warn">private addresses allowed</span>{/if}</span>

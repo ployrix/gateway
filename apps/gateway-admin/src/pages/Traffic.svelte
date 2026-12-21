@@ -165,7 +165,7 @@
         {:else if c.id === 'source'}{r.source}
         {:else if c.id === 'hosts'}<span class="mono inline-block min-w-[10rem] [overflow-wrap:anywhere]">{r.hosts.join(', ')}</span>
         {:else}
-          {@const a = r.source.startsWith('ACME') ? acmeLive.get(r.name) : undefined}
+          {const a = $derived(r.source.startsWith('ACME') ? acmeLive.get(r.name) : undefined)}
           {#if a}
             <StatusBadge tone={a.state === 'valid' ? 'ok' : a.state === 'failing' ? 'bad' : 'warn'} text={a.state} />
             {#if a.not_after_unix !== undefined}<p class="text-[13px] text-muted">expires {dateTime(a.not_after_unix)}</p>{/if}

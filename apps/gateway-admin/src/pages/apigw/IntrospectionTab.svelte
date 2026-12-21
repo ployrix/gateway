@@ -108,7 +108,7 @@
     loading={store.loader.loading && !store.loader.data} error={store.loader.data ? '' : store.loader.message} onretry={() => store.loader.run()}
     empty={{ icon: 'key', title: 'No introspection providers', text: owner ? 'Add your authorization server\'s introspection endpoint to accept its opaque tokens on routes.' : 'An owner adds introspection providers.' }}>
     {#snippet cell(r, c)}
-      {@const st = statusOf(str(r.item, 'id'))}
+      {const st = $derived(statusOf(str(r.item, 'id')))}
       {#if c.id === 'id'}
         <span class="mono block font-medium text-fg">{str(r.item, 'id')}</span>
         <span class="mono block text-[13px] text-muted">{str(r.item, 'client_id')}</span>

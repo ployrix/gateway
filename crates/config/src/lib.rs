@@ -1688,23 +1688,27 @@ impl std::str::FromStr for TargetAddress {
     }
 }
 
+/// JSON Schema of the whole document, for editors. Draft 7: what editors and
+/// the panel's completion read (`definitions`, not `$defs`).
+#[cfg(feature = "schema")]
+pub fn json_schema() -> schemars::Schema {
+    schemars::generate::SchemaSettings::draft07()
+        .into_generator()
+        .into_root_schema_for::<GatewayConfig>()
+}
+
 /// Written as one string: `ip:port`, `host:port` or `unix:/path`.
 #[cfg(feature = "schema")]
 impl schemars::JsonSchema for TargetAddress {
-    fn schema_name() -> String {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
         "TargetAddress".into()
     }
-    fn json_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        schemars::schema::SchemaObject {
-            instance_type: Some(schemars::schema::InstanceType::String.into()),
-            metadata: Some(Box::new(schemars::schema::Metadata {
-                description: Some("ip:port, host:port or unix:/absolute/path".into()),
-                examples: vec!["127.0.0.1:8080".into()],
-                ..Default::default()
-            })),
-            ..Default::default()
-        }
-        .into()
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "ip:port, host:port or unix:/absolute/path",
+            "examples": ["127.0.0.1:8080"],
+            "type": "string",
+        })
     }
 }
 

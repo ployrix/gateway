@@ -110,7 +110,7 @@
     loading={store.loader.loading && !store.loader.data} error={store.loader.data ? '' : store.loader.message} onretry={() => store.loader.run()}
     empty={{ icon: 'users', title: 'No OIDC clients', text: owner ? 'Add a client registered at your identity provider to require a login on routes.' : 'An owner adds OIDC clients.' }}>
     {#snippet cell(r, c)}
-      {@const st = statusOf(str(r.item, 'id'))}
+      {const st = $derived(statusOf(str(r.item, 'id')))}
       {#if c.id === 'id'}
         <span class="mono block font-medium text-fg">{str(r.item, 'id')}</span>
         <span class="block text-[13px] text-muted">{str(r.item, 'client_secret_file') ? 'Confidential client' : 'Public client (PKCE only)'}</span>

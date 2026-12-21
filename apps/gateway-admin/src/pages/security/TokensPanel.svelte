@@ -86,7 +86,7 @@
     {#if c.id === 'name'}<span class="break-words">{t.name}</span>
     {:else if c.id === 'owner'}<span class="break-words">{t.owner}</span>
     {:else if c.id === 'scopes'}{#each t.scopes as s (s)}<span class="chip mr-1 font-mono">{s}</span>{/each}
-    {:else if c.id === 'state'}{@const [tone, label] = tokenState(t)}<StatusBadge {tone} text={label} />
+    {:else if c.id === 'state'}{const [tone, label] = $derived(tokenState(t))}<StatusBadge {tone} text={label} />
     {:else if c.id === 'expires'}{dateTime(t.expires_at)}
     {:else if c.id === 'used'}{dateTime(t.last_used_at)}
     {:else if !t.revoked_at}<button class="btn btn-sm btn-danger" onclick={() => revoke(t)}>Revoke</button>{/if}

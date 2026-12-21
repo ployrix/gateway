@@ -190,7 +190,7 @@
     loading={store.loader.loading && !store.loader.data} error={store.loader.data ? '' : store.loader.message} onretry={() => store.loader.run()}
     empty={{ icon: 'tag', title: 'No prices', text: 'Without prices the gateway counts tokens but no spend, and spend budgets cannot be enforced. Add the prices from your provider\'s price list.' }}>
     {#snippet cell(p, c)}
-      {@const v = inForce(p.versions, now)}
+      {const v = $derived(inForce(p.versions, now))}
       {#if c.id === 'model'}
         <span class="mono block font-medium text-fg">{p.model}</span>
         <span class="block text-[13px] text-muted"><span class="mono">{p.provider}</span> · {p.versions.length} version{p.versions.length === 1 ? '' : 's'}</span>
@@ -216,7 +216,7 @@
         <h3 id="pr-hist" class="h2 mb-2">Version history</h3>
         <ol class="m-0 flex list-none flex-col divide-y divide-line rounded-lg border border-line p-0">
           {#each versionsByTime(current.versions) as v (v.since)}
-            {@const live = inForce(current.versions, now)?.since === v.since}
+            {const live = $derived(inForce(current.versions, now)?.since === v.since)}
             <li class="flex flex-wrap items-start gap-x-4 gap-y-1 px-3 py-2">
               <div class="min-w-[9rem] flex-1">
                 <span class="block tabular-nums text-fg">{utcText(v.since)}</span>

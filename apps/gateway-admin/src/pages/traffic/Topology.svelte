@@ -22,7 +22,7 @@
   <span class="inline-flex flex-wrap items-center gap-1">
     <span title={status ? healthSummary(counts(u)) : undefined}><StatusBadge tone={upTone(u)} text={status ? `${u.id} ${u.healthy}/${u.targets.length}` : u.id} /></span>
     {#each u.targets as x (x.address)}
-      {@const down = x.health === 'unhealthy' || x.health === 'failing'}
+      {const down = $derived(x.health === 'unhealthy' || x.health === 'failing')}
       <span class="mono text-[13px] {down ? 'text-bad' : 'text-muted'}" title={x.health === null ? 'not reported' : (HEALTH_BADGE[x.health].title ?? x.health)}>{x.address}{down ? ' ✕' : ''}</span>
     {/each}
   </span>

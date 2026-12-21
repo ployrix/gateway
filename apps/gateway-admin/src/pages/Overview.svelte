@@ -252,7 +252,7 @@
         </div>
         <nav aria-label="Filter targets by state" class="flex flex-wrap gap-1.5">
           {#each FILTERS as f (f)}
-            {@const n = f === 'all' ? total : counts[f]}
+            {const n = $derived(f === 'all' ? total : counts[f])}
             <a href={f === 'all' ? '#/overview' : `#/overview?health=${f}`} aria-current={filter === f ? 'true' : undefined} title={f === 'all' ? undefined : STATE_TEXT[f]}
               class="inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors {filter === f ? 'border-fg bg-fg text-bg' : 'border-line bg-surface text-fg hover:border-line-strong'}">
               {#if f !== 'all'}<span class="size-1.5 rounded-full {dotOf[f]}" aria-hidden="true"></span>{/if}
@@ -266,7 +266,7 @@
         {#snippet cell(r, c)}
           {#if c.id === 'upstream'}<a class="font-medium underline-offset-2 hover:underline" href="#/config/upstreams">{r.id}</a>
           {:else if c.id === 'target'}{#if r.t}<span class="mono [overflow-wrap:anywhere]">{r.t.name ? `${r.t.name} → ` : ''}{r.t.address}</span>{:else}<span class="text-muted">No targets</span>{/if}
-          {:else if c.id === 'state'}{#if r.t}{@const b = HEALTH_BADGE[targetHealth(r.t)]}<span title={STATE_TEXT[targetHealth(r.t)]}><StatusBadge tone={b.tone} text={b.text} /></span>{/if}
+          {:else if c.id === 'state'}{#if r.t}{const b = $derived(HEALTH_BADGE[targetHealth(r.t)])}<span title={STATE_TEXT[targetHealth(r.t)]}><StatusBadge tone={b.tone} text={b.text} /></span>{/if}
           {:else if r.t}<span class="mono tabular-nums">{r.t.responses['2xx'] ?? 0} / {r.t.responses['4xx'] ?? 0} / {r.t.responses['5xx'] ?? 0}</span>{/if}
         {/snippet}
       </DataTable>

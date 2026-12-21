@@ -26,4 +26,4 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # Exclusion ids in Ployrix's store (already in the tree of both workspaces).
 uuid = { version = "1", default-features = false, features = ["serde"] }
-schemars = { version = "=0.8.22", optional = true }
+schemars = { version = "=1.2.3", optional = true }

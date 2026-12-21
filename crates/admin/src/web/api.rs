@@ -1746,10 +1746,8 @@ async fn config_schema(a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
     static SCHEMA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let body = SCHEMA.get_or_init(|| {
-        serde_json::to_string(&schemars::schema_for!(
-            ployrix_gateway_config::GatewayConfig
-        ))
-        .unwrap_or_else(|_| "{}".into())
+        serde_json::to_string(&ployrix_gateway_config::json_schema())
+            .unwrap_or_else(|_| "{}".into())
     });
     Ok(HttpResponse::Ok()
         .content_type("application/json")

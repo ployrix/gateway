@@ -148,7 +148,7 @@
     <PageState kind="empty" title="No sites yet" message="Upload a .tar.gz, .tar or .zip of the built site (for example the dist folder). Links, devices and names outside the archive refuse the upload; hidden files are left out." />
   {/if}
   {#each found.data.sites as site (site.name)}
-    {@const served = site.releases.filter((r) => r.served).length}
+    {const served = $derived(site.releases.filter((r) => r.served).length)}
     <section class="mb-5" aria-labelledby="site-{site.name}">
       <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
         <h2 id="site-{site.name}" class="mono text-[14px] font-semibold">{site.name} <span class="font-normal text-muted">{site.releases.length} {site.releases.length === 1 ? 'release' : 'releases'}{served ? ', served' : ''}</span></h2>

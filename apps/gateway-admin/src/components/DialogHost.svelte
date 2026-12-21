@@ -14,7 +14,7 @@
   onclose={() => answerConfirm(false)}
 >
   {#if confirmState.current}
-    {@const c = confirmState.current}
+    {const c = $derived(confirmState.current)}
     <p class="text-muted">{c.message}</p>
     <div class="flex justify-end gap-2">
       <button type="button" class="btn" onclick={() => answerConfirm(false)}>Cancel</button>

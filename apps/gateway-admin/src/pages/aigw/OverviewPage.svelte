@@ -149,9 +149,9 @@
       {#if store.providers.length}
         <ul class="divide-y divide-line">
           {#each store.providers as p (p.id)}
-            {@const st = stateOf(p.id)}
-            {@const h = providerHealth(st)}
-            {@const row = report?.rows.find((r) => r.provider === p.id)}
+            {const st = $derived(stateOf(p.id))}
+            {const h = $derived(providerHealth(st))}
+            {const row = $derived(report?.rows.find((r) => r.provider === p.id))}
             <li class="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5">
               <span class="min-w-[10rem] flex-1"><span class="mono font-medium text-fg">{p.id}</span> <span class="text-[13px] text-muted">{kindLabel(p.kind)}</span></span>
               <StatusBadge tone={h.tone} text={h.text} />

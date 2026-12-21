@@ -89,8 +89,8 @@
         {#if targetsOf(r.item).length === 0}<span class="text-bad">No targets: requests get 502</span>{/if}
         <ul class="flex min-w-[9rem] flex-col gap-0.5">
           {#each targetsOf(r.item) as t (str(t, 'address'))}
-            {@const live = liveTarget(str(r.item, 'id'), str(t, 'address'))}
-            {@const b = live ? HEALTH_BADGE[targetHealth(live)] : null}
+            {const live = $derived(liveTarget(str(r.item, 'id'), str(t, 'address')))}
+            {const b = $derived(live ? HEALTH_BADGE[targetHealth(live)] : null)}
             <li class="flex items-center gap-2">
               <span class="size-1.5 shrink-0 rounded-full {b ? dot[b.tone] : 'bg-line-strong'}" aria-hidden="true"></span>
               <span class="mono [overflow-wrap:anywhere]">{str(t, 'address')}</span>
@@ -98,7 +98,7 @@
             </li>
           {/each}
         </ul>
-      {:else if c.id === 'used'}{@const u = usedBy(doc, 'upstreams', str(r.item, 'id'))}<span class={u.length ? '' : 'text-muted'}>{u.length ? u.join(', ') : 'No route'}</span>
+      {:else if c.id === 'used'}{const u = $derived(usedBy(doc, 'upstreams', str(r.item, 'id')))}<span class={u.length ? '' : 'text-muted'}>{u.length ? u.join(', ') : 'No route'}</span>
       {:else if c.id === 'balancing'}{BALANCING.find((b) => b.value === (str(r.item, 'balancing') || 'round_robin'))?.label ?? str(r.item, 'balancing')}
       {:else if c.id === 'health'}
         {#if r.item.health_check && typeof r.item.health_check === 'object'}<span class="mono">{str(r.item.health_check as Item, 'path')}</span>{:else}<span class="text-muted">none</span>{/if}

@@ -358,7 +358,7 @@
   {#if !selected}
     <p class="text-muted">This consumer no longer exists. It may have been deleted meanwhile.</p>
   {:else}
-    {@const c = selected}
+    {const c = $derived(selected)}
     <div class="flex flex-col gap-5">
       <dl class="facts">
         <dt>Id</dt><dd class="mono">{c.id}</dd>
@@ -576,7 +576,7 @@
 <Modal bind:open={() => store.secret !== null, (v) => { if (!v) store.closeSecret(); }} dismissable={false} title={store.secret?.replaces ? 'Key rotated' : 'API key issued'}
   description="Copy the key now. Only its hash is kept, so it cannot be shown again.">
   {#if store.secret}
-    {@const s = store.secret}
+    {const s = $derived(store.secret)}
     <div class="flex flex-col gap-3.5">
       <p class="flex items-start gap-2 rounded-lg border border-warn/30 bg-warn-soft px-3 py-2.5" role="alert">
         <Icon name="alert" class="mt-0.5 size-4 text-warn" />

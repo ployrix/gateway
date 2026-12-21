@@ -169,7 +169,7 @@
           <p class="mt-3 text-muted">Updates, route sources and restarts are done by hand on the server: run the installer again (<code class="mono">ployrix-gateway-installer</code>) to update, and change the gateway's command line or unit to change its sources.</p>
         </Panel>
       {:else}
-        {@const last = lastResult(i)}
+        {const last = $derived(lastResult(i))}
         {#if !i.can_manage}
           <div class="flex items-start gap-2 rounded-lg border border-line bg-sunken px-3 py-2.5 text-sm text-muted" role="status">
             <Icon name="info" class="mt-0.5 size-4" /><span>Only owners can update or change the host. You can see its state here.</span>

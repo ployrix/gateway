@@ -25,7 +25,6 @@ path = "src/main.rs"
 ai-gateway = ["ployrix-gateway-config/ai-gateway"]
 
 [dependencies]
-schemars = "=0.8.22"
 bcrypt.workspace = true
 zeroize = "1"
 ployrix-gateway-config = { workspace = true, features = ["schema"] }
