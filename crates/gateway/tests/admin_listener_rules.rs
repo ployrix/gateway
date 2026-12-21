@@ -87,9 +87,12 @@ async fn a_world_readable_admin_token_file_is_refused() {
         )
         .await
         {
-            drop(s);
-            ready = true;
-            break;
+            // A socket connected to itself (Linux, nothing listening, the
+            // kernel picked this port as the source) is not the gateway.
+            if s.local_addr().ok() != s.peer_addr().ok() {
+                ready = true;
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -192,7 +195,9 @@ async fn a_loopback_admin_listener_starts_without_a_token() {
     let _proc = Proc(child);
     let mut ready = false;
     for _ in 0..100 {
-        if tokio::net::TcpStream::connect(admin).await.is_ok() {
+        if let Ok(s) = tokio::net::TcpStream::connect(admin).await
+            && s.local_addr().ok() != s.peer_addr().ok()
+        {
             ready = true;
             break;
         }

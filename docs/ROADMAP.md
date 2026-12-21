@@ -9,12 +9,22 @@ The long-term roadmap below is built in this order. A release does not wait for 
 | # | Step | Status |
 |---|---|---|
 | 1 | Performance of the plain proxy path (rounds 1–3: own HTTP/1.1 upstream pool, cheaper hot path, profiling mode; about 43k req/s and 42 µs CPU per request on the reference VPS) | done |
-| 2 | P0 module system: typed registry, enable/disable through the versioned configuration, refusal to disable a module the configuration or the process still uses, capability discovery, health, runtime footprint, admin API for the panel | done (backend; panel screen next) |
-| 3 | API Gateway: JWT/JWKS, API keys, OAuth 2.0/OIDC, consumers, quotas, per-consumer rate limits, API analytics | done: consumers, API keys, JWT with JWKS, panel API; then OIDC discovery, RFC 7662 introspection, browser OIDC login with PKCE, quotas per consumer/key/route with persistence, rate limits by consumer/key/subject, analytics, panel API (ADR G0011); next: panel screens, developer portal, reusable policies |
-| 4 | Thin AI Gateway: OpenAI, Anthropic, Gemini, Ollama, OpenAI-compatible; one endpoint, model routing, fallback, token accounting, budgets, cost analysis. No semantic cache. | first version done (ADR G0012) as a preview: not in the beta binaries and images, built in with the cargo feature `ai-gateway`; panel screens, notifications and more providers open |
-| 5 | WAF: reuse Ployrix's existing WAF (Coraza + OWASP CRS) and malware scanner; no new, unverified engine (ADR G0009) | backend built (2026-12-13): shared crate `crates/waf`, per-route `waf` policy compiled into the hop, admin control and panel API, standalone Compose/systemd; panel screens, security dashboard and CRS conformance run not yet |
-| 6 | Cluster: reuse Ployrix's agent, mTLS and control plane; no second distributed system; standalone nodes keep serving their last known good document (ADR G0010) | design accepted, not built |
+| 2 | P0 module system: typed registry, enable/disable through the versioned configuration, refusal to disable a module the configuration or the process still uses, capability discovery, health, runtime footprint, admin API for the panel | done, with the panel screen (Settings, Modules) |
+| 3 | API Gateway: JWT/JWKS, API keys, OAuth 2.0/OIDC, consumers, quotas, per-consumer rate limits, API analytics | done: consumers, API keys, JWT with JWKS, panel API; then OIDC discovery, RFC 7662 introspection, browser OIDC login with PKCE, quotas per consumer/key/route with persistence, rate limits by consumer/key/subject, analytics, panel API (ADR G0011); panel screens (providers, consumers, analytics); next: OpenAPI import, request schema validation, developer portal |
+| 4 | Thin AI Gateway: OpenAI, Anthropic, Gemini, Ollama, OpenAI-compatible; one endpoint, model routing, fallback, token accounting, budgets, cost analysis. No semantic cache. | first version done (ADR G0012) as a preview: not in the beta binaries and images, built in with the cargo feature `ai-gateway`, panel screens included; notifications and more providers open |
+| 5 | WAF: reuse Ployrix's existing WAF (Coraza + OWASP CRS) and malware scanner; no new, unverified engine (ADR G0009) | backend built (2026-12-13): shared crate `crates/waf`, per-route `waf` policy compiled into the hop, admin control and panel API, standalone Compose/systemd; panel screens (status, policies, events, endpoint) done; CRS conformance run not yet |
+| 6 | Cluster: reuse Ployrix's agent, mTLS and control plane; no second distributed system; standalone nodes keep serving their last known good document (ADR G0010) | first part built: remote nodes fed every applied version over mutual TLS (ADR G0013); shared rate limits, shared certificate state and rolling software updates not built |
 | 7 | MCP Gateway | later |
+
+### Next: access control and routing
+
+Not in the gateway today, planned before steps 6 and 7 go on, in this order:
+
+1. Forward authentication (Authelia, Authentik and other external sign-in services).
+2. CORS policies and IP deny lists (allow lists exist).
+3. Client certificates (mutual TLS) on site listeners; today only the admin connection has them.
+4. Sticky sessions by cookie; today a client can only be kept on a target by its address (`consistent_hash`).
+5. Routing by query parameter.
 
 Performance gate for every step: `scripts/bench.sh` against the round-3 baseline (BENCHMARKS.md). A disabled module must cost nothing measurable on the plain proxy path.
 
@@ -55,15 +65,15 @@ Engineering rules: inspect before building; extend instead of duplicating; reuse
 | Core reverse proxy | have (always on) |
 | Load balancing | have: round robin, least connections, consistent hash, active and passive health, fallback upstream |
 | HTTP caching | have: memory and disk tiers, SWR/SIE, purges, warm-up (feature `cache`) |
-| API Gateway | partial: consumers, API keys, JWT/JWKS with OIDC discovery, token introspection, browser OIDC login, quotas, per-consumer/key/subject rate limits, analytics (ADR G0011); developer portal, reusable policies and panel screens missing |
-| Web Application Firewall | missing in the gateway; Ployrix runs Coraza + CRS beside it (ADR G0009) |
-| Advanced authentication | partial: basic auth (bcrypt), login guard, API keys and JWT (api_gateway module); OIDC flows, LDAP, forward auth missing |
-| AI Gateway | partial, preview (not in the beta binaries and images; cargo feature `ai-gateway`, off by default): one OpenAI-compatible endpoint over OpenAI, Anthropic, Gemini, Ollama and compatible servers; aliases, weights, capability-checked fallbacks, token accounting, budgets with reservations, versioned prices, usage analytics (ADR G0012); panel screens, Responses API, more providers, governance missing |
+| API Gateway | partial: consumers, API keys, JWT/JWKS with OIDC discovery, token introspection, browser OIDC login, quotas, per-consumer/key/subject rate limits, analytics (ADR G0011); panel screens; OpenAPI import, schema validation and developer portal missing |
+| Web Application Firewall | have as an optional hop: per-route policies to a Coraza + CRS endpoint that runs beside the gateway, with panel screens (ADR G0009) |
+| Advanced authentication | partial: basic auth (bcrypt), login guard, API keys, JWT, token introspection and browser OIDC login (api_gateway module); LDAP and forward authentication missing |
+| AI Gateway | partial, preview (not in the beta binaries and images; cargo feature `ai-gateway`, off by default): one OpenAI-compatible endpoint over OpenAI, Anthropic, Gemini, Ollama and compatible servers; aliases, weights, capability-checked fallbacks, token accounting, budgets with reservations, versioned prices, usage analytics, panel screens (ADR G0012); Responses API, more providers, governance missing |
 | MCP Gateway | missing (step 7) |
 | Service discovery | have: DNS names, Docker, Swarm, Consul, Nomad, Kubernetes Gateway API |
-| Distributed gateway cluster | partial: ACME challenge peers, certificate export, node id; distribution by a control plane (ADR G0010) |
+| Distributed gateway cluster | partial: ACME challenge peers, certificate export, node id; remote nodes over mutual TLS (ADR G0013); distribution by a control plane (ADR G0010) |
 | Observability | have: Prometheus, JSON and Traefik-format access log, OpenTelemetry traces (feature `otel`) |
-| Request debugging | missing (request ids in error pages and logs only) |
+| Request debugging | partial: the panel's inspector shows which route and middlewares a request would get; request ids in error pages and logs; no live request capture |
 | Administration | have: admin API; separate panel process with accounts, MFA, passkeys, RBAC, audit, versions, backups |
 
 What every module supports:
@@ -163,13 +173,13 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 **27. Information architecture** — partial: the panel has Overview, Traffic, Cache, Configuration (routes, upstreams, certificates, ACME, listeners, TCP, settings, JSON, versions), Security (users, sessions, tokens, audit) and Settings (email, backups, system, account). The specification's groups (Overview, Traffic, API Gateway, AI Gateway, MCP Gateway, Security, Observability, Cache, Cluster, Configuration, Settings) are adopted as their modules land; menus of disabled modules are hidden with each module's `navigation` hint (P0 API); no duplicate screens for shared capabilities.
 
-**28. Module management screen** — backend in P0 (name, description, status, health, resources, dependencies, version, configuration users, docs link, navigation; toggling through a versioned apply; a dry run that previews the impact). The screen itself is next.
+**28. Module management screen** — backend in P0 (name, description, status, health, resources, dependencies, version, configuration users, docs link, navigation; toggling through a versioned apply; a dry run that previews the impact). The screen is in the panel (Settings, Modules).
 
 **29. Design** — partial: compact sidebar, command palette, dark and light themes, data tables, configuration diff, empty states exist. Missing: live charts beyond the overview, interactive topology, detail drawers for every resource, a keyboard navigation audit. Never fake data.
 
 ### Part X — Hardened distribution and performance
 
-**30. Hardened images** — partial: scratch image, non-root (65532), works with a read-only root, needs only NET_BIND_SERVICE, amd64 and arm64, SBOM, Ed25519-signed release manifests, `cargo deny`, reproducible-build goals. Missing: signed container images, build provenance attestations, a documented security update process for images, a separate hardened variant (the regular image is already minimal). No claim of zero vulnerabilities.
+**30. Hardened images** — partial: scratch image, non-root (65532), works with a read-only root, needs only NET_BIND_SERVICE, amd64 and arm64, SBOM, Ed25519-signed release manifests, `cargo deny`, reproducible-build goals. Build provenance attestations are made by the release workflow. Missing: signed container images, a documented security update process for images, a separate hardened variant (the regular image is already minimal). No claim of zero vulnerabilities.
 
 **31. Cryptographic compliance** — partial: rustls with ring (aws-lc-rs with `post-quantum`), TLS 1.2 and 1.3, AEAD suites, documented in SECURITY.md. Missing: a FIPS 140-3 evaluation and a crypto provider abstraction for a validated module. No FIPS claim.
 
@@ -177,7 +187,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 ### Part XI — Stages
 
-- **P0 Foundation:** repository and architecture audit (done), modular capability system (step 2), unified admin navigation (navigation hints in P0; the panel follows), safe configuration deployment (have: versioned apply with optimistic locking, rollback, last known good), advanced authentication foundation (step 3), Request Inspector (missing), performance regression suite (partial: `scripts/bench.sh` as the gate), threat modeling (have, extended for modules).
+- **P0 Foundation:** repository and architecture audit (done), modular capability system (step 2), unified admin navigation (navigation hints in P0; the panel follows), safe configuration deployment (have: versioned apply with optimistic locking, rollback, last known good), advanced authentication foundation (step 3), Request Inspector (partial: route and middleware explanation), performance regression suite (partial: `scripts/bench.sh` as the gate), threat modeling (have, extended for modules).
 - **P1 Enterprise gateway:** API management, WAF, access policies, consumers and credentials, hardened images, service discovery (have), secrets management, security dashboard.
 - **P2 AI gateway:** adapter architecture, OpenAI, Anthropic, Gemini and Ollama, unified API, model routing, token accounting, spending controls, analytics, playground, optional caching.
 - **P3 MCP gateway:** server registry, protocol compatibility, tool discovery, agent identities, authorization policies, execution audit, administration, security validation.

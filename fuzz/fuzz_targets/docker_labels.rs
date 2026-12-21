@@ -33,6 +33,8 @@ fuzz_target!(|data: &[u8]| {
                 networks: [("web".to_owned(), Some([172, 20, 0, 2 + i as u8].into()))].into(),
                 ports: vec![80],
                 group: None,
+                // Some of them Swarm services without a virtual address.
+                dnsrr: i % 4 == 3,
             }
         })
         .collect();

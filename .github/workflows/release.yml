@@ -122,6 +122,13 @@ jobs:
           # compiled in, so the build fails without it.
           PLOYRIX_GATEWAY_RELEASE_KEY: ${{ vars.GATEWAY_RELEASE_PUBLIC_KEY }}
         run: scripts/build-release-binaries.sh --arch "$ARCH" --out "$RUNNER_TEMP/out" --features "$RELEASE_FEATURES"
+      # On its own architecture: the image job can only run the amd64 one.
+      - name: The gateway starts and reports the tag's version
+        run: |
+          set -euo pipefail
+          out="$("$RUNNER_TEMP/out/ployrix-gateway-linux-$(uname -m)" --version)"
+          printf '%s\n' "$out"
+          case "$out" in *"${GITHUB_REF_NAME#v}"*) ;; *) echo "the binary reports another version than ${GITHUB_REF_NAME}" >&2; exit 1 ;; esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-${{ matrix.arch }}
@@ -324,6 +331,40 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+      # Start the amd64 image before anything is pushed: an image that cannot run is not published.
+      - name: Build the amd64 image for a smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ployrix-gateway:smoke
+      # Then as a container would run it: unprivileged, the configuration mounted, until the
+      # image's own health check passes (this catches modes and folders, not only the binary).
+      - name: The image starts and turns healthy
+        run: |
+          set -euo pipefail
+          out="$(docker run --rm ployrix-gateway:smoke --version)"
+          printf '%s\n' "$out"
+          case "$out" in *"${GITHUB_REF_NAME#v}"*) ;; *) echo "the image reports another version than ${GITHUB_REF_NAME}" >&2; exit 1 ;; esac
+          cfg="$RUNNER_TEMP/smoke-config"
+          mkdir -p "$cfg"
+          cp deploy/examples/minimal.json "$cfg/gateway.json"
+          chmod 0755 "$cfg"; chmod 0644 "$cfg/gateway.json"
+          docker run -d --name smoke --cap-add NET_BIND_SERVICE -p 127.0.0.1:18080:80 -v "$cfg:/etc/ployrix-gateway:ro" ployrix-gateway:smoke
+          for _ in $(seq 60); do
+            state="$(docker inspect smoke --format '{{.State.Status}} {{.State.Health.Status}}')"
+            [ "$state" = "running healthy" ] && break
+            case "$state" in running*) sleep 1 ;; *) break ;; esac
+          done
+          docker logs smoke
+          [ "$state" = "running healthy" ] || { echo "the image did not turn healthy: $state" >&2; exit 1; }
+          # Port 80 answers too. The example's upstream does not exist here, so 502 or 503 is right.
+          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:18080/ || true)"
+          case "$code" in 502|503) ;; *) echo "port 80 answered '$code', not 502 or 503" >&2; exit 1 ;; esac
+          docker rm -f smoke >/dev/null
       - id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

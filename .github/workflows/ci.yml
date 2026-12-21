@@ -70,6 +70,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Default, all features, no default features and each feature alone.
       - run: scripts/check-features.sh --locked
+      # The fuzz targets are their own workspace and run weekly only: here
+      # they must at least compile against the crates as they are.
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
 
   test:
     runs-on: ubuntu-24.04

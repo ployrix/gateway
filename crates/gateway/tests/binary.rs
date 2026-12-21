@@ -188,7 +188,15 @@ async fn wait_ready(admin: SocketAddr) {
         )
         .await
         {
+            // With nothing listening yet, Linux can connect a socket to
+            // itself when the kernel picks the free port as the source
+            // port (TCP simultaneous open); that is not the gateway.
+            let own = s.local_addr().ok() == s.peer_addr().ok();
             drop(s);
+            if own {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                continue;
+            }
             if admin_get(admin, "/readyz", None).await.0 == StatusCode::OK {
                 return;
             }

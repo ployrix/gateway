@@ -4,7 +4,11 @@
 # no package manager.
 FROM scratch
 ARG TARGETARCH
-COPY dist/${TARGETARCH}/ployrix-gateway /ployrix-gateway
+# The mode is set here, not taken from dist/: in the release workflow the
+# binary arrives through an artifact download, which drops the execute bit
+# (the 0.1.0-beta.1 image could not start). Not on the CA bundle below:
+# --chmod also gives the folders COPY creates (/etc, /etc/ssl) that mode.
+COPY --chmod=0555 dist/${TARGETARCH}/ployrix-gateway /ployrix-gateway
 # Public CAs for ACME and outbound TLS (from the toolchain image).
 COPY dist/${TARGETARCH}/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 # The state directory, owned by the gateway's user: a volume mounted here

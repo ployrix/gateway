@@ -104,12 +104,11 @@ jobs:
         with:
           persist-credentials: false
       # A dated nightly (cargo-fuzz needs one), so that a run can be
-      # repeated; move the date forward from time to time. scripts/fuzz.sh
-      # asks rustup for the toolchain named `nightly`, hence the link.
+      # repeated; move the date forward from time to time, here and in
+      # FUZZ_TOOLCHAIN below.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2026-12-05
-      - run: rustup toolchain link nightly "$(rustc +nightly-2026-12-05 --print sysroot)"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: fuzz
@@ -119,6 +118,8 @@ jobs:
       # target after a crash and fails at the end if any target crashed or
       # left an input under fuzz/artifacts.
       - name: Fuzz every target for a minute
+        env:
+          FUZZ_TOOLCHAIN: nightly-2026-12-05
         run: scripts/fuzz.sh 60
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()

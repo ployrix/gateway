@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs cargo-fuzz targets for a bounded time each, starting from the seeds
-# in fuzz/seeds. Needs the nightly toolchain and cargo-fuzz.
+# in fuzz/seeds. Needs a nightly toolchain and cargo-fuzz; FUZZ_TOOLCHAIN
+# names a dated one (nightly-YYYY-MM-DD), default `nightly`.
 #   scripts/fuzz.sh [seconds-per-target] [target...]
 #   scripts/fuzz.sh --list          the targets, one a line (runs nothing)
 # Without targets: every [[bin]] of fuzz/Cargo.toml, so a new target is run
@@ -44,7 +45,12 @@ done
 # FUZZ_CARGO: the cargo to run (tests of this script set it); otherwise the
 # nightly toolchain's.
 if [ -z "${FUZZ_CARGO:-}" ]; then
-  nightly_bin="$(dirname "$(rustup which --toolchain nightly cargo)")"
+  toolchain="${FUZZ_TOOLCHAIN:-nightly}"
+  [[ "$toolchain" =~ ^nightly(-[0-9]{4}-[0-9]{2}-[0-9]{2})?$ ]] \
+    || { echo "fuzz: FUZZ_TOOLCHAIN must be nightly or nightly-YYYY-MM-DD, not '$toolchain'" >&2; exit 2; }
+  # Two steps: a failing rustup inside a nested $(...) would not stop here.
+  nightly_cargo="$(rustup which --toolchain "$toolchain" cargo)"
+  nightly_bin="$(dirname "$nightly_cargo")"
   export PATH="$nightly_bin:$PATH"
   export RUSTC="$nightly_bin/rustc"
   FUZZ_CARGO=cargo
