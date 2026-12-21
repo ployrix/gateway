@@ -705,7 +705,7 @@ async fn a_stored_document_that_uses_a_missing_module_serves_the_rest_and_says_s
 /// The admin API's bound address from the gateway's log on standard
 /// output ("admin API listening ... address=..."); the rest of the log is
 /// drained so the process never blocks on a full pipe.
-#[cfg(feature = "docker")]
+#[cfg(any(feature = "docker", feature = "kubernetes"))]
 async fn admin_address_from(log: std::process::ChildStdout) -> SocketAddr {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
