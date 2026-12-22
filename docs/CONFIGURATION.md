@@ -593,6 +593,7 @@ when empty. All keys are optional.
 | `jwt` | JwtAuth | absent |
 | `introspection` | JwtAuth (provider = an introspection provider) | absent |
 | `oidc` | OidcAuth | absent |
+| `forward_auth` | ForwardAuth | absent |
 | `quota` | Quota | absent |
 
 Middlewares apply to `forward`, `static`, `php`, `respond`, `redirect` and `ai`
@@ -676,6 +677,59 @@ At most 64 users.
 |---|---|---|
 | `username` | string | 1-64 printable ASCII characters without `:`; listed once. |
 | `hash` | string | A bcrypt hash: exactly 60 characters, prefix `$2a$`, `$2b$` or `$2y$`, cost 4 to 14, characters `[A-Za-z0-9$./]`. |
+
+### `forward_auth`
+
+Asks an external sign-in service (Authelia, Authentik, oauth2-proxy and
+others that speak Traefik's `forwardAuth`) about every request. The service is
+an upstream of the route's tenant, reached over plain HTTP: keep it on this
+host or a private network.
+
+```json
+"middlewares": {"forward_auth": {
+  "upstream": "authelia", "path": "/api/authz/forward-auth",
+  "response_headers": ["Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email"]}}
+```
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `upstream` | string | none | An upstream of the route's tenant. |
+| `path` | string | none | The path (and query) asked, starting with `/`. |
+| `response_headers` | array of strings | `[]` | At most 32. Headers of the service's 2xx answer set on the request to the application. `Authorization` may be listed; cookies, forwarding and framing headers may not. |
+| `timeout_ms` | integer | `5000` | 100 to 30000, for the whole question. |
+| `max_in_flight` | integer | `256` | 1 to 4096 questions at once. |
+
+- **The question** is a `GET` without a body, with the visitor's headers and
+  `X-Forwarded-Method`, `-Proto`, `-Host`, `-Uri`, `-For`, `X-Real-IP`,
+  `X-Original-Method` and `X-Original-URL`. The gateway writes these itself:
+  the visitor's own are never passed on.
+- **The application gets the request that was judged:** headers that name
+  another URL or method (`X-Original-*`, `X-Rewrite-*`, `X-Forwarded-Uri`,
+  `-Method`, `-Path`, `X-HTTP-Method-Override`, `X-HTTP-Method`,
+  `X-Method-Override`) are removed. An application that relies on a method
+  override header cannot use it on such a route.
+- **The answer:** 2xx lets the request on. A redirect or a 4xx goes to the
+  visitor, with `Cache-Control: no-store`. Anything else refuses the request: 502 for a broken, 5xx or
+  oversized (over 1 MiB) answer, 503 when no target can be reached or
+  `max_in_flight` is used up, 504 on a timeout. Nothing is ever let through
+  because the service is down.
+- **Identity headers** listed in `response_headers` are always removed from the
+  visitor's request first, also spelled with `_` or `.`, so the application can trust
+  them, as long as it can only be reached through the gateway.
+- It runs after the access checks and before the limits, the WAF and the
+  action, for WebSocket upgrades too. Every request is asked about (answers are
+  not kept), a CORS preflight (`OPTIONS`) included.
+- Not together with `basic_auth`, `api_key`, `jwt`, `introspection`, `oidc` or
+  `cache`. Copies to a `mirror` carry no identity headers.
+- `Set-Cookie` of a 2xx answer is not passed on.
+- The service's own pages need a route without `forward_auth`. Authelia: a
+  route for its host name. Authentik: also, on every protected host, a route
+  for `/outpost.goauthentik.io` to the same upstream, with `path`
+  `/outpost.goauthentik.io/auth/traefik` in `forward_auth`.
+
+Tested with Authelia 4.39.28 and Authentik 2026.11.1.
+`gateway_forward_auth_requests_total` counts the answers by route and outcome
+(`allowed`, `refused`, `failed`, `timeout`, `busy`).
 
 ### `request_headers` and `response_headers`
 
@@ -2235,7 +2289,7 @@ build contains (compile-time weight); `modules` decides what runs.
 | `http_cache` | optional (feature `cache`) | | top-level `cache`, a route's `middlewares.cache` | the cache's refresh worker, scheduler and warm-ups; the memory tier and the open disk tier (files stay on disk); `/cache/*` admin endpoints answer 404 |
 | `api_gateway` | optional (feature `api-gateway`, default) | | top-level `api_gateway`, a route's `middlewares.api_key`, `jwt`, `introspection`, `oidc`, `quota` and keyed `rate_limit` | the consumer table, every JWKS refresh task and its HTTPS client, introspection clients and caches, OIDC sessions, quota counters (and their flush task), analytics; `/api-gateway/*` admin endpoints answer 404 |
 | `waf` | optional | `load_balancing` | top-level `waf`, a route's `waf` | nothing runs in the gateway for it: the routes' WAF hops are no longer compiled (a document that still has them is refused) |
-| `advanced_auth` | optional | | a route's `basic_auth`, `login_guard` | the login-guard counters |
+| `advanced_auth` | optional | | a route's `basic_auth`, `login_guard`, `forward_auth` | the login-guard counters, the questions to sign-in services |
 | `ai_gateway` | optional (feature `ai-gateway`, a preview that is not in the default build) | `api_gateway` | top-level `ai_gateway`, a route's `ai` action | the providers (their connections, concurrency slots and health), the spend flush task, usage analytics; `/ai-gateway/*` admin endpoints answer 404 |
 | `mcp_gateway` | planned (ROADMAP step 7) | `advanced_auth` | | |
 | `service_discovery` | optional | `load_balancing` | a target `address` that is a name (`host:port`); process flags `--docker`, `--consul`, `--nomad`, `--kubernetes-controller` | the re-resolving task |

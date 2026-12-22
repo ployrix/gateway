@@ -92,7 +92,7 @@ The route's [middlewares](/start/concepts/#middleware) run in a fixed order. A c
 |---|---|---|
 | Connection | Header and body limits, `X-Forwarded-*` from trusted proxies only. | `431`, `413`, `408` |
 | Access | `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, a redirect |
-| Authentication | `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc` | `401` |
+| Authentication | `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`; or `forward_auth` alone | `401`, a redirect to a login page |
 | Authorization | Scopes, quotas, rate limits by consumer | `403`, `429` |
 | Limits | In-flight limits of the route and the tenant | `503` |
 | Cache | Look the response up in the cache. A hit ends the journey here. | |

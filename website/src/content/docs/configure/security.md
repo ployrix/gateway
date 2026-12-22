@@ -116,6 +116,10 @@ htpasswd -nbB admin 'your password' | cut -d: -f2
 
 The output is the hash only. Use basic auth only over HTTPS: the browser sends the password with every request.
 
+## Forward auth: a sign-in service in front of a route
+
+`middlewares.forward_auth` asks Authelia, Authentik or a similar service about every request. Only its yes lets the request on. If the service is down, the route is closed, not open. Step by step: [Protect a login page](/guides/protect-login/#optional-single-sign-on-with-authelia-or-authentik). All fields: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#forward_auth).
+
 ## Country filter
 
 `middlewares.countries` allows or blocks by country. It needs the top-level `geoip` section with a MaxMind DB country database. Blocked clients get `403`. Details: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#countries).

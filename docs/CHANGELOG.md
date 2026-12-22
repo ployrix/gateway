@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Import from Traefik
+- A router that may refuse visitors (authentication, an address list, a plugin) and has a rule the import cannot convert closes its hosts with 403; it was only reported, and an open router could serve its paths.
+- Routers are taken in Traefik's order of priority. Of two with the same rule the first by name was kept, which could be the unprotected one.
+- A route of your own keeps an imported one out only for the hosts, listeners and methods it serves (every source, not only Traefik). A route whose backend is not converted answers 503 instead of being left out.
+- The report names two things it cannot see or keep: middlewares of an entry point, and paths that only begin with a protected prefix.
+
+### Forward auth
+- New route middleware `forward_auth`: an external sign-in service (Authelia, Authentik and others that speak Traefik's `forwardAuth`) is asked about every request. Only a 2xx answer lets it on; the listed identity headers come only from that answer. Settings in the panel's route dialog; a Traefik import converts `forwardAuth` at an `http://` address.
+- An import no longer lets one backend take another's place when their names shorten to the same id.
+- Security: a client could name the gateway's consumer or e-mail header (`consumer_header`, `email_header`) in `Connection` and have it removed before the request reached the application, which then saw a signed-in caller without an identity. Such headers now stay.
+- Security: on `php` routes a client could send such a header, or `X-Real-IP`, with dots (`X.Consumer.Id`), which PHP reads as the real one. Only names of letters, digits and dashes reach PHP now, and other upstreams never get such spellings of the gateway's headers.
+
 ### Configuration from Docker labels or a cluster
 - With `--kubernetes-controller`, `PUT /config` is refused (409), as the guide already said. It was applied, and stayed live until the cluster led to another configuration.
 - With `--docker`, the refusal holds from the admin API's first request on: one that came in while the gateway was starting could still be applied. Both needed the admin token.

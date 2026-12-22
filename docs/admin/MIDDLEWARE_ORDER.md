@@ -10,7 +10,7 @@ is what the gateway runs.
 |---|---|---|---|
 | 1 | Connection | header and body limits, `X-Forwarded-*` from `trusted_proxies` only, memory shedding | no |
 | 2 | Access | `ip_allowlist`, `countries`, `rate_limit` (by address), `login_guard`, `redirect` | **yes** (`order`) |
-| 3 | Authentication | `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc` | no |
+| 3 | Authentication | `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`; or `forward_auth` alone | no |
 | 4 | Authorization | scopes of the caller, `rate_limit` by consumer or key, `quota` | no |
 | 5 | Limits | the route's and the tenant's in-flight limits (`limits`) | no |
 | 6 | Cache | response cache lookup (`cache`) | no |

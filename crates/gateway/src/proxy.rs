@@ -140,21 +140,28 @@ const CLIENT_FORWARDING_HEADERS: [&str; 8] = [
     "forwarded",
 ];
 
-/// Whether `a` and `b` are the same header name once `_` is read as `-`
-/// (CGI, FastCGI, WSGI and nginx with `underscores_in_headers` fold the
-/// two, so `X_Real_IP` reaches such an upstream as `X-Real-IP`).
+/// Whether `a` and `b` are the same header name once everything but letters
+/// and digits is read as `-`: CGI, FastCGI, WSGI and nginx with
+/// `underscores_in_headers` fold `_` and `-`, and PHP also `.`, so
+/// `X_Real_IP` or `X.Real.IP` reaches such an upstream as `X-Real-IP`.
 pub(crate) fn fold_eq(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
-            .all(|(x, y)| x == y || (matches!(x, b'_' | b'-') && matches!(y, b'_' | b'-')))
+            .all(|(x, y)| x == y || !(x.is_ascii_alphanumeric() || y.is_ascii_alphanumeric()))
+}
+
+/// Whether a name has characters a folding upstream reads as `-`.
+pub(crate) fn folds(name: &str) -> bool {
+    name.bytes()
+        .any(|b| !b.is_ascii_alphanumeric() && b != b'-')
 }
 
 /// A header the gateway asserts under a spelling that only an
-/// underscore-folding upstream reads as the real one (`X_Forwarded_For`).
+/// folding upstream reads as the real one (`X_Forwarded_For`).
 fn is_forwarding_alias(name: &HeaderName) -> bool {
     let n = name.as_str();
-    n.contains('_') && CLIENT_FORWARDING_HEADERS.iter().any(|h| fold_eq(n, h))
+    folds(n) && CLIENT_FORWARDING_HEADERS.iter().any(|h| fold_eq(n, h))
 }
 
 struct OptTarget<'a>(Option<&'a EndpointAddr>);
@@ -774,6 +781,21 @@ async fn on_route<'a>(
     {
         return refusal(resp, route);
     }
+    let mut tenant = None;
+    if let Some(auth) = route
+        .middlewares
+        .as_deref()
+        .and_then(|m| m.forward_auth.as_deref())
+    {
+        // Waiting for the service counts as the tenant's request.
+        tenant = match tenant_place(route, conn) {
+            Ok(p) => p,
+            Err(resp) => return refusal(resp, route),
+        };
+        if let Some(resp) = Box::pin(auth.check(&mut req, conn, origin, host)).await {
+            return refusal(resp, route);
+        }
+    }
     // The route's in-flight limit: checked after the cheap refusals above,
     // so requests they turn away never take a place or wait for one.
     let held = match &route.gate {
@@ -783,10 +805,12 @@ async fn on_route<'a>(
             Err(why) => return refusal(route_gate_refused(conn, g, why), route),
         },
     };
-    let tenant = match tenant_place(route, conn) {
-        Ok(p) => p,
-        Err(resp) => return refusal(resp, route),
-    };
+    if tenant.is_none() {
+        tenant = match tenant_place(route, conn) {
+            Ok(p) => p,
+            Err(resp) => return refusal(resp, route),
+        };
+    }
     let held = (held, tenant);
     #[cfg(feature = "api-gateway")]
     if let Some(call) = req.extensions_mut().remove::<crate::api_gateway::ApiCall>() {
@@ -2530,7 +2554,7 @@ impl http_body::Body for InFlightBody {
     }
 }
 
-fn up_error(up: &UpstreamRt, kind: UpstreamError) {
+pub(crate) fn up_error(up: &UpstreamRt, kind: UpstreamError) {
     up.metrics.upstream_error(&up.id, kind);
 }
 
@@ -2764,6 +2788,45 @@ pub(crate) fn strip_cache_control(h: &mut HeaderMap) {
     }
 }
 
+/// Removes every copy of `name` the client sent, including spellings that
+/// differ only in `_` or `.` for `-` (`X_Consumer_Id`): CGI, FastCGI, WSGI and
+/// nginx with `underscores_in_headers` fold them, so an upstream would take
+/// the forged one for the gateway's. Nothing is allocated unless such a
+/// spelling is present.
+pub(crate) fn strip_header(headers: &mut HeaderMap, name: &HeaderName) {
+    headers.remove(name);
+    let aliases: Vec<HeaderName> = headers
+        .keys()
+        .filter(|k| fold_eq(k.as_str(), name.as_str()))
+        .cloned()
+        .collect();
+    for k in aliases {
+        headers.remove(k);
+    }
+}
+
+/// Takes `names`, headers the gateway set on the request, out of the
+/// client's `Connection` header: a client that names one there would have
+/// it removed as hop-by-hop before the upstream sees it.
+pub(crate) fn keep_from_connection(h: &mut HeaderMap, names: &[HeaderName]) {
+    let named = |t: &str| names.iter().any(|n| t.eq_ignore_ascii_case(n.as_str()));
+    if !connection_tokens(h).any(named) {
+        return;
+    }
+    let rest = connection_tokens(h)
+        .filter(|t| !named(t))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match HeaderValue::try_from(rest) {
+        Ok(v) if !v.is_empty() => {
+            h.insert(header::CONNECTION, v);
+        }
+        _ => {
+            h.remove(header::CONNECTION);
+        }
+    }
+}
+
 /// Removes hop-by-hop headers (RFC 9110 7.6.1), including any named in
 /// `Connection`.
 pub fn strip_hop_by_hop(h: &mut HeaderMap) {
@@ -2966,7 +3029,7 @@ pub(crate) fn upstream_headers(
 /// sends whatever body it is given (and a stored document from an earlier
 /// build may give such a status a `body`); the length is set as a header
 /// because no protocol can take it from an empty body.
-fn without_forbidden_body(mut r: Response<Body>, method: &Method) -> Response<Body> {
+pub(crate) fn without_forbidden_body(mut r: Response<Body>, method: &Method) -> Response<Body> {
     if matches!(r.status().as_u16(), 204 | 205 | 304) {
         r.headers_mut().remove(header::CONTENT_LENGTH);
         *r.body_mut() = empty();

@@ -10,7 +10,7 @@
   import type { ConfigDraft } from '../../lib/draft.svelte';
   import { ACTIONS, formToRoute, REDIRECT_CHOICES, routeToForm } from '../../lib/forms';
   import { commonTenant, list, merge, str, strs, upsert, type Item } from '../../lib/gwconfig';
-  import { formToMiddlewares, matchFields, matchToForm, METHODS, middlewareSummary, middlewareToForm, validateMatch, validateMiddleware, type MatchForm, type MiddlewareForm } from '../../lib/middleware';
+  import { formToMiddlewares, matchFields, matchToForm, METHODS, middlewareSummary, middlewareToForm, validateForwardAuth, validateMatch, validateMiddleware, type MatchForm, type MiddlewareForm } from '../../lib/middleware';
   import { formToRouteLimits, routeLimitPlaceholders, routeLimitsToForm, validateRouteLimits, type RouteLimitsForm } from '../../lib/routeLimits';
   import { protectionOf, PROTECTIONS } from '../../lib/settings';
   import { securityProfileOf } from '../../lib/securityHeaders';
@@ -104,7 +104,7 @@
   const trafficErrors = $derived(forwards ? validateTraffic(tr, { upstream: f.upstream, upstreams: upstreamTenants, tenant: f.tenant }) : {});
   const shownTraffic = $derived(tried ? trafficErrors : {});
   const mwErrors = $derived.by(() => {
-    const e = validateMiddleware(mw);
+    const e = { ...validateMiddleware(mw), ...validateForwardAuth(mw, { upstreams: upstreamTenants, tenant: f.tenant, apiAuth: auth.kind !== 'none' }) };
     if (mw.cache_on) {
       if (f.action !== 'forward' && f.action !== 'php') e.cache = 'Only forward and PHP routes can be cached.';
       else if (!doc.cache) e.cache = 'Caching needs the top-level "cache" settings. Add them in the JSON tab first.';
@@ -321,7 +321,7 @@
         {#if showAuth && f.action !== 'redirect_https'}
           <ApiAuthFields bind:f={auth} errors={shownAuth} providers={providerList} introspection={introspectionList} oidc={oidcList} moduleOff={apiGwOff} />
         {/if}
-        <MiddlewareFields bind:f={mw} errors={shownMw} redirectRoute={f.action === 'redirect_https'} tenant={f.tenant} {hosts} apiKind={auth.kind} defaultSecurity={securityProfileOf(doc.security_headers)} />
+        <MiddlewareFields bind:f={mw} errors={shownMw} redirectRoute={f.action === 'redirect_https'} tenant={f.tenant} {hosts} apiKind={auth.kind} defaultSecurity={securityProfileOf(doc.security_headers)} upstreams={upstreamTenants} />
       {/if}
     </div>
     <ErrorBanner message={error} />

@@ -6,7 +6,7 @@
   import RowsEditor from '../../components/RowsEditor.svelte';
   import { api } from '../../lib/api';
   import { COUNTRY_NAMES, countryProblem, MAX_COUNTRIES, normalizeCode, suggestCountries } from '../../lib/countries';
-  import { BROWSER_TTL, lifetimeText, REDIRECT_STATUSES, warmPathProblem, type MiddlewareForm } from '../../lib/middleware';
+  import { BROWSER_TTL, FORWARD_AUTH_PRESETS, lifetimeText, REDIRECT_STATUSES, warmPathProblem, type MiddlewareForm } from '../../lib/middleware';
   import { SECURITY_PROFILE_TEXT, SECURITY_PROFILES } from '../../lib/securityHeaders';
   import { splitList } from '../../lib/validation';
 
@@ -20,7 +20,8 @@
     hosts = [],
     apiKind = 'none',
     defaultSecurity = '',
-  }: { f: MiddlewareForm; errors: Record<string, string>; redirectRoute?: boolean; tenant?: string; hosts?: string[]; apiKind?: string; defaultSecurity?: string } = $props();
+    upstreams = [],
+  }: { f: MiddlewareForm; errors: Record<string, string>; redirectRoute?: boolean; tenant?: string; hosts?: string[]; apiKind?: string; defaultSecurity?: string; upstreams?: { id: string; tenant: string }[] } = $props();
 
   const shHint = $derived(
     f.sh_profile === ''
@@ -55,6 +56,9 @@
   const coAllowError = $derived(coAllow.some((c) => countryProblem(c) !== null) ? '' : errors.co_allow);
   const coDenyError = $derived(coDeny.some((c) => countryProblem(c) !== null) ? '' : errors.co_deny);
   const setCodes = (set: (v: string) => void) => (l: string[]) => set([...new Set(l.map(normalizeCode))].join('\n'));
+
+  // The sign-in service is an upstream of the route's own tenant.
+  const authUpstreams = $derived(upstreams.filter((u) => u.tenant === tenant.trim()).map((u) => u.id));
 
   async function cachedPaths(typed: string): Promise<string[]> {
     const t = tenant.trim();
@@ -147,6 +151,35 @@
     <button type="button" class="btn btn-sm mt-2" onclick={() => (f.users = [...f.users, { username: '', hash: '', password: '' }])}>Add user</button>
     <p class="field-hint">The server hashes a new password (bcrypt) when you save; the draft keeps only the hash.</p>
   </fieldset>
+
+  <section class="flex flex-col gap-2.5" aria-label="Forward auth">
+    <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.fa_on} /> Ask a sign-in service about every request (forward auth)</label>
+    {#if f.fa_on}
+      {#if errors.fa_on}<p class="field-error" role="alert">{errors.fa_on}</p>{/if}
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs text-muted">Fill in for</span>
+        {#each FORWARD_AUTH_PRESETS as p (p.id)}
+          <button type="button" class="btn btn-sm" onclick={() => { f.fa_path = p.path; f.fa_headers = p.headers.join('\n'); }}>{p.label}</button>
+        {/each}
+      </div>
+      <div class="grid gap-3.5 sm:grid-cols-2">
+        <Field id="mw-fa-up" label="Service (upstream)" error={errors.fa_upstream} hint="An upstream of this route's tenant.">
+          <select id="mw-fa-up" class="input" bind:value={f.fa_upstream} aria-invalid={!!errors.fa_upstream}>
+            <option value="">Choose an upstream</option>
+            {#each authUpstreams as u (u)}<option value={u}>{u}</option>{/each}
+            {#if f.fa_upstream && !authUpstreams.includes(f.fa_upstream)}<option value={f.fa_upstream}>{f.fa_upstream} (not available)</option>{/if}
+          </select>
+        </Field>
+        <Field id="mw-fa-path" label="Path asked" error={errors.fa_path}><input id="mw-fa-path" class="input mono" bind:value={f.fa_path} autocomplete="off" spellcheck="false" aria-invalid={!!errors.fa_path} /></Field>
+        <Field id="mw-fa-timeout" label="Timeout (ms)" error={errors.fa_timeout} hint="Empty: 5000."><input id="mw-fa-timeout" class="input mono" inputmode="numeric" bind:value={f.fa_timeout} autocomplete="off" aria-invalid={!!errors.fa_timeout} /></Field>
+        <Field id="mw-fa-max" label="Questions at once" error={errors.fa_max} hint="Empty: 256. Requests over it get 503."><input id="mw-fa-max" class="input mono" inputmode="numeric" bind:value={f.fa_max} autocomplete="off" aria-invalid={!!errors.fa_max} /></Field>
+      </div>
+      <Field id="mw-fa-headers" label="Headers taken from its answer" error={errors.fa_headers} hint="One per line. They are set on the request to the application; a visitor's own copies are always removed.">
+        <textarea id="mw-fa-headers" class="input mono h-24" bind:value={f.fa_headers} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.fa_headers}></textarea>
+      </Field>
+      <p class="text-xs text-muted">Only a 2xx answer lets a request on. A redirect or 4xx goes to the visitor; if the service cannot be asked, the request is refused. The service's own login page needs a route without forward auth.</p>
+    {/if}
+  </section>
 
   <RowsEditor bind:rows={f.request_headers} errors={errors} prefix="req" legend="Request headers" hint="Set on the request sent upstream. An empty value removes the header." />
   <RowsEditor bind:rows={f.response_headers} errors={errors} prefix="res" legend="Response headers" hint="Set on the response sent to the client. An empty value removes the header." />

@@ -716,7 +716,7 @@ pub struct OidcAuth {
 /// Headers a credential or consumer header may not be.
 const NOT_CREDENTIAL_HEADERS: [&str; 3] = ["cookie", "set-cookie", "proxy-authorization"];
 
-fn header_name_ok(name: &str) -> bool {
+pub(crate) fn header_name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name

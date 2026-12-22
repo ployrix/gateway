@@ -246,7 +246,15 @@ impl Snapshot {
                             .map(|p| Box::new(crate::retry::RetryRt::new(p, &r.id, metrics))),
                         mirror: r.mirror.as_ref().map(|p| {
                             Box::new((
-                                crate::mirror::MirrorRt::new(p, &r.id, metrics),
+                                crate::mirror::MirrorRt::new(
+                                    p,
+                                    r.middlewares
+                                        .forward_auth
+                                        .as_ref()
+                                        .map_or(&[], |f| &f.response_headers),
+                                    &r.id,
+                                    metrics,
+                                ),
                                 upstreams.get(p.upstream.as_str()).cloned(),
                             ))
                         }),
@@ -344,18 +352,34 @@ impl Snapshot {
             let middlewares = if broken {
                 None
             } else {
-                match CompiledMiddlewares::compile(
-                    &r.middlewares,
-                    error_files.get(&r.id).map(|f| &**f),
-                    Some(crate::middleware::GeoCtx {
-                        db: geoip,
-                        route: &r.id,
-                        metrics,
-                    }),
-                    api,
-                    &r.id,
-                    &r.tenant,
-                ) {
+                let service = r
+                    .middlewares
+                    .forward_auth
+                    .as_ref()
+                    .map(|f| {
+                        crate::forward_auth::ForwardAuth::new(
+                            f,
+                            upstreams.get(f.upstream.as_str()).cloned(),
+                            &r.id,
+                            metrics,
+                        )
+                    })
+                    .transpose();
+                match service.and_then(|service| {
+                    CompiledMiddlewares::compile(
+                        &r.middlewares,
+                        error_files.get(&r.id).map(|f| &**f),
+                        Some(crate::middleware::GeoCtx {
+                            db: geoip,
+                            route: &r.id,
+                            metrics,
+                        }),
+                        api,
+                        service,
+                        &r.id,
+                        &r.tenant,
+                    )
+                }) {
                     Ok(m) => m.map(|mut m| {
                         if let Some(limit) = &r.middlewares.rate_limit {
                             m.keep_rate_state(rates, &r.tenant, &r.id, limit, &mut limited);

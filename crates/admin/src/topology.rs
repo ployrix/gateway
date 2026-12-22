@@ -395,6 +395,14 @@ pub fn lines(v: &Value) -> Vec<Line> {
                     used.insert(id.to_owned());
                     upstream_lines(&mut out, 3, id, upstreams.get(id), live);
                 }
+                if let Some(a) = r["middlewares"]["forward_auth"]["upstream"].as_str() {
+                    used.insert(a.to_owned());
+                    out.push(Line {
+                        depth: 3,
+                        text: format!("asks upstream {} about each request", sanitize(a)),
+                        tone: Tone::Muted,
+                    });
+                }
                 if let Some(m) = r["mirror"]["upstream"].as_str() {
                     used.insert(m.to_owned());
                     out.push(Line {

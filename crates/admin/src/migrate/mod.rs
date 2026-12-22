@@ -104,6 +104,16 @@ pub struct Mw {
     pub basic_auth: Vec<(String, String)>,
     /// Requests per client address.
     pub rate_limit: Option<RateLimit>,
+    pub forward_auth: Option<ForwardAuth>,
+}
+
+/// An external sign-in service: the group it runs in, the path asked and
+/// the headers taken from its answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardAuth {
+    pub group: String,
+    pub path: String,
+    pub response_headers: Vec<String>,
 }
 
 /// A token bucket per client address, as the gateway's `rate_limit`.
@@ -353,6 +363,20 @@ fn listeners(doc: &Value, proto: &str) -> Vec<String> {
         .collect()
 }
 
+/// One of the operator's routes.
+struct Owner {
+    route: String,
+    methods: Vec<String>,
+}
+
+impl Owner {
+    /// Whether it answers every request with one of `methods` (empty: any).
+    fn serves(&self, methods: &[String]) -> bool {
+        self.methods.is_empty()
+            || (!methods.is_empty() && methods.iter().all(|m| self.methods.contains(m)))
+    }
+}
+
 fn put(doc: &mut Value, key: &str, obj: Value) {
     if !doc[key].is_array() {
         doc[key] = json!([]);
@@ -412,7 +436,14 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             );
             continue;
         }
-        let id = format!("import-{}", slug(&g.name));
+        // Two names can give one slug; neither may take the other's place.
+        let base = format!("import-{}", slug(&g.name));
+        let mut id = base.clone();
+        let mut n = 2;
+        while pending.contains_key(&id) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
         let targets: Vec<Value> = g
             .targets
             .iter()
@@ -440,8 +471,10 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
         upstream_of.insert(g.name, id);
     }
 
-    // Host and path pairs the operator's own routes already serve.
-    let mut taken: BTreeMap<(String, String, bool), String> = BTreeMap::new();
+    // Listener, host and path the operator's own routes already serve, with
+    // their methods. A route that needs a header leaves the rest to others,
+    // and so does one with a negative priority: imported ones come first.
+    let mut taken: BTreeMap<(String, String, String, bool), Vec<Owner>> = BTreeMap::new();
     for r in doc["routes"].as_array().into_iter().flatten() {
         let id = r["id"].as_str().unwrap_or_default();
         if id.starts_with("import-") {
@@ -449,9 +482,28 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
         }
         let prefix = r["path_prefix"].as_str().unwrap_or("/").to_owned();
         let exact = r["path_exact"].as_bool().unwrap_or(false);
-        for h in r["hosts"].as_array().into_iter().flatten() {
-            if let Some(h) = h.as_str() {
-                taken.insert((h.to_owned(), prefix.clone(), exact), id.to_owned());
+        if r["headers"].as_array().is_some_and(|h| !h.is_empty())
+            || r["priority"].as_i64().is_some_and(|p| p < 0)
+        {
+            continue;
+        }
+        let texts = |k: &str| -> Vec<String> {
+            r[k].as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        };
+        let (on, methods, hosts) = (texts("listeners"), texts("methods"), texts("hosts"));
+        for l in &on {
+            for h in &hosts {
+                taken
+                    .entry((l.clone(), h.clone(), prefix.clone(), exact))
+                    .or_default()
+                    .push(Owner {
+                        route: id.to_owned(),
+                        methods: methods.clone(),
+                    });
             }
         }
     }
@@ -501,18 +553,36 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             &http
         };
         for loc in &site.locations {
+            let guard = loc
+                .mw
+                .forward_auth
+                .as_ref()
+                .map(|f| (f, upstream_of.get(&f.group)));
             let (action, mw_redirect) = match &loc.action {
+                // Without its sign-in service the route would be open.
+                _ if matches!(guard, Some((_, None))) => {
+                    imp.skip(
+                        loc.at.clone(),
+                        format!("{} {}", hosts[0], loc.prefix),
+                        "its sign-in service was not converted: the route answers 403 until you convert it by hand",
+                    );
+                    (json!({"type": "respond", "status": 403}), None)
+                }
                 Action::Proxy { group, rewrite } => {
-                    let Some(up) = upstream_of.get(group) else {
+                    let up = upstream_of.get(group);
+                    if up.is_none() {
+                        // Left out, a broader route would serve its paths.
                         imp.skip(
                             loc.at.clone(),
                             format!("{} {}", hosts[0], loc.prefix),
-                            "its backend was not converted",
+                            "its backend was not converted: the route answers 503 until you convert it by hand",
                         );
-                        continue;
-                    };
+                    }
                     let mut a = json!({"type": "forward", "upstream": up});
-                    match rewrite {
+                    if up.is_none() {
+                        a = json!({"type": "respond", "status": 503});
+                    }
+                    match rewrite.as_ref().filter(|_| up.is_some()) {
                         Some(w) if loc.exact => {
                             a["rewrite"] = json!({"type": "replace", "path": w})
                         }
@@ -546,15 +616,33 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                     (a, None)
                 }
             };
-            if let Some(owner) = hosts
+            // The listeners each host is still free on.
+            let mut free: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for h in &hosts {
+                let owner = |l: &String| {
+                    taken
+                        .get(&(l.clone(), h.clone(), loc.prefix.clone(), loc.exact))?
+                        .iter()
+                        .find(|o| o.serves(&loc.methods))
+                };
+                if let Some((l, o)) = on.iter().find_map(|l| Some((l, owner(l)?))) {
+                    let reason = format!(
+                        "already served by route {} (listener {l}); change that route by hand",
+                        o.route
+                    );
+                    imp.skip(loc.at.clone(), format!("{h} {}", loc.prefix), &reason);
+                }
+                let left: Vec<String> = on.iter().filter(|l| owner(l).is_none()).cloned().collect();
+                if !left.is_empty() {
+                    free.insert(h.clone(), left);
+                }
+            }
+            let hosts: Vec<String> = hosts
                 .iter()
-                .find_map(|h| taken.get(&(h.clone(), loc.prefix.clone(), loc.exact)))
-            {
-                imp.skip(
-                    loc.at.clone(),
-                    format!("{} {}", hosts[0], loc.prefix),
-                    &format!("already served by route {owner}; change that route by hand"),
-                );
+                .filter(|h| free.contains_key(*h))
+                .cloned()
+                .collect();
+            if hosts.is_empty() {
                 continue;
             }
             let mut methods = loc.methods.clone();
@@ -639,6 +727,16 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                     .collect();
                 mw.insert("basic_auth".into(), Value::Array(users));
             }
+            if let Some((f, Some(up))) = guard {
+                let mut fa = json!({"upstream": up, "path": f.path});
+                if !f.response_headers.is_empty() {
+                    fa["response_headers"] = json!(f.response_headers);
+                }
+                mw.insert("forward_auth".into(), fa);
+                if !matches!(loc.action, Action::RedirectHttps(_)) {
+                    used.insert(up.clone());
+                }
+            }
             if !mw.is_empty() && !matches!(loc.action, Action::RedirectHttps(_)) {
                 route["middlewares"] = Value::Object(mw);
                 if let Some(rl) = &loc.mw.rate_limit {
@@ -659,8 +757,28 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             if let Some(up) = route["action"]["upstream"].as_str() {
                 used.insert(up.to_owned());
             }
-            put(&mut out, "routes", route);
-            routes += 1;
+            // One route per set of listeners; nearly always one.
+            let mut parts: BTreeMap<&[String], Vec<&String>> = BTreeMap::new();
+            for h in &loc_hosts {
+                parts
+                    .entry(free.get(h).map_or(&[], Vec::as_slice))
+                    .or_default()
+                    .push(h);
+            }
+            for (i, (on, hosts)) in parts.into_iter().enumerate() {
+                let mut part = route.clone();
+                part["listeners"] = json!(on);
+                part["hosts"] = json!(hosts);
+                if i > 0 {
+                    while !ids.insert(id.clone()) {
+                        id = format!("{base}-{n}");
+                        n += 1;
+                    }
+                    part["id"] = json!(id);
+                }
+                put(&mut out, "routes", part);
+                routes += 1;
+            }
         }
         if site.tls {
             let name = format!("import-{}", slug(&hosts[0]));

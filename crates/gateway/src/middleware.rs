@@ -63,6 +63,9 @@ pub struct CompiledMiddlewares {
     pub browser_cache: Option<Box<crate::browser_cache::Policy>>,
     /// Set by the snapshot (the counts outlive it).
     pub guard: Option<Arc<crate::login_guard::Guard>>,
+    /// The external sign-in service (`forward_auth`), asked by the proxy
+    /// after the checks here.
+    pub forward_auth: Option<Box<crate::forward_auth::ForwardAuth>>,
     /// The route's error pages (`errors`).
     pub errors: Option<Arc<crate::error_page::RoutePages>>,
     /// API authentication, keyed rate limits and quotas (`api_key`, `jwt`,
@@ -90,11 +93,16 @@ impl CompiledMiddlewares {
         error_files: Option<&std::collections::BTreeMap<String, String>>,
         geo: Option<GeoCtx<'_>>,
         api: ApiCtx<'_>,
+        forward_auth: Option<crate::forward_auth::ForwardAuth>,
         route: &str,
         tenant: &str,
     ) -> Result<Option<Self>, String> {
         if m.is_empty() {
             return Ok(None);
+        }
+        // Given by the caller, which knows the upstreams.
+        if m.forward_auth.is_some() != forward_auth.is_some() {
+            return Err("forward_auth without its service".into());
         }
         #[cfg(feature = "api-gateway")]
         let api = crate::api_gateway::RouteApi::compile(m, api, route, tenant)?;
@@ -171,17 +179,19 @@ impl CompiledMiddlewares {
             cache: m.cache.as_ref().map(|p| {
                 let mut policy = crate::cache::Policy::new(p, m.compress);
                 policy.mark_not_modified = m.browser_cache.is_some();
-                policy.authenticated = !m.basic_auth.is_empty() || m.api_auth();
+                policy.authenticated =
+                    !m.basic_auth.is_empty() || m.api_auth() || m.forward_auth.is_some();
                 Arc::new(policy)
             }),
             // Every answer on a route that authenticates is the visitor's.
             browser_cache: m.browser_cache.as_ref().map(|b| {
                 Box::new(crate::browser_cache::Policy::new(
                     b,
-                    !m.basic_auth.is_empty() || m.api_auth(),
+                    !m.basic_auth.is_empty() || m.api_auth() || m.forward_auth.is_some(),
                 ))
             }),
             guard: None,
+            forward_auth: forward_auth.map(Box::new),
             errors: m
                 .errors
                 .as_ref()
@@ -229,10 +239,16 @@ impl CompiledMiddlewares {
         if let Some(resp) = self.check_sync(req, peer) {
             return Some(resp);
         }
-        if self.has_async_checks() {
-            return self.check_async(req, peer).await;
+        if self.has_async_checks()
+            && let Some(resp) = self.check_async(req, peer).await
+        {
+            return Some(resp);
         }
-        None
+        // Only the proxy can ask the sign-in service; without its answer
+        // nothing passes.
+        self.forward_auth
+            .is_some()
+            .then(|| status(StatusCode::SERVICE_UNAVAILABLE))
     }
 
     /// Synchronous middleware checks (IP allowlist, GeoIP country filter,
@@ -323,7 +339,7 @@ impl CompiledMiddlewares {
         if self.api.is_some() {
             return true;
         }
-        self.auth.is_some()
+        self.auth.is_some() || self.forward_auth.is_some()
     }
 
     /// Async middleware checks (`basic_auth` bcrypt verification and API
@@ -371,7 +387,7 @@ impl CompiledMiddlewares {
         if self.api.is_some() {
             return true;
         }
-        self.auth.is_some() || self.redirect.is_some()
+        self.auth.is_some() || self.forward_auth.is_some() || self.redirect.is_some()
     }
 
     /// Whether a request on a route with these middlewares can be served
@@ -390,6 +406,7 @@ impl CompiledMiddlewares {
             guard: _,
             // Checked by `check_async`, which waits.
             auth,
+            forward_auth,
             request_headers,
             // Set by `apply_response_headers`.
             response_headers: _,
@@ -417,7 +434,12 @@ impl CompiledMiddlewares {
             value.is_some()
                 && (crate::http1_upstream::UNSENDABLE.contains(name) || name == header::CONNECTION)
         });
-        auth.is_none() && !*compress && browser_cache.is_none() && errors.is_none() && !reframes
+        auth.is_none()
+            && forward_auth.is_none()
+            && !*compress
+            && browser_cache.is_none()
+            && errors.is_none()
+            && !reframes
     }
 
     pub fn apply_request_headers(&self, h: &mut HeaderMap) {
@@ -876,7 +898,7 @@ mod tests {
             ip_allowlist: vec!["::ffff:203.0.113.5".into(), "::ffff:10.0.0.0/104".into()],
             ..Middlewares::default()
         };
-        let c = CompiledMiddlewares::compile(&m, None, None, None, "r", "t")
+        let c = CompiledMiddlewares::compile(&m, None, None, None, None, "r", "t")
             .expect("compiles")
             .expect("some");
         let allowed = |a: &str| {
@@ -978,7 +1000,7 @@ mod tests {
                     rate_limit: Some(*limit),
                     ..m.clone()
                 };
-                let mut c = CompiledMiddlewares::compile(&m, None, None, None, route, "t")
+                let mut c = CompiledMiddlewares::compile(&m, None, None, None, None, route, "t")
                     .expect("compiles")
                     .expect("some");
                 c.keep_rate_state(&states, "t", route, limit, keep);

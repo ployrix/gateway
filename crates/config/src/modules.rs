@@ -255,14 +255,18 @@ impl ModuleId {
             ),
             AdvancedAuth => module!(
                 "Authentication",
-                "Basic authentication (bcrypt, verified off the request workers) and the login guard (brute-force protection on login paths and basic auth).",
+                "Basic authentication (bcrypt, verified off the request workers), forward auth (an external sign-in service such as Authelia or Authentik) and the login guard (brute-force protection on login paths and basic auth).",
                 Optional,
                 &[],
                 None,
                 "bcrypt verifications on the blocking pool; login-guard counters per route and client, bounded.",
                 &[NavHint {
                     path: "/config/routes",
-                    fields: &["middlewares.basic_auth", "middlewares.login_guard"],
+                    fields: &[
+                        "middlewares.basic_auth",
+                        "middlewares.forward_auth",
+                        "middlewares.login_guard",
+                    ],
                 }],
                 None,
             ),
@@ -537,6 +541,12 @@ impl GatewayConfig {
                             format!("route '{}'", r.id),
                         );
                     }
+                    if r.middlewares.forward_auth.is_some() {
+                        push(
+                            format!("routes[{i}].middlewares.forward_auth"),
+                            format!("route '{}'", r.id),
+                        );
+                    }
                     if r.middlewares.login_guard.is_some() {
                         push(
                             format!("routes[{i}].middlewares.login_guard"),
@@ -782,7 +792,8 @@ impl crate::Route {
     /// `basic_auth`, headers, security headers, error pages, `order` and
     /// `disabled`. A client those refused before is refused the same way.
     ///
-    /// API authentication (`api_key`, `jwt`, `introspection`, `oidc`) and
+    /// API authentication (`api_key`, `jwt`, `introspection`, `oidc`),
+    /// `forward_auth` (its service may be gone too) and
     /// what depends on it (`quota`, a rate limit by consumer or key) go,
     /// as do `cache`, `browser_cache`, `compress`, the firewall policy,
     /// limits, retries and the mirror: a `respond` route cannot carry
@@ -799,6 +810,7 @@ impl crate::Route {
         m.jwt = None;
         m.introspection = None;
         m.oidc = None;
+        m.forward_auth = None;
         m.quota = None;
         m.cache = None;
         m.browser_cache = None;

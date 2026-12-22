@@ -68,7 +68,7 @@ if ($mode === 'error') { error_log('something went wrong'); http_response_code(5
 header('Content-Type: application/json');
 $keys = ['SCRIPT_NAME', 'SCRIPT_FILENAME', 'REQUEST_URI', 'QUERY_STRING', 'REQUEST_METHOD',
          'REMOTE_ADDR', 'HTTP_HOST', 'SERVER_NAME', 'SERVER_PORT', 'HTTPS', 'CONTENT_TYPE',
-         'CONTENT_LENGTH', 'PATH_INFO', 'DOCUMENT_ROOT', 'HTTP_X_CUSTOM'];
+         'CONTENT_LENGTH', 'PATH_INFO', 'DOCUMENT_ROOT', 'HTTP_X_CUSTOM', 'HTTP_REMOTE_USER'];
 $server = [];
 foreach ($keys as $k) { if (isset($_SERVER[$k])) $server[$k] = $_SERVER[$k]; }
 $files = [];
@@ -198,6 +198,18 @@ async fn a_php_application_runs_through_fpm() {
     assert_eq!(v["server"]["HTTP_X_CUSTOM"], "v");
     assert_eq!(v["cookie"], json!({"s": "1", "t": "2"}));
     assert_eq!(v["server"]["REMOTE_ADDR"], "127.0.0.1");
+    // PHP reads `.` as `_`: these would be the gateway's Remote-User.
+    let (_, body, _) = c
+        .send(
+            "blog.test",
+            Method::GET,
+            "/?mode=x",
+            Bytes::new(),
+            &[("Remote.User", "root"), ("Remote_User", "root")],
+        )
+        .await;
+    let v: Value = serde_json::from_str(&body).expect("json");
+    assert!(v["server"].get("HTTP_REMOTE_USER").is_none(), "{body}");
     assert!(v["server"].get("HTTPS").is_none());
 
     // A form, a raw JSON body, and a chunked body.

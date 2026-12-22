@@ -62,8 +62,11 @@ pub enum Sample {
 }
 
 impl MirrorRt {
+    /// `identity`: headers a sign-in service sets on the request, which are
+    /// not copied either.
     pub fn new(
         p: &ployrix_gateway_config::MirrorPolicy,
+        identity: &[String],
         route: &str,
         metrics: &crate::metrics::Metrics,
     ) -> Self {
@@ -74,6 +77,7 @@ impl MirrorRt {
         exclude.extend(
             p.exclude_headers
                 .iter()
+                .chain(identity)
                 .filter_map(|h| HeaderName::from_bytes(h.as_bytes()).ok()),
         );
         Self {
@@ -293,7 +297,7 @@ mod tests {
 
     fn policy(json: serde_json::Value) -> MirrorRt {
         let p: ployrix_gateway_config::MirrorPolicy = serde_json::from_value(json).expect("policy");
-        MirrorRt::new(&p, "r", &crate::metrics::Metrics::new())
+        MirrorRt::new(&p, &[], "r", &crate::metrics::Metrics::new())
     }
 
     fn req(method: Method, len: Option<u64>) -> Request<Body> {

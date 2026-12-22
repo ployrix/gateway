@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value};
 
-use super::{Action, Group, Import, Location, Mw, Site, prefix_of};
+use super::{Action, ForwardAuth, Group, Import, Location, Mw, Site, prefix_of};
 
 /// Most alternatives one rule may expand to.
 const MAX_ALTERNATIVES: usize = 32;
@@ -65,9 +65,33 @@ pub fn read(text: &str) -> Result<Import, String> {
         services: &services,
         middlewares: &middlewares,
     };
-    for (name, router) in &routers {
-        router_of(name, router, &r, &mut imp);
+    if !raw {
+        imp.skip(
+            "static configuration",
+            "middlewares of an entry point",
+            "a dynamic configuration does not show them: if an entry point has some (http.middlewares), such as a forwardAuth, add them to its routes by hand, or paste /api/rawdata instead",
+        );
     }
+    // Traefik asks the router with the highest priority first; without one
+    // of its own, a router's is the length of its rule.
+    // Which of two equal ones wins is not defined there: the protected one
+    // comes first here.
+    let mut order = Vec::with_capacity(routers.len());
+    for (name, v) in &routers {
+        let open = !protected(v, name, &r, &mut imp);
+        order.push((std::cmp::Reverse(priority(v)), open, name, v));
+    }
+    order.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    let mut seen = Seen {
+        any_tls: routers.values().any(|v| {
+            v.get("tls").is_some_and(|t| !t.is_null()) || entry_points(v).any(is_tls_entry)
+        }),
+        ..Seen::default()
+    };
+    for (_, _, name, router) in order {
+        router_of(name, router, &r, &mut imp, &mut seen);
+    }
+    close(&mut imp, &seen);
     Ok(imp)
 }
 
@@ -98,7 +122,186 @@ fn lookup<'a>(
     None
 }
 
-fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import) {
+fn entry_points(router: &Value) -> impl Iterator<Item = &str> {
+    router["entryPoints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn is_tls_entry(e: &str) -> bool {
+    matches!(e, "websecure" | "https")
+}
+
+fn priority(router: &Value) -> i128 {
+    match router["priority"].as_i64() {
+        Some(p) if p != 0 => p.into(),
+        _ => router["rule"].as_str().map_or(0, |r| r.len() as i128),
+    }
+}
+
+/// What the routers read so far answer.
+#[derive(Default)]
+struct Seen {
+    claims: Vec<Claim>,
+    /// Hosts of protected routers that were not converted: another router
+    /// would serve their paths without the protection.
+    closed: Vec<String>,
+    /// The same for a router whose hosts cannot be read.
+    all_closed: bool,
+    /// Some router serves HTTPS.
+    any_tls: bool,
+}
+
+/// Requests a router with a higher priority answers.
+struct Claim {
+    tls: bool,
+    host: String,
+    prefix: String,
+    exact: bool,
+    methods: Vec<String>,
+    protected: bool,
+    /// The router's middlewares, as written.
+    middlewares: Value,
+}
+
+impl Claim {
+    /// Whether this router answers everything (`Some(true)`) or a part
+    /// (`Some(false)`) of what a route for `prefix` is for.
+    fn covers(
+        &self,
+        tls: bool,
+        host: &str,
+        prefix: &str,
+        exact: bool,
+        methods: &[String],
+    ) -> Option<bool> {
+        let path = if self.exact {
+            exact && self.prefix == prefix
+        } else {
+            self.prefix == "/"
+                || prefix
+                    .strip_prefix(self.prefix.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if self.tls != tls || self.host != host || !path {
+            return None;
+        }
+        let has = |m: &String| self.methods.contains(m);
+        if self.methods.is_empty() || (!methods.is_empty() && methods.iter().all(has)) {
+            return Some(true);
+        }
+        (methods.is_empty() || methods.iter().any(has)).then_some(false)
+    }
+}
+
+/// Whether one of the router's middlewares may refuse a visitor. One that
+/// cannot be found counts.
+fn protected(r: &Value, router: &str, refs: &Refs<'_>, imp: &mut Import) -> bool {
+    let mut names: Vec<(String, usize)> = r["middlewares"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| (s.to_owned(), 0))
+        .collect();
+    while let Some((m, depth)) = names.pop() {
+        if !imp.spend() {
+            return true;
+        }
+        let Some((_, def)) = lookup(refs.middlewares, &m, router) else {
+            return true;
+        };
+        for (kind, cfg) in def.as_object().into_iter().flatten() {
+            match kind.as_str() {
+                "status" | "usedBy" | "name" | "provider" | "type" | "error" => {}
+                "addPrefix" | "buffering" | "circuitBreaker" | "compress" | "contentType"
+                | "errors" | "grpcWeb" | "headers" | "redirectRegex" | "redirectScheme"
+                | "replacePath" | "replacePathRegex" | "retry" | "stripPrefix"
+                | "stripPrefixRegex" => {}
+                "chain" if depth < MAX_CHAIN_DEPTH => names.extend(
+                    cfg["middlewares"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(|c| (c.to_owned(), depth + 1)),
+                ),
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+/// A protected router that is left out: its hosts are closed.
+fn left_out(rule: &str, seen: &mut Seen) {
+    match parse_rule(rule).ok().and_then(|e| rule_hosts(&e)) {
+        Some(hosts) => seen.closed.extend(hosts),
+        None => seen.all_closed = true,
+    }
+}
+
+/// The hosts a rule is limited to; `None` when it may match others.
+fn rule_hosts(e: &Expr) -> Option<Vec<String>> {
+    match e {
+        Expr::Call(n, args) if n == "Host" => {
+            Some(args.iter().map(|h| h.to_ascii_lowercase()).collect())
+        }
+        Expr::And(a, b) => rule_hosts(a).or_else(|| rule_hosts(b)),
+        Expr::Or(a, b) => {
+            let mut hosts = rule_hosts(a)?;
+            hosts.extend(rule_hosts(b)?);
+            Some(hosts)
+        }
+        Expr::Call(..) | Expr::Not(_) => None,
+    }
+}
+
+/// Answers 403 on the hosts of protected routers that were left out.
+fn close(imp: &mut Import, seen: &Seen) {
+    if !seen.all_closed && seen.closed.is_empty() {
+        return;
+    }
+    let mut reported = Vec::new();
+    for mut site in std::mem::take(&mut imp.sites) {
+        let (shut, open): (Vec<String>, Vec<String>) = std::mem::take(&mut site.hosts)
+            .into_iter()
+            .partition(|h| seen.all_closed || seen.closed.contains(h));
+        if !shut.is_empty() {
+            let mut s = Site {
+                hosts: shut,
+                ..site.clone()
+            };
+            for l in &mut s.locations {
+                if !matches!(l.action, Action::RedirectHttps(_)) {
+                    l.action = Action::Respond(403);
+                    l.mw = Mw::default();
+                }
+            }
+            for h in &s.hosts {
+                if !reported.contains(h) {
+                    reported.push(h.clone());
+                }
+            }
+            imp.sites.push(s);
+        }
+        if !open.is_empty() {
+            site.hosts = open;
+            imp.sites.push(site);
+        }
+    }
+    for h in reported {
+        imp.skip(
+            format!("host {h}"),
+            "a protected router was not converted",
+            "its paths would be served by another router without that protection: the whole host answers 403 until you add the protected route by hand",
+        );
+    }
+}
+
+fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mut Seen) {
     let at = format!("router {name}");
     let Some(rule) = r["rule"].as_str() else {
         imp.skip(at, "rule", "has no rule");
@@ -108,6 +311,9 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import) {
         Ok(a) => a,
         Err(e) => {
             imp.skip(at, rule, &format!("rule not converted: {e}"));
+            if protected(r, name, refs, imp) {
+                left_out(rule, seen);
+            }
             return;
         }
     };
@@ -115,17 +321,28 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import) {
         imp.skip(
             at.clone(),
             "priority",
-            "the gateway orders routes itself (exact paths, then longest prefixes)",
+            "the gateway orders routes itself (exact paths, then longest prefixes); a router another one with a higher priority hides is left out",
         );
     }
-    let entry: Vec<&str> = r["entryPoints"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let tls = r.get("tls").is_some_and(|t| !t.is_null())
-        || entry.iter().any(|e| matches!(*e, "websecure" | "https"));
+    let entry: Vec<&str> = entry_points(r).collect();
+    let guarded = protected(r, name, refs, imp);
+    let own_tls = r.get("tls").is_some_and(|t| !t.is_null());
+    let tls = own_tls || entry.iter().any(|e| is_tls_entry(e));
+    // Without `tls` of its own, a router also answers plain HTTP on `web`,
+    // and one without entry points answers on all of them. A protected one
+    // is kept on both, or an open router would serve its paths on the other.
+    let both = guarded
+        && !own_tls
+        && if tls {
+            entry.iter().any(|e| !is_tls_entry(e))
+        } else {
+            entry.is_empty() && seen.any_tls
+        };
+    let schemes: &[bool] = match (both, tls) {
+        (true, _) => &[true, false],
+        (false, true) => &[true],
+        (false, false) => &[false],
+    };
     // Other entry points may listen on a private address or port; the
     // gateway serves every address, so the router fails closed.
     let mut ok = true;
@@ -326,6 +543,29 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import) {
                     ok = false;
                 }
             },
+            "forwardAuth" if strip.is_some() => {
+                imp.skip(
+                    at.clone(),
+                    format!("{mat} (forwardAuth)"),
+                    "stripPrefix comes before it, so Traefik asks about the shortened path; the gateway asks about the visitor's: adapt the service's rules and add it by hand",
+                );
+                ok = false;
+            }
+            "forwardAuth" => match forward_auth(cfg, key, imp) {
+                Ok(_) if mw.forward_auth.is_some() => {
+                    imp.skip(
+                        at.clone(),
+                        format!("{mat}: a second forwardAuth"),
+                        "a route asks one sign-in service",
+                    );
+                    ok = false;
+                }
+                Ok(f) => mw.forward_auth = Some(f),
+                Err(why) => {
+                    imp.skip(at.clone(), mat, &why);
+                    ok = false;
+                }
+            },
             "basicAuth" => {
                 let users: Vec<&str> = cfg["users"]
                     .as_array()
@@ -395,15 +635,82 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import) {
         );
     }
 
-    for alt in alts {
+    let all = schemes
+        .iter()
+        .flat_map(|tls| alts.iter().map(|a| (*tls, a.clone())));
+    for (tls, mut alt) in all {
+        // A redirect to HTTPS has nothing to do on HTTPS.
+        let redirect_https = redirect_https.filter(|_| !(both && tls));
         if alt.hosts.is_empty() {
             imp.skip(
                 at.clone(),
                 rule,
                 "routers without Host() match every host: add a catch-all route by hand",
             );
+            if guarded {
+                seen.all_closed = true;
+            }
             continue;
         }
+        if guarded && !alt.exact && alt.prefix != "/" {
+            imp.skip(
+                at.clone(),
+                format!("PathPrefix {}", alt.prefix),
+                "in Traefik this also covers paths that only begin with it (/admin covers /administrator); the gateway matches whole path segments, so protect such paths by hand if the site has any",
+            );
+        }
+        // What a router with a higher priority answers never came here.
+        let mut partly = false;
+        let mut hidden = Vec::new();
+        alt.hosts.retain(|h| {
+            let mut whole = false;
+            for c in &seen.claims {
+                match c.covers(tls, h, &alt.prefix, alt.exact, &alt.methods) {
+                    Some(true) => whole = true,
+                    // On the same path the gateway, too, tries the route
+                    // with methods first.
+                    Some(false) => {
+                        partly |= c.protected
+                            && c.middlewares != r["middlewares"]
+                            && !(alt.methods.is_empty()
+                                && c.prefix == alt.prefix
+                                && c.exact == alt.exact);
+                    }
+                    None => {}
+                }
+            }
+            if whole {
+                hidden.push(h.clone());
+            }
+            !whole
+        });
+        if !hidden.is_empty() {
+            imp.skip(
+                at.clone(),
+                format!("{} {}", hidden.join(", "), alt.prefix),
+                "another router comes first for these requests in Traefik (a higher priority, or the same one): left out",
+            );
+        }
+        if alt.hosts.is_empty() {
+            continue;
+        }
+        seen.claims.extend(alt.hosts.iter().map(|h| Claim {
+            tls,
+            host: h.clone(),
+            prefix: alt.prefix.clone(),
+            exact: alt.exact,
+            methods: alt.methods.clone(),
+            protected: guarded,
+            middlewares: r["middlewares"].clone(),
+        }));
+        if partly {
+            imp.skip(
+                at.clone(),
+                format!("{} {}", alt.hosts.join(", "), alt.prefix),
+                "a protected router with a higher priority answers some methods here: the route answers 403 until you convert it by hand",
+            );
+        }
+        let ok = ok && !partly;
         if ok && let Some((w, code)) = &redirect_www {
             for host in alt.hosts {
                 let (action, mw) = match w.target(&host) {
@@ -599,6 +906,80 @@ fn rate_limit(cfg: &Value, router: &str) -> Result<Option<super::RateLimit>, Str
         period_seconds: u32::try_from(period).unwrap_or(1),
         bucket: format!("router {router}"),
     }))
+}
+
+/// A `forwardAuth` middleware; its service becomes a group of its own.
+/// `Err` says why the protection cannot be kept.
+fn forward_auth(cfg: &Value, name: &str, imp: &mut Import) -> Result<ForwardAuth, String> {
+    let address = cfg["address"].as_str().unwrap_or_default();
+    let Some(rest) = address.strip_prefix("http://") else {
+        return Err("forwardAuth: only a sign-in service at an http:// address is converted (reach it over a private network, not https)".into());
+    };
+    let (host, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, "/"),
+    };
+    if host.is_empty() || host.contains(['@', '?', '#']) {
+        return Err("forwardAuth: its address is not http://host[:port]/path".into());
+    }
+    let target = if host.contains(':') && !host.ends_with(']') {
+        host.to_owned()
+    } else {
+        format!("{host}:80")
+    };
+    if !matches!(&cfg["authResponseHeadersRegex"], Value::Null)
+        && cfg["authResponseHeadersRegex"] != ""
+    {
+        // Left out, visitors could send those headers themselves.
+        return Err("forwardAuth: authResponseHeadersRegex is not converted: list the headers by name in authResponseHeaders".into());
+    }
+    let at = format!("middleware {name}");
+    for k in [
+        "authRequestHeaders",
+        "addAuthCookiesToResponse",
+        "trustForwardHeader",
+        "forwardBody",
+        "headerField",
+    ] {
+        let set = match &cfg[k] {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            _ => true,
+        };
+        if set {
+            imp.skip(
+                at.clone(),
+                k,
+                "not converted: the gateway decides itself what the service is told and takes over only the headers listed in response_headers",
+            );
+        }
+    }
+    // Not a name a service has: its group would be asked instead.
+    let group = format!("forwardAuth {name}");
+    let targets = vec![(target, 1)];
+    match imp.groups.iter().find(|g| g.name == group) {
+        Some(g) if g.targets != targets => {
+            return Err("forwardAuth: another backend has its name".into());
+        }
+        Some(_) => {}
+        None => imp.add_group(Group {
+            name: group.clone(),
+            targets,
+            balancing: None,
+        }),
+    }
+    Ok(ForwardAuth {
+        group,
+        path: path.to_owned(),
+        response_headers: cfg["authResponseHeaders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    })
 }
 
 /// The group for a service, added on first use.
@@ -981,7 +1362,7 @@ mod tests {
                 "only-lan": {"ipAllowList": {"sourceRange": ["10.0.0.0/8"]}},
                 "gz": {"compress": {}},
                 "auth": {"basicAuth": {"users": ["ops:$2y$05$abcdefghijklmnopqrstuuJ0Nf0j1Yw8w3Hn9Gm7Tq2JmQ1kZq2bK"]}},
-                "sso": {"forwardAuth": {"address": "http://sso:9000"}}
+                "sso": {"forwardAuth": {"address": "https://sso:9000"}}
             }
         }});
         let imp = read(&dynamic.to_string()).expect("read");
@@ -1269,5 +1650,253 @@ mod tests {
             &["web", "internal"],
         );
         assert_eq!(action_of(doc), Action::Respond(403));
+    }
+
+    /// The guard is kept, its service becomes an upstream, and a route
+    /// whose service cannot be reached stays closed.
+    #[test]
+    fn a_forward_auth_middleware_keeps_guarding_its_routes() {
+        let plan = |address: &str| {
+            let dynamic = serde_json::json!({"http": {
+                "routers": {"app": {"rule": "Host(`app.test`)", "service": "app",
+                                    "entryPoints": ["web"], "middlewares": ["sso"]}},
+                "services": {"app": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:8080"}]}}},
+                "middlewares": {"sso": {"forwardAuth": {"address": address,
+                    "trustForwardHeader": true, "authResponseHeaders": ["Remote-User"]}}}
+            }});
+            let doc = serde_json::json!({"version": 1,
+                "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}],
+                "upstreams": [], "routes": []});
+            let imp = read(&dynamic.to_string()).expect("read");
+            super::super::build(&doc, imp, Some("t")).expect("plan")
+        };
+        let p = plan("http://authelia:9091/api/authz/forward-auth");
+        let r = &p.document["routes"][0];
+        assert_eq!(
+            r["middlewares"]["forward_auth"],
+            serde_json::json!({"upstream": "import-forwardauth-sso", "path": "/api/authz/forward-auth",
+                               "response_headers": ["Remote-User"]})
+        );
+        let config: ployrix_gateway_config::GatewayConfig =
+            serde_json::from_value(p.document.clone()).expect("parses");
+        config.validate().expect("valid");
+        assert_eq!(
+            p.document["upstreams"].as_array().map(Vec::len),
+            Some(2),
+            "{}",
+            p.document
+        );
+        for closed in ["https://authelia:9091/x", "http://a b/x", "http:///x", ""] {
+            let p = plan(closed);
+            assert_eq!(
+                p.document["routes"][0]["action"],
+                serde_json::json!({"type": "respond", "status": 403}),
+                "{closed}"
+            );
+        }
+    }
+
+    fn plan(http: Value) -> (Value, String) {
+        let doc = serde_json::json!({"version": 1,
+            "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
+                          {"name": "tls", "address": "0.0.0.0:443", "protocol": "https"}],
+            "acme": {"directory_url": "https://ca.test/dir", "agree_to_terms": true, "contact": ["mailto:a@a.test"], "storage_dir": "/var/lib/x"}, "upstreams": [], "routes": []});
+        let imp = read(&serde_json::json!({"http": http}).to_string()).expect("read");
+        let report = format!("{:?}", imp.skipped);
+        let p = super::super::build(&doc, imp, Some("t")).expect("plan");
+        (p.document, report)
+    }
+
+    /// Every way a guarded path could end up behind another, open router.
+    #[test]
+    fn a_guard_is_never_lost_to_an_open_router() {
+        let services = serde_json::json!({"app": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}},
+            "tls": {"loadBalancer": {"servers": [{"url": "https://10.0.0.1:8443"}]}}});
+        let sso = serde_json::json!({
+            "sso": {"forwardAuth": {"address": "http://10.0.0.2:80/a"}},
+            "rx": {"forwardAuth": {"address": "http://10.0.0.2:80/a", "authResponseHeadersRegex": "^X-Auth-"}},
+            "strip": {"stripPrefix": {"prefixes": ["/app"]}},
+            "slow": {"rateLimit": {"average": 5, "burst": 5}},
+            "gzip": {"compress": {}}});
+        let router = |rule: &str, mw: &[&str], priority: i64| {
+            serde_json::json!({"rule": rule, "service": "app",
+                "entryPoints": ["web"], "middlewares": mw, "priority": priority})
+        };
+        let run = |routers: Value| {
+            plan(serde_json::json!({"routers": routers, "services": services, "middlewares": sso}))
+        };
+        let open = |d: &Value| {
+            d["routes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| {
+                    r["action"]["type"] == "forward" && r["middlewares"]["forward_auth"].is_null()
+                })
+                .count()
+        };
+        let guarded = |d: &Value| {
+            d["routes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["middlewares"]["forward_auth"].is_object())
+                .count()
+        };
+
+        // A rule that cannot be converted, with and without readable hosts.
+        for rule in [
+            "Host(`a.test`) && PathRegexp(`^/admin`)",
+            "Host(`a.test`) && !Path(`/x`)",
+            "HostRegexp(`.*`) && PathPrefix(`/admin`)",
+            "PathPrefix(`/admin`)",
+        ] {
+            let (d, report) = run(serde_json::json!({
+                "site": router("Host(`a.test`)", &[], 0), "adm": router(rule, &["sso"], 0)}));
+            assert_eq!(open(&d), 0, "{rule}: {d}");
+            assert!(report.contains("the whole host answers 403"), "{report}");
+        }
+        // Another host stays open, and a router that guards nothing closes nothing.
+        let (d, _) = run(serde_json::json!({
+            "b": router("Host(`b.test`)", &[], 0),
+            "adm": router("Host(`a.test`) && PathRegexp(`^/admin`)", &["sso"], 0)}));
+        assert_eq!(open(&d), 1);
+        let (d, _) = run(serde_json::json!({
+            "a": router("Host(`a.test`)", &[], 0),
+            "z": router("Host(`a.test`) && PathRegexp(`^/z`)", &["gzip"], 0)}));
+        assert_eq!(open(&d), 1);
+        // The same rule twice, and a longer path below a higher priority.
+        for rule in ["Host(`a.test`)", "Host(`a.test`) && PathPrefix(`/open`)"] {
+            let (d, _) = run(serde_json::json!({
+                "a-open": router(rule, &[], 0), "b-sso": router("Host(`a.test`)", &["sso"], 100)}));
+            assert_eq!((open(&d), guarded(&d)), (0, 1), "{rule}: {d}");
+        }
+        // The usual order: the longer rule comes first, both are kept.
+        let (d, _) = run(serde_json::json!({
+            "pub": router("Host(`a.test`) && PathPrefix(`/open`)", &[], 0),
+            "all": router("Host(`a.test`)", &["sso"], 0)}));
+        assert_eq!((open(&d), guarded(&d)), (1, 1), "{d}");
+        // Some methods only.
+        let (d, _) = run(serde_json::json!({
+            "pub": router("Host(`a.test`) && PathPrefix(`/x`)", &[], 1),
+            "all": router("Host(`a.test`) && Method(`POST`)", &["sso"], 100)}));
+        assert_eq!(open(&d), 0, "{d}");
+        // On the same path the gateway picks the route with methods itself.
+        let (d, _) = run(serde_json::json!({
+            "pub": router("Host(`a.test`)", &[], 1),
+            "all": router("Host(`a.test`) && Method(`POST`)", &["sso"], 100)}));
+        assert_eq!((open(&d), guarded(&d)), (1, 1), "{d}");
+        // Another protection is not the same protection.
+        let (d, _) = run(serde_json::json!({
+            "lim": router("Host(`a.test`) && PathPrefix(`/x`)", &["slow"], 1),
+            "all": router("Host(`a.test`) && Method(`POST`)", &["sso"], 100)}));
+        assert_eq!(open(&d), 0, "{d}");
+        // Equal priorities.
+        let (d, _) = run(serde_json::json!({
+            "a-open": router("Host(`a.test`)", &[], 0),
+            "b-sso": router("Host(`a.test`)", &["sso"], 0)}));
+        assert_eq!((open(&d), guarded(&d)), (0, 1), "{d}");
+        // A guard on both entry points, or on all of them.
+        for entries in [serde_json::json!(["web", "websecure"]), Value::Null] {
+            let mut adm = router("Host(`a.test`) && PathPrefix(`/admin`)", &["sso"], 0);
+            adm["entryPoints"] = entries;
+            let mut secure = router("Host(`a.test`)", &[], 0);
+            secure["entryPoints"] = serde_json::json!(["websecure"]);
+            let (d, _) = run(serde_json::json!({
+                "adm": adm, "site": router("Host(`a.test`)", &[], 0), "tls": secure}));
+            assert_eq!((open(&d), guarded(&d)), (2, 2), "{d}");
+        }
+        // A backend that is not converted.
+        let mut adm = router("Host(`a.test`) && PathPrefix(`/admin`)", &["sso"], 0);
+        adm["service"] = "tls".into();
+        let (d, _) = run(serde_json::json!({
+            "adm": adm, "site": router("Host(`a.test`)", &[], 0)}));
+        assert!(
+            d["routes"].as_array().is_some_and(|r| r
+                .iter()
+                .any(|r| { r["path_prefix"] == "/admin" && r["action"]["type"] == "respond" })),
+            "{d}"
+        );
+        // Headers only a pattern names, and a path shortened before asking.
+        for mw in [&["rx"][..], &["strip", "sso"]] {
+            let (d, _) = run(serde_json::json!({
+                "a": router("Host(`a.test`) && PathPrefix(`/app`)", mw, 0)}));
+            assert_eq!((open(&d), guarded(&d)), (0, 0), "{mw:?}: {d}");
+        }
+    }
+
+    /// The operator's own route replaces an imported one only for the
+    /// hosts, scheme and methods it serves.
+    #[test]
+    fn an_existing_route_takes_no_more_than_it_serves() {
+        let dynamic = serde_json::json!({"http": {
+            "routers": {
+                "adm": {"rule": "(Host(`a.test`) || Host(`b.test`)) && PathPrefix(`/admin`)",
+                        "service": "app", "entryPoints": ["web", "websecure"], "middlewares": ["sso"]}},
+            "services": {"app": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}}},
+            "middlewares": {"sso": {"forwardAuth": {"address": "http://10.0.0.2/a"}}}}})
+        .to_string();
+        let run = |own: Value| {
+            let mut route = serde_json::json!({"id": "own", "tenant": "t", "listeners": ["web"],
+                "hosts": ["a.test"], "path_prefix": "/admin", "action": {"type": "respond", "status": 200}});
+            for (k, v) in own.as_object().into_iter().flatten() {
+                route[k] = v.clone();
+            }
+            let doc = serde_json::json!({"version": 1,
+                "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
+                              {"name": "lan", "address": "0.0.0.0:81", "protocol": "http"},
+                              {"name": "tls", "address": "0.0.0.0:443", "protocol": "https"}],
+                "acme": {"directory_url": "https://ca.test/dir", "agree_to_terms": true, "contact": ["mailto:a@a.test"], "storage_dir": "/var/lib/x"}, "upstreams": [], "routes": [route]});
+            let p =
+                super::super::build(&doc, read(&dynamic).expect("read"), Some("t")).expect("plan");
+            let config: ployrix_gateway_config::GatewayConfig =
+                serde_json::from_value(p.document.clone()).expect("parses");
+            config.validate().expect("valid");
+            let mut kept: Vec<String> = p.document["routes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["middlewares"]["forward_auth"].is_object())
+                .flat_map(|r| {
+                    let texts = |k: &str| -> Vec<String> {
+                        r[k].as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    };
+                    let hosts = texts("hosts");
+                    texts("listeners")
+                        .iter()
+                        .flat_map(|l| hosts.iter().map(move |h| format!("{l} {h}")))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            kept.sort();
+            kept
+        };
+        let all = [
+            "lan a.test",
+            "lan b.test",
+            "tls a.test",
+            "tls b.test",
+            "web a.test",
+            "web b.test",
+        ];
+        let but = |gone: &[&str]| -> Vec<&str> {
+            all.iter().filter(|a| !gone.contains(*a)).copied().collect()
+        };
+        assert_eq!(run(serde_json::json!({})), but(&["web a.test"]));
+        assert_eq!(
+            run(serde_json::json!({"listeners": ["web", "lan"]})),
+            but(&["web a.test", "lan a.test"])
+        );
+        for partial in [
+            serde_json::json!({"methods": ["GET"]}),
+            serde_json::json!({"headers": [{"name": "x-a", "value": "1"}]}),
+            serde_json::json!({"priority": -1}),
+        ] {
+            assert_eq!(run(partial), all);
+        }
     }
 }

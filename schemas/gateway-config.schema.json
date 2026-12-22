@@ -1617,6 +1617,46 @@
       },
       "additionalProperties": false
     },
+    "ForwardAuth": {
+      "description": "Asks a sign-in service about each request before it goes on. A 2xx\nanswer lets it on; a redirect or a 4xx goes to the visitor as it is;\nanything else, no answer included, refuses the request.",
+      "type": "object",
+      "properties": {
+        "max_in_flight": {
+          "description": "Most questions at once for the route (1-4096, default 256); a\nrequest over it gets 503.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 256,
+          "minimum": 0
+        },
+        "path": {
+          "description": "The path (and query) asked, such as `/api/authz/forward-auth`\n(Authelia) or `/outpost.goauthentik.io/auth/traefik` (Authentik).",
+          "type": "string"
+        },
+        "response_headers": {
+          "description": "Headers of a 2xx answer set on the request that goes on, such as\n`Remote-User`. The client's own copies are always removed.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_ms": {
+          "description": "Longest wait for the service's answer (100-30000, default 5000).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 5000,
+          "minimum": 0
+        },
+        "upstream": {
+          "description": "The service: an upstream of the route's tenant.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "upstream",
+        "path"
+      ]
+    },
     "FrameOptions": {
       "description": "`X-Frame-Options`.",
       "oneOf": [
@@ -2344,6 +2384,7 @@
         "jwt",
         "introspection",
         "oidc",
+        "forward_auth",
         "quota",
         "cache",
         "request_headers",
@@ -2424,6 +2465,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/ErrorPages"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "forward_auth": {
+          "description": "Ask an external sign-in service (Authelia, Authentik,\noauth2-proxy, ...) about every request.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ForwardAuth"
             },
             {
               "type": "null"

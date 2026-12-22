@@ -877,6 +877,9 @@ pub fn upstream_users(doc: &Value, id: &str) -> Vec<String> {
         if r["mirror"]["upstream"] == id {
             out.push(format!("route {rid} (mirror)"));
         }
+        if r["middlewares"]["forward_auth"]["upstream"] == id {
+            out.push(format!("route {rid} (forward_auth)"));
+        }
     }
     for r in arr(&doc["tcp_routes"]) {
         if r["upstream"] == id {

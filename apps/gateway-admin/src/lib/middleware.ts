@@ -161,6 +161,16 @@ export interface MiddlewareForm {
   /** 301, 302, 307 or 308. */
   redirect_status: RedirectStatus;
   users: UserRow[];
+  /** An external sign-in service asked about every request (`forward_auth`). */
+  fa_on: boolean;
+  fa_upstream: string;
+  fa_path: string;
+  /** Headers of its answer set on the request; one per line. */
+  fa_headers: string;
+  /** Milliseconds; empty: 5000. */
+  fa_timeout: string;
+  /** Questions at once; empty: 256. */
+  fa_max: string;
   request_headers: Row[];
   response_headers: Row[];
   compress: boolean;
@@ -249,6 +259,7 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
   const rd = obj(m?.redirect);
   const c = obj(m?.cache);
   const g = obj(m?.login_guard);
+  const fa = obj(m?.forward_auth);
   const co = obj(m?.countries);
   const unknown = str(co ?? {}, 'unknown');
   const preset = str(c ?? {}, 'preset');
@@ -266,6 +277,12 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
     redirect_to: str(rd ?? {}, 'to'),
     redirect_status: redirectStatus(rd),
     users: Array.isArray(m?.basic_auth) ? m.basic_auth.filter(isObject).map((u) => ({ username: str(u, 'username'), hash: str(u, 'hash'), password: '' })) : [],
+    fa_on: fa !== null,
+    fa_upstream: str(fa ?? {}, 'upstream'),
+    fa_path: str(fa ?? {}, 'path'),
+    fa_headers: strs(fa ?? {}, 'response_headers').join('\n'),
+    fa_timeout: numStr(fa?.timeout_ms),
+    fa_max: numStr(fa?.max_in_flight),
     request_headers: headersToRows(m?.request_headers),
     response_headers: headersToRows(m?.response_headers),
     compress: m?.compress === true,
@@ -323,6 +340,9 @@ export function formToMiddlewares(original: Item | null, f: MiddlewareForm): Ite
     rate_limit: f.rl_on ? merge(obj(original?.rate_limit), { average: optNum(f.rl_average), burst: optNum(f.rl_burst), period_seconds: optNum(f.rl_period), key: f.rl_key === 'ip' ? undefined : f.rl_key }) : undefined,
     redirect: f.redirect_on ? merge(obj(original?.redirect), { to: f.redirect_to.trim(), ...redirectFields(f.redirect_status) }) : undefined,
     basic_auth: f.users.length ? f.users.map((u) => ({ username: u.username.trim(), hash: u.hash })) : undefined,
+    forward_auth: f.fa_on
+      ? merge(obj(original?.forward_auth), { upstream: f.fa_upstream.trim(), path: f.fa_path.trim(), response_headers: optList(f.fa_headers), timeout_ms: optNum(f.fa_timeout), max_in_flight: optNum(f.fa_max) })
+      : undefined,
     request_headers: rowsToHeaders(f.request_headers),
     response_headers: rowsToHeaders(f.response_headers),
     compress: f.compress ? true : undefined,
@@ -373,6 +393,41 @@ export function warmPathProblem(p: string): string | null {
   if (['%2f', '%5c', '%00'].some((e) => lower.includes(e))) return 'has an encoded "/", backslash or NUL';
   if (lower.split('/').some((s) => ['.', '..', '%2e', '%2e%2e', '.%2e', '%2e.'].includes(s))) return 'has a "." or ".." segment';
   return null;
+}
+
+/** Headers `forward_auth` cannot take from an answer (crates/config `forward_auth.rs`), `_` read as `-`. */
+const NOT_IDENTITY = [
+  'cookie', 'set-cookie', 'proxy-authorization', 'proxy-authenticate', 'expect', 'content-type', 'x-real-ip', 'forwarded',
+  'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'x-forwarded-port', 'x-forwarded-server',
+];
+
+/** Known sign-in services: what to ask and which headers they answer with. */
+export const FORWARD_AUTH_PRESETS = [
+  { id: 'authelia', label: 'Authelia', path: '/api/authz/forward-auth', headers: ['Remote-User', 'Remote-Groups', 'Remote-Name', 'Remote-Email'] },
+  { id: 'authentik', label: 'Authentik', path: '/outpost.goauthentik.io/auth/traefik', headers: ['X-authentik-username', 'X-authentik-groups', 'X-authentik-email', 'X-authentik-name', 'X-authentik-uid'] },
+] as const;
+
+/** The gateway's rules for `forward_auth`; `upstreams` are the ones of the route's tenant. */
+export function validateForwardAuth(f: MiddlewareForm, c: { upstreams: readonly { id: string; tenant: string }[]; tenant: string; apiAuth: boolean }): Record<string, string> {
+  const e: Record<string, string> = {};
+  if (!f.fa_on) return e;
+  const up = c.upstreams.find((u) => u.id === f.fa_upstream.trim());
+  if (f.fa_upstream.trim() === '') e.fa_upstream = 'Choose the upstream the sign-in service runs on.';
+  else if (!up) e.fa_upstream = `There is no upstream '${f.fa_upstream.trim()}'.`;
+  else if (up.tenant !== c.tenant.trim()) e.fa_upstream = `Upstream '${up.id}' belongs to tenant ${up.tenant}; this route is tenant ${c.tenant.trim() || '(none)'}.`;
+  const path = f.fa_path.trim();
+  if (!/^\/[\x21-\x7e]*$/.test(path) || path.length > 1024 || /[#\\]/.test(path)) e.fa_path = "Starts with '/', without spaces, '#' or a backslash.";
+  const names = splitList(f.fa_headers);
+  const folded = names.map((n) => n.toLowerCase().replaceAll('_', '-'));
+  const bad = names.find((n, i) => !TOKEN.test(n) || n.length > 64 || RESERVED_HEADERS.includes(folded[i] ?? '') || NOT_IDENTITY.includes(folded[i] ?? '') || (folded[i] ?? '').startsWith('x-ployrix-'));
+  if (names.length > 32) e.fa_headers = 'At most 32 headers.';
+  else if (bad !== undefined) e.fa_headers = TOKEN.test(bad) && bad.length <= 64 ? `'${bad}' cannot be taken from the answer.` : `'${bad.slice(0, 80)}' is not an HTTP header name.`;
+  else if (new Set(folded).size !== folded.length) e.fa_headers = 'A header is listed twice.';
+  if (f.fa_timeout.trim() !== '' && !isInt(f.fa_timeout, 100, 30_000)) e.fa_timeout = '100 to 30000 milliseconds.';
+  if (f.fa_max.trim() !== '' && !isInt(f.fa_max, 1, 4_096)) e.fa_max = '1 to 4096.';
+  if (f.users.length || c.apiAuth) e.fa_on = `Forward auth and ${f.users.length ? 'basic authentication' : 'API authentication'} both authenticate the request; keep one.`;
+  else if (f.cache_on) e.fa_on = 'A cached response would be served to every visitor. Turn caching off for this route.';
+  return e;
 }
 
 export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
@@ -485,6 +540,7 @@ export function middlewareSummary(m: unknown): string {
     ['rate_limit', 'rate limit', !!m.rate_limit],
     ['redirect', 'redirect', !!m.redirect],
     ['basic_auth', 'auth', list(m.basic_auth)],
+    ['forward_auth', 'forward auth', isObject(m.forward_auth)],
     ['request_headers', 'request headers', map(m.request_headers)],
     ['response_headers', 'response headers', map(m.response_headers)],
     ['compress', 'compress', m.compress === true],

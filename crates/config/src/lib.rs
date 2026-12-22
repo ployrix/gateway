@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 pub mod ai_gateway;
 pub mod api_gateway;
+mod forward_auth;
 pub mod modules;
 pub mod security_headers;
 pub mod waf;
@@ -24,6 +25,7 @@ pub use ai_gateway::{AiGatewaySettings, AiRoute};
 pub use api_gateway::{
     ApiGatewaySettings, ApiKeyAuth, IntrospectionAuth, JwtAuth, OidcAuth, Quota,
 };
+pub use forward_auth::{ForwardAuth, MAX_FORWARD_AUTH_HEADERS};
 pub use modules::{ModuleId, ModuleSet, Modules};
 pub use security_headers::{
     FrameOptions, OpenerPolicy, ResolvedSecurityHeaders, ResourcePolicy, SecurityHeaders,
@@ -2232,6 +2234,10 @@ pub struct Middlewares {
     /// one are sent to the identity provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<OidcAuth>,
+    /// Ask an external sign-in service (Authelia, Authentik,
+    /// oauth2-proxy, ...) about every request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_auth: Option<ForwardAuth>,
     /// Request quota on this route, per consumer, instead of the
     /// consumers' and keys' own quotas (an empty one exempts the route).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2302,6 +2308,7 @@ pub enum MiddlewareKind {
     Jwt,
     Introspection,
     Oidc,
+    ForwardAuth,
     Quota,
     Cache,
     RequestHeaders,
@@ -2313,7 +2320,7 @@ pub enum MiddlewareKind {
 }
 
 impl MiddlewareKind {
-    pub const ALL: [MiddlewareKind; 18] = [
+    pub const ALL: [MiddlewareKind; 19] = [
         MiddlewareKind::IpAllowlist,
         MiddlewareKind::Countries,
         MiddlewareKind::RateLimit,
@@ -2324,6 +2331,7 @@ impl MiddlewareKind {
         MiddlewareKind::Jwt,
         MiddlewareKind::Introspection,
         MiddlewareKind::Oidc,
+        MiddlewareKind::ForwardAuth,
         MiddlewareKind::Quota,
         MiddlewareKind::Cache,
         MiddlewareKind::RequestHeaders,
@@ -2347,6 +2355,7 @@ impl MiddlewareKind {
             MiddlewareKind::Jwt => "jwt",
             MiddlewareKind::Introspection => "introspection",
             MiddlewareKind::Oidc => "oidc",
+            MiddlewareKind::ForwardAuth => "forward_auth",
             MiddlewareKind::Quota => "quota",
             MiddlewareKind::Cache => "cache",
             MiddlewareKind::RequestHeaders => "request_headers",
@@ -2370,7 +2379,8 @@ impl MiddlewareKind {
             | MiddlewareKind::ApiKey
             | MiddlewareKind::Jwt
             | MiddlewareKind::Introspection
-            | MiddlewareKind::Oidc => Phase::Authentication,
+            | MiddlewareKind::Oidc
+            | MiddlewareKind::ForwardAuth => Phase::Authentication,
             MiddlewareKind::Quota => Phase::Authorization,
             MiddlewareKind::Cache => Phase::Cache,
             MiddlewareKind::RequestHeaders => Phase::RequestTransform,
@@ -2435,6 +2445,7 @@ impl Middlewares {
             MiddlewareKind::Jwt => self.jwt.is_some(),
             MiddlewareKind::Introspection => self.introspection.is_some(),
             MiddlewareKind::Oidc => self.oidc.is_some(),
+            MiddlewareKind::ForwardAuth => self.forward_auth.is_some(),
             MiddlewareKind::Quota => self.quota.is_some(),
             MiddlewareKind::Cache => self.cache.is_some(),
             MiddlewareKind::RequestHeaders => !self.request_headers.is_empty(),
@@ -2458,6 +2469,7 @@ impl Middlewares {
             MiddlewareKind::Jwt => self.jwt = None,
             MiddlewareKind::Introspection => self.introspection = None,
             MiddlewareKind::Oidc => self.oidc = None,
+            MiddlewareKind::ForwardAuth => self.forward_auth = None,
             MiddlewareKind::Quota => self.quota = None,
             MiddlewareKind::Cache => self.cache = None,
             MiddlewareKind::RequestHeaders => self.request_headers.clear(),
@@ -3595,6 +3607,7 @@ impl GatewayConfig {
                     message: "a respond route answers this redirect status without a Location, so clients go nowhere; use the \"redirect\" action".into(),
                 }),
         );
+        out.extend(forward_auth::warnings(self));
         for (i, r) in self.routes.iter().enumerate() {
             out.extend(order_warnings(
                 &r.middlewares,
@@ -4009,6 +4022,7 @@ impl Validator {
         self.geoip(c);
         self.cluster(c);
         self.api_gateway(c);
+        self.forward_auth_upstreams(c);
         // Without the AI Gateway in this build, `modules` refuses every
         // use of it with one message instead of checking the details.
         if ModuleId::AiGateway.built() {
@@ -5364,6 +5378,7 @@ impl Validator {
         use bounds::*;
         let p = format!("{p}.middlewares");
         self.api_middlewares(&p, m);
+        self.forward_auth_settings(&p, m);
         self.middleware_order(&p, m);
         if let Some(e) = &m.errors {
             self.error_pages(&format!("{p}.errors"), e);

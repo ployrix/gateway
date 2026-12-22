@@ -936,19 +936,21 @@ mod tests {
             );
             let rule: ployrix_gateway_config::Middlewares =
                 serde_json::from_value(rule).expect("a rule");
-            let compiled =
-                crate::middleware::CompiledMiddlewares::compile(&rule, None, None, None, "r", "t")
-                    .expect("compiles")
-                    .expect("some");
+            let compiled = crate::middleware::CompiledMiddlewares::compile(
+                &rule, None, None, None, None, "r", "t",
+            )
+            .expect("compiles")
+            .expect("some");
             assert!(!compiled.flat_ok(), "{name}");
         }
         // The same rule for a header that says nothing of the framing.
         let rule: ployrix_gateway_config::Middlewares =
             serde_json::from_value(json!({"request_headers": {"x-added": "x"}})).expect("a rule");
-        let compiled =
-            crate::middleware::CompiledMiddlewares::compile(&rule, None, None, None, "r", "t")
-                .expect("compiles")
-                .expect("some");
+        let compiled = crate::middleware::CompiledMiddlewares::compile(
+            &rule, None, None, None, None, "r", "t",
+        )
+        .expect("compiles")
+        .expect("some");
         assert!(compiled.flat_ok());
     }
 }

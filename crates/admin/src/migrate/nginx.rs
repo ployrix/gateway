@@ -1003,6 +1003,7 @@ fn mw(ctx: &Ctx) -> Mw {
         allow: ctx.allow.clone().unwrap_or_default(),
         compress: ctx.compress,
         basic_auth: Vec::new(),
+        forward_auth: None,
         // `burst` requests wait (or, with `nodelay`, pass at once) on top
         // of the one the rate allows: the gateway's bucket holds them all.
         rate_limit: ctx.limit_req.as_ref().and_then(|(name, burst)| {

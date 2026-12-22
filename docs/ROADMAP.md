@@ -20,11 +20,10 @@ The long-term roadmap below is built in this order. A release does not wait for 
 
 Not in the gateway today, planned before steps 6 and 7 go on, in this order:
 
-1. Forward authentication (Authelia, Authentik and other external sign-in services).
-2. CORS policies and IP deny lists (allow lists exist).
-3. Client certificates (mutual TLS) on site listeners; today only the admin connection has them.
-4. Sticky sessions by cookie; today a client can only be kept on a target by its address (`consistent_hash`).
-5. Routing by query parameter.
+1. CORS policies and IP deny lists (allow lists exist).
+2. Client certificates (mutual TLS) on site listeners; today only the admin connection has them.
+3. Sticky sessions by cookie; today a client can only be kept on a target by its address (`consistent_hash`).
+4. Routing by query parameter.
 
 Performance gate for every step: `scripts/bench.sh` against the round-3 baseline (BENCHMARKS.md). A disabled module must cost nothing measurable on the plain proxy path.
 
@@ -67,7 +66,7 @@ Engineering rules: inspect before building; extend instead of duplicating; reuse
 | HTTP caching | have: memory and disk tiers, SWR/SIE, purges, warm-up (feature `cache`) |
 | API Gateway | partial: consumers, API keys, JWT/JWKS with OIDC discovery, token introspection, browser OIDC login, quotas, per-consumer/key/subject rate limits, analytics (ADR G0011); panel screens; OpenAPI import, schema validation and developer portal missing |
 | Web Application Firewall | have as an optional hop: per-route policies to a Coraza + CRS endpoint that runs beside the gateway, with panel screens (ADR G0009) |
-| Advanced authentication | partial: basic auth (bcrypt), login guard, API keys, JWT, token introspection and browser OIDC login (api_gateway module); LDAP and forward authentication missing |
+| Advanced authentication | partial: basic auth (bcrypt), login guard, API keys, JWT, token introspection and browser OIDC login (api_gateway module), forward authentication; LDAP missing |
 | AI Gateway | partial, preview (not in the beta binaries and images; cargo feature `ai-gateway`, off by default): one OpenAI-compatible endpoint over OpenAI, Anthropic, Gemini, Ollama and compatible servers; aliases, weights, capability-checked fallbacks, token accounting, budgets with reservations, versioned prices, usage analytics, panel screens (ADR G0012); Responses API, more providers, governance missing |
 | MCP Gateway | missing (step 7) |
 | Service discovery | have: DNS names, Docker, Swarm, Consul, Nomad, Kubernetes Gateway API |
@@ -104,7 +103,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 **6. Advanced authentication and authorization**
 - JWT, JWKS caching, API keys — have (ADR G0011). JWKS discovery from OIDC metadata, token introspection (RFC 7662), OpenID Connect login for browsers (authorization code with PKCE) — have. Token refresh, RP-initiated logout at the provider, back-channel logout — missing.
-- LDAP, HMAC request signing, forward authentication, external authorization, Open Policy Agent — missing.
+- LDAP, HMAC request signing, external authorization, Open Policy Agent — missing.
 - Mutual TLS client authentication — missing (server-side TLS only).
 - Role-based access control — have for the panel, missing for routes. Tenant-specific permissions — partial (tenants own hosts and upstreams). Route-specific access policies — partial (IP allow list, countries, basic auth). Group-based authorization — missing.
 - Identity providers (Keycloak, Authentik, Authelia, Microsoft Entra ID, other OIDC) — missing.

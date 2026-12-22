@@ -2281,6 +2281,7 @@ mod modules {
                 "compress": true, "cache": {}, "browser_cache": {},
                 "api_key": {}, "jwt": {"provider": "p"}, "introspection": {"provider": "p"},
                 "oidc": {"client": "c"}, "quota": {"per_minute": 1},
+                "forward_auth": {"upstream": "u", "path": "/check"},
                 "rate_limit": {"average": 1, "burst": 1, "key": "consumer"},
                 "order": ["countries", "ip_allowlist"],
                 "disabled": ["countries", "cache", "jwt"]
@@ -2317,6 +2318,7 @@ mod modules {
             MiddlewareKind::Jwt,
             MiddlewareKind::Introspection,
             MiddlewareKind::Oidc,
+            MiddlewareKind::ForwardAuth,
             MiddlewareKind::Quota,
             MiddlewareKind::Cache,
             MiddlewareKind::BrowserCache,

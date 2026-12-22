@@ -58,6 +58,8 @@ export function usedBy(doc: Doc, section: Section, key: string): string[] {
   if (section === 'upstreams') {
     return [
       ...list(doc, 'routes').filter((r) => isObject(r.action) && r.action.upstream === key).map((r) => `route ${str(r, 'id')}`),
+      ...list(doc, 'routes').filter((r) => isObject(r.mirror) && r.mirror.upstream === key).map((r) => `route ${str(r, 'id')} (mirror)`),
+      ...list(doc, 'routes').filter((r) => isObject(r.middlewares) && isObject(r.middlewares.forward_auth) && r.middlewares.forward_auth.upstream === key).map((r) => `route ${str(r, 'id')} (forward auth)`),
       ...list(doc, 'upstreams').filter((u) => u.fallback === key).map((u) => `upstream ${str(u, 'id')} (fallback)`),
       ...(Array.isArray(doc.tcp_routes) ? doc.tcp_routes.filter(isObject).filter((r) => r.upstream === key).map((r) => `tcp route ${str(r, 'id')}`) : []),
     ];

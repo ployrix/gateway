@@ -51,6 +51,8 @@ describe('references', () => {
     expect(usedBy(doc, 'upstreams', 'app')).toEqual(['route app']);
     expect(usedBy(doc, 'listeners', 'web')).toEqual(['route app']);
     expect(usedBy(doc, 'upstreams', 'other')).toEqual([]);
+    expect(usedBy({ ...doc, routes: [{ id: 'r', mirror: { upstream: 'm' }, middlewares: { forward_auth: { upstream: 'auth' } } }] }, 'upstreams', 'auth')).toEqual(['route r (forward auth)']);
+    expect(usedBy({ ...doc, routes: [{ id: 'r', mirror: { upstream: 'm' } }] }, 'upstreams', 'm')).toEqual(['route r (mirror)']);
     expect(usedBy({ ...doc, tcp_routes: [{ id: 't', upstream: 'app', listeners: ['web'] }] }, 'upstreams', 'app')).toEqual(['route app', 'tcp route t']);
     expect(usedBy(doc, 'certificates', 'c')).toEqual([]);
   });

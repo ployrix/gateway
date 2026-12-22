@@ -568,9 +568,11 @@ impl PhpSite {
         }
         for name in headers.keys() {
             let n = name.as_str();
-            // `Proxy` would become HTTP_PROXY (httpoxy); a name with `_`
-            // could pose as another header once dashes become `_`.
-            if n == "proxy" || n.contains('_') || n == "content-type" || n == "content-length" {
+            // `Proxy` would become HTTP_PROXY (httpoxy). A name with `_`, or
+            // with `.` and the like, which PHP itself turns into `_`, could
+            // pose as another header.
+            let plain = n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if n == "proxy" || !plain || n == "content-type" || n == "content-length" {
                 continue;
             }
             let sep: &[u8] = if name == header::COOKIE { b"; " } else { b", " };

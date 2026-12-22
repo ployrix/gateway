@@ -30,10 +30,10 @@ Rapor iki bölümden oluşur: gözden geçirilecek öğeler (nerede olduklarıyl
 | Kaynak | Neyin neye dönüştüğü |
 |---|---|
 | NGINX | `upstream` blokları (ağırlıklar, `least_conn`, `ip_hash`), `server_name`, `listen ... ssl`, `location` önekleri ve `=` location'ları, `proxy_pass` (yolla birlikte: önek yeniden yazımı), `return` (durum, HTTPS yönlendirmesi, başka bir origin'e yönlendirme), `root` ve `index`, `try_files ... /index.html`, sabit `proxy_set_header` ve `add_header`, `allow ...; deny all`, `gzip on`, istemci adresi başına `limit_req` |
-| Traefik | `Host`, `PathPrefix`, `Path` ve `Method` kuralları, yük dengeleyici servisleri, `redirectScheme`, www'dan yalın ada `redirectRegex`, `stripPrefix`, özel `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), istemci adresi başına `rateLimit`, `chain` |
+| Traefik | `Host`, `PathPrefix`, `Path` ve `Method` kuralları, yük dengeleyici servisleri, `redirectScheme`, www'dan yalın ada `redirectRegex`, `stripPrefix`, özel `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), istemci adresi başına `rateLimit`, `http://` adresindeki `forwardAuth`, `chain` |
 | Caddy | host ve yol eşleştiricileri, `reverse_proxy` (`lb_policy` ile), `handle_path`, `redir`, `respond`, `root` ile `file_server`, `encode`, `header`, `basic_auth` (bcrypt) ve 443'teki sunucular için HTTP'den HTTPS'e yönlendirme |
 
-Her zaman raporlanır, asla çevrilmez: düzenli ifadeler, koşullar (`if`), adlandırılmış location'lar, arka uçlara TLS, adreslerde ya da başlıklarda değişkenler ve yer tutucular, parola dosyaları, yönlendirmeli kimlik doğrulama (forward authentication) ve TCP ile UDP.
+Her zaman raporlanır, asla çevrilmez: düzenli ifadeler, koşullar (`if`), adlandırılmış location'lar, arka uçlara TLS, adreslerde ya da başlıklarda değişkenler ve yer tutucular, parola dosyaları, NGINX ve Caddy'deki forward auth ve TCP ile UDP.
 
 ## 3. Kendiliğinden hiçbir şey açılmaz
 

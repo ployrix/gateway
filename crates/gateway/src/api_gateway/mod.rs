@@ -974,22 +974,8 @@ fn single<'a, B>(req: &'a Request<B>, name: &HeaderName) -> Result<Option<&'a He
     Ok(first)
 }
 
-/// Removes every copy of `name` the client sent, including spellings that
-/// differ only in `_` for `-` (`X_Consumer_Id`): CGI, FastCGI, WSGI and
-/// nginx with `underscores_in_headers` fold them, so an upstream would take
-/// the forged one for the gateway's. Nothing is allocated unless such a
-/// spelling is present.
 fn strip_header<B>(req: &mut Request<B>, name: &HeaderName) {
-    let headers = req.headers_mut();
-    headers.remove(name);
-    let aliases: Vec<HeaderName> = headers
-        .keys()
-        .filter(|k| crate::proxy::fold_eq(k.as_str(), name.as_str()))
-        .cloned()
-        .collect();
-    for k in aliases {
-        headers.remove(k);
-    }
+    crate::proxy::strip_header(req.headers_mut(), name);
 }
 
 /// Sets the consumer header after removing every copy the client sent.
@@ -1001,6 +987,7 @@ fn set_consumer<B>(req: &mut Request<B>, name: Option<&HeaderName>, value: &str)
     match HeaderValue::try_from(value) {
         Ok(v) if value.len() <= 256 => {
             req.headers_mut().insert(name.clone(), v);
+            crate::proxy::keep_from_connection(req.headers_mut(), std::slice::from_ref(name));
             true
         }
         _ => false,

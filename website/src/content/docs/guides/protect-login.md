@@ -83,6 +83,35 @@ Add `basic_auth` to the `admin` route's middlewares. The hash is a bcrypt hash. 
 
 Use basic auth over HTTPS only. A wrong password counts as a failed attempt for the login guard on the same route.
 
+## Optional: single sign-on with Authelia or Authentik
+
+With `forward_auth` the gateway asks a sign-in service about every request. The service is an upstream like any other, and its login page has a route of its own **without** `forward_auth`:
+
+```json
+"upstreams": [
+  {"id": "app", "tenant": "main", "targets": [{"address": "10.0.0.5:8080"}]},
+  {"id": "authelia", "tenant": "main", "targets": [{"address": "10.0.0.6:9091"}]}
+],
+"routes": [
+  {"id": "login", "tenant": "main", "listeners": ["websecure"], "hosts": ["auth.example.com"],
+   "action": {"type": "forward", "upstream": "authelia"}},
+  {"id": "app", "tenant": "main", "listeners": ["websecure"], "hosts": ["app.example.com"],
+   "middlewares": {"forward_auth": {
+     "upstream": "authelia", "path": "/api/authz/forward-auth",
+     "response_headers": ["Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email"]}},
+   "action": {"type": "forward", "upstream": "app"}}
+]
+```
+
+A visitor who is not signed in is sent to `auth.example.com` and comes back afterwards. The application receives the listed headers, for example `Remote-User`. What a visitor sends under those names is always removed.
+
+For **Authentik**, create a proxy provider in the mode "Forward auth (single application)" and:
+
+- set `path` to `/outpost.goauthentik.io/auth/traefik` and list headers such as `X-authentik-username` and `X-authentik-groups`,
+- add a second route on the protected host with `"path_prefix": "/outpost.goauthentik.io"`, to the Authentik upstream and without `forward_auth`. The sign-in returns there.
+
+The gateway talks to the service over plain HTTP, so keep it on the same host or a private network. If the service is down, visitors get `503`, never the application.
+
 ## Make sure the gateway sees real addresses
 
 If a load balancer or CDN is in front of the gateway, every client looks the same and one attacker bans everybody. Set `trusted_proxies` on the listener. See [Security settings](/configure/security/#trusted-proxies).
@@ -93,6 +122,7 @@ If a load balancer or CDN is in front of the gateway, every client looks the sam
 |---|---|
 | Nobody is ever refused | The path in `paths` is not the path the form posts to. Check it in the browser's network tab. The comparison is on the decoded path. |
 | Real users get `429` | `max_failures` is too small, or all users share one address (a proxy). |
+| `503` on a route with `forward_auth` | The sign-in service cannot be reached. The gateway's log names the address it tried. |
 | `403` for everyone on `/admin` | The `ip_allowlist` does not contain your address. Check what the gateway sees: `curl -s https://ifconfig.me`. |
 
 ## Next

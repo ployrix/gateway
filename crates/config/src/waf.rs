@@ -206,8 +206,8 @@ fn site_header_spelling(name: &str, header: &str) -> bool {
     ployrix_gateway_waf::render::is_site_header_spelling(name, header)
 }
 
-/// Header names the document's API authentication sets on requests (the
-/// consumer and e-mail headers) or reads credentials from: a site header
+/// Header names the document's authentication sets on requests (the
+/// consumer and e-mail headers, a sign-in service's) or reads credentials from: a site header
 /// of the same name would overwrite them.
 fn identity_headers(c: &GatewayConfig) -> Vec<String> {
     let mut out = Vec::new();
@@ -218,6 +218,9 @@ fn identity_headers(c: &GatewayConfig) -> Vec<String> {
         }
         for j in [&m.jwt, &m.introspection].into_iter().flatten() {
             out.extend(j.consumer_header.iter().cloned());
+        }
+        if let Some(f) = &m.forward_auth {
+            out.extend(f.response_headers.iter().cloned());
         }
         if let Some(o) = &m.oidc {
             out.extend(o.consumer_header.iter().chain(&o.email_header).cloned());

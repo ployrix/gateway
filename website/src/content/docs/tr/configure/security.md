@@ -116,6 +116,10 @@ htpasswd -nbB admin 'your password' | cut -d: -f2
 
 Çıktı yalnızca hash'tir. Basic auth'u yalnızca HTTPS üzerinden kullanın: tarayıcı parolayı her istekle gönderir.
 
+## Forward auth: route'un önünde bir giriş servisi
+
+`middlewares.forward_auth`, her isteği Authelia, Authentik ya da benzeri bir servise sorar. İstek yalnızca servis izin verirse geçer. Servis çalışmıyorsa route açık değil, kapalı kalır. Adım adım: [Giriş sayfasını koruma](/tr/guides/protect-login/#authelia-ya-da-authentik-ile-tek-oturum-açma-isteğe-bağlı). Tüm alanlar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#forward_auth).
+
 ## Ülke filtresi
 
 `middlewares.countries` ülkeye göre izin verir ya da engeller. Bir MaxMind DB ülke veritabanıyla üst düzey `geoip` bölümünü gerektirir. Engellenen istemciler `403` alır. Ayrıntılar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#countries).

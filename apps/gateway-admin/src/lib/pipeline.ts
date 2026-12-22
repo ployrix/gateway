@@ -11,7 +11,7 @@ export type AccessStep = (typeof ACCESS)[number];
 /** Every middleware a route can switch off, in the order the gateway runs them. */
 export const KINDS = [
   'ip_allowlist', 'countries', 'rate_limit', 'login_guard', 'redirect',
-  'basic_auth', 'api_key', 'jwt', 'introspection', 'oidc', 'quota',
+  'basic_auth', 'api_key', 'jwt', 'introspection', 'oidc', 'forward_auth', 'quota',
   'cache', 'request_headers', 'response_headers', 'browser_cache', 'compress', 'security_headers', 'errors',
 ] as const;
 export type Kind = (typeof KINDS)[number];
@@ -19,7 +19,7 @@ export type Kind = (typeof KINDS)[number];
 export const LABELS: Record<string, string> = {
   ip_allowlist: 'IP allow list', countries: 'Countries', rate_limit: 'Rate limit', login_guard: 'Login guard',
   redirect: 'Redirect', basic_auth: 'Basic authentication', api_key: 'API key', jwt: 'JWT',
-  introspection: 'Token introspection', oidc: 'OpenID Connect login', quota: 'Quota', cache: 'Response cache',
+  introspection: 'Token introspection', oidc: 'OpenID Connect login', forward_auth: 'Forward auth', quota: 'Quota', cache: 'Response cache',
   request_headers: 'Request headers', response_headers: 'Response headers', browser_cache: 'Browser cache',
   compress: 'Compression', security_headers: 'Security headers', errors: 'Error pages',
   request_limits: 'Request limits', scopes: 'Scopes', route_limits: 'In-flight limits', waf: 'WAF',

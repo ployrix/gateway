@@ -83,6 +83,35 @@ Yasaktan önceki durum kodları uygulamanızın verdiği cevaplardır (burada `2
 
 Basic auth'u yalnızca HTTPS üzerinden kullanın. Yanlış parola, aynı route'taki giriş koruyucusu için başarısız deneme sayılır.
 
+## Authelia ya da Authentik ile tek oturum açma (isteğe bağlı)
+
+`forward_auth` ile gateway her isteği bir giriş servisine sorar. Servis sıradan bir upstream'dir. Giriş sayfasının da **`forward_auth` olmayan** kendi route'u olur:
+
+```json
+"upstreams": [
+  {"id": "app", "tenant": "main", "targets": [{"address": "10.0.0.5:8080"}]},
+  {"id": "authelia", "tenant": "main", "targets": [{"address": "10.0.0.6:9091"}]}
+],
+"routes": [
+  {"id": "login", "tenant": "main", "listeners": ["websecure"], "hosts": ["auth.example.com"],
+   "action": {"type": "forward", "upstream": "authelia"}},
+  {"id": "app", "tenant": "main", "listeners": ["websecure"], "hosts": ["app.example.com"],
+   "middlewares": {"forward_auth": {
+     "upstream": "authelia", "path": "/api/authz/forward-auth",
+     "response_headers": ["Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email"]}},
+   "action": {"type": "forward", "upstream": "app"}}
+]
+```
+
+Giriş yapmamış ziyaretçi `auth.example.com` adresine gönderilir ve giriş yaptıktan sonra geri döner. Uygulama, listelenen başlıkları alır, örneğin `Remote-User`. Ziyaretçinin bu adlarla gönderdiği başlıklar her zaman silinir.
+
+**Authentik** için "Forward auth (single application)" modunda bir proxy provider oluşturun ve:
+
+- `path` değerini `/outpost.goauthentik.io/auth/traefik` yapın, `X-authentik-username` ve `X-authentik-groups` gibi başlıkları listeleyin,
+- korunan host'a, Authentik upstream'ine giden ve `forward_auth` içermeyen, `"path_prefix": "/outpost.goauthentik.io"` olan ikinci bir route ekleyin. Giriş işlemi bu adrese döner.
+
+Gateway servisle düz HTTP üzerinden konuşur, bu yüzden servisi aynı makinede ya da özel bir ağda tutun. Servis çalışmıyorsa ziyaretçiler `503` alır, uygulamaya asla ulaşamaz.
+
 ## Gateway'in gerçek adresleri gördüğünden emin olun
 
 Gateway'in önünde bir yük dengeleyici ya da CDN varsa tüm istemciler aynı görünür ve tek bir saldırgan herkesi yasaklatır. Listener'da (dinleyici) `trusted_proxies` ayarlayın. Bkz. [Güvenlik ayarları](/tr/configure/security/#güvenilen-proxyler).
@@ -93,6 +122,7 @@ Gateway'in önünde bir yük dengeleyici ya da CDN varsa tüm istemciler aynı g
 |---|---|
 | Hiç kimse reddedilmiyor. | `paths` içindeki path, formun gönderildiği path değil. Tarayıcının ağ sekmesinden denetleyin. Karşılaştırma çözülmüş (decoded) path üzerinden yapılır. |
 | Gerçek kullanıcılar `429` alıyor. | `max_failures` çok küçük ya da tüm kullanıcılar tek adresi paylaşıyor (bir vekil sunucu). |
+| `forward_auth` olan bir route `503` veriyor. | Giriş servisine ulaşılamıyor. Gateway'in günlüğü denediği adresi yazar. |
 | `/admin` için herkes `403` alıyor. | `ip_allowlist` sizin adresinizi içermiyor. Gateway'in ne gördüğüne bakın: `curl -s https://ifconfig.me`. |
 
 ## Sonraki adım

@@ -300,6 +300,7 @@ pub struct Metrics {
     upstream_errors: Family<UpstreamErrorLabels, Counter>,
     retries: Family<RouteOutcomeLabels, Counter>,
     mirrors: Family<RouteOutcomeLabels, Counter>,
+    forward_auth: Family<RouteOutcomeLabels, Counter>,
     target_healthy: Family<TargetLabels, Gauge>,
     connections: Family<ListenerLabels, Gauge>,
     tls_failures: Family<ListenerLabels, Counter>,
@@ -344,6 +345,7 @@ impl Metrics {
             upstream_errors: Family::default(),
             retries: Family::default(),
             mirrors: Family::default(),
+            forward_auth: Family::default(),
             target_healthy: Family::default(),
             connections: Family::default(),
             tls_failures: Family::default(),
@@ -391,6 +393,11 @@ impl Metrics {
                 "retries",
                 "Retried upstream attempts by route and reason (connect, timeout, status), and retries refused by the route's budget (budget_exhausted)",
                 m.retries.clone(),
+            );
+            r.register(
+                "forward_auth_requests",
+                "Requests a route's sign-in service was asked about, by route and outcome (allowed, refused, failed, timeout, busy)",
+                m.forward_auth.clone(),
             );
             r.register(
                 "mirror_requests",
@@ -534,6 +541,16 @@ impl Metrics {
     /// The counter for a route's retries with `outcome`.
     pub fn retry_counter(&self, route: &str, outcome: &'static str) -> Counter {
         self.retries
+            .get_or_create(&RouteOutcomeLabels {
+                route: route.to_owned(),
+                outcome,
+            })
+            .clone()
+    }
+
+    /// The counter for a route's `forward_auth` questions with `outcome`.
+    pub fn forward_auth_counter(&self, route: &str, outcome: &'static str) -> Counter {
+        self.forward_auth
             .get_or_create(&RouteOutcomeLabels {
                 route: route.to_owned(),
                 outcome,

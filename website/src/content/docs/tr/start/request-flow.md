@@ -92,7 +92,7 @@ Rotanın middleware'leri sabit bir sırayla çalışır. İsteği reddeden bir d
 |---|---|---|
 | Bağlantı | Başlık ve gövde sınırları, yalnızca güvenilen vekillerden gelen `X-Forwarded-*`. | `431`, `413`, `408` |
 | Erişim | `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, yönlendirme |
-| Kimlik doğrulama | `basic_auth`, sonra `api_key`, `jwt`, `introspection`, `oidc`'den biri | `401` |
+| Kimlik doğrulama | `basic_auth`, sonra `api_key`, `jwt`, `introspection`, `oidc`'den biri; ya da tek başına `forward_auth` | `401`, giriş sayfasına yönlendirme |
 | Yetkilendirme | Kapsamlar, kotalar, tüketiciye göre hız sınırları | `403`, `429` |
 | Sınırlar | Rotanın ve tenant'ın eşzamanlı istek sınırları | `503` |
 | Önbellek | Cevap önbellekte aranır. İsabet olursa yolculuk burada biter. | |

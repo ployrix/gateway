@@ -45,6 +45,7 @@ pub mod error_page;
 pub mod explain;
 #[cfg(feature = "hosting")]
 pub mod fastcgi;
+pub mod forward_auth;
 pub mod geoip;
 pub mod health;
 pub mod host;

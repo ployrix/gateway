@@ -30,10 +30,10 @@ The report has two parts: items to review (with where they are and why), and set
 | Source | What becomes what |
 |---|---|
 | NGINX | `upstream` blocks (weights, `least_conn`, `ip_hash`), `server_name`, `listen ... ssl`, `location` prefixes and `=` locations, `proxy_pass` (with a path: a prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin), `root` and `index`, `try_files ... /index.html`, fixed `proxy_set_header` and `add_header`, `allow ...; deny all`, `gzip on`, `limit_req` per client address |
-| Traefik | `Host`, `PathPrefix`, `Path` and `Method` rules, load-balancer services, `redirectScheme`, a `redirectRegex` from www to the bare name, `stripPrefix`, custom `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address, `chain` |
+| Traefik | `Host`, `PathPrefix`, `Path` and `Method` rules, load-balancer services, `redirectScheme`, a `redirectRegex` from www to the bare name, `stripPrefix`, custom `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address, `forwardAuth` at an `http://` address, `chain` |
 | Caddy | host and path matchers, `reverse_proxy` (with `lb_policy`), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt), and the HTTP to HTTPS redirect for servers on 443 |
 
-Always reported, never converted: regular expressions, conditions (`if`), named locations, TLS to backends, variables and placeholders in addresses or headers, password files, forward authentication, and TCP and UDP.
+Always reported, never converted: regular expressions, conditions (`if`), named locations, TLS to backends, variables and placeholders in addresses or headers, password files, forward authentication in NGINX and Caddy, and TCP and UDP.
 
 ## 3. Nothing opens by accident
 

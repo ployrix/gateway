@@ -1211,3 +1211,23 @@ async fn the_ca_bundle_is_read_again_at_every_scheduled_refresh() {
         "an oversized file keeps the old roots"
     );
 }
+
+/// A header named in the client's `Connection` is removed before the next
+/// hop: the consumer header the gateway set must not be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_cannot_have_the_consumer_header_removed_as_hop_by_hop() {
+    let up = upstream("app").await;
+    let gw = Gateway::new(None);
+    gw.apply(config(doc(up.addr, vec![], default_keys(), vec![])))
+        .await
+        .expect("apply");
+    let key = format!("Authorization: Bearer {KEY_A}");
+    let out = raw_headers(
+        &gw,
+        "keys.test",
+        "/headers",
+        &["Connection: X-Consumer-Id", &key],
+    )
+    .await;
+    assert!(out.contains("x-consumer-id: acme\n"), "{out}");
+}

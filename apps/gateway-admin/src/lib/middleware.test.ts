@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { lifetimeText, warmPathProblem, formToMiddlewares, headersToRows, ipProblem, listToMatchRows, matchFields, matchRowsToList, matchToForm, middlewareSummary, middlewareToForm, originProblem, rowsToHeaders, validateMatch, validateMiddleware } from './middleware';
+import { lifetimeText, warmPathProblem, formToMiddlewares, headersToRows, ipProblem, listToMatchRows, matchFields, matchRowsToList, matchToForm, middlewareSummary, middlewareToForm, originProblem, rowsToHeaders, validateForwardAuth, validateMatch, validateMiddleware } from './middleware';
 
 const HASH = '$2b$12$' + 'a'.repeat(53);
 const mw = {
@@ -363,5 +363,33 @@ describe('middlewareSummary marks switched-off middlewares', () => {
       middlewareSummary({ ip_allowlist: ['10.0.0.0/8'], compress: true, disabled: ['compress'] }),
     ).toBe('IP allow list, compress (off)');
     expect(middlewareSummary({ rate_limit: { average: 1 } })).toBe('rate limit');
+  });
+});
+
+describe('forward auth', () => {
+  const fa = { upstream: 'auth', path: '/check', response_headers: ['Remote-User'], timeout_ms: 900 };
+  const c = { upstreams: [{ id: 'auth', tenant: 't' }, { id: 'theirs', tenant: 'o' }], tenant: 't', apiAuth: false };
+  const form = (more: object = {}, rest: object = {}) => middlewareToForm({ forward_auth: { ...fa, ...more }, ...rest });
+
+  it('round-trips and keeps fields the panel does not know', () => {
+    const m = { forward_auth: { ...fa, future: 1 } };
+    expect(formToMiddlewares(m, middlewareToForm(m))).toEqual(m);
+    expect(formToMiddlewares(m, { ...middlewareToForm(m), fa_on: false })).toBeUndefined();
+    expect(middlewareSummary(m)).toBe('forward auth');
+  });
+  it('accepts a service of the tenant', () => {
+    expect(validateForwardAuth(form(), c)).toEqual({});
+    expect(validateForwardAuth(form({ response_headers: ['Authorization', 'X-authentik-username'] }), c)).toEqual({});
+    expect(validateForwardAuth(middlewareToForm(null), c)).toEqual({});
+  });
+  it('refuses what the gateway refuses', () => {
+    for (const upstream of ['', 'nope', 'theirs']) expect(validateForwardAuth(form({ upstream }), c).fa_upstream).toBeTruthy();
+    for (const path of ['', 'check', '/a b', '/a#b']) expect(validateForwardAuth(form({ path }), c).fa_path).toBeTruthy();
+    for (const h of [['Cookie'], ['X_Forwarded_For'], ['a:b'], ['Remote-User', 'remote_user'], ['X-Ployrix-A']]) expect(validateForwardAuth(form({ response_headers: h }), c).fa_headers).toBeTruthy();
+    expect(validateForwardAuth(form({ timeout_ms: 99 }), c).fa_timeout).toBeTruthy();
+    expect(validateForwardAuth(form({ max_in_flight: 5000 }), c).fa_max).toBeTruthy();
+    expect(validateForwardAuth(form(), { ...c, apiAuth: true }).fa_on).toBeTruthy();
+    expect(validateForwardAuth(form({}, { basic_auth: [{ username: 'a', hash: HASH }] }), c).fa_on).toBeTruthy();
+    expect(validateForwardAuth(form({}, { cache: {} }), c).fa_on).toBeTruthy();
   });
 });
