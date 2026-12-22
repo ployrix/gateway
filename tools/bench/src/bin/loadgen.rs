@@ -8,6 +8,7 @@
 //!   `LOADGEN_UNIQUE=1`       Appends unique `u=<worker>-<seq>` query param per request.
 //!   `LOADGEN_PROTO=h1|h2`    HTTP/1.1 (default) or HTTP/2 (`h2` over TLS ALPN or h2c).
 //!   `LOADGEN_TLS_CA=<pem>`   Connect via TLS 1.2/1.3 verifying server cert against `<pem>`.
+//!   `LOADGEN_TLS_CLIENT=<pem>` Client certificate and key to present (one file).
 //!   `LOADGEN_CLOSE=1`        Short-lived connections (`Connection: close` per request).
 //!   `LOADGEN_WS=1`           RFC 6455 WebSocket upgrade + masked echo frame round-trips.
 //!   `LOADGEN_EXPECT_BYTES=N` Validate exact response payload length `== N`.
@@ -20,7 +21,7 @@ use bytes::Bytes;
 use hdrhistogram::Histogram;
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -154,11 +155,22 @@ fn build_tls_connector(
     for c in certs {
         roots.add(c).expect("add CA cert");
     }
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let mut cfg = match std::env::var("LOADGEN_TLS_CLIENT") {
+        Ok(p) if !p.is_empty() => {
+            let chain = CertificateDer::pem_file_iter(&p)
+                .expect("open LOADGEN_TLS_CLIENT")
+                .map(|c| c.expect("parse client certificate"))
+                .collect();
+            let key = PrivateKeyDer::from_pem_file(&p).expect("parse client key");
+            cfg.with_client_auth_cert(chain, key)
+                .expect("client certificate and key")
+        }
+        _ => cfg.with_no_client_auth(),
+    };
     // For short-lived handshake benchmarks (`LOADGEN_CLOSE=1`), disable client
     // session resumption by default (`LOADGEN_TLS_RESUME=1` re-enables it) so
     // every connection measures a full cold asymmetric TLS 1.3 handshake.

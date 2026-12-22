@@ -487,18 +487,10 @@ impl ResolvesServerCert for SniResolver {
 pub fn provider() -> Arc<CryptoProvider> {
     #[cfg(feature = "post-quantum")]
     {
-        // Offers X25519MLKEM768 first, followed by X25519 / P-256 / P-384
-        // (matching ring's classical group priority so classical TLS 1.2/1.3
-        // clients negotiate X25519 ahead of P-384 without a retry).
-        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
-        let mut p = default_provider();
-        p.kx_groups = vec![
-            kx_group::X25519MLKEM768,
-            kx_group::X25519,
-            kx_group::SECP256R1,
-            kx_group::SECP384R1,
-        ];
-        Arc::new(p)
+        // X25519MLKEM768 first, then P-384 before X25519 and P-256: rustls'
+        // own order. A classical client that sends no P-384 share pays a
+        // retry and a slower exchange for it (ADR-G0004).
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
     #[cfg(not(feature = "post-quantum"))]
     {

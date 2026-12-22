@@ -22,3 +22,10 @@ ADR-G0002 originally selected `ring` as the default crypto provider and deferred
 - Cargo feature `post-quantum` (`rustls/aws_lc_rs` + `rustls/prefer-post-quantum`) is enabled in `default` features on `ployrix-gateway`, delivering hybrid post-quantum `X25519MLKEM768` protection and hardware-accelerated classical TLS out of the box.
 - Building with `--no-default-features` retains the pure-Rust `ring` provider path (verified continuously by `scripts/check-features.sh --locked` and `cargo nextest -p ployrix-gateway --no-default-features --test tls`) for environments without a C toolchain.
 - Outbound ACME and auxiliary control-plane clients remain compatible with the workspace lockfile without new runtime dependencies.
+
+## Amendment (2026-12-22): P-384 before X25519 for classical clients
+- rustls 0.23.48 and 0.23.49 changed the order: a server takes the strongest group both sides know (hybrid post-quantum, then P-384, then X25519 and P-256), whatever order the provider lists. The smaller curves are expected to fall first to a quantum computer; browsers are moving the same way ([Mozilla](https://blog.mozilla.org/en/mozilla/post-quantum-transition/)).
+- The gateway follows it, and `tls::provider()` no longer sets an order of its own. The "Key-Exchange Group Preference Fix" above is withdrawn.
+- Cost, for new connections of clients without X25519MLKEM768, and of every client over TLS 1.2, which has no post-quantum groups: 7,396 -> 4,591 a second and 197 -> 382 us of CPU each (`docs/BENCHMARKS.md`, "HTTPS against beta.1"), and with TLS 1.3 one more round trip when the client sent no P-384 share. Connections that are kept or offer X25519MLKEM768 do not pay it.
+- Outbound connections (ACME, upstreams over TLS) offer the same four groups; the first message now carries shares for X25519MLKEM768 and P-384 instead of X25519MLKEM768 and X25519. A server that has neither asks again, one more round trip.
+- Preferring X25519 again would need a provider without P-384. That is weaker and refuses clients that only have P-384, so it is not offered.

@@ -269,7 +269,7 @@ async fn http2_clients_are_routed_by_authority() {
 }
 
 /// With `post-quantum`, a client offering X25519MLKEM768 gets it; a
-/// classical client still connects with a classical group.
+/// classical client still connects, with P-384 before the smaller curves.
 #[cfg(feature = "post-quantum")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hybrid_post_quantum_key_exchange_is_preferred() {
@@ -307,14 +307,15 @@ async fn hybrid_post_quantum_key_exchange_is_preferred() {
     );
     #[allow(deprecated)]
     let classical = rustls::crypto::ring::default_provider();
-    let g = group(classical).await;
-    assert!(
-        matches!(
-            g,
-            Some(NamedGroup::X25519 | NamedGroup::secp256r1 | NamedGroup::secp384r1)
-        ),
-        "{g:?}"
-    );
+    // Also one that prefers X25519 and sends a share for that alone: it is
+    // asked again.
+    let mut x25519_first = classical.clone();
+    x25519_first
+        .kx_groups
+        .sort_by_key(|g| g.name() != NamedGroup::X25519);
+    for provider in [classical, x25519_first] {
+        assert_eq!(group(provider).await, Some(NamedGroup::secp384r1));
+    }
 }
 
 /// Whether a handshake for `sni` succeeds with a client trusting `roots`.

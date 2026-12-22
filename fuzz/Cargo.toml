@@ -112,3 +112,10 @@ path = "fuzz_targets/content_length.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "client_crl"
+path = "fuzz_targets/client_crl.rs"
+test = false
+doc = false
+bench = false

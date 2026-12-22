@@ -452,6 +452,39 @@ Host: the development Mac's Linux VM (arm64), shared with other work (load avera
 - Only the two rows with many paths on one host differ by more than this host's noise in speed. Memory does not depend on the load.
 - One route, seven interleaved rounds (`scripts/bench-gate.sh`): median -2.3 % requests per second at 5.1 % noise, p99 +0.2 % at 18.3 %: no difference that can be told from noise (`bench/results/2026-12-22-gwbench-1797945286.jsonl`).
 
+## HTTPS against beta.1 (2026-12-22)
+Same host and limits as above (load average 4 to 9), 64 connections, five rounds of 6 s with the order of the versions rotating; medians. `scripts/bench-matrix.sh --profile tls-h1|tls-h2|tls-short`; the last row with `LOADGEN_TLS_PROVIDER=aws-lc-pq`. No request failed.
+
+| Load | beta.1 | beta.2 | CPU per request beta.1 | beta.2 |
+|---|---:|---:|---:|---:|
+| HTTPS, HTTP/1.1, connections kept | 133,757/s | 139,959/s | 8.3 us | 8.0 us |
+| HTTPS, HTTP/2, connections kept | 83,498/s | 96,010/s | 14.7 us | 12.2 us |
+| New connection per request, client without post-quantum groups | 7,396/s (X25519) | 4,591/s (P-384) | 197 us | 382 us |
+| New connection per request, X25519MLKEM768 | 7,568/s | 6,915/s | 190 us | 220 us |
+
+- Third row: a real slowdown, in every round. Since rustls 0.23.49 the server takes P-384 before X25519 for clients that do not offer a post-quantum group; it is the stronger one and dearer to compute, and this client pays a retry for it. Kept on purpose (ADR-G0004). Kept connections do not pay it, and current browsers are in the fourth row.
+- The other rows: the rounds of the two versions overlap or differ by less than this host's noise.
+- Raw: `bench/results/2026-12-22-gwmat-tls-*`.
+
+## Soak of the access settings, 120 minutes, twice (2026-12-22)
+`scripts/soak-access.py` (method in the script's header): one gateway limited to 2 CPUs with 2,000 routes, five HTTPS loads at once for 50 s of every minute, another document applied every 20 s that revokes a client certificate or gives it back, and backend b2 restarted every 10 minutes (minute 7, 17, 27...). Same host as above, shared with other work. The first run found a fault; the second is the fixed build.
+
+| Load | Requests, run 1 / run 2 | Errors | p99 median, run 1 / run 2 | p99 worst minute |
+|---|---:|---:|---:|---:|
+| Client certificates, connections kept, 1,000 req/s | 5,996,577 / 5,996,276 | 0 / 0 | 1.15 / 1.66 ms | 25.0 / 32.8 ms |
+| Client certificates, new connection each, 100 req/s | 599,003 / 599,038 | 0 / 0 | 2.09 / 3.05 ms | 35.7 / 41.9 ms |
+| Forward auth, HTTP/2, 1,000 req/s | 5,996,131 / 5,995,374 | 0 / 0 | 1.69 / 2.61 ms | 32.5 / 41.9 ms |
+| Sticky sessions, CORS, IP deny list, query condition, 2,000 req/s | 11,991,544 / 11,991,460 | 12 / 5 | 1.15 / 1.77 ms | 22.8 / 23.8 ms |
+| Last of 2,000 paths, HTTP/2, 2,000 req/s | 11,989,020 / 11,988,523 | 0 / 0 | 1.20 / 1.65 ms | 14.7 / 17.6 ms |
+
+- No timeout in either run. Every error fell in a minute in which b2 was restarted (run 1: 87, 107, 117; run 2: 7).
+- Fault found by run 1: in 36 of its 120 minutes a certificate just revoked was still let in at the check after the reload. Reproduced under the same load without the soak: the reload had been skipped because the document read as cut off, exactly at the length of the document before it. The file was whole a moment later. It is mounted from a macOS folder, where a replaced file can show the old length briefly; without load, 237 reloads had none of this. Run 1 did not keep the gateway's warnings, so for its 36 minutes this cause is inferred.
+- The gateway now reads such a file again for up to 1.5 s, and reports a reload that still fails in `/status` and the metrics. Run 2: 240 reloads, 6 needed a second reading, none skipped, no wrong answer in 120 minutes.
+- Memory (RSS, minute 1 / minute 120 / highest): 27.9 / 28.4 / 35.9 MiB in run 1, 28.4 / 27.7 / 29.9 MiB in run 2. Open files 140 to 145 and 156 to 147; 19 after the load in both.
+- Shutdown on SIGTERM within a second, status 0, no panic and no `ERROR` line in both.
+- p99 was higher in run 2. The host's other load was not controlled, so the two runs do not show whether the fix has a part in it; it only runs on a reload.
+- Raw: `bench/results/2026-12-22-gwasoak-1797955764.jsonl` (run 1), `bench/results/2026-12-22-gwasoak-1797966598.jsonl` (run 2).
+
 ## Noise and limits
 - The direct baseline moved between 216 k and 311 k req/s across rounds, and the gateway between 67 k and 99 k: the VM, the load generator and the proxies share one machine. Compare medians, not single rounds; differences under about 30 % are not meaningful on this setup.
 - The early runs above were HTTP only; TLS, HTTP/2, WebSocket, cache and reload are measured in the release-candidate section.

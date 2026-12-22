@@ -16,7 +16,12 @@ Before you update:
 - A document with thousands of routes takes 14 to 23 % less memory than with beta.1 (docs/BENCHMARKS.md). Counters of a route are made when its first request comes.
 
 ### Deployment
+- A reload (SIGHUP) that finds an unusable file reads it again for 1.5 s before it is given up. Under Docker on a Mac the shared folder sometimes showed a new file cut to the old one's length; the reload was skipped with a warning, and the old document, with a certificate it still let in, stayed until the next signal.
+- A reload given up because its file cannot be read or is not valid is counted as `rejected` and shown as `last_rejected` in `/status`; it was only in the log.
 - The Compose file bounds the container's log (5 files of 20 MB) and its number of processes.
+
+### TLS
+- A client that offers no post-quantum key exchange now gets P-384 before X25519 and P-256, as rustls 0.23.49 decides: the stronger group. Such a client's new connections cost about twice the CPU (docs/BENCHMARKS.md); kept connections and current browsers (X25519MLKEM768) are not affected.
 
 ### Access log
 - Security: the file written with `--access-log-file` kept query strings, although the guide said it did not. Password reset and sign-in links carry their secret there. They are left out now; `--access-log-query` keeps them for tools that need them.

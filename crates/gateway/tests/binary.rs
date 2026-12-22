@@ -32,6 +32,10 @@ impl Proc {
 }
 
 fn spawn(dir: &TempDir, admin: SocketAddr) -> Proc {
+    spawn_logging(dir, admin, "warn", Stdio::null())
+}
+
+fn spawn_logging(dir: &TempDir, admin: SocketAddr, filter: &str, log: Stdio) -> Proc {
     let token = dir.path().join("token");
     std::fs::write(&token, TOKEN).expect("token");
     let child = Command::new(env!("CARGO_BIN_EXE_ployrix-gateway"))
@@ -45,8 +49,8 @@ fn spawn(dir: &TempDir, admin: SocketAddr) -> Proc {
         .arg(&token)
         .arg("--drain-seconds")
         .arg("5")
-        .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
+        .env("RUST_LOG", filter)
+        .stdout(log)
         .stderr(Stdio::inherit())
         .spawn()
         .expect("start the gateway binary");
@@ -261,10 +265,25 @@ async fn serves_reloads_and_falls_back_to_last_known_good() {
     assert!(body.contains("routes[0].hosts[0]"), "{body}");
     assert_eq!(c.get("h.test", "/").await.1, "green");
 
-    // SIGHUP with a corrupt file: refused, still serving.
-    std::fs::write(&cfg_path, b"{ not json").expect("write");
+    // SIGHUP with a corrupt file: refused and reported, still serving.
+    let before = admin_get(admin, "/status", Some(TOKEN)).await.1;
+    let refused = |s: &str| {
+        serde_json::from_str::<serde_json::Value>(s).expect("json")["last_rejected"].clone()
+    };
+    std::fs::write(&cfg_path, br#"{"version": "s3cret-value"}"#).expect("write");
     gw.signal("-HUP");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut told = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = admin_get(admin, "/status", Some(TOKEN)).await.1;
+        if refused(&now) != refused(&before) {
+            assert!(now.contains("not valid JSON"), "{now}");
+            assert!(!now.contains("s3cret-value"), "{now}");
+            told = true;
+            break;
+        }
+    }
+    assert!(told, "/status does not report the reload");
     assert_eq!(c.get("h.test", "/").await.1, "green");
 
     // Restart with the corrupt file: the last known good document (green,
@@ -294,6 +313,66 @@ async fn serves_reloads_and_falls_back_to_last_known_good() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(switched, "SIGHUP did not apply the new file");
+}
+
+/// The signal arrives while only the first part of the file can be read.
+/// It is read again; a document applied meanwhile is newer and stays; and
+/// waiting for the file does not hold up a shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_reads_a_file_again_that_is_not_whole_yet() {
+    let dir = TempDir::new("half");
+    let (blue, green) = (upstream("blue").await, upstream("green").await);
+    let (web, admin) = (free_port(), free_port());
+    let path = dir.path().join("gateway.json");
+    let bytes = |to, rev| serde_json::to_vec(&doc(web, to, rev)).expect("json");
+    std::fs::write(&path, bytes(blue.addr, "1")).expect("write");
+    let log = dir.path().join("log");
+    let out = std::fs::File::create(&log).expect("log");
+    let mut gw = spawn_logging(&dir, admin, "warn,ployrix_gateway=info", out.into());
+    wait_ready(admin).await;
+    let c = HttpClient::new(web);
+    let count = |what: &str| {
+        let text = std::fs::read_to_string(&log).expect("log");
+        text.matches(what).count()
+    };
+    let logged = async |what: &str, times: usize| {
+        for _ in 0..500 {
+            if count(what) >= times {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("not logged {times} times: {what}");
+    };
+
+    let new = bytes(green.addr, "2");
+    std::fs::write(&path, &new[..new.len() - 20]).expect("write");
+    gw.signal("-HUP");
+    logged("reading it again", 1).await;
+    assert_eq!(c.get("h.test", "/").await.1, "blue");
+    std::fs::write(&path, &new).expect("write");
+    logged("configuration applied", 2).await;
+    assert_eq!(c.get("h.test", "/").await.1, "green");
+
+    std::fs::write(&path, b"{").expect("write");
+    let before = count("reading it again");
+    gw.signal("-HUP");
+    logged("reading it again", before + 1).await;
+    let (code, body) = admin_put(admin, &doc(web, blue.addr, "api")).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    std::fs::write(&path, &new).expect("write");
+    logged("reload given up", 1).await;
+    assert_eq!(c.get("h.test", "/").await.1, "blue");
+
+    std::fs::write(&path, b"{").expect("write");
+    let before = count("reading it again");
+    gw.signal("-HUP");
+    logged("reading it again", before + 1).await;
+    gw.signal("-TERM");
+    let ended = tokio::task::spawn_blocking(move || gw.0.wait().expect("wait"));
+    assert!(ended.await.expect("join").success());
+    let text = std::fs::read_to_string(&log).expect("log");
+    assert!(!text.contains("reload skipped"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

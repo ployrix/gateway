@@ -1039,6 +1039,35 @@ impl Gateway {
         self.apply_if(cfg, None).await
     }
 
+    /// Counts and reports a reload whose document could not even be read,
+    /// like one that was refused: `/status` and the metrics would otherwise
+    /// show nothing of it. Not reported when the generation is no longer
+    /// `since`: a newer document is live, which this one says nothing about.
+    pub async fn reload_failed(&self, why: &str, since: Option<u64>) {
+        let mut st = self.control.lock().await;
+        if since.is_some_and(|g| g != st.generation) {
+            return;
+        }
+        // A JSON error quotes the value it stumbled over, which can be a
+        // secret; the panel shows this to people who may not see those.
+        let message = match why.rfind(" at line ") {
+            Some(at) => format!(
+                "the configuration file is not valid JSON for the schema{}; the log says why",
+                &why[at..]
+            ),
+            None => why.to_owned(),
+        };
+        self.plane.metrics.reload(false, st.generation);
+        st.last_rejected = Some(Rejection {
+            at_unix: now_unix(),
+            revision: None,
+            errors: vec![ployrix_gateway_config::ConfigError {
+                path: String::new(),
+                message,
+            }],
+        });
+    }
+
     /// As [`Self::apply`], but only when the running generation is
     /// `expected` (checked under the same lock as the swap, so two writers
     /// that read the same state cannot both win). `None`: no precondition.

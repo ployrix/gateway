@@ -7,6 +7,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use ployrix_gateway::Gateway;
 use ployrix_gateway::admin::{self, AdminToken};
 use ployrix_gateway::config::GatewayConfig;
+use ployrix_gateway::control::ApplyError;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -520,6 +521,34 @@ fn check_config(path: &PathBuf) -> Result<String, String> {
 fn read_config(path: &PathBuf) -> Result<GatewayConfig, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     GatewayConfig::from_json(&bytes).map_err(|e| e.to_string())
+}
+
+/// A reload under way. A file that cannot be used is read again a few times
+/// before the reload is given up: it may still be being written, and a
+/// folder shared into a container from another system can show a new file
+/// cut to the length of the one it replaced for a moment. The signal comes
+/// once; without this the old document (and whom it lets in) would stay
+/// until the next one.
+#[derive(Clone, Copy)]
+struct Reload {
+    at: tokio::time::Instant,
+    /// How many more times the file is read after this one.
+    left: u32,
+    /// Set from the second reading on: the generation the signal came in. A
+    /// document applied since (through the admin API) is newer than it.
+    since: Option<u64>,
+}
+
+impl Reload {
+    const PAUSE: Duration = Duration::from_millis(500);
+
+    fn now() -> Self {
+        Self {
+            at: tokio::time::Instant::now(),
+            left: 3,
+            since: None,
+        }
+    }
 }
 
 /// Raises the process's limit on open files (the soft `RLIMIT_NOFILE`) to
@@ -1322,13 +1351,25 @@ async fn run(
     let mut hup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    let mut reload: Option<Reload> = None;
     loop {
         tokio::select! {
             _ = hup.recv() => match &args.config {
                 Some(_) if args.kubernetes.is_some() => {
                     tracing::info!("SIGHUP ignored: the configuration comes from the cluster");
                 }
-                Some(path) => match read_config(path) {
+                Some(_) => reload = Some(Reload::now()),
+                None if !args.proxies.is_empty() => {
+                    tracing::info!("SIGHUP ignored: the configuration comes from --proxy");
+                }
+                None => tracing::info!("SIGHUP ignored: no --config file"),
+            },
+            // The signals below are heard between two readings.
+            () = tokio::time::sleep_until(reload.map_or_else(tokio::time::Instant::now, |r| r.at)),
+                if reload.is_some() =>
+            {
+                let (Some(this), Some(path)) = (reload.take(), &args.config) else { continue };
+                match read_config(path) {
                     #[cfg(feature = "docker")]
                     Ok(cfg) if docker_base_tx.is_some() => {
                         // The provider merges the new file with the containers.
@@ -1336,14 +1377,34 @@ async fn run(
                             let _ = tx.send(v);
                         }
                     }
-                    Ok(cfg) => { let _ = gw.apply(cfg).await; }
-                    Err(e) => tracing::warn!(error = %e, "reload skipped; previous configuration stays live"),
-                },
-                None if !args.proxies.is_empty() => {
-                    tracing::info!("SIGHUP ignored: the configuration comes from --proxy");
+                    Ok(cfg) => {
+                        if let Err(e @ ApplyError::Stale { .. }) = gw.apply_if(cfg, this.since).await {
+                            tracing::warn!(error = %e, "reload given up: another configuration was applied while the file was read again");
+                        }
+                    }
+                    Err(e) if this.left > 0 => {
+                        tracing::info!(error = %e, "the configuration file cannot be used; reading it again");
+                        let since = match this.since {
+                            Some(g) => Some(g),
+                            None => Some(gw.status().await.generation),
+                        };
+                        reload = Some(Reload {
+                            at: tokio::time::Instant::now() + Reload::PAUSE,
+                            left: this.left - 1,
+                            since,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reload skipped; previous configuration stays live");
+                        let since = this.since;
+                        // Containers that come and go raise the generation
+                        // too; that says nothing about the file.
+                        #[cfg(feature = "docker")]
+                        let since = since.filter(|_| docker_base_tx.is_none());
+                        gw.reload_failed(&e, since).await;
+                    }
                 }
-                None => tracing::info!("SIGHUP ignored: no --config file"),
-            },
+            }
             _ = term.recv() => break,
             _ = int.recv() => break,
         }

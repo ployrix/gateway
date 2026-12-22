@@ -702,6 +702,52 @@ mod tests {
         }
     }
 
+    /// `s` as a browser or a script might send it: `how` says for each byte
+    /// whether it is escaped, and in which case. A `=` may stay as it is in
+    /// a value.
+    fn encoded(s: &str, how: &[u8]) -> String {
+        s.bytes()
+            .zip(how.iter().cycle())
+            .map(|(b, how)| match (b, how) {
+                (b' ', 0) => "+".into(),
+                (b'a'..=b'z' | b'=', 0) => char::from(b).to_string(),
+                (_, 1) => format!("%{b:02x}"),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        /// A condition fits exactly the queries that carry its parameter,
+        /// however it is encoded and whatever stands around it.
+        #[test]
+        fn a_query_condition_fits_what_was_sent(
+            sent in proptest::collection::vec(("[ab%&=+ é]{0,3}", "[ab%&=+ é]{0,3}"), 0..12),
+            asked in ("[ab%&=+ é]{0,3}", "[ab%&=+ é]{0,3}"),
+            how in proptest::collection::vec(0..3u8, 1..6),
+            // Its names have a letter no other has.
+            noise in proptest::collection::vec("(z[ab%=+]{0,3})?", 0..4),
+        ) {
+            let pairs: Vec<_> = sent
+                .iter()
+                .map(|(n, v)| {
+                    let name = encoded(n, &how).replace('=', "%3D");
+                    format!("{name}={}", encoded(v, &how))
+                })
+                .collect();
+            let raw = pairs.join("&");
+            // Other parameters, also badly encoded ones, change nothing.
+            let noisy = format!("{}&{raw}&{}", noise.join("&"), noise.join("&"));
+            for raw in [raw, noisy] {
+                let q = Query::new(Some(&raw));
+                for (n, v) in sent.iter().chain([&asked]) {
+                    let there = sent.iter().any(|(a, b)| (a, b) == (n, v));
+                    proptest::prop_assert_eq!(q.has(&condition(n, v)), there, "{:?} {:?} in {}", n, v, raw);
+                }
+            }
+        }
+    }
+
     fn found<'a>(r: &'a Router, host: &str, path: &str) -> Option<&'a str> {
         r.find(
             host,
