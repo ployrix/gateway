@@ -144,7 +144,7 @@ A `422` answer lists the errors with their paths. Send `X-Expected-Generation: <
 | `--drain-seconds <n>` | How long open connections may finish on shutdown. Default 30. |
 | `--log-format <text\|json>` | Default `text`. `RUST_LOG` sets the filter (default `info`). |
 | `--access-log-file <file>` | One JSON object per request. |
-| `--healthcheck` | As the first option: ask a running gateway's `/healthz` and exit `0` (healthy) or `1`. |
+| `--healthcheck` | As the first option: ask a running gateway's `/healthz` and exit `0` (healthy) or `1`. With `--ready`: `/readyz`. |
 | `--version`, `--help` | Version and usage. |
 
 The full flag list is in the [reference](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#14-command-line-flags) and in `ployrix-gateway --help`.

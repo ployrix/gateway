@@ -2478,7 +2478,7 @@ ployrix-gateway [options]
 | `--otlp-sample <ratio>` | Share of new traces recorded, 0 to 1 (default 1). |
 | `--otlp-service-name <name>` | `service.name` of the spans (default `ployrix-gateway`); 1-128 printable characters. |
 | `--otlp-headers-file <file>` | `Name: value` lines sent to the collector (credentials). Needs `--otlp-endpoint`. A regular file of at most 64 KiB; one that group or others can read is used with a warning. |
-| `--kubernetes-controller <name>` | Serve the cluster's Gateway API objects for GatewayClasses with this `controllerName`. Needs `--state-dir`; `--config` is then only the template for limits, resolver, cache, ACME. Build option: feature `kubernetes`. |
+| `--kubernetes-controller <name>` | Serve the cluster's Gateway API objects for GatewayClasses with this `controllerName`. Needs `--state-dir`; `--config` is then only the template for limits, resolver, cache, ACME. When the cluster cannot be read at start (no answer within 2 minutes, a listing refused, no Gateway API CRDs), the reason is logged and the start is tried again every 10 s; a last known good document stays live meanwhile, and without one `/readyz` answers 503. Build option: feature `kubernetes`. |
 | `--kubernetes-bind <ip>` | Address Gateway listeners bind (default `0.0.0.0`). |
 | `--kubernetes-no-status` | Do not write status to Gateway API objects. |
 | `--version` | Print the version and exit. |

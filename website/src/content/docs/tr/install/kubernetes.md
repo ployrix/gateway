@@ -125,7 +125,7 @@ Bu, namespace'i, Deployment'ı, Service'i, RBAC'ı ve GatewayClass'ı kaldırır
 - Tüm Gateway'ler için toplamda en fazla 32 port; yönetim API'sinin portu asla. Bunun ötesindeki listener'lar reddedilir (`PortUnavailable`).
 - `*.example.com` tam olarak bir etikete (label) uyar.
 - `RequestHeaderModifier.add` var olan bir değere eklemek yerine onu değiştirir.
-- İzlenen her tür bir kez listelenene kadar hiçbir şey uygulanmaz. O zamana kadar son geçerli belge sunulur.
+- İzlenen her tür bir kez listelenene kadar hiçbir şey uygulanmaz. O zamana kadar son geçerli belge sunulur. Bu 2 dakikadan uzun sürerse nedeni günlüğe yazılır ve başlangıç yeniden denenir; son geçerli belge yoksa pod o zamana kadar hazır sayılmaz.
 - Yüklenemeyen bir TLS Secret, o listener'ı `ResolvedRefs=False` ile kapalı bırakır. 256 KiB'tan büyük TLS Secret'lar dışarıda bırakılır.
 - Birkaç kopya aynı durumu hesaplar; başka bir denetleyicinin yaptığı değişiklik yeniden okunur, hiçbir zaman üzerine yazılmaz.
 - Başka bir namespace'teki rota, yalnızca Gateway listener'ının `allowedRoutes` ayarı o namespace'e izin veriyorsa kabul edilir (varsayılan, Gateway'in kendi namespace'idir).
@@ -141,3 +141,4 @@ Desteklenen nesneler ve alanlar [COMPATIBILITY.md](https://github.com/ployrix/ga
 | Bir host için `404` | Rotanın `parentRefs` ya da `allowedRoutes` ayarları eşleşmiyor. |
 | Bir portta hiçbir şey dinlemiyor | Service o portu listelemiyor. |
 | `503` | Service'in hazır uç noktası yok. |
+| Pod'lar hazır olmuyor | Küme okunamıyor. Günlük nedenini yazar (`Kubernetes controller could not start`): API sunucusu cevap vermiyor, manifestteki RBAC uygulanmamış ya da CRD'ler eksik. |

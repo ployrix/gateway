@@ -273,6 +273,7 @@ async fn gateway_api_objects_are_served_and_get_status() {
         },
         state_dir: state.path().to_path_buf(),
         write_status: true,
+        start_limit: ployrix_gateway::kubernetes::START_LIMIT,
     };
     let task = tokio::spawn(k8s::run(client.clone(), settings, gw.clone()));
 
@@ -496,6 +497,7 @@ async fn tcp_and_tls_passthrough_routes_are_served_and_get_status() {
         },
         state_dir: state.path().to_path_buf(),
         write_status: true,
+        start_limit: ployrix_gateway::kubernetes::START_LIMIT,
     };
     let task = tokio::spawn(k8s::run(client.clone(), settings, gw.clone()));
 

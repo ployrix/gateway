@@ -194,7 +194,7 @@ Consul ve Nomad servisleri de etiketlerle (tag) aynı şekilde çalışır: bkz.
 İmajda kabuk yoktur, bu yüzden gateway kendini denetler:
 
 ```bash
-ployrix-gateway --healthcheck [--admin <addr> | --admin-socket <path>]
+ployrix-gateway --healthcheck [--ready] [--admin <addr> | --admin-socket <path>]
 ```
 
 Çalışan gateway'e 3 saniye içinde bir kez `GET /healthz` sorar. 200 cevabında `0`, aksi halde `1` ile çıkar. Bayrak verilmezse `127.0.0.1:9901` adresine sorar.

@@ -157,6 +157,24 @@ spec:
           lifecycle:
             preStop:
               sleep: { seconds: 5 }
+          # The admin API stays on the pod's loopback, so the gateway asks
+          # itself. Ready: a configuration is applied (the cluster was read,
+          # or the last known good one is served); a pod that is not gets no
+          # traffic. Both leave room for a pod that is slow under load:
+          # restarting it, or moving its load to the others, makes that
+          # worse.
+          livenessProbe:
+            exec:
+              command: ["/ployrix-gateway", "--healthcheck"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command: ["/ployrix-gateway", "--healthcheck", "--ready"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 6
           ports:
             - { name: http, containerPort: 80 }
             - { name: https, containerPort: 443 }

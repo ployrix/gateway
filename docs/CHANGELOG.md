@@ -6,6 +6,10 @@
 - With `--kubernetes-controller`, `PUT /config` is refused (409), as the guide already said. It was applied, and stayed live until the cluster led to another configuration.
 - With `--docker`, the refusal holds from the admin API's first request on: one that came in while the gateway was starting could still be applied. Both needed the admin token.
 
+### Kubernetes start and probes
+- A cluster that cannot be read no longer leaves the gateway waiting without a word. The first listing has 2 minutes; then the log says why (no answer, or a kind the service account may not list) and the start is tried again every 10 s. A last known good document stays live meanwhile. An API that is unreachable or without the CRDs at start used to end the process, and is now retried the same way.
+- `--healthcheck --ready` asks `/readyz`. `deploy/kubernetes/ployrix-gateway.yaml` has the liveness and readiness probes that DOCKER.md described; a pod without a configuration gets no traffic.
+
 ### Container image
 - The release image could not start (`exec: "/ployrix-gateway": permission denied`): the release workflow brings the binary through an artifact download, which drops the execute bit, and the Dockerfile kept the mode it was given. The Dockerfile now sets the binary's mode itself (not the CA bundle's: `--chmod` would also give `/etc` that mode, and the gateway could no longer read its configuration). Local `scripts/build-image.sh` builds were not affected.
 - The release builds the amd64 image first and runs it before anything is pushed: it must report the tag's version, then, unprivileged with `deploy/examples/minimal.json` mounted, pass its own health check.

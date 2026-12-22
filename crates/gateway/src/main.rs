@@ -61,7 +61,8 @@ Options:
   --check-config <file>      validate a configuration and load its certificates, then exit
                              (0: usable, 1: not); nothing is bound or written
   --healthcheck              as the first option: ask a running gateway's admin API for
-                             /healthz within 3 s and exit (0: healthy, 1: not); with
+                             /healthz within 3 s and exit (0: healthy, 1: not); --ready
+                             asks /readyz (a configuration is applied); with
                              --admin <addr> (default 127.0.0.1:9901) or --admin-socket
                              <path>; plain HTTP or the socket, not an admin API with TLS
   --state-dir <dir>          keeps last-known-good.json (used when --config is broken)
@@ -588,9 +589,9 @@ fn soft_limit_in(limits: &str) -> Option<&str> {
 /// Time for the whole probe of `--healthcheck`.
 const HEALTHCHECK_LIMIT: Duration = Duration::from_secs(3);
 
-/// `ployrix-gateway --healthcheck [--admin <addr> | --admin-socket <path>]`:
-/// one `GET /healthz` of a running gateway's admin API, over plain HTTP
-/// or its Unix socket. Exit status 0 when the answer is 200, else 1 with
+/// `ployrix-gateway --healthcheck [--ready] [--admin <addr> | --admin-socket <path>]`:
+/// one `GET /healthz` (`/readyz` with `--ready`) of a running gateway's
+/// admin API, over plain HTTP or its Unix socket. Exit status 0 when the answer is 200, else 1 with
 /// one line on standard error. Reads no configuration and no state
 /// directory, so it runs as a container's health probe in an image that
 /// holds nothing but this binary. An admin listener with TLS
@@ -602,8 +603,13 @@ fn healthcheck(args: &[String]) -> ExitCode {
         Socket(PathBuf),
     }
     let mut target = Target::Tcp(SocketAddr::from(([127, 0, 0, 1], 9901)));
+    let mut path = "/healthz";
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        if flag == "--ready" {
+            path = "/readyz";
+            continue;
+        }
         let parsed = match (flag.as_str(), it.next()) {
             ("--admin", Some(v)) => v
                 .parse()
@@ -616,7 +622,7 @@ fn healthcheck(args: &[String]) -> ExitCode {
                     .to_owned(),
             ),
             _ => Err(format!(
-                "--healthcheck takes --admin <addr> or --admin-socket <path>, not {flag}"
+                "--healthcheck takes --ready, --admin <addr> or --admin-socket <path>, not {flag}"
             )),
         };
         match parsed {
@@ -637,16 +643,16 @@ fn healthcheck(args: &[String]) -> ExitCode {
                 Ok(s)
             })
             .map_err(|e| e.to_string())
-            .and_then(|s| healthz(s, deadline)),
+            .and_then(|s| probe(path, s, deadline)),
         #[cfg(unix)]
-        Target::Socket(path) => std::os::unix::net::UnixStream::connect(path)
+        Target::Socket(file) => std::os::unix::net::UnixStream::connect(file)
             .and_then(|s| {
                 s.set_read_timeout(limit)?;
                 s.set_write_timeout(limit)?;
                 Ok(s)
             })
             .map_err(|e| e.to_string())
-            .and_then(|s| healthz(s, deadline)),
+            .and_then(|s| probe(path, s, deadline)),
         #[cfg(not(unix))]
         Target::Socket(_) => Err("--admin-socket needs a Unix system".to_owned()),
     };
@@ -657,19 +663,23 @@ fn healthcheck(args: &[String]) -> ExitCode {
     match probed {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("unhealthy: GET /healthz at {at}: {e}");
+            eprintln!("unhealthy: GET {path} at {at}: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
-/// Asks `stream` for `/healthz`; `Ok` when the status is 200.
-fn healthz(
+/// Asks `stream` for `path`; `Ok` when the status is 200.
+fn probe(
+    path: &str,
     mut stream: impl std::io::Read + std::io::Write,
     deadline: std::time::Instant,
 ) -> Result<(), String> {
     stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .map_err(|e| e.to_string())?;
     // `HTTP/1.1 200`: the status line's first twelve bytes say it all.
     let mut head = [0u8; 12];
@@ -1356,8 +1366,12 @@ mod kubernetes {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    /// Pause before the controller is started again.
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// Connects to the cluster and runs the controller in the background.
-    /// A missing API or Gateway API CRDs end the process.
+    /// A cluster that cannot be read (no answer, no Gateway API CRDs, a
+    /// listing refused) is logged and tried again.
     pub async fn start(
         gw: Arc<Gateway>,
         controller_name: String,
@@ -1387,13 +1401,9 @@ mod kubernetes {
             },
             state_dir,
             write_status,
+            start_limit: k8s::START_LIMIT,
         };
-        tokio::spawn(async move {
-            if let Err(e) = k8s::run(client, settings, gw).await {
-                tracing::error!(error = %e, "Kubernetes controller stopped");
-                std::process::exit(1);
-            }
-        });
+        tokio::spawn(k8s::serve(client, settings, gw, RETRY));
         Ok(())
     }
 }

@@ -169,7 +169,7 @@ The image is `FROM scratch`: the gateway and nothing else, no shell and no
 HTTP client. The gateway therefore probes itself:
 
 ```text
-ployrix-gateway --healthcheck [--admin <addr> | --admin-socket <path>]
+ployrix-gateway --healthcheck [--ready] [--admin <addr> | --admin-socket <path>]
 ```
 
 asks the admin API of the running gateway for `GET /healthz` once, within
@@ -184,7 +184,7 @@ The image declares this as its `HEALTHCHECK` (every 30 s, 5 s limit, three
 failures in a row make the container `unhealthy`), which fits the image's
 default command (`--admin 127.0.0.1:9901`). `/healthz` says the process is
 up and answering; whether a configuration is being served is `/readyz`,
-for a probe from outside. When the container is started with another admin
+which `--healthcheck --ready` asks instead. When the container is started with another admin
 address, say so in the check, or turn it off where there is no admin
 listener it could reach (`--admin off` without a socket):
 
@@ -205,10 +205,9 @@ services:
       # or, with no admin listener at all:  disable: true
 ```
 
-On Kubernetes the image's `HEALTHCHECK` is ignored; the manifests use HTTP
-probes of `/healthz` (liveness) and `/readyz` (readiness)
-(`deploy/kubernetes/ployrix-gateway.yaml`). Where the admin API is bound to
-loopback or a socket inside the pod, an exec probe does the same:
+On Kubernetes the image's `HEALTHCHECK` is ignored. The admin API is bound
+to loopback inside the pod, where the node cannot reach it, so the manifest
+(`deploy/kubernetes/ployrix-gateway.yaml`) uses exec probes:
 
 ```yaml
 livenessProbe:
@@ -216,6 +215,13 @@ livenessProbe:
     command: ["/ployrix-gateway", "--healthcheck"]
   periodSeconds: 10
   timeoutSeconds: 5
+  failureThreshold: 6
+readinessProbe:
+  exec:
+    command: ["/ployrix-gateway", "--healthcheck", "--ready"]
+  periodSeconds: 5
+  timeoutSeconds: 5
+  failureThreshold: 6
 ```
 
 Keep the admin address private either way: bind it to loopback, a socket

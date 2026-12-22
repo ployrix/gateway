@@ -81,10 +81,10 @@ Docker ya da Kubernetes sağlayıcı rotaları yapılandırmayı yönetirken `PU
 Kapsayıcı imajında kabuk yoktur; bu yüzden gateway kendine sorabilir:
 
 ```bash
-ployrix-gateway --healthcheck [--admin <addr> | --admin-socket <path>]
+ployrix-gateway --healthcheck [--ready] [--admin <addr> | --admin-socket <path>]
 ```
 
-`/healthz` 200 ile cevap verirse `0`, aksi halde `1` ile çıkar. Bkz. [Docker ve Compose](/tr/install/docker/#sağlık-kontrolü).
+`/healthz` 200 ile cevap verirse `0`, aksi halde `1` ile çıkar. `--ready` ile `/readyz` adresine sorar: bir yapılandırma uygulandı mı? Bkz. [Docker ve Compose](/tr/install/docker/#sağlık-kontrolü).
 
 ## TLS ve karşılıklı TLS
 

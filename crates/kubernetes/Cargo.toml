@@ -24,3 +24,6 @@ k8s-openapi = { workspace = true, optional = true }
 [features]
 # The controller that watches a cluster (kube client, rustls with ring).
 controller = ["dep:thiserror", "dep:tracing", "dep:tokio", "dep:futures", "dep:kube", "dep:k8s-openapi"]
+
+[dev-dependencies]
+rustls.workspace = true

@@ -74,7 +74,15 @@ pub struct Settings {
     pub state_dir: PathBuf,
     /// Write status to GatewayClasses, Gateways and routes.
     pub write_status: bool,
+    /// How long the first listing of everything watched may take: [`run`]
+    /// gives up after it ([`START_LIMIT`]).
+    pub start_limit: Duration,
 }
+
+/// Time for the cluster's first full listing. Generous for a large
+/// cluster; an API server that never answers, or a listing the service
+/// account may not make, does not get better by waiting longer.
+pub const START_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -84,6 +92,10 @@ pub enum Error {
     MissingCrd(String),
     #[error("Kubernetes API: {0}")]
     Kube(#[from] kube::Error),
+    #[error(
+        "the cluster was not listed within {limit:?}; still missing: {missing} (does the API server answer, and may the service account list and watch these?)"
+    )]
+    NotListed { missing: String, limit: Duration },
     #[error("{0}")]
     Io(String),
 }
@@ -118,6 +130,7 @@ fn watch<K>(
     cfg: watcher::Config,
     dyntype: K::DynamicType,
     changed: &Arc<Notify>,
+    tasks: &mut tokio::task::JoinSet<()>,
     what: &'static str,
 ) -> Store<K>
 where
@@ -128,7 +141,7 @@ where
     let reader = writer.as_reader();
     let changed = changed.clone();
     let stream = reflector::reflector(writer, watcher(api, cfg).default_backoff());
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         stream
             .for_each(|event| {
                 match event {
@@ -140,6 +153,18 @@ where
             .await;
     });
     reader
+}
+
+/// Whether the first listing behind `store` was complete by `deadline`.
+async fn listed<K>(store: &Store<K>, deadline: tokio::time::Instant) -> bool
+where
+    K: Resource + Clone + 'static,
+    K::DynamicType: Eq + Hash + Clone,
+{
+    matches!(
+        tokio::time::timeout_at(deadline, store.wait_until_ready()).await,
+        Ok(Ok(()))
+    )
 }
 
 /// A client from the in-cluster service account, else the kubeconfig.
@@ -159,14 +184,27 @@ pub async fn client_from(path: &Path) -> Result<Client, Error> {
 }
 
 /// Runs until the process ends. Returns early only when a required
-/// Gateway API resource is missing or the API cannot be reached at start.
+/// Gateway API resource is missing, the API cannot be reached at start, or
+/// the first listing is not complete within [`Settings::start_limit`]; its
+/// watches have ended then, so it can be called again.
 pub async fn run(client: Client, settings: Settings, applier: impl Applier) -> Result<(), Error> {
     let changed = Arc::new(Notify::new());
+    let deadline = tokio::time::Instant::now() + settings.start_limit;
+    let not_listed = |missing: String| Error::NotListed {
+        missing,
+        limit: settings.start_limit,
+    };
+    // The watches; they end with this function.
+    let mut tasks = tokio::task::JoinSet::new();
     let mut dynamic = BTreeMap::new();
     for (kind, version, _, required) in KINDS {
         let ar = resource(kind, version);
         let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
-        match api.list(&ListParams::default().limit(1)).await {
+        let probe = ListParams::default().limit(1);
+        match tokio::time::timeout_at(deadline, api.list(&probe))
+            .await
+            .map_err(|_| not_listed(kind.into()))?
+        {
             Ok(_) => {}
             Err(kube::Error::Api(e)) if e.code == 404 => {
                 if required {
@@ -177,7 +215,14 @@ pub async fn run(client: Client, settings: Settings, applier: impl Applier) -> R
             }
             Err(e) => return Err(e.into()),
         }
-        let store = watch(api, watcher::Config::default(), ar.clone(), &changed, kind);
+        let store = watch(
+            api,
+            watcher::Config::default(),
+            ar.clone(),
+            &changed,
+            &mut tasks,
+            kind,
+        );
         dynamic.insert(kind, (ar, store));
     }
     let w = Watched {
@@ -187,6 +232,7 @@ pub async fn run(client: Client, settings: Settings, applier: impl Applier) -> R
             watcher::Config::default(),
             (),
             &changed,
+            &mut tasks,
             "Service",
         ),
         slices: watch(
@@ -194,6 +240,7 @@ pub async fn run(client: Client, settings: Settings, applier: impl Applier) -> R
             watcher::Config::default(),
             (),
             &changed,
+            &mut tasks,
             "EndpointSlice",
         ),
         secrets: watch(
@@ -201,6 +248,7 @@ pub async fn run(client: Client, settings: Settings, applier: impl Applier) -> R
             watcher::Config::default().fields("type=kubernetes.io/tls"),
             (),
             &changed,
+            &mut tasks,
             "Secret",
         ),
         namespaces: watch(
@@ -208,17 +256,32 @@ pub async fn run(client: Client, settings: Settings, applier: impl Applier) -> R
             watcher::Config::default(),
             (),
             &changed,
+            &mut tasks,
             "Namespace",
         ),
     };
+    // Past the deadline a kind that was listed still counts as listed, so
+    // the error names exactly those that were not.
+    let mut missing = Vec::new();
     for (kind, (_, s)) in &w.dynamic {
         tracing::debug!(kind, "waiting for the first listing");
-        let _ = s.wait_until_ready().await;
+        if !listed(s, deadline).await {
+            missing.push(*kind);
+        }
     }
-    let _ = w.services.wait_until_ready().await;
-    let _ = w.slices.wait_until_ready().await;
-    let _ = w.secrets.wait_until_ready().await;
-    let _ = w.namespaces.wait_until_ready().await;
+    for (kind, ok) in [
+        ("Service", listed(&w.services, deadline).await),
+        ("EndpointSlice", listed(&w.slices, deadline).await),
+        ("Secret", listed(&w.secrets, deadline).await),
+        ("Namespace", listed(&w.namespaces, deadline).await),
+    ] {
+        if !ok {
+            missing.push(kind);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(not_listed(missing.join(", ")));
+    }
     tracing::info!(controller = %settings.options.controller_name, "cluster listed; serving Gateway API");
 
     let tls_dir = settings.state_dir.join("kubernetes-tls");
@@ -854,6 +917,129 @@ fn parents_same(old: &[Value], new: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An API server on loopback: empty lists, watches that stay open, 403
+    /// for paths that contain `denied`; with `silent` it accepts and never
+    /// answers.
+    #[allow(deprecated)] // the ring provider, as in the gateway's tls.rs
+    fn api_server(denied: &'static str, silent: bool) -> Client {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", l.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut b) {
+                            Ok(n) if n > 0 => head.extend_from_slice(&b[..n]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+                    if silent || path.contains("watch=") {
+                        // Held open until the client goes.
+                        let _ = s.read(&mut b);
+                        return;
+                    }
+                    let (status, body) = if !denied.is_empty() && path.contains(denied) {
+                        (
+                            "403 Forbidden",
+                            json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "message": "forbidden", "reason": "Forbidden", "code": 403}),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            json!({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": "1"}, "items": []}),
+                        )
+                    };
+                    let body = body.to_string();
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        // Workspace builds hold more than one provider: name it, as the
+        // gateway does. Another test may have been first.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Client::try_from(kube::Config::new(url.parse().expect("url"))).expect("client")
+    }
+
+    #[derive(Clone, Default)]
+    struct Applied(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Applier for Applied {
+        async fn apply(&self, _: gc::GatewayConfig) -> Result<(), ApplyFailure> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn certificate_ok(&self, _: &CertFiles) -> bool {
+            true
+        }
+    }
+
+    fn settings(start_limit: Duration) -> Settings {
+        Settings {
+            options: Options {
+                controller_name: "example.test/gateway".into(),
+                bind: std::net::IpAddr::from([127, 0, 0, 1]),
+                template: gc::GatewayConfig::from_json(br#"{"version":1}"#).expect("template"),
+                reserved_ports: Default::default(),
+                own_ips: Default::default(),
+            },
+            state_dir: std::env::temp_dir().join(format!("pgw-k8s-start-{}", std::process::id())),
+            write_status: false,
+            start_limit,
+        }
+    }
+
+    /// Why the start was given up. The limit leaves a loaded machine time
+    /// for the listings that do answer.
+    async fn start_error(client: Client) -> String {
+        let limit = Duration::from_secs(5);
+        let applied = Applied::default();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(20),
+            run(client, settings(limit), applied.clone()),
+        )
+        .await
+        .expect("gives up at its limit");
+        assert_eq!(applied.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        ended.expect_err("nothing was listed").to_string()
+    }
+
+    #[tokio::test]
+    async fn an_api_server_that_never_answers_ends_the_start() {
+        let e = start_error(api_server("", true)).await;
+        assert!(e.contains("still missing: GatewayClass ("), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_is_refused_is_named() {
+        let e = start_error(api_server("/secrets", false)).await;
+        assert!(e.contains("still missing: Secret ("), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_cluster_that_answers_is_served_past_the_start_limit() {
+        let applied = Applied::default();
+        let s = settings(Duration::from_secs(5));
+        let dir = s.state_dir.clone();
+        let ran = tokio::time::timeout(
+            Duration::from_secs(7),
+            run(api_server("", false), s, applied.clone()),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(ran.is_err(), "still running: {ran:?}");
+        assert_eq!(applied.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn transition_times_are_kept_while_the_status_holds() {

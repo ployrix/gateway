@@ -125,7 +125,7 @@ This removes the namespace, the Deployment, the Service, the RBAC and the Gatewa
 - At most 32 ports for all Gateways together, and never the admin API's port. Listeners beyond that are refused (`PortUnavailable`).
 - `*.example.com` matches exactly one label.
 - `RequestHeaderModifier.add` replaces an existing value instead of appending.
-- Nothing is applied until every watched kind was listed once. Until then the last good document is served.
+- Nothing is applied until every watched kind was listed once. Until then the last good document is served. If that takes more than 2 minutes the reason is logged and the start is tried again; without a last good document the pod stays not ready until then.
 - A TLS Secret that cannot be loaded leaves that listener closed with `ResolvedRefs=False`. TLS Secrets over 256 KiB are left out.
 - Several replicas compute the same status, and a change by another controller is re-read, never overwritten.
 - A route in another namespace is accepted only if the Gateway listener's `allowedRoutes` lets that namespace in (the default is the Gateway's own namespace).
@@ -141,3 +141,4 @@ The supported objects and fields are listed in [COMPATIBILITY.md](https://github
 | `404` for a host | The route's `parentRefs` or `allowedRoutes` do not match. |
 | Nothing listens on a port | The Service does not list that port. |
 | `503` | The Service has no ready endpoints. |
+| The pods do not become ready | The cluster cannot be read. The log says why (`Kubernetes controller could not start`): the API server does not answer, the RBAC of the manifest is not applied, or the CRDs are missing. |

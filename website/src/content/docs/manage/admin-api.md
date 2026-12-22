@@ -81,10 +81,10 @@ ready
 The container image has no shell, so the gateway can ask itself:
 
 ```bash
-ployrix-gateway --healthcheck [--admin <addr> | --admin-socket <path>]
+ployrix-gateway --healthcheck [--ready] [--admin <addr> | --admin-socket <path>]
 ```
 
-It exits `0` when `/healthz` answers 200 and `1` otherwise. See [Docker and Compose](/install/docker/#health-check).
+It exits `0` when `/healthz` answers 200 and `1` otherwise. With `--ready` it asks `/readyz`: is a configuration applied? See [Docker and Compose](/install/docker/#health-check).
 
 ## TLS and mutual TLS
 

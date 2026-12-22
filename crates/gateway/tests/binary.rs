@@ -984,6 +984,20 @@ async fn with_a_cluster_the_admin_api_refuses_a_pushed_configuration() {
     let (code, body) = admin_put(admin, &json!({"version": 1})).await;
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
     assert!(body.contains("Kubernetes cluster"), "{body}");
+    // Alive, but not ready: nothing was read from the cluster yet.
+    let probe = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ployrix-gateway"))
+            .arg("--healthcheck")
+            .args(extra)
+            .args(["--admin", &admin.to_string()])
+            .output()
+            .expect("probe")
+    };
+    assert_eq!(probe(&[]).status.code(), Some(0));
+    let ready = probe(&["--ready"]);
+    assert_eq!(ready.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&ready.stderr);
+    assert!(err.contains("GET /readyz") && err.contains("503"), "{err}");
 }
 
 #[test]
@@ -1294,6 +1308,9 @@ async fn the_healthcheck_mode_reports_a_running_gateway_and_a_missing_one() {
         "--admin-socket".into(),
         sock.to_string_lossy().into_owned(),
     ]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+
+    let (code, _, err) = probe(vec!["--ready".into(), "--admin".into(), admin.to_string()]);
     assert_eq!((code, err.as_str()), (Some(0), ""));
 
     // Nothing listens: one line, status 1, well within the limit.

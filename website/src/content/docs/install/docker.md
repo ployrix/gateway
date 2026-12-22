@@ -194,7 +194,7 @@ Consul and Nomad services work the same way with tags: see [CATALOGS.md](https:/
 The image has no shell, so the gateway checks itself:
 
 ```bash
-ployrix-gateway --healthcheck [--admin <addr> | --admin-socket <path>]
+ployrix-gateway --healthcheck [--ready] [--admin <addr> | --admin-socket <path>]
 ```
 
 It asks `GET /healthz` of the running gateway once, within 3 seconds. It exits `0` on a 200 answer and `1` otherwise. Without a flag it asks `127.0.0.1:9901`.
