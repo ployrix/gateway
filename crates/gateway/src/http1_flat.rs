@@ -227,10 +227,13 @@ pub(crate) fn claim<'s>(
     if proxy::challenge_token(req, conn).is_some() {
         return Claimed::Route;
     }
-    let Some(route) = table
-        .router
-        .find(host, req.method(), req.uri().path(), req.headers())
-    else {
+    let Some(route) = table.router.find(
+        host,
+        req.method(),
+        req.uri().path(),
+        req.uri().query(),
+        req.headers(),
+    ) else {
         return Claimed::Route;
     };
     // Asked again here although `flat_ok` implies it: a check that waits
@@ -285,11 +288,12 @@ pub(crate) fn claim<'s>(
 }
 
 /// Whether `up` is an upstream the flat path asks itself: HTTP/1.1 over
-/// the pool the gateway's own exchange uses. (A watch on the response
+/// the pool the gateway's own exchange uses, with no visitor's target to
+/// keep (`sticky`). (A watch on the response
 /// body, `response_body_idle`, is no obstacle: the body is wrapped by the
 /// same `proxy::accepted` as on the nested path.)
 fn upstream_ok(up: &UpstreamRt) -> bool {
-    matches!(up.client, ProxyClient::Http1(_)) && !up.h2c
+    matches!(up.client, ProxyClient::Http1(_)) && !up.h2c && up.sticky.is_none()
 }
 
 /// `fut`'s output, or `None` when the client went away first.
@@ -611,6 +615,7 @@ mod tests {
             peer: listener.local_addr().expect("addr"),
             tls: false,
             sni: None,
+            client_cert: Default::default(),
             trusted: None,
             slot: None,
             places: None,
@@ -766,6 +771,7 @@ mod tests {
             peer: listener.local_addr().expect("addr"),
             tls: false,
             sni: None,
+            client_cert: Default::default(),
             trusted: None,
             slot: None,
             places: None,
@@ -907,6 +913,7 @@ mod tests {
                     "h.test",
                     &Method::GET,
                     &format!("/{id}/x"),
+                    None,
                     &http::HeaderMap::new(),
                 )
                 .unwrap_or_else(|| panic!("route {id}"));

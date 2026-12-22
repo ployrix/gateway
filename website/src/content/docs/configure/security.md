@@ -120,6 +120,34 @@ The output is the hash only. Use basic auth only over HTTPS: the browser sends t
 
 `middlewares.forward_auth` asks Authelia, Authentik or a similar service about every request. Only its yes lets the request on. If the service is down, the route is closed, not open. Step by step: [Protect a login page](/guides/protect-login/#optional-single-sign-on-with-authelia-or-authentik). All fields: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#forward_auth).
 
+## Client certificates (mutual TLS)
+
+With `client_certificate` only devices that hold a certificate of your own authority reach a route. Everyone else gets `403`.
+
+```json
+"middlewares": {
+  "client_certificate": {
+    "ca": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+    "allow": ["warehouse-7", "warehouse-8"],
+    "name_header": "X-Client-Name"
+  }
+}
+```
+
+- `ca` is the certificate of the authority that signed your clients' certificates. It is not secret. Never paste a private key.
+- `allow` is optional. Without it every certificate of that authority is let in.
+- `name_header` tells your application who is calling. A visitor cannot fake it: the gateway removes their copy first.
+- The route needs an `https` listener without `http3`.
+- Revocation lists are not read. Use short-lived certificates, or list the good ones in `allow`.
+
+Try it:
+
+```bash
+curl --cert client.crt --key client.key https://devices.example.com/
+```
+
+All fields: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#client_certificate).
+
 ## CORS: let another website read a route
 
 A browser does not let a script on `https://app.example.com` read answers from `https://api.example.com` unless the API allows it. `cors` gives that permission:

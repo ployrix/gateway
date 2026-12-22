@@ -69,6 +69,9 @@ pub struct CompiledMiddlewares {
     /// The external sign-in service (`forward_auth`), asked by the proxy
     /// after the checks here.
     pub forward_auth: Option<Box<crate::forward_auth::ForwardAuth>>,
+    /// The client certificate the route wants (`client_certificate`),
+    /// checked by `proxy::route_entry`, which knows the connection.
+    pub(crate) client_certificate: Option<Box<crate::client_cert::Policy>>,
     /// The route's error pages (`errors`).
     pub errors: Option<Arc<crate::error_page::RoutePages>>,
     /// API authentication, keyed rate limits and quotas (`api_key`, `jwt`,
@@ -151,6 +154,11 @@ impl CompiledMiddlewares {
                 })
                 .collect::<Result<Box<[_]>, String>>()
         };
+        // Answers may be the visitor's own.
+        let identified = !m.basic_auth.is_empty()
+            || m.api_auth()
+            || m.forward_auth.is_some()
+            || m.client_certificate.is_some();
         let order = m.access_order();
         let mut access = [AccessStep::IpAllowlist; 6];
         access[..order.len()].copy_from_slice(&order);
@@ -189,19 +197,21 @@ impl CompiledMiddlewares {
             cache: m.cache.as_ref().map(|p| {
                 let mut policy = crate::cache::Policy::new(p, m.compress);
                 policy.mark_not_modified = m.browser_cache.is_some();
-                policy.authenticated =
-                    !m.basic_auth.is_empty() || m.api_auth() || m.forward_auth.is_some();
+                policy.authenticated = identified;
                 Arc::new(policy)
             }),
             // Every answer on a route that authenticates is the visitor's.
-            browser_cache: m.browser_cache.as_ref().map(|b| {
-                Box::new(crate::browser_cache::Policy::new(
-                    b,
-                    !m.basic_auth.is_empty() || m.api_auth() || m.forward_auth.is_some(),
-                ))
-            }),
+            browser_cache: m
+                .browser_cache
+                .as_ref()
+                .map(|b| Box::new(crate::browser_cache::Policy::new(b, identified))),
             guard: None,
             forward_auth: forward_auth.map(Box::new),
+            client_certificate: m
+                .client_certificate
+                .as_ref()
+                .map(|c| crate::client_cert::Policy::compile(c).map(Box::new))
+                .transpose()?,
             errors: m
                 .errors
                 .as_ref()
@@ -414,7 +424,10 @@ impl CompiledMiddlewares {
         if self.api.is_some() {
             return true;
         }
-        self.auth.is_some() || self.forward_auth.is_some() || self.redirect.is_some()
+        self.auth.is_some()
+            || self.forward_auth.is_some()
+            || self.client_certificate.is_some()
+            || self.redirect.is_some()
     }
 
     /// Whether a request on a route with these middlewares can be served
@@ -435,6 +448,8 @@ impl CompiledMiddlewares {
             rate: _,
             redirect: _,
             guard: _,
+            // Checked by `proxy::route_entry`.
+            client_certificate: _,
             // Checked by `check_async`, which waits.
             auth,
             forward_auth,

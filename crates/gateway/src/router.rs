@@ -5,9 +5,9 @@
 //! 2. then the higher `priority`;
 //! 3. then an exact path before a prefix, then the longer path;
 //! 4. then a route with methods before one without (a route that does not
-//!    list the request's method is skipped), then more header conditions (a
-//!    route whose headers do not all match is skipped): Gateway API's
-//!    HTTPRoute precedence;
+//!    list the request's method is skipped), then more header conditions,
+//!    then more query conditions (a route whose conditions do not all match
+//!    is skipped): Gateway API's HTTPRoute precedence;
 //! 5. then the route id (lexicographic): routes with overlapping method
 //!    sets reach it, and it keeps the order total.
 
@@ -26,6 +26,8 @@ pub struct CompiledRoute {
     pub priority: i32,
     /// Headers that must all be present with these exact values.
     pub headers: Box<[(http::HeaderName, http::HeaderValue)]>,
+    /// Query parameters that must all be present ([`condition`]).
+    pub query: Box<[Box<[u8]>]>,
     /// Methods the route takes; empty: all.
     pub methods: Box<[http::Method]>,
     /// Shared by every listener the route is on (one rate-limit state).
@@ -243,6 +245,7 @@ impl Router {
                     .then_with(|| b.path_prefix.len().cmp(&a.path_prefix.len()))
                     .then_with(|| (!b.methods.is_empty()).cmp(&!a.methods.is_empty()))
                     .then_with(|| b.headers.len().cmp(&a.headers.len()))
+                    .then_with(|| b.query.len().cmp(&a.query.len()))
                     .then_with(|| a.id.cmp(&b.id))
             });
         }
@@ -268,23 +271,25 @@ impl Router {
         host: &str,
         method: &http::Method,
         path: &str,
+        query: Option<&str>,
         headers: &http::HeaderMap,
     ) -> Option<&Arc<CompiledRoute>> {
         let has_policy =
             |r: &&Arc<CompiledRoute>| r.middlewares.as_ref().is_some_and(|m| m.cors.is_some());
+        let query = &Query::new(query);
         if let Some(asked) = crate::cors::preflight(method, headers) {
             if let Some(r) = http::Method::from_bytes(asked)
                 .ok()
-                .and_then(|m| self.find_for(host, &m, path, headers))
+                .and_then(|m| self.find_for(host, &m, path, query, headers))
                 .filter(has_policy)
             {
                 return Some(r);
             }
             return self
-                .find_for(host, method, path, headers)
+                .find_for(host, method, path, query, headers)
                 .filter(|r| !has_policy(r));
         }
-        self.find_for(host, method, path, headers)
+        self.find_for(host, method, path, query, headers)
     }
 
     fn find_for(
@@ -292,11 +297,12 @@ impl Router {
         host: &str,
         method: &http::Method,
         path: &str,
+        query: &Query<'_>,
         headers: &http::HeaderMap,
     ) -> Option<&Arc<CompiledRoute>> {
         let matched = match_path(path);
         let path = &*matched;
-        let found = self.find_read(host, method, path, headers);
+        let found = self.find_read(host, method, path, query, headers);
         // `/index.php/private/x` is `/private/x` to an application behind
         // a PHP front controller, and `/blog/index.php/private/x` is
         // `/private/x` or `/blog/private/x`, depending on where the
@@ -308,7 +314,7 @@ impl Router {
         };
         let mut best = found;
         let mut hold = |candidate: &str| {
-            if let Some(other) = self.find_read(host, method, candidate, headers)
+            if let Some(other) = self.find_read(host, method, candidate, query, headers)
                 && best.is_none_or(|r| {
                     (other.path_exact, other.path_prefix.len())
                         > (r.path_exact, r.path_prefix.len())
@@ -329,6 +335,7 @@ impl Router {
         host: &str,
         method: &http::Method,
         path: &str,
+        query: &Query<'_>,
         headers: &http::HeaderMap,
     ) -> Option<&Arc<CompiledRoute>> {
         let exact_bucket = if !self.exact_small.is_empty() {
@@ -339,7 +346,7 @@ impl Router {
         } else {
             self.exact.get(host)
         };
-        if let Some(r) = exact_bucket.and_then(|b| first_match(b, method, path, headers)) {
+        if let Some(r) = exact_bucket.and_then(|b| first_match(b, method, path, query, headers)) {
             return Some(r);
         }
         // Single-label wildcard: `*.example.com` covers `a.example.com`
@@ -348,11 +355,11 @@ impl Router {
             && let Some(r) = host
                 .split_once('.')
                 .and_then(|(_, parent)| self.wildcard.get(parent))
-                .and_then(|b| first_match(b, method, path, headers))
+                .and_then(|b| first_match(b, method, path, query, headers))
         {
             return Some(r);
         }
-        first_match(&self.any, method, path, headers)
+        first_match(&self.any, method, path, query, headers)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -375,6 +382,7 @@ fn first_match<'a>(
     bucket: &'a [Arc<CompiledRoute>],
     method: &http::Method,
     path: &str,
+    query: &Query<'_>,
     headers: &http::HeaderMap,
 ) -> Option<&'a Arc<CompiledRoute>> {
     bucket.iter().find(|r| {
@@ -387,6 +395,87 @@ fn first_match<'a>(
             && r.headers
                 .iter()
                 .all(|(name, value)| headers.get_all(name).iter().any(|v| v == value))
+            && r.query.iter().all(|c| query.has(c))
+    })
+}
+
+/// A query condition as [`Query`] looks it up: decoded name, NUL, value.
+/// Neither can hold a NUL (validation), so no parameter reads as another.
+pub(crate) fn condition(name: &str, value: &str) -> Box<[u8]> {
+    [name.as_bytes(), b"\0", value.as_bytes()].concat().into()
+}
+
+/// A request's query, taken apart once and only when a route asks: many
+/// routes that differ by a parameter cost one pass over a long query.
+struct Query<'a> {
+    raw: Option<&'a str>,
+    /// Parameters as sent, by a hash of what they read as.
+    read: std::cell::OnceCell<HashMap<u64, &'a str>>,
+    hash: std::hash::RandomState,
+}
+
+impl<'a> Query<'a> {
+    fn new(raw: Option<&'a str>) -> Self {
+        Self {
+            raw,
+            read: Default::default(),
+            hash: Default::default(),
+        }
+    }
+
+    /// Whether a parameter fits. Any occurrence counts: applications differ
+    /// in the one they read.
+    fn has(&self, condition: &[u8]) -> bool {
+        use std::hash::BuildHasher;
+        let Some(raw) = self.raw else { return false };
+        let read = self.read.get_or_init(|| {
+            let mut read = HashMap::new();
+            let mut plain = Vec::new();
+            for pair in raw.split('&').filter(|p| !p.is_empty()) {
+                parameter(pair, &mut plain);
+                read.entry(self.hash.hash_one(&plain[..])).or_insert(pair);
+            }
+            read
+        });
+        read.get(&self.hash.hash_one(condition))
+            .is_some_and(|pair| {
+                let mut plain = Vec::new();
+                parameter(pair, &mut plain);
+                plain == condition
+            })
+    }
+}
+
+/// `name=value` as sent, written to `out` like a [`condition`].
+fn parameter(pair: &str, out: &mut Vec<u8>) {
+    let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+    out.clear();
+    out.extend(decoded(name));
+    out.push(0);
+    out.extend(decoded(value));
+}
+
+/// The bytes of a form-encoded name or value. A `%` without two hex digits
+/// stands for itself.
+fn decoded(s: &str) -> impl Iterator<Item = u8> + '_ {
+    let mut rest = s.as_bytes();
+    std::iter::from_fn(move || {
+        let (&first, after) = rest.split_first()?;
+        rest = after;
+        Some(match (first, after) {
+            (b'+', _) => b' ',
+            (b'%', [h, l, tail @ ..]) => {
+                let hex = |b: u8| char::from(b).to_digit(16);
+                match (hex(*h), hex(*l)) {
+                    (Some(h), Some(l)) => {
+                        rest = tail;
+                        (h * 16 + l) as u8
+                    }
+                    _ => first,
+                }
+            }
+            _ => first,
+        })
     })
 }
 
@@ -475,6 +564,7 @@ mod tests {
             path_exact: false,
             priority,
             headers: Box::default(),
+            query: Box::default(),
             methods: Box::default(),
             flat_ok: false,
             middlewares: None,
@@ -494,8 +584,14 @@ mod tests {
     }
 
     fn found<'a>(r: &'a Router, host: &str, path: &str) -> Option<&'a str> {
-        r.find(host, &http::Method::GET, path, &http::HeaderMap::new())
-            .map(|r| &*r.id)
+        r.find(
+            host,
+            &http::Method::GET,
+            path,
+            None,
+            &http::HeaderMap::new(),
+        )
+        .map(|r| &*r.id)
     }
 
     #[test]
@@ -596,7 +692,7 @@ mod tests {
         r.insert("h", post);
         r.finish();
         let find = |m: http::Method| {
-            r.find("h", &m, "/api/x", &http::HeaderMap::new())
+            r.find("h", &m, "/api/x", None, &http::HeaderMap::new())
                 .map(|r| &*r.id)
         };
         assert_eq!(find(http::Method::POST), Some("post"));
@@ -608,7 +704,7 @@ mod tests {
         only.insert("h", post);
         only.finish();
         assert!(
-            only.find("h", &http::Method::GET, "/", &http::HeaderMap::new())
+            only.find("h", &http::Method::GET, "/", None, &http::HeaderMap::new())
                 .is_none()
         );
     }
@@ -630,9 +726,44 @@ mod tests {
         r.finish();
         let mut h = http::HeaderMap::new();
         h.insert("x-v", http::HeaderValue::from_static("1"));
-        let id = |m: http::Method| r.find("h", &m, "/", &h).map(|r| &*r.id);
+        let id = |m: http::Method| r.find("h", &m, "/", None, &h).map(|r| &*r.id);
         assert_eq!(id(http::Method::POST), Some("post"));
         assert_eq!(id(http::Method::GET), Some("hdr"));
+    }
+
+    #[test]
+    fn query_conditions_read_the_query_as_an_application_does() {
+        let mut r = Router::default();
+        r.insert("h", route("rest", "/", 0));
+        let mut one = route("one", "/", 0);
+        Arc::get_mut(&mut one).unwrap().query = Box::new([condition("v", "a b")]);
+        let mut two = route("two", "/", 0);
+        Arc::get_mut(&mut two).unwrap().query =
+            Box::new([condition("v", "a b"), condition("debug", "")]);
+        r.insert("h", one);
+        r.insert("h", two);
+        r.finish();
+        let h = http::HeaderMap::new();
+        for (query, want) in [
+            (None, "rest"),
+            (Some(""), "rest"),
+            (Some("v=a+b"), "one"),
+            (Some("x=1&v=a%20b"), "one"),
+            (Some("%76=%61%20b"), "one"),
+            (Some("v=1&v=a+b"), "one"),
+            (Some("v=a+b&debug"), "two"),
+            (Some("debug=&v=a+b"), "two"),
+            (Some("v=a+b&debug=1"), "one"),
+            (Some("V=a+b"), "rest"),
+            (Some("v=a+b%"), "rest"),
+            (Some("v=a+b%2"), "rest"),
+            (Some("v=a+bc"), "rest"),
+            (Some("v"), "rest"),
+        ] {
+            let got = r.find("h", &http::Method::GET, "/x", query, &h);
+            assert_eq!(got.map(|r| &*r.id), Some(want), "{query:?}");
+        }
+        assert!(Query::new(Some("a=%zz")).has(&condition("a", "%zz")));
     }
 
     #[test]
@@ -704,19 +835,19 @@ mod tests {
         r.finish();
         let mut h = http::HeaderMap::new();
         assert_eq!(
-            r.find("a.test", &http::Method::GET, "/", &h)
+            r.find("a.test", &http::Method::GET, "/", None, &h)
                 .map(|r| &*r.id),
             Some("plain")
         );
         h.insert("x-ployrix-verify", http::HeaderValue::from_static("abd"));
         assert_eq!(
-            r.find("a.test", &http::Method::GET, "/", &h)
+            r.find("a.test", &http::Method::GET, "/", None, &h)
                 .map(|r| &*r.id),
             Some("plain")
         );
         h.append("X-Ployrix-Verify", http::HeaderValue::from_static("abc"));
         assert_eq!(
-            r.find("a.test", &http::Method::GET, "/x", &h)
+            r.find("a.test", &http::Method::GET, "/x", None, &h)
                 .map(|r| &*r.id),
             Some("verify")
         );

@@ -60,6 +60,12 @@ impl Attempt {
         self.has_authority
     }
 
+    /// The target's place among the balancer's endpoints.
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.idx as usize
+    }
+
     /// `address` as a URI authority, cloned only when needed (`h2c` or `CONNECT`).
     #[inline]
     pub fn authority(&self, balancer: &Balancer) -> Option<http::uri::Authority> {
@@ -212,6 +218,13 @@ impl Balancer {
         order
             .into_iter()
             .find_map(|i| self.try_admit(i, now, exclude))
+    }
+
+    /// Endpoint `i` for a visitor who was there before, when it may get a
+    /// request.
+    pub fn pick_kept(&self, i: usize, exclude: Option<&EndpointAddr>) -> Option<Attempt> {
+        let now = if self.passive.is_some() { now_ms() } else { 0 };
+        self.try_admit(i, now, exclude)
     }
 
     /// An attempt on endpoint `i` when it is available and its breaker

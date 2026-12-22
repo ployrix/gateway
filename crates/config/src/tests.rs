@@ -3796,3 +3796,36 @@ fn cors_and_deny_lists_are_checked() {
             .any(|w| w.path.ends_with("cors.allow_origins[1]"))
     );
 }
+
+#[test]
+fn query_conditions_are_checked_and_part_of_what_a_route_matches() {
+    let doc = |q: serde_json::Value| {
+        let route = |id: &str, q: serde_json::Value| {
+            serde_json::json!({"id": id, "tenant": "t", "listeners": ["web"], "hosts": ["a.test"],
+                "query": q, "action": {"type": "respond", "status": 204}})
+        };
+        serde_json::json!({"version": 1,
+            "listeners": [{"name": "web", "address": "127.0.0.1:80", "protocol": "http"}],
+            "routes": [route("one", q), route("two", serde_json::json!([]))]})
+        .to_string()
+    };
+    let nine: Vec<_> = (0..9)
+        .map(|i| serde_json::json!({"name": format!("n{i}")}))
+        .collect();
+    let ok = serde_json::json!([{"name": "v", "value": "ü b"}, {"name": "debug"}]);
+    let c = GatewayConfig::from_json(doc(ok).as_bytes()).expect("valid");
+    assert_eq!(c.routes[0].query[0].name, "debug", "in one order");
+    for bad in [
+        serde_json::json!([]),
+        serde_json::json!([{"name": ""}]),
+        serde_json::json!([{"name": "a"}, {"name": "a", "value": "2"}]),
+        serde_json::json!([{"name": "a", "value": "x\n"}]),
+        serde_json::json!([{"name": "a", "value": "x".repeat(257)}]),
+        serde_json::json!(nine),
+    ] {
+        assert!(
+            GatewayConfig::from_json(doc(bad.clone()).as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+}

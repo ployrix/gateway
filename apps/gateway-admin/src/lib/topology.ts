@@ -88,7 +88,7 @@ export function topology(doc: GatewayDoc, status: GatewayStatus | null): Topolog
       if (up) used.add(up.id);
       const route: TopoRoute = {
         id: r.id,
-        path: `${r.path_prefix ?? '/'}${r.path_exact ? ' (exact)' : ''}`,
+        path: `${r.path_prefix ?? '/'}${r.path_exact ? ' (exact)' : ''}${r.query?.length ? ` ?${r.query.map((q) => q.name).join('&')}` : ''}`,
         methods: r.methods ?? [],
         headers: (r.headers ?? []).map((h) => h.name),
         priority: r.priority ?? 0,

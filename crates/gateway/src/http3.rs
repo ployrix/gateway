@@ -208,6 +208,8 @@ async fn connection(incoming: quinn::Incoming, name: Arc<str>, plane: DataPlane)
         peer,
         tls: true,
         sni,
+        // Never asked for over QUIC; validation keeps such routes away.
+        client_cert: Default::default(),
         trusted,
         slot,
         places: None,

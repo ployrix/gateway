@@ -48,7 +48,7 @@ Argüman vermezseniz terminalinizde etkileşimli kurulum programı açılır. Ga
 ```bash
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- check                  # yalnızca sistem denetimi, bir şey değiştirmez
 curl -fsSL https://get.ployrix.com/gateway | sh -s -- --dry-run                   # yalnızca indir ve doğrula
-curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.1        # sabit bir sürüm
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.2        # sabit bir sürüm
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- install --answers answers.json --admin-password-file pw.txt
 ```
 
@@ -109,7 +109,7 @@ Kurulum programı bir şeyi değiştirmeden önce klasörü kendisi doğrular: i
 Elle denetlemek için, root olarak bir şey çalıştırmadan önce, depodaki betiği kullanın (bir klon gibi `scripts/install.sh` yanında olmalı):
 
 ```bash
-scripts/verify-release.sh gateway-0.1.0-beta.1 --public-key <base64 anahtar>
+scripts/verify-release.sh gateway-0.1.0-beta.2 --public-key <base64 anahtar>
 ```
 
 Açık anahtar zaten güvendiğiniz bir yerden gelmeli. Resmi bir kurulum programı taşıdığı anahtarı yazar:

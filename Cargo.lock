@@ -3336,7 +3336,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "ployrix-gateway"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-admin"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "actix-web",
  "base64 0.22.1",
@@ -3444,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-bench"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-config"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "ployrix-gateway-waf",
  "proptest",
@@ -3478,7 +3478,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-doctor"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "bytes",
  "http 1.6.0",
@@ -3501,7 +3501,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-installer"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-kubernetes"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "futures",
  "k8s-openapi",
@@ -3545,7 +3545,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-waf"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -3555,11 +3555,11 @@ dependencies = [
 
 [[package]]
 name = "ployrix-mmdb-test"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 
 [[package]]
 name = "ployrix-security"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3575,7 +3575,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-smtp"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "base64 0.22.1",
  "httpdate",

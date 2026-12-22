@@ -26,7 +26,7 @@ pub struct Question {
     pub host: String,
     #[serde(default = "get")]
     pub method: String,
-    /// Path only, starting with `/` (the query does not pick a route).
+    /// Path, starting with `/`, and the query if routes match on it.
     pub path: String,
     /// Request headers that routes may match on.
     #[serde(default)]
@@ -45,7 +45,11 @@ pub fn explain(snap: &Snapshot, q: &Question) -> Result<Value, String> {
     if !q.path.starts_with('/') {
         return Err("path: must start with /".into());
     }
-    let path = q.path.split(['?', '#']).next().unwrap_or("/");
+    let target = q.path.split('#').next().unwrap_or("/");
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
     let method = Method::from_bytes(q.method.as_bytes())
         .map_err(|_| "method: not a valid HTTP method".to_owned())?;
     let host = crate::host::normalize(&q.host)
@@ -89,7 +93,7 @@ pub fn explain(snap: &Snapshot, q: &Question) -> Result<Value, String> {
                     "note": "TCP listeners pick routes by TLS server name, not by HTTP request"}));
                 }
             };
-            let route = t.router.find(&host, &method, path, &headers);
+            let route = t.router.find(&host, &method, path, query, &headers);
             Some(json!({
                 "listener": name,
                 "protocol": protocol,

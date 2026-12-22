@@ -59,7 +59,23 @@ Names (`backend:80`) are resolved when a document is applied and again every `re
 |---|---|---|
 | `round_robin` (default) | Smooth weighted round robin: each target in turn, in proportion to its weight. | Requests cost about the same. |
 | `least_connections` | The target with the fewest requests in flight, relative to its weight. | Requests vary a lot in time. |
-| `consistent_hash` | A client address stays on one target while it is available. | You need the same visitor on the same copy (a simple form of stickiness). |
+| `consistent_hash` | A client address stays on one target while it is available. | You want a client on the same copy and it has no cookies, such as a TCP route. |
+
+### Keep a visitor on one target
+
+If the application keeps sessions in memory, add `sticky`:
+
+```json
+{"id": "shop", "tenant": "default", "sticky": {},
+ "targets": [{"address": "10.0.0.11:8080"}, {"address": "10.0.0.12:8080"}]}
+```
+
+The gateway sets a cookie that names the target which answered first. While that target is available, the visitor stays there. If it fails or is removed, the visitor gets another one, and the session in its memory is lost.
+
+- `cookie` changes the cookie's name. Do not use a name your application uses.
+- `max_age_seconds` keeps it after the browser is closed.
+
+All details: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#sticky).
 
 `protocol` is `http1` (default) or `h2c` (HTTP/2 without TLS, for gRPC backends). `h2c` does not support WebSocket upgrades.
 

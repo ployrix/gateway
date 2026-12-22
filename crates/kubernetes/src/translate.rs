@@ -10,8 +10,8 @@
 //! - `*.example.com` matches one label (`a.example.com`), not several;
 //! - `RequestHeaderModifier.add` replaces an existing value instead of
 //!   appending;
-//! - unsupported matches and filters (regular expressions, query
-//!   parameters, mirrors, extensions, timeouts) refuse the whole route
+//! - unsupported matches and filters (regular expressions,
+//!   mirrors, extensions, timeouts) refuse the whole route
 //!   rather than being ignored, so matching is never broader than asked.
 
 use crate::model::*;
@@ -1086,6 +1086,7 @@ impl<'a> Translator<'a> {
                             m.path.clone(),
                             m.exact,
                             m.headers.clone(),
+                            m.query.clone(),
                             m.method.clone(),
                         );
                         // Identical matches: the older route (or rule) wins.
@@ -1106,6 +1107,7 @@ impl<'a> Translator<'a> {
                         path_exact: m.exact,
                         priority: 0,
                         headers: m.headers.clone(),
+                        query: m.query.clone(),
                         methods: m.method.iter().cloned().collect(),
                         middlewares: middlewares.clone(),
                         action: action.clone(),
@@ -1286,6 +1288,7 @@ impl<'a> Translator<'a> {
                 })
                 .collect(),
             balancing: gc::Balancing::default(),
+            sticky: None,
             health_check: None,
             passive_health: Some(gc::PassiveHealth {
                 max_failures: 5,
@@ -1338,6 +1341,7 @@ impl<'a> Translator<'a> {
                         path_exact: false,
                         priority: i32::MIN,
                         headers: Vec::new(),
+                        query: Vec::new(),
                         methods: Vec::new(),
                         middlewares: gc::Middlewares::default(),
                         action: gc::RouteAction::Respond {
@@ -1583,6 +1587,7 @@ type MatchKey = (
     String,
     bool,
     Vec<gc::HeaderMatch>,
+    Vec<gc::QueryMatch>,
     Option<String>,
 );
 
@@ -1590,6 +1595,7 @@ struct Match {
     path: String,
     exact: bool,
     headers: Vec<gc::HeaderMatch>,
+    query: Vec<gc::QueryMatch>,
     /// HTTPRoute `method` (Gateway API: one exact method); gRPC: POST is
     /// implied by the protocol and not matched.
     method: Option<String>,
@@ -1604,11 +1610,6 @@ fn http_rules(spec: &HttpRouteSpec) -> Result<Vec<Rule>, String> {
         let mut matches = Vec::new();
         let mut prefix_only = true;
         for m in &r.matches {
-            if !m.query_params.is_empty() {
-                return Err(format!(
-                    "rules[{i}]: query parameter matches are not supported"
-                ));
-            }
             let (path, exact) = match &m.path {
                 None => ("/".to_owned(), false),
                 Some(p) => {
@@ -1638,6 +1639,7 @@ fn http_rules(spec: &HttpRouteSpec) -> Result<Vec<Rule>, String> {
                 path,
                 exact,
                 headers: header_matches(i, &m.headers)?,
+                query: query_matches(i, &m.query_params)?,
                 method: m.method.clone(),
             });
         }
@@ -1646,6 +1648,7 @@ fn http_rules(spec: &HttpRouteSpec) -> Result<Vec<Rule>, String> {
                 path: "/".into(),
                 exact: false,
                 headers: Vec::new(),
+                query: Vec::new(),
                 method: None,
             });
         }
@@ -1693,6 +1696,7 @@ fn grpc_rules(spec: &GrpcRouteSpec) -> Result<Vec<Rule>, String> {
                 path,
                 exact,
                 headers: header_matches(i, &m.headers)?,
+                query: Vec::new(),
                 method: None,
             });
         }
@@ -1701,6 +1705,7 @@ fn grpc_rules(spec: &GrpcRouteSpec) -> Result<Vec<Rule>, String> {
                 path: "/".into(),
                 exact: false,
                 headers: Vec::new(),
+                query: Vec::new(),
                 method: None,
             });
         }
@@ -1744,6 +1749,26 @@ fn header_matches(i: usize, list: &[ValueMatch]) -> Result<Vec<gc::HeaderMatch>,
     }
     out.sort();
     out.dedup();
+    Ok(out)
+}
+
+fn query_matches(i: usize, list: &[ValueMatch]) -> Result<Vec<gc::QueryMatch>, String> {
+    let mut out: Vec<gc::QueryMatch> = Vec::new();
+    for q in list {
+        if q.kind.as_deref().unwrap_or("Exact") != "Exact" {
+            return Err(format!(
+                "rules[{i}]: regular expression query parameter matches are not supported"
+            ));
+        }
+        // Gateway API: of entries with one name, the first counts.
+        if out.iter().all(|o| o.name != q.name) {
+            out.push(gc::QueryMatch {
+                name: q.name.clone(),
+                value: q.value.clone(),
+            });
+        }
+    }
+    out.sort();
     Ok(out)
 }
 

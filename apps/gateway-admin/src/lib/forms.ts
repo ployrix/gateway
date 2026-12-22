@@ -72,11 +72,15 @@ export function formToRoute(original: Item | null, f: RouteForm): Item {
 export function upstreamToForm(i: Item | null, d: { tenant: string }): UpstreamForm {
   const targets = Array.isArray(i?.targets) ? (i.targets as unknown[]).filter(isObject) : [];
   const hc = isObject(i?.health_check) ? i.health_check : null;
+  const sticky = isObject(i?.sticky) ? i.sticky : null;
   return {
     id: str(i ?? {}, 'id'),
     tenant: i ? str(i, 'tenant') : d.tenant,
     targets: targets.length || i ? targets.map((t) => ({ address: str(t, 'address'), weight: numStr(t.weight) })) : [{ address: '', weight: '' }],
     balancing: str(i ?? {}, 'balancing') || 'round_robin',
+    sticky_on: sticky !== null,
+    sticky_cookie: str(sticky ?? {}, 'cookie'),
+    sticky_age: numStr(sticky?.max_age_seconds),
     hc_enabled: hc !== null,
     hc_path: hc ? str(hc, 'path') || '/' : '/',
     hc_interval_ms: hc ? numStr(hc.interval_ms) : '',
@@ -94,6 +98,7 @@ export function formToUpstream(original: Item | null, f: UpstreamForm): Item {
     tenant: f.tenant.trim(),
     targets,
     balancing: f.balancing === 'round_robin' && original?.balancing === undefined ? undefined : f.balancing,
+    sticky: f.sticky_on ? merge(isObject(original?.sticky) ? original.sticky : null, { cookie: f.sticky_cookie.trim() || undefined, max_age_seconds: optNum(f.sticky_age) }) : undefined,
     health_check: f.hc_enabled ? merge(hcPrev, { path: f.hc_path, interval_ms: optNum(f.hc_interval_ms) }) : undefined,
   });
 }

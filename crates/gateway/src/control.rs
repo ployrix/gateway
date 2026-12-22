@@ -630,6 +630,7 @@ impl Gateway {
             tracker: Arc::new(ConnTracker::default()),
             draining,
             tls_provider: tls::provider(),
+            client_certs: Arc::default(),
             client_connections: Arc::default(),
             client_requests: Arc::default(),
             connections: crate::overload::Gate::new(0, 0, std::time::Duration::ZERO),
@@ -1429,6 +1430,8 @@ impl Gateway {
             })
             .await;
         }
+        crate::client_cert::check_document(cfg)
+            .map_err(|e| ApplyError::Invalid(ValidationErrors(vec![e])))?;
         // Stamped through the files as read, so a change after the read
         // is seen by the file watch.
         let (explicit, keys, stamps) =
@@ -1627,6 +1630,18 @@ impl Gateway {
             std::borrow::Cow::Borrowed(_) => running.clone(),
             std::borrow::Cow::Owned(doc) => Arc::new(doc),
         };
+        match crate::client_cert::Asking::of(
+            &compiled,
+            self.plane.snapshot.clone(),
+            self.plane.tls_provider.clone(),
+        ) {
+            Ok(asking) => self.plane.client_certs.store(asking.map(Arc::new)),
+            // The routes stay: without a question they refuse everyone.
+            Err(e) => {
+                tracing::error!(error = %e, "client certificates cannot be asked for");
+                self.plane.client_certs.store(None);
+            }
+        }
         let targets = resolve::expand(&compiled, &st.resolved);
         let mut wanted = HashMap::new();
         for u in &compiled.upstreams {

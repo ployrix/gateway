@@ -131,6 +131,7 @@ export interface GatewayDoc {
     priority?: number;
     methods?: string[];
     headers?: { name: string; value?: string }[];
+    query?: { name: string; value?: string }[];
     action: { type: string; upstream?: string; status?: number; root?: string; [k: string]: unknown };
   }[];
   tcp_routes?: { id: string; tenant: string; listeners: string[]; sni?: string[]; upstream: string }[];

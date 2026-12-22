@@ -17,14 +17,19 @@ use std::path::PathBuf;
 
 pub mod ai_gateway;
 pub mod api_gateway;
+mod client_certificate;
 mod cors;
 mod forward_auth;
 pub mod modules;
 pub mod security_headers;
+mod sticky;
 pub mod waf;
 pub use ai_gateway::{AiGatewaySettings, AiRoute};
 pub use api_gateway::{
     ApiGatewaySettings, ApiKeyAuth, IntrospectionAuth, JwtAuth, OidcAuth, Quota,
+};
+pub use client_certificate::{
+    ClientCertificate, MAX_CLIENT_CA_BYTES, MAX_CLIENT_CERTIFICATES, fingerprint_entry,
 };
 pub use cors::{Cors, CorsOrigin, MAX_CORS_AGE_SECONDS};
 pub use forward_auth::{ForwardAuth, MAX_FORWARD_AUTH_HEADERS};
@@ -33,6 +38,7 @@ pub use security_headers::{
     FrameOptions, OpenerPolicy, ResolvedSecurityHeaders, ResourcePolicy, SecurityHeaders,
     SecurityProfile,
 };
+pub use sticky::{MAX_STICKY_AGE_SECONDS, Sticky};
 pub use waf::{WafEndpoint, WafFailMode, WafPolicy};
 
 /// The schema version this crate reads and writes.
@@ -58,6 +64,8 @@ pub mod bounds {
     pub const MAX_PATH_PREFIX_LEN: usize = 1_024;
     pub const MAX_REVISION_LEN: usize = 128;
     pub const MAX_HEADER_MATCHES: usize = 8;
+    pub const MAX_QUERY_MATCHES: usize = 8;
+    pub const MAX_QUERY_NAME_LEN: usize = 128;
     pub const MAX_METHOD_MATCHES: usize = 9;
     pub const MAX_IP_ALLOWLIST: usize = 256;
     pub const MAX_BASIC_AUTH_USERS: usize = 64;
@@ -1392,6 +1400,9 @@ pub struct Upstream {
     pub targets: Vec<Target>,
     #[serde(default)]
     pub balancing: Balancing,
+    /// Keeps a visitor on one target by a cookie the gateway sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky: Option<Sticky>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<HealthCheck>,
     /// Ejects a target after consecutive failed requests (circuit breaker).
@@ -1864,6 +1875,11 @@ pub struct Route {
     /// header conditions is tried first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<HeaderMatch>,
+    /// Query parameters that must all be present with exactly these values.
+    /// Among routes with the same host, priority, path, methods and number
+    /// of header conditions, one with more of them is tried first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query: Vec<QueryMatch>,
     /// Request methods this route takes (`GET`, `POST`, ...; exact, upper
     /// case after normalizing). Empty: every method. Among routes with the
     /// same host, priority, path and headers, one with methods is tried
@@ -2244,6 +2260,10 @@ pub struct Middlewares {
     /// oauth2-proxy, ...) about every request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_auth: Option<ForwardAuth>,
+    /// Let in only clients with a certificate of this authority (mutual
+    /// TLS; `https` listeners without `http3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_certificate: Option<ClientCertificate>,
     /// Which websites' scripts may read this route's answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cors: Option<Cors>,
@@ -2316,6 +2336,7 @@ pub enum MiddlewareKind {
     RateLimit,
     LoginGuard,
     Redirect,
+    ClientCertificate,
     BasicAuth,
     ApiKey,
     Jwt,
@@ -2334,13 +2355,14 @@ pub enum MiddlewareKind {
 }
 
 impl MiddlewareKind {
-    pub const ALL: [MiddlewareKind; 21] = [
+    pub const ALL: [MiddlewareKind; 22] = [
         MiddlewareKind::IpDenylist,
         MiddlewareKind::IpAllowlist,
         MiddlewareKind::Countries,
         MiddlewareKind::RateLimit,
         MiddlewareKind::LoginGuard,
         MiddlewareKind::Redirect,
+        MiddlewareKind::ClientCertificate,
         MiddlewareKind::BasicAuth,
         MiddlewareKind::ApiKey,
         MiddlewareKind::Jwt,
@@ -2381,6 +2403,7 @@ impl MiddlewareKind {
             MiddlewareKind::BrowserCache => "browser_cache",
             MiddlewareKind::Compress => "compress",
             MiddlewareKind::Errors => "errors",
+            MiddlewareKind::ClientCertificate => "client_certificate",
             MiddlewareKind::Cors => "cors",
         }
     }
@@ -2399,6 +2422,7 @@ impl MiddlewareKind {
             | MiddlewareKind::Jwt
             | MiddlewareKind::Introspection
             | MiddlewareKind::Oidc
+            | MiddlewareKind::ClientCertificate
             | MiddlewareKind::ForwardAuth => Phase::Authentication,
             MiddlewareKind::Quota => Phase::Authorization,
             MiddlewareKind::Cache => Phase::Cache,
@@ -2476,6 +2500,7 @@ impl Middlewares {
             MiddlewareKind::BrowserCache => self.browser_cache.is_some(),
             MiddlewareKind::Compress => self.compress,
             MiddlewareKind::Errors => self.errors.is_some(),
+            MiddlewareKind::ClientCertificate => self.client_certificate.is_some(),
             MiddlewareKind::Cors => self.cors.is_some(),
         }
     }
@@ -2502,6 +2527,7 @@ impl Middlewares {
             MiddlewareKind::BrowserCache => self.browser_cache = None,
             MiddlewareKind::Compress => self.compress = false,
             MiddlewareKind::Errors => self.errors = None,
+            MiddlewareKind::ClientCertificate => self.client_certificate = None,
             MiddlewareKind::Cors => self.cors = None,
         }
     }
@@ -2879,6 +2905,19 @@ pub const RESERVED_HEADERS: [&str; 10] = [
 #[serde(deny_unknown_fields)]
 pub struct HeaderMatch {
     pub name: String,
+    pub value: String,
+}
+
+/// A query parameter condition. Name and value are written as the
+/// application reads them (`a b`, not `a%20b`), and case counts in both.
+/// A parameter sent more than once matches with any of its values.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct QueryMatch {
+    pub name: String,
+    /// Empty: the parameter without a value (`?debug` or `?debug=`).
+    #[serde(default)]
     pub value: String,
 }
 
@@ -3507,6 +3546,7 @@ impl GatewayConfig {
                 h.name = h.name.trim().to_ascii_lowercase();
             }
             r.headers.sort();
+            r.query.sort();
             for m in &mut r.methods {
                 *m = m.trim().to_ascii_uppercase();
             }
@@ -3634,6 +3674,7 @@ impl GatewayConfig {
         );
         out.extend(forward_auth::warnings(self));
         out.extend(cors::warnings(self));
+        out.extend(sticky::warnings(self));
         // Every client looks like the balancer there, so the list would
         // never match one.
         for (i, r) in self.routes.iter().enumerate() {
@@ -4070,6 +4111,7 @@ impl Validator {
         self.cluster(c);
         self.api_gateway(c);
         self.forward_auth_upstreams(c);
+        self.client_certificate_listeners(c);
         // Without the AI Gateway in this build, `modules` refuses every
         // use of it with one message instead of checking the details.
         if ModuleId::AiGateway.built() {
@@ -4287,6 +4329,7 @@ impl Validator {
                 self.err(format!("{p}.hosts"), "must list at least one host");
             }
             self.header_matches(&p, &r.headers);
+            self.query_matches(&p, &r.query);
             self.method_matches(&p, &r.methods);
             if let Some(l) = &r.limits {
                 self.concurrency(
@@ -4360,12 +4403,13 @@ impl Validator {
                         r.path_exact,
                         r.priority,
                         &r.headers,
+                        &r.query,
                         &r.methods,
                     )) {
                         self.err(
                             format!("{p}.hosts[{j}]"),
                             format!(
-                                "another route already matches host '{h}', path '{}', priority {} and the same headers and methods on listener '{l}'",
+                                "another route already matches host '{h}', path '{}', priority {} and the same headers, query and methods on listener '{l}'",
                                 r.path_prefix, r.priority
                             ),
                         );
@@ -5486,6 +5530,7 @@ impl Validator {
                 }
             }
         }
+        self.client_certificate(&p, m);
         self.cors(&p, m);
         if let Some(rl) = &m.rate_limit {
             self.rate_limit(&format!("{p}.rate_limit"), rl);
@@ -5804,8 +5849,45 @@ impl Validator {
         }
     }
 
+    fn query_matches(&mut self, p: &str, query: &[QueryMatch]) {
+        use bounds::*;
+        if query.len() > MAX_QUERY_MATCHES {
+            self.err(
+                format!("{p}.query"),
+                format!("more than {MAX_QUERY_MATCHES} query conditions"),
+            );
+        }
+        let mut names = BTreeSet::new();
+        for (i, q) in query.iter().enumerate() {
+            if q.name.is_empty()
+                || q.name.len() > MAX_QUERY_NAME_LEN
+                || q.name.chars().any(char::is_control)
+            {
+                self.err(
+                    format!("{p}.query[{i}].name"),
+                    format!("must be 1-{MAX_QUERY_NAME_LEN} bytes without control characters"),
+                );
+            }
+            if !names.insert(q.name.as_str()) {
+                self.err(
+                    format!("{p}.query[{i}].name"),
+                    format!("parameter '{}' is listed twice", q.name),
+                );
+            }
+            if q.value.len() > MAX_HEADER_VALUE_LEN || q.value.chars().any(char::is_control) {
+                self.err(
+                    format!("{p}.query[{i}].value"),
+                    format!(
+                        "must be at most {MAX_HEADER_VALUE_LEN} bytes without control characters"
+                    ),
+                );
+            }
+        }
+    }
+
     fn upstream(&mut self, p: &str, u: &Upstream, protection: Protection) {
         use bounds::*;
+        self.sticky(p, u);
         if u.targets.is_empty() {
             self.err(format!("{p}.targets"), "must list at least one target");
         }

@@ -48,7 +48,7 @@ Arguments after `sh -s --` choose something else:
 ```bash
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- check                  # system checks only, changes nothing
 curl -fsSL https://get.ployrix.com/gateway | sh -s -- --dry-run                   # download and verify only
-curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.1        # a fixed release
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.2        # a fixed release
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- install --answers answers.json --admin-password-file pw.txt
 ```
 
@@ -109,7 +109,7 @@ The installer verifies the folder itself before it changes anything. It checks t
 To check by hand, before you run anything as root, use the script from the repository. It needs `scripts/install.sh` next to it, as in a clone:
 
 ```bash
-scripts/verify-release.sh gateway-0.1.0-beta.1 --public-key <base64 key>
+scripts/verify-release.sh gateway-0.1.0-beta.2 --public-key <base64 key>
 ```
 
 The public key must come from a place you already trust. An official installer prints the key it carries:

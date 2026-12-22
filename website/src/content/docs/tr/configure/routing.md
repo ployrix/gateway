@@ -60,6 +60,7 @@ Tam bir ad joker karakterli bir adı yener, ikisi de `*` değerini yener. Bir ho
 | `priority` | `0` | Bir sayı. Aynı türden host için olan rotalar arasında yüksek olan kazanır. |
 | `methods` | hepsi | `["GET", "POST"]` gibi bir liste. Başka bir metoda sahip istek sonraki rotaya geçer. |
 | `headers` | yok | `{"name": "...", "value": "..."}` öğelerinden oluşan bir liste. İstek her birini tam olarak o değerle taşımalıdır. |
+| `query` | yok | `{"name": "...", "value": "..."}` öğelerinden oluşan bir liste. Adres her parametreyi tam olarak o değerle taşımalıdır: `v` = `2`, `/page?v=2` ile eşleşir. |
 
 Yapılandırmadaki bir path `/` ile başlamalı, `/` ile bitmemeli (`/` dışında) ve `?`, `#`, `%`, `\` ya da `.` ve `..` segmentleri içermemelidir. Buna uymayan bir path belgeyi geçersiz kılar.
 
@@ -68,7 +69,7 @@ Eşleşen rotalar arasından gateway şu sırayla seçer:
 1. Tam host, sonra joker karakterli host, sonra `*`.
 2. Daha yüksek `priority`.
 3. Tam path, sonra en uzun önek.
-4. `methods` içeren bir rota, sonra daha çok `headers` koşulu içeren bir rota.
+4. `methods` içeren bir rota, sonra daha çok `headers` koşulu, sonra daha çok `query` koşulu içeren bir rota.
 5. Rotanın `id` değeri.
 
 İki rota aynı listener'a, host'a, path önekine ve önceliğe sahip olamaz. Belge reddedilir.

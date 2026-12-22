@@ -503,6 +503,7 @@ fn check_config(path: &PathBuf) -> Result<String, String> {
     for c in &cfg.certificates {
         ployrix_gateway::tls::check(c, &provider).map_err(|e| e.to_string())?;
     }
+    ployrix_gateway::client_cert::check_document(&cfg).map_err(|e| e.to_string())?;
     Ok(format!(
         "{} listeners, {} routes, {} upstreams, {} certificates",
         cfg.listeners.len(),

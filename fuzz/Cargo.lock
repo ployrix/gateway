@@ -864,7 +864,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "ployrix-gateway"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-config"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "ployrix-gateway-waf",
  "serde",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "ployrix-gateway-waf"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 dependencies = [
  "serde",
  "serde_json",

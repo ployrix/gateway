@@ -406,6 +406,7 @@ export interface InspectRoute {
   methods: string[];
   /** Names only: values can be shared secrets. */
   header_names: string[];
+  query_names?: string[];
   priority: number;
   action: string;
   target: unknown;

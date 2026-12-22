@@ -512,10 +512,22 @@ pub fn server_config(
     store: Arc<ArcSwap<Snapshot>>,
     provider: Arc<CryptoProvider>,
 ) -> Result<ServerConfig, rustls::Error> {
-    let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SniResolver(store)));
+    server_config_asking(store, provider, None)
+}
+
+/// [`server_config`], asking for a client certificate with `asker`.
+pub(crate) fn server_config_asking(
+    store: Arc<ArcSwap<Snapshot>>,
+    provider: Arc<CryptoProvider>,
+    asker: Option<Arc<crate::client_cert::Asker>>,
+) -> Result<ServerConfig, rustls::Error> {
+    let builder =
+        ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
+    let mut cfg = match asker {
+        None => builder.with_no_client_auth(),
+        Some(a) => builder.with_client_cert_verifier(a),
+    }
+    .with_cert_resolver(Arc::new(SniResolver(store)));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }

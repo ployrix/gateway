@@ -79,7 +79,7 @@ Now the gateway looks for the [route](/start/concepts/#host-path-and-route) that
 1. The host. An exact name beats a one-level wildcard (`*.example.com`), and both beat the catch-all `*`.
 2. The `priority` (higher wins).
 3. The path. An exact path beats a prefix, and a longer prefix beats a shorter one.
-4. A route with `methods`, then a route with more `headers` conditions.
+4. A route with `methods`, then a route with more `headers` conditions, then one with more `query` conditions.
 5. The route `id`, so the order never depends on chance.
 
 If no route fits, the visitor gets `404` with the gateway's built-in page. A `404` with the gateway's page means "no route for this host and path" and has nothing to do with your application.
@@ -92,7 +92,7 @@ The route's [middlewares](/start/concepts/#middleware) run in a fixed order. A c
 |---|---|---|
 | Connection | Header and body limits, `X-Forwarded-*` from trusted proxies only. | `431`, `413`, `408` |
 | Access | `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, a redirect |
-| Authentication | `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`; or `forward_auth` alone | `401`, a redirect to a login page |
+| Authentication | `client_certificate`, then `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`; or `forward_auth` alone | `403` or `401`, a redirect to a login page |
 | Authorization | Scopes, quotas, rate limits by consumer | `403`, `429` |
 | Limits | In-flight limits of the route and the tenant | `503` |
 | Cache | Look the response up in the cache. A hit ends the journey here. | |

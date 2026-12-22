@@ -52,7 +52,7 @@ const NOT_IDENTITY_HEADERS: [&str; 6] = [
     "content-type",
 ];
 
-fn owned_by_the_gateway(folded: &str) -> bool {
+pub(crate) fn owned_by_the_gateway(folded: &str) -> bool {
     crate::RESERVED_HEADERS.contains(&folded)
         || NOT_IDENTITY_HEADERS.contains(&folded)
         || folded.starts_with("x-ployrix-")

@@ -1287,6 +1287,41 @@
         }
       ]
     },
+    "ClientCertificate": {
+      "description": "Lets a request on only when the client proved, on this connection, that\nit holds a certificate which chains to `ca`, is in its validity period\nand is meant for clients. Everyone else gets 403.",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "Which of their certificates are let in: `sha256:<64 hex digits>`\n(the certificate's fingerprint), or a name that is the subject's\ncommon name or one of the DNS, e-mail or URI alternative names,\ncompared whole and by case. Empty: every one.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ca": {
+          "description": "The authorities' certificates (PEM, one or more; no private key).",
+          "type": "string"
+        },
+        "fingerprint_header": {
+          "description": "Request header that tells the application the certificate's SHA-256\nfingerprint (64 lower-case hex digits). The client's own is always\nremoved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name_header": {
+          "description": "Request header that tells the application the certificate's common\nname, percent-encoded. The client's own is always removed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ca"
+      ]
+    },
     "ClusterSettings": {
       "description": "Several gateway nodes behind one name: a CA's HTTP-01 validation may\nreach any of them, while only the node that ordered the certificate\nknows the answer.",
       "type": "object",
@@ -2435,6 +2470,7 @@
         "rate_limit",
         "login_guard",
         "redirect",
+        "client_certificate",
         "basic_auth",
         "api_key",
         "jwt",
@@ -2489,6 +2525,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/CachePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client_certificate": {
+          "description": "Let in only clients with a certificate of this authority (mutual\nTLS; `https` listeners without `http3`).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ClientCertificate"
             },
             {
               "type": "null"
@@ -3169,6 +3216,24 @@
         "v2"
       ]
     },
+    "QueryMatch": {
+      "description": "A query parameter condition. Name and value are written as the\napplication reads them (`a b`, not `a%20b`), and case counts in both.\nA parameter sent more than once matches with any of its values.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "description": "Empty: the parameter without a value (`?debug` or `?debug=`).",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
     "Quota": {
       "description": "Requests allowed per calendar window (UTC): the current minute, hour,\nday and month. Unset windows are unlimited.",
       "type": "object",
@@ -3489,6 +3554,13 @@
           "type": "integer",
           "format": "int32",
           "default": 0
+        },
+        "query": {
+          "description": "Query parameters that must all be present with exactly these values.\nAmong routes with the same host, priority, path, methods and number\nof header conditions, one with more of them is tried first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/QueryMatch"
+          }
         },
         "retry": {
           "description": "Retries of a forwarded request (off when unset; `forward` only).",
@@ -3944,6 +4016,29 @@
         }
       ]
     },
+    "Sticky": {
+      "description": "Keeps a visitor on the target that answered first, while that target may\nget requests. The first one is chosen by `balancing`.",
+      "type": "object",
+      "properties": {
+        "cookie": {
+          "description": "The cookie's name; not one the application uses. Default: `gw_` and\neight hex digits made of the upstream's id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_age_seconds": {
+          "description": "How long browsers keep it, from when a target was chosen\n(1-31536000). Default: until the browser is closed.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "Target": {
       "type": "object",
       "properties": {
@@ -4095,6 +4190,17 @@
           "allOf": [
             {
               "$ref": "#/definitions/UpstreamProtocol"
+            }
+          ]
+        },
+        "sticky": {
+          "description": "Keeps a visitor on one target by a cookie the gateway sets.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Sticky"
+            },
+            {
+              "type": "null"
             }
           ]
         },

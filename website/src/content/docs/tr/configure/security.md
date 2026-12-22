@@ -120,6 +120,34 @@ htpasswd -nbB admin 'your password' | cut -d: -f2
 
 `middlewares.forward_auth`, her isteği Authelia, Authentik ya da benzeri bir servise sorar. İstek yalnızca servis izin verirse geçer. Servis çalışmıyorsa route açık değil, kapalı kalır. Adım adım: [Giriş sayfasını koruma](/tr/guides/protect-login/#authelia-ya-da-authentik-ile-tek-oturum-açma-isteğe-bağlı). Tüm alanlar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#forward_auth).
 
+## Client sertifikaları (karşılıklı TLS)
+
+`client_certificate` ile bir route'a yalnızca kendi sertifika otoritenizin verdiği sertifikaya sahip cihazlar ulaşır. Diğer herkes `403` alır.
+
+```json
+"middlewares": {
+  "client_certificate": {
+    "ca": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+    "allow": ["warehouse-7", "warehouse-8"],
+    "name_header": "X-Client-Name"
+  }
+}
+```
+
+- `ca`, istemci sertifikalarınızı imzalayan otoritenin sertifikasıdır. Gizli değildir. Özel anahtarı asla yapıştırmayın.
+- `allow` isteğe bağlıdır. Verilmezse o otoritenin her sertifikası kabul edilir.
+- `name_header` uygulamanıza kimin bağlandığını söyler. Ziyaretçi bunu taklit edemez: gateway önce onun gönderdiğini siler.
+- Route'un `http3` olmayan bir `https` listener'ı olmalıdır.
+- İptal listeleri okunmaz. Kısa ömürlü sertifikalar kullanın ya da geçerli olanları `allow` içinde sayın.
+
+Deneyin:
+
+```bash
+curl --cert client.crt --key client.key https://devices.example.com/
+```
+
+Bütün alanlar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#client_certificate).
+
 ## CORS: başka bir sitenin route'u okumasına izin vermek
 
 Tarayıcı, `https://app.example.com` üzerindeki bir betiğin `https://api.example.com` cevaplarını okumasına, API izin vermedikçe engel olur. Bu izni `cors` verir:

@@ -118,14 +118,15 @@ export interface MatchForm {
   priority: string;
   methods: string[];
   headers: Row[];
+  query: Row[];
 }
 
-export const matchToForm = (r: Item | null): MatchForm => ({ path_exact: r?.path_exact === true, priority: numStr(r?.priority), methods: strs(r ?? {}, 'methods'), headers: listToMatchRows(r?.headers) });
+export const matchToForm = (r: Item | null): MatchForm => ({ path_exact: r?.path_exact === true, priority: numStr(r?.priority), methods: strs(r ?? {}, 'methods'), headers: listToMatchRows(r?.headers), query: listToMatchRows(r?.query) });
 
 /** The route fields the matching tab owns (undefined removes a field). */
 export function matchFields(f: MatchForm): Item {
   const p = optNum(f.priority);
-  return { path_exact: f.path_exact ? true : undefined, priority: p === undefined || p === 0 ? undefined : p, methods: f.methods.length ? [...f.methods] : undefined, headers: matchRowsToList(f.headers) };
+  return { path_exact: f.path_exact ? true : undefined, priority: p === undefined || p === 0 ? undefined : p, methods: f.methods.length ? [...f.methods] : undefined, headers: matchRowsToList(f.headers), query: matchRowsToList(f.query) };
 }
 
 export function validateMatch(f: MatchForm): Record<string, string> {
@@ -142,6 +143,17 @@ export function validateMatch(f: MatchForm): Record<string, string> {
     else if (seen.has(n)) e[`h.${i}`] = `'${n}' is listed twice.`;
     else if (r.value.length < 1 || r.value.length > 256 || /[^\x20-\x7e]/.test(r.value)) e[`h.${i}`] = 'The value is 1 to 256 printable ASCII characters.';
     seen.add(n);
+  });
+  if (f.query.filter((r) => r.name.trim() !== '').length > 8) e.query = 'At most 8 query conditions.';
+  const params = new Set<string>();
+  f.query.forEach((r, i) => {
+    const n = r.name.trim();
+    if (n === '' && r.value === '') return;
+    if (n === '') e[`q.${i}`] = 'A parameter name.';
+    else if (params.has(n)) e[`q.${i}`] = `'${n}' is listed twice.`;
+    else if (new TextEncoder().encode(n).length > 128) e[`q.${i}`] = 'The name is at most 128 bytes.';
+    else if (new TextEncoder().encode(r.value).length > 256) e[`q.${i}`] = 'The value is at most 256 bytes.';
+    params.add(n);
   });
   return e;
 }
@@ -171,6 +183,13 @@ export interface MiddlewareForm {
   /** 301, 302, 307 or 308. */
   redirect_status: RedirectStatus;
   users: UserRow[];
+  /** Only clients with a certificate of these authorities (`client_certificate`). */
+  cc_on: boolean;
+  cc_ca: string;
+  /** Names or `sha256:` fingerprints, one per line (a name may hold a comma); empty: every one. */
+  cc_allow: string;
+  cc_name: string;
+  cc_print: string;
   /** An external sign-in service asked about every request (`forward_auth`). */
   fa_on: boolean;
   fa_upstream: string;
@@ -270,6 +289,7 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
   const c = obj(m?.cache);
   const g = obj(m?.login_guard);
   const fa = obj(m?.forward_auth);
+  const cc = obj(m?.client_certificate);
   const co = obj(m?.countries);
   const cors = obj(m?.cors);
   const unknown = str(co ?? {}, 'unknown');
@@ -297,6 +317,11 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
     redirect_to: str(rd ?? {}, 'to'),
     redirect_status: redirectStatus(rd),
     users: Array.isArray(m?.basic_auth) ? m.basic_auth.filter(isObject).map((u) => ({ username: str(u, 'username'), hash: str(u, 'hash'), password: '' })) : [],
+    cc_on: cc !== null,
+    cc_ca: str(cc ?? {}, 'ca'),
+    cc_allow: strs(cc ?? {}, 'allow').join('\n'),
+    cc_name: str(cc ?? {}, 'name_header'),
+    cc_print: str(cc ?? {}, 'fingerprint_header'),
     fa_on: fa !== null,
     fa_upstream: str(fa ?? {}, 'upstream'),
     fa_path: str(fa ?? {}, 'path'),
@@ -341,6 +366,15 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
   };
 }
 
+/** One entry per line, commas kept: a certificate's name may hold one. */
+function lines(text: string): string[] {
+  return text.split('\n').map((l) => l.trim()).filter((l) => l !== '');
+}
+function optLines(text: string): string[] | undefined {
+  const l = lines(text);
+  return l.length ? l : undefined;
+}
+
 /**
  * The route's `middlewares` object, or undefined when nothing is set. Every user row must
  * already have a `hash` (the caller turns new passwords into hashes first).
@@ -371,6 +405,9 @@ export function formToMiddlewares(original: Item | null, f: MiddlewareForm): Ite
     rate_limit: f.rl_on ? merge(obj(original?.rate_limit), { average: optNum(f.rl_average), burst: optNum(f.rl_burst), period_seconds: optNum(f.rl_period), key: f.rl_key === 'ip' ? undefined : f.rl_key }) : undefined,
     redirect: f.redirect_on ? merge(obj(original?.redirect), { to: f.redirect_to.trim(), ...redirectFields(f.redirect_status) }) : undefined,
     basic_auth: f.users.length ? f.users.map((u) => ({ username: u.username.trim(), hash: u.hash })) : undefined,
+    client_certificate: f.cc_on
+      ? merge(obj(original?.client_certificate), { ca: f.cc_ca, allow: optLines(f.cc_allow), name_header: f.cc_name.trim() || undefined, fingerprint_header: f.cc_print.trim() || undefined })
+      : undefined,
     forward_auth: f.fa_on
       ? merge(obj(original?.forward_auth), { upstream: f.fa_upstream.trim(), path: f.fa_path.trim(), response_headers: optList(f.fa_headers), timeout_ms: optNum(f.fa_timeout), max_in_flight: optNum(f.fa_max) })
       : undefined,
@@ -461,6 +498,28 @@ export function validateForwardAuth(f: MiddlewareForm, c: { upstreams: readonly 
   return e;
 }
 
+/** The gateway's rules for `client_certificate`; whether the authority loads is checked by the server. */
+function validateClientCertificate(f: MiddlewareForm): Record<string, string> {
+  const e: Record<string, string> = {};
+  if (f.cc_ca.length > 64 * 1024) e.cc_ca = 'At most 64 KiB.';
+  else if (f.cc_ca.includes('PRIVATE KEY-----')) e.cc_ca = "This holds a private key. Paste only the authority's certificate.";
+  else if (!f.cc_ca.includes('-----BEGIN CERTIFICATE-----')) e.cc_ca = "Paste the authority's certificate (PEM).";
+  const allow = lines(f.cc_allow);
+  const bad = allow.find((a) => (a.startsWith('sha256:') ? !/^sha256:[0-9a-fA-F]{64}$/.test(a) : new TextEncoder().encode(a).length > 512));
+  if (allow.length > 256) e.cc_allow = 'At most 256 entries.';
+  else if (bad !== undefined) e.cc_allow = bad.startsWith('sha256:') ? 'A fingerprint is sha256: and 64 hex digits, without colons between them.' : 'A name has at most 512 bytes.';
+  const names = [f.cc_name.trim(), f.cc_print.trim()];
+  const folded = names.map((n) => n.toLowerCase().replaceAll('_', '-'));
+  (['cc_name', 'cc_print'] as const).forEach((key, i) => {
+    const [n = '', low = ''] = [names[i], folded[i]];
+    if (n === '') return;
+    if (!TOKEN.test(n) || n.length > 64) e[key] = 'Not an HTTP header name.';
+    else if (low === 'authorization' || RESERVED_HEADERS.includes(low) || NOT_IDENTITY.includes(low) || low.startsWith('x-ployrix-')) e[key] = `'${n}' cannot carry it.`;
+  });
+  if (folded[0] !== '' && folded[0] === folded[1]) e.cc_print = 'The same header twice.';
+  return e;
+}
+
 /** Why the gateway would refuse an entry of `cors.allow_origins`, or null (crates/config `cors.rs`). */
 export function corsOriginProblem(origin: string): string | null {
   if (origin === '*') return null;
@@ -523,6 +582,7 @@ export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
     else if (bad) e[key] = bad;
   }
   if (f.cors_on) Object.assign(e, validateCors(f));
+  if (f.cc_on) Object.assign(e, validateClientCertificate(f));
   if (f.rl_on) {
     if (!isInt(f.rl_average, 1, 1_000_000)) e.rl_average = 'Required: 1 to 1000000.';
     if (!isInt(f.rl_burst, 1, 1_000_000)) e.rl_burst = 'Required: 1 to 1000000.';
@@ -626,6 +686,7 @@ export function middlewareSummary(m: unknown): string {
     ['rate_limit', 'rate limit', !!m.rate_limit],
     ['redirect', 'redirect', !!m.redirect],
     ['basic_auth', 'auth', list(m.basic_auth)],
+    ['client_certificate', 'client certificate', isObject(m.client_certificate)],
     ['forward_auth', 'forward auth', isObject(m.forward_auth)],
     ['request_headers', 'request headers', map(m.request_headers)],
     ['response_headers', 'response headers', map(m.response_headers)],

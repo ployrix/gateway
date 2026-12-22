@@ -11,14 +11,14 @@ export type AccessStep = (typeof ACCESS)[number];
 /** Every middleware a route can switch off, in the order the gateway runs them. */
 export const KINDS = [
   'ip_denylist', 'ip_allowlist', 'countries', 'rate_limit', 'login_guard', 'redirect',
-  'basic_auth', 'api_key', 'jwt', 'introspection', 'oidc', 'forward_auth', 'quota',
+  'client_certificate', 'basic_auth', 'api_key', 'jwt', 'introspection', 'oidc', 'forward_auth', 'quota',
   'cache', 'request_headers', 'response_headers', 'browser_cache', 'compress', 'security_headers', 'errors', 'cors',
 ] as const;
 export type Kind = (typeof KINDS)[number];
 
 export const LABELS: Record<string, string> = {
   ip_denylist: 'IP deny list', ip_allowlist: 'IP allow list', countries: 'Countries', rate_limit: 'Rate limit', login_guard: 'Login guard',
-  redirect: 'Redirect', basic_auth: 'Basic authentication', api_key: 'API key', jwt: 'JWT',
+  redirect: 'Redirect', client_certificate: 'Client certificate', basic_auth: 'Basic authentication', api_key: 'API key', jwt: 'JWT',
   introspection: 'Token introspection', oidc: 'OpenID Connect login', forward_auth: 'Forward auth', quota: 'Quota', cache: 'Response cache',
   request_headers: 'Request headers', response_headers: 'Response headers', browser_cache: 'Browser cache',
   compress: 'Compression', security_headers: 'Security headers', errors: 'Error pages', cors: 'CORS',

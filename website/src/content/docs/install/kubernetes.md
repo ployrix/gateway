@@ -86,7 +86,7 @@ The last point matters. A Gateway in any namespace may name a TLS Secret, and RB
 |---|---|---|
 | GatewayClass | `controllerName` match. | |
 | Gateway | Listeners HTTP, HTTPS (Terminate, with Secret certificates, cross-namespace with a ReferenceGrant), TLS Passthrough and TCP. `allowedRoutes`. | `spec.addresses`, UDP (the listener is refused with `UDP listeners are not supported; use HTTP, HTTPS (TLS mode Terminate), TLS (TLS mode Passthrough) or TCP`), TLS Terminate on `TLS` listeners, port or host conflicts. |
-| HTTPRoute | Path `PathPrefix` and `Exact`, exact header and method matches, request and response header modifiers, redirects, path rewrites, weighted Service backends. | Regular expressions, query matches, `RequestMirror`, `ExtensionRef`, CORS, host rewrites, backend filters, rule timeouts. |
+| HTTPRoute | Path `PathPrefix` and `Exact`, exact header, query parameter and method matches, request and response header modifiers, redirects, path rewrites, weighted Service backends. | Regular expressions, `RequestMirror`, `ExtensionRef`, CORS, host rewrites, backend filters, rule timeouts. |
 | GRPCRoute | Exact service and method matches, header matches, backends over h2c. | Regular-expression methods, other filters. |
 | TLSRoute, TCPRoute | One rule, weighted backends. | More than one rule. |
 

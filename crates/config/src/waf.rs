@@ -169,6 +169,7 @@ impl GatewayConfig {
                     weight: 1,
                 }],
                 balancing: Default::default(),
+                sticky: None,
                 health_check: Some(HealthCheck {
                     path: "/".into(),
                     host: None,
@@ -207,7 +208,7 @@ fn site_header_spelling(name: &str, header: &str) -> bool {
 }
 
 /// Header names the document's authentication sets on requests (the
-/// consumer and e-mail headers, a sign-in service's) or reads credentials from: a site header
+/// consumer and e-mail headers, a client certificate's, a sign-in service's) or reads credentials from: a site header
 /// of the same name would overwrite them.
 fn identity_headers(c: &GatewayConfig) -> Vec<String> {
     let mut out = Vec::new();
@@ -218,6 +219,9 @@ fn identity_headers(c: &GatewayConfig) -> Vec<String> {
         }
         for j in [&m.jwt, &m.introspection].into_iter().flatten() {
             out.extend(j.consumer_header.iter().cloned());
+        }
+        if let Some(c) = &m.client_certificate {
+            out.extend(c.name_header.iter().chain(&c.fingerprint_header).cloned());
         }
         if let Some(f) = &m.forward_auth {
             out.extend(f.response_headers.iter().cloned());
@@ -636,6 +640,17 @@ mod tests {
                 .any(|e| e.contains("waf.site_header") && e.contains("API authentication")),
             "{e:?}"
         );
+        for field in ["name_header", "fingerprint_header"] {
+            let mut d = d.clone();
+            d["routes"][1]["middlewares"] = serde_json::json!({"client_certificate": {
+                "ca": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", field: "X-Tenant-User"}});
+            let e = errors(d);
+            assert!(
+                e.iter()
+                    .any(|e| e.contains("waf.site_header") && e.contains("API authentication")),
+                "{field}: {e:?}"
+            );
+        }
         d["waf"]["site_header"] = "X-Edge-Site".into();
         assert!(
             !errors(d).iter().any(|e| e.contains("waf.site_header")),

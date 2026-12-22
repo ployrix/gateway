@@ -1816,3 +1816,34 @@ async fn an_upstream_that_never_reads_the_body_times_out_and_is_blamed() {
         "the stalled target was ejected: {out}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_parameter_picks_the_route() {
+    let (old, new) = (upstream("old").await, upstream("new").await);
+    let route = |id: &str, query: serde_json::Value| {
+        json!({"id": id, "tenant": "t", "listeners": ["web"], "hosts": ["h.test"], "query": query,
+               "middlewares": {"cache": {"default_ttl_seconds": 60}},
+               "action": {"type": "forward", "upstream": id}})
+    };
+    let (_gw, c) = start(json!({
+        "version": 1,
+        "cache": {},
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [{"id": "old", "tenant": "t", "targets": [{"address": old.addr.to_string()}]},
+                      {"id": "new", "tenant": "t", "targets": [{"address": new.addr.to_string()}]}],
+        "routes": [route("old", json!([])), route("new", json!([{"name": "v", "value": "2"}]))]
+    }))
+    .await;
+    // Twice: what one route stored is never the other's answer.
+    for _ in 0..2 {
+        for (path, want) in [
+            ("/", "old"),
+            ("/?v=2", "new"),
+            ("/?a=1&%76=2", "new"),
+            ("/?v=20", "old"),
+        ] {
+            let (code, body, _) = c.get("h.test", path).await;
+            assert_eq!((code, body.as_str()), (StatusCode::OK, want), "{path}");
+        }
+    }
+}

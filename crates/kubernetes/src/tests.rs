@@ -541,12 +541,43 @@ fn a_method_match_becomes_the_routes_methods() {
 }
 
 #[test]
+fn query_parameter_matches_become_query_conditions() {
+    let mut c = cluster();
+    c.http_routes.push(http_route(
+        "team-a",
+        "q",
+        "2026-02-01T00:00:00Z",
+        json!({
+            "parentRefs": [{ "name": "gw", "namespace": "infra" }],
+            "hostnames": ["app.example.com"],
+            "rules": [
+                { "backendRefs": [{ "name": "web", "port": 80 }] },
+                { "matches": [{ "queryParams": [
+                    { "name": "v", "value": "2" }, { "name": "v", "value": "3" },
+                    { "type": "Exact", "name": "a", "value": "b" }] }],
+                  "backendRefs": [{ "name": "web", "port": 80 }] }
+            ]
+        }),
+    ));
+    let t = translate(&c, &options());
+    valid(&t);
+    assert!(accepted(&t, RouteKind::Http, "team-a", "q").0);
+    let q = |name: &str, value: &str| gc::QueryMatch {
+        name: name.into(),
+        value: value.into(),
+    };
+    let all: Vec<_> = t.config.routes.iter().map(|r| r.query.clone()).collect();
+    assert!(all.contains(&vec![q("a", "b"), q("v", "2")]), "{all:?}");
+    assert!(all.contains(&Vec::new()), "{all:?}");
+}
+
+#[test]
 fn unsupported_features_refuse_the_whole_route() {
     let backend = json!([{ "name": "web", "port": 80 }]);
     for (what, rule) in [
         (
             "query",
-            json!({ "matches": [{ "queryParams": [{ "name": "a", "value": "b" }] }], "backendRefs": backend }),
+            json!({ "matches": [{ "queryParams": [{ "type": "RegularExpression", "name": "a", "value": "b" }] }], "backendRefs": backend }),
         ),
         (
             "regex",

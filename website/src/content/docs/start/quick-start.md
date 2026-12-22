@@ -19,7 +19,7 @@ It downloads the latest release, verifies its signature and runs the installer. 
 
 ## 1. Get the image
 
-Every release publishes an image for `linux/amd64` and `linux/arm64`. Replace `<version>` with a release number, for example `0.1.0-beta.1`:
+Every release publishes an image for `linux/amd64` and `linux/arm64`. Replace `<version>` with a release number, for example `0.1.0-beta.2`:
 
 ```bash
 docker pull ghcr.io/ployrix/gateway:<version>

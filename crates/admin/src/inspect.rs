@@ -56,6 +56,7 @@ fn route_view(r: &Value) -> Value {
         "path_exact": r["path_exact"].as_bool().unwrap_or(false),
         "methods": r.get("methods").cloned().unwrap_or(json!([])),
         "header_names": arr(&r["headers"]).filter_map(|h| h["name"].as_str()).collect::<Vec<_>>(),
+        "query_names": arr(&r["query"]).filter_map(|h| h["name"].as_str()).collect::<Vec<_>>(),
         "priority": r["priority"].as_i64().unwrap_or(0),
         "action": action["type"],
         "target": target,

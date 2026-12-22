@@ -59,7 +59,23 @@ Adlar (`backend:80`) bir belge uygulandığında ve sonra her `resolver.refresh_
 |---|---|---|
 | `round_robin` (varsayılan) | Yumuşak ağırlıklı sıralı dağıtım: her target sırayla, ağırlığıyla orantılı olarak. | İsteklerin maliyeti aşağı yukarı aynı. |
 | `least_connections` | Ağırlığına göre en az isteği işlemekte olan target. | İsteklerin süreleri çok farklı. |
-| `consistent_hash` | Bir istemci adresi, kullanılabilir olduğu sürece tek bir target'ta kalır. | Aynı ziyaretçinin aynı kopyaya gitmesi gerekiyor (basit bir yapışkanlık biçimi). |
+| `consistent_hash` | Bir istemci adresi, kullanılabilir olduğu sürece tek bir target'ta kalır. | Bir istemcinin aynı kopyada kalmasını istiyorsunuz ve çerez yok, örneğin bir TCP route'unda. |
+
+### Ziyaretçiyi tek bir target'ta tutmak
+
+Uygulama oturumları bellekte tutuyorsa `sticky` ekleyin:
+
+```json
+{"id": "shop", "tenant": "default", "sticky": {},
+ "targets": [{"address": "10.0.0.11:8080"}, {"address": "10.0.0.12:8080"}]}
+```
+
+Gateway, ilk cevap veren target'ı belirten bir çerez koyar. O target kullanılabilir olduğu sürece ziyaretçi orada kalır. Target bozulursa ya da kaldırılırsa ziyaretçi başka birine gider ve onun belleğindeki oturum kaybolur.
+
+- `cookie` çerezin adını değiştirir. Uygulamanızın kullandığı bir adı vermeyin.
+- `max_age_seconds` çerezi tarayıcı kapandıktan sonra da tutar.
+
+Bütün ayrıntılar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#sticky).
 
 `protocol`, `http1` (varsayılan) ya da `h2c` olur (TLS'siz HTTP/2, gRPC arka uçları için). `h2c` WebSocket yükseltmelerini desteklemez.
 

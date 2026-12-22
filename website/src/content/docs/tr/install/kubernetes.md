@@ -86,7 +86,7 @@ Son madde önemlidir. Herhangi bir namespace'teki bir Gateway bir TLS Secret'ı 
 |---|---|---|
 | GatewayClass | `controllerName` eşleşmesi. | |
 | Gateway | HTTP, HTTPS (Terminate, Secret sertifikalarıyla, ReferenceGrant ile namespace'ler arası), TLS Passthrough ve TCP listener'ları. `allowedRoutes`. | `spec.addresses`, UDP (listener `UDP listeners are not supported; use HTTP, HTTPS (TLS mode Terminate), TLS (TLS mode Passthrough) or TCP` ile reddedilir), `TLS` listener'larında TLS Terminate, port veya host çakışmaları. |
-| HTTPRoute | `PathPrefix` ve `Exact` path, tam başlık ve metot eşleşmeleri, istek ve yanıt başlığı değiştiricileri, yönlendirmeler, path yeniden yazma, ağırlıklı Service arka uçları. | Düzenli ifadeler, sorgu eşleşmeleri, `RequestMirror`, `ExtensionRef`, CORS, host yeniden yazma, arka uç filtreleri, kural zaman aşımları. |
+| HTTPRoute | `PathPrefix` ve `Exact` path, tam başlık, sorgu parametresi ve metot eşleşmeleri, istek ve yanıt başlığı değiştiricileri, yönlendirmeler, path yeniden yazma, ağırlıklı Service arka uçları. | Düzenli ifadeler, `RequestMirror`, `ExtensionRef`, CORS, host yeniden yazma, arka uç filtreleri, kural zaman aşımları. |
 | GRPCRoute | Tam servis ve metot eşleşmeleri, başlık eşleşmeleri, h2c üzerinden arka uçlar. | Düzenli ifade metotları, diğer filtreler. |
 | TLSRoute, TCPRoute | Tek kural, ağırlıklı arka uçlar. | Birden fazla kural. |
 

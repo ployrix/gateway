@@ -62,6 +62,7 @@ pub fn check(cfg: &GatewayConfig) -> Vec<Finding> {
         };
         if *m != allowed
             || !route.headers.is_empty()
+            || !route.query.is_empty()
             || !route.listeners.iter().any(|n| public.contains(n))
         {
             continue;
@@ -175,6 +176,7 @@ fn plain_proxy(r: &Route) -> bool {
         && !r.path_exact
         && r.methods.is_empty()
         && r.headers.is_empty()
+        && r.query.is_empty()
         && r.middlewares.is_empty()
         && r.waf.is_none()
         && r.limits.is_none()

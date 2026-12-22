@@ -202,11 +202,16 @@ export interface UpstreamForm {
   tenant: string;
   targets: { address: string; weight: string }[];
   balancing: string;
+  /** Visitors stay on a target by cookie (`sticky`). */
+  sticky_on: boolean;
+  sticky_cookie: string;
+  /** Seconds; empty: until the browser is closed. */
+  sticky_age: string;
   hc_enabled: boolean;
   hc_path: string;
   hc_interval_ms: string;
 }
-export type UpstreamErrors = Errors<'id' | 'tenant' | 'targets' | 'hc_path' | 'hc_interval_ms'> & { target?: Record<number, string> };
+export type UpstreamErrors = Errors<'id' | 'tenant' | 'targets' | 'sticky_cookie' | 'sticky_age' | 'hc_path' | 'hc_interval_ms'> & { target?: Record<number, string> };
 
 export function validateUpstream(f: UpstreamForm, ctx: { otherIds: string[] }): UpstreamErrors {
   const e: UpstreamErrors = {};
@@ -222,6 +227,12 @@ export function validateUpstream(f: UpstreamForm, ctx: { otherIds: string[] }): 
     if (msg) per[i] = msg;
   });
   if (Object.keys(per).length) e.target = per;
+  if (f.sticky_on) {
+    const c = f.sticky_cookie.trim();
+    if (c !== '' && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$/.test(c)) e.sticky_cookie = "1 to 64 letters, digits, '-', '_' or '.'.";
+    const a = Number(f.sticky_age);
+    if (f.sticky_age.trim() !== '' && !(Number.isInteger(a) && a >= 1 && a <= 31_536_000)) e.sticky_age = '1 to 31536000 seconds (a year).';
+  }
   if (f.hc_enabled) {
     set(e, 'hc_path', pathPrefixProblem(f.hc_path));
     const n = Number(f.hc_interval_ms);

@@ -44,6 +44,7 @@ export function conditions(r: InspectRoute): string {
   const parts = [`${r.path_exact ? 'path' : 'prefix'} ${r.path_prefix}`];
   if (r.methods.length) parts.push(`methods ${r.methods.join('/')}`);
   if (r.header_names.length) parts.push(`headers ${r.header_names.join(', ')}`);
+  if (r.query_names?.length) parts.push(`query ${r.query_names.join(', ')}`);
   if (r.priority) parts.push(`priority ${r.priority}`);
   return parts.join(' · ');
 }

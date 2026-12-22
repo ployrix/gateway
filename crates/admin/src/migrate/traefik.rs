@@ -64,6 +64,7 @@ pub fn read(text: &str) -> Result<Import, String> {
     let r = Refs {
         services: &services,
         middlewares: &middlewares,
+        tls_options: &v["tls"]["options"],
     };
     if !raw {
         imp.skip(
@@ -91,6 +92,13 @@ pub fn read(text: &str) -> Result<Import, String> {
     for (_, _, name, router) in order {
         router_of(name, router, &r, &mut imp, &mut seen);
     }
+    if seen.any_tls && refs_default_unseen(&r) {
+        imp.skip(
+            "tls.options",
+            "the default TLS options",
+            "they are not in this configuration (/api/rawdata never shows them): if they ask for client certificates (clientAuth), the imported HTTPS routes are open until you add client_certificate to them. Check before you apply",
+        );
+    }
     close(&mut imp, &seen);
     Ok(imp)
 }
@@ -98,6 +106,38 @@ pub fn read(text: &str) -> Result<Import, String> {
 struct Refs<'a> {
     services: &'a Map<String, Value>,
     middlewares: &'a Map<String, Value>,
+    /// The file provider's `tls.options`.
+    tls_options: &'a Value,
+}
+
+fn refs_default_unseen(r: &Refs<'_>) -> bool {
+    r.tls_options.get("default").is_none()
+}
+
+/// Why a router's TLS options may turn visitors away: they ask for client
+/// certificates, or cannot be seen.
+fn client_certificates(r: &Value, tls: bool, refs: &Refs<'_>) -> Option<&'static str> {
+    if !tls {
+        return None;
+    }
+    let name = r["tls"]["options"].as_str().unwrap_or("default");
+    let name = name.split_once('@').map_or(name, |(n, _)| n);
+    match refs.tls_options.get(name) {
+        // Every HTTPS router has these: reported once, for all of them.
+        None if name == "default" => None,
+        None => Some(
+            "these TLS options are not in the configuration and may ask for client certificates: the router answers 403 until you check them (client_certificate)",
+        ),
+        Some(o) => {
+            let c = &o["clientAuth"];
+            let none = c.is_null()
+                || c["clientAuthType"] == "NoClientCert"
+                || c.as_object().is_some_and(Map::is_empty);
+            (!none).then_some(
+                "client certificates are not converted: the router answers 403 until you add client_certificate to it",
+            )
+        }
+    }
 }
 
 /// `name`, `name@provider`, or the router's provider appended.
@@ -199,6 +239,10 @@ impl Claim {
 /// Whether one of the router's middlewares may refuse a visitor. One that
 /// cannot be found counts.
 fn protected(r: &Value, router: &str, refs: &Refs<'_>, imp: &mut Import) -> bool {
+    let tls = r.get("tls").is_some_and(|t| !t.is_null()) || entry_points(r).any(is_tls_entry);
+    if client_certificates(r, tls, refs).is_some() {
+        return true;
+    }
     let mut names: Vec<(String, usize)> = r["middlewares"]
         .as_array()
         .into_iter()
@@ -346,6 +390,10 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
     // Other entry points may listen on a private address or port; the
     // gateway serves every address, so the router fails closed.
     let mut ok = true;
+    if let Some(why) = client_certificates(r, tls, refs) {
+        imp.skip(at.clone(), "tls.options", why);
+        ok = false;
+    }
     let private: Vec<&str> = entry
         .iter()
         .copied()
@@ -1043,6 +1091,7 @@ fn forward_auth(cfg: &Value, name: &str, imp: &mut Import) -> Result<ForwardAuth
             name: group.clone(),
             targets,
             balancing: None,
+            sticky: None,
         }),
     }
     Ok(ForwardAuth {
@@ -1107,15 +1156,31 @@ fn service(svc: &str, router: &str, refs: &Refs<'_>, imp: &mut Import) -> Option
             None => imp.skip(at.clone(), url, "only plain HTTP backends are converted"),
         }
     }
-    for k in ["healthCheck", "sticky"] {
-        if lb.get(k).is_some() {
-            imp.skip(at.clone(), k, "set this on the upstream by hand");
-        }
+    if lb.get("healthCheck").is_some() {
+        imp.skip(
+            at.clone(),
+            "healthCheck",
+            "set this on the upstream by hand",
+        );
     }
+    let sticky = lb.pointer("/sticky/cookie").map(|c| {
+        if c["sameSite"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+        {
+            imp.skip(
+                at.clone(),
+                "sticky.cookie.sameSite",
+                "the gateway's cookie is SameSite=Lax: inside other websites' frames visitors are not kept on a target",
+            );
+        }
+        super::sticky(c["name"].as_str(), c["maxAge"].as_u64())
+    });
     imp.add_group(Group {
         name: name.clone(),
         targets,
         balancing: None,
+        sticky,
     });
     Some(name)
 }
@@ -1648,6 +1713,98 @@ mod tests {
             imp.skipped
         );
         assert!(imp.sites[0].tls);
+    }
+
+    #[test]
+    fn default_tls_options_that_cannot_be_seen_are_reported() {
+        for (tls, options, told) in [
+            (serde_json::json!({}), serde_json::json!({}), true),
+            (
+                serde_json::json!({"options": "default"}),
+                serde_json::json!({}),
+                true,
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"default": {"minVersion": "VersionTLS12"}}),
+                false,
+            ),
+            (serde_json::Value::Null, serde_json::json!({}), false),
+        ] {
+            let doc = serde_json::json!({
+                "http": {
+                    "routers": {"r": {"rule": "Host(`a.test`)", "service": "s", "tls": tls, "entryPoints": ["web"]}},
+                    "services": {"s": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:9000"}]}}}
+                },
+                "tls": {"options": options}
+            });
+            let imp = read(&doc.to_string()).expect("read");
+            let skipped = format!("{:?}", imp.skipped);
+            assert_eq!(skipped.contains("default TLS options"), told, "{doc}");
+        }
+    }
+
+    #[test]
+    fn a_router_that_wants_client_certificates_is_closed() {
+        for (options, router, closed) in [
+            (
+                serde_json::json!({"m": {"clientAuth": {"caFiles": ["/ca"], "clientAuthType": "RequireAndVerifyClientCert"}}}),
+                serde_json::json!({"options": "m@file"}),
+                true,
+            ),
+            (
+                serde_json::json!({"default": {"clientAuth": {"clientAuthType": "RequireAnyClientCert"}}}),
+                serde_json::json!({}),
+                true,
+            ),
+            (
+                serde_json::json!({"m": {"minVersion": "VersionTLS13"}}),
+                serde_json::json!({"options": "m"}),
+                false,
+            ),
+            (
+                serde_json::json!({"m": {"clientAuth": {"clientAuthType": "NoClientCert"}}}),
+                serde_json::json!({"options": "m"}),
+                false,
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"options": "elsewhere"}),
+                true,
+            ),
+            (serde_json::json!({}), serde_json::json!({}), false),
+        ] {
+            let doc = serde_json::json!({
+                "http": {"routers": {"r": {"rule": "Host(`a.test`)", "service": "s", "tls": router}},
+                         "services": {"s": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:9000"}]}}}},
+                "tls": {"options": options}
+            });
+            let imp = read(&doc.to_string()).expect("read");
+            let l = &imp.sites[0].locations[0];
+            assert_eq!(l.action == Action::Respond(403), closed, "{doc}");
+        }
+    }
+
+    #[test]
+    fn a_sticky_service_stays_sticky() {
+        for (cookie, want) in [
+            (serde_json::json!({}), serde_json::json!({})),
+            (
+                serde_json::json!({"name": "lvl1", "secure": true, "maxAge": 60}),
+                serde_json::json!({"cookie": "lvl1", "max_age_seconds": 60}),
+            ),
+            (
+                serde_json::json!({"name": "a b", "maxAge": -1}),
+                serde_json::json!({}),
+            ),
+        ] {
+            let doc = serde_json::json!({"http": {
+                "routers": {"r": {"rule": "Host(`a.test`)", "service": "s"}},
+                "services": {"s": {"loadBalancer": {"sticky": {"cookie": cookie}, "servers": [{"url": "http://127.0.0.1:9000"}]}}}
+            }});
+            let imp = read(&doc.to_string()).expect("read");
+            assert_eq!(serde_json::json!(imp.groups[0].sticky), want);
+        }
     }
 
     #[test]

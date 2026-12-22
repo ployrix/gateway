@@ -60,6 +60,7 @@ An exact name beats a wildcard, and both beat `*`. A host name belongs to one [t
 | `priority` | `0` | A number. Higher wins among routes for the same kind of host. |
 | `methods` | all | A list such as `["GET", "POST"]`. A request with another method goes on to the next route. |
 | `headers` | none | A list of `{"name": "...", "value": "..."}`. The request must carry every one with exactly that value. |
+| `query` | none | A list of `{"name": "...", "value": "..."}`. The address must have every parameter with exactly that value: `v` = `2` matches `/page?v=2`. |
 
 A path in the configuration must start with `/`, must not end with `/` (except `/` itself), and must not contain `?`, `#`, `%`, `\` or `.` and `..` segments. A path that breaks this makes the document invalid.
 
@@ -68,7 +69,7 @@ Among routes that match, the gateway picks in this order:
 1. Exact host, then wildcard host, then `*`.
 2. Higher `priority`.
 3. Exact path, then the longest prefix.
-4. A route with `methods`, then a route with more `headers` conditions.
+4. A route with `methods`, then a route with more `headers` conditions, then one with more `query` conditions.
 5. The route `id`.
 
 Two routes may not have the same listener, host, path prefix and priority. The document is refused.

@@ -148,7 +148,7 @@ describe('route form', () => {
 });
 
 describe('upstream form', () => {
-  const base = { id: 'u', tenant: 't', targets: [{ address: '10.0.0.1:80', weight: '' }], balancing: 'round_robin', hc_enabled: false, hc_path: '/', hc_interval_ms: '' };
+  const base = { id: 'u', tenant: 't', targets: [{ address: '10.0.0.1:80', weight: '' }], balancing: 'round_robin', sticky_on: false, sticky_cookie: '', sticky_age: '', hc_enabled: false, hc_path: '/', hc_interval_ms: '' };
   it('is clean when valid', () => {
     expect(hasErrors(validateUpstream(base, { otherIds: [] }))).toBe(false);
   });

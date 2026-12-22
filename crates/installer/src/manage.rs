@@ -1000,8 +1000,8 @@ fn route_does(r: &Value) -> String {
     out
 }
 
-/// What a route needs besides its host: prefix, methods, header names
-/// (never values) and priority, as `route explain` prints them.
+/// What a route needs besides its host: prefix, methods, header and query
+/// names (never values) and priority, as `route explain` prints them.
 fn route_needs(r: &Value) -> String {
     let mut out = format!(
         "prefix {}{}",
@@ -1017,6 +1017,9 @@ fn route_needs(r: &Value) -> String {
     }
     if r["header_names"].as_array().is_some_and(|h| !h.is_empty()) {
         out.push_str(&format!(", headers {}", list(&r["header_names"])));
+    }
+    if r["query_names"].as_array().is_some_and(|q| !q.is_empty()) {
+        out.push_str(&format!(", query {}", list(&r["query_names"])));
     }
     out.push_str(&format!(", priority {}", s(&r["priority"])));
     out

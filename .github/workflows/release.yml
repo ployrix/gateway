@@ -2,7 +2,7 @@ name: Release
 
 # Push a tag vX.Y.Z[-pre] (vX.Y.Z, vX.Y.Z-beta.N, vX.Y.Z-rc.N) on a commit
 # of the default branch to build and publish a release:
-#   git tag v0.1.0-beta.1 && git push origin v0.1.0-beta.1
+#   git tag v0.1.0-beta.2 && git push origin v0.1.0-beta.2
 # Only final versions (vX.Y.Z) and betas (vX.Y.Z-beta.N) become the latest
 # release; every other tag (-rc.N, -alpha, -dev, anything else) is published
 # as a GitHub pre-release that is never the latest.

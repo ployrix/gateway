@@ -1564,7 +1564,7 @@ async fn explain(c: &Client, o: &Opts, host: &str, path: &str) -> Result<u8, Fai
             .filter(|r| r["chosen"] != true)
         {
             println!(
-                "      not {}: prefix {}{}{}{}, priority {}",
+                "      not {}: prefix {}{}{}{}{}, priority {}",
                 sanitize(r["id"].as_str().unwrap_or("")),
                 sanitize(r["path_prefix"].as_str().unwrap_or("/")),
                 if r["path_exact"] == true {
@@ -1583,6 +1583,13 @@ async fn explain(c: &Client, o: &Opts, host: &str, path: &str) -> Result<u8, Fai
                     Some(h) if !h.is_empty() => format!(
                         ", headers {}",
                         h.iter().map(plain).collect::<Vec<_>>().join(",")
+                    ),
+                    _ => String::new(),
+                },
+                match r["query_names"].as_array() {
+                    Some(q) if !q.is_empty() => format!(
+                        ", query {}",
+                        q.iter().map(plain).collect::<Vec<_>>().join(",")
                     ),
                     _ => String::new(),
                 },

@@ -115,7 +115,7 @@ Everything else goes to the installer as it is: nothing (interactive, or
 status.
 
 ```bash
-curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.1        # a fixed release
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.2        # a fixed release
 curl -fsSL https://get.ployrix.com/gateway | sh -s -- --dry-run                   # verify only, as any user
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- check                  # system checks only
 ```
@@ -154,15 +154,15 @@ next to it, as in a checkout: the rules are in that file), carry the folder
 to the server and install from it:
 
 ```bash
-gh release download v0.1.0-beta.1 --repo ployrix/gateway --dir gateway-0.1.0-beta.1     # or fetch each asset with curl
-scripts/verify-release.sh gateway-0.1.0-beta.1 --public-key <base64 key> [--min-version X.Y.Z] [--max-age-days N]
-scp -r gateway-0.1.0-beta.1 server:
-ssh -t server sudo sh gateway-0.1.0-beta.1/install.sh --from gateway-0.1.0-beta.1
+gh release download v0.1.0-beta.2 --repo ployrix/gateway --dir gateway-0.1.0-beta.2     # or fetch each asset with curl
+scripts/verify-release.sh gateway-0.1.0-beta.2 --public-key <base64 key> [--min-version X.Y.Z] [--max-age-days N]
+scp -r gateway-0.1.0-beta.2 server:
+ssh -t server sudo sh gateway-0.1.0-beta.2/install.sh --from gateway-0.1.0-beta.2
 ```
 
 `--from` reads the folder; the script verifies it again on the server
 before the installer runs. The same folder behind an HTTPS server of your
-own is a mirror: `--from https://mirror.example/gateway/0.1.0-beta.1`.
+own is a mirror: `--from https://mirror.example/gateway/0.1.0-beta.2`.
 
 ### Where the one-liner comes from
 

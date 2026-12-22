@@ -300,6 +300,8 @@
           {#if shownMatch.methods}<p class="field-error">{shownMatch.methods}</p>{/if}
         </fieldset>
         <RowsEditor bind:rows={m.headers} errors={shownMatch} prefix="h" legend="Request headers that must match" hint="Every row must be present with exactly this value (name ignores case, value does not). Up to 8." addLabel="Add condition" />
+        <RowsEditor bind:rows={m.query} errors={shownMatch} prefix="q" legend="Query parameters that must match" hint="Every row must be in the address with exactly this value (/page?v=2). Write them decoded; case counts. Up to 8." addLabel="Add parameter" />
+        {#if shownMatch.query}<p class="field-error">{shownMatch.query}</p>{/if}
       {:else if section === 'limits'}
         <p class="text-[13px] text-muted">Requests of this route in flight at once. Over the limit a request waits in the queue; when it is full or the wait runs out it gets 503 with Retry-After. Empty fields come from the protection profile{globalProtection ? ` (document: ${globalProtection})` : ''}.</p>
         <Field id="rt-prot" label="Protection profile" hint="Beats the document's profile for this route. Off: no profile values here.">

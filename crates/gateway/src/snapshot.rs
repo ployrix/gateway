@@ -65,6 +65,8 @@ pub struct ListenerTable {
 pub struct UpstreamRt {
     pub id: Arc<str>,
     pub balancer: Balancer,
+    /// Visitors stay on their target (`sticky`).
+    pub sticky: Option<Box<crate::sticky::Sticky>>,
     /// The upstream has an active health check (`health_check`). Without
     /// one its targets are never probed: nothing is known about them
     /// until a request fails.
@@ -144,7 +146,7 @@ impl Snapshot {
         for u in &cfg.upstreams {
             let id: Arc<str> = u.id.as_str().into();
             let concrete = targets.get(&id).map(Vec::as_slice).unwrap_or_default();
-            let endpoints = concrete
+            let endpoints: Vec<Endpoint> = concrete
                 .iter()
                 .map(|t| Endpoint {
                     address: t.address.clone(),
@@ -159,6 +161,10 @@ impl Snapshot {
             upstreams.insert(
                 id.clone(),
                 Arc::new(UpstreamRt {
+                    sticky: u
+                        .sticky
+                        .as_ref()
+                        .map(|s| Box::new(crate::sticky::Sticky::new(s, &id, &endpoints))),
                     id,
                     health_checked: u.health_check.is_some(),
                     balancer: Balancer::new(
@@ -465,6 +471,11 @@ impl Snapshot {
                     path_exact: r.path_exact,
                     priority: r.priority,
                     headers: headers.clone(),
+                    query: r
+                        .query
+                        .iter()
+                        .map(|q| crate::router::condition(&q.name, &q.value))
+                        .collect(),
                     methods: methods.clone(),
                     middlewares: middlewares.clone(),
                     action: action.clone(),
@@ -630,6 +641,7 @@ mod tests {
                 "a.test",
                 &http::Method::POST,
                 "/v1/chat/completions",
+                None,
                 &http::HeaderMap::new(),
             )
             .expect("the route is still there");
@@ -695,7 +707,7 @@ mod placement_tests {
     ) -> &'a CompiledRoute {
         snap.listeners["web"]
             .router
-            .find("a.test", method, "/admin/x", headers)
+            .find("a.test", method, "/admin/x", None, headers)
             .expect("a route matches")
     }
 

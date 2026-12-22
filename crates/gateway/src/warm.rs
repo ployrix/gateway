@@ -131,6 +131,7 @@ impl Ctx {
             peer: SocketAddr::new(IpAddr::V4(SELF_ADDR), 0),
             tls,
             sni: None,
+            client_cert: Default::default(),
             trusted: None,
             requests: self.requests.clone(),
             metrics: self.metrics.clone(),

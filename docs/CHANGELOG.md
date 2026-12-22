@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.1.0-beta.2
+Access control and routing: forward auth, client certificates, CORS, IP deny lists, sticky sessions and routing by query parameter. A configuration of beta.1 works as it is.
+
+Before you update:
+- An import from Traefik, NGINX or Caddy is stricter: what may have been protected in the source and cannot be converted now answers 403 or 503. Read its report.
+- PHP routes no longer pass on request headers whose names have anything but letters, digits and dashes.
+- With `--kubernetes-controller`, `PUT /config` answers 409.
+
+### Routing by query parameter
+- New route setting `query`: parameters that must be present with exactly these values. After methods and headers in the routing order, as in Gateway API. In the panel's route dialog, the request inspector and `route explain`.
+- Kubernetes: HTTPRoute `queryParams` matches of type `Exact` are translated instead of refusing the route.
+
+### Sticky sessions
+- New upstream setting `sticky`: a cookie keeps each visitor on the target that answered first, for applications that keep sessions in memory. No state in the gateway, never in the response cache; an unhealthy or removed target gives its visitors away. In the panel's upstream dialog. The import takes sticky cookies from Traefik, NGINX and Caddy.
+- The Caddy import no longer merges two backends that have the same first address and the same balancing policy but different other targets.
+
+### Client certificates
+- New route middleware `client_certificate` (mutual TLS): only clients with a certificate of your authority reach the route, optionally only some names or fingerprints. It is checked for every request, so a connection opened for another name is no way around it. The application can be told the name and the fingerprint. In the panel's route dialog.
+- Security: the import read an NGINX server with `ssl_verify_client`, a Traefik router with `clientAuth` and a Caddy server with `client_authentication` as open ones. They answer 403 now until you add `client_certificate`.
+
 ### CORS and IP deny lists
 - New route middleware `cors`: which websites' scripts may read a route's answers (single origins, `https://*.example.com`, or `*`). The gateway answers preflight requests itself, before authentication, and replaces the application's own `Access-Control-*` headers.
 - New route middleware `ip_denylist`: addresses and ranges refused with 403, even if the allow list has them. Also the Docker label `deny`.

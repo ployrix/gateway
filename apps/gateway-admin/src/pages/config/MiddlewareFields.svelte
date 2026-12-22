@@ -156,6 +156,23 @@
     <p class="field-hint">The server hashes a new password (bcrypt) when you save; the draft keeps only the hash.</p>
   </fieldset>
 
+  <section class="flex flex-col gap-2.5" aria-label="Client certificate">
+    <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.cc_on} /> Let in only clients with a certificate (mutual TLS)</label>
+    {#if f.cc_on}
+      <Field id="mw-cc-ca" label="Certificate authority (PEM)" error={errors.cc_ca} hint="The certificate that signed your clients' certificates; several may follow each other. Never a private key.">
+        <textarea id="mw-cc-ca" class="input mono h-28" bind:value={f.cc_ca} placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cc_ca}></textarea>
+      </Field>
+      <Field id="mw-cc-allow" label="Only these certificates" error={errors.cc_allow} hint="One per line: a common or alternative name, or sha256: and the fingerprint. Empty: every certificate of the authority.">
+        <textarea id="mw-cc-allow" class="input mono h-20" bind:value={f.cc_allow} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cc_allow}></textarea>
+      </Field>
+      <div class="grid gap-3.5 sm:grid-cols-2">
+        <Field id="mw-cc-name" label="Header with the name" error={errors.cc_name} hint="Optional, such as X-Client-Name. Percent-encoded."><input id="mw-cc-name" class="input mono" bind:value={f.cc_name} autocomplete="off" spellcheck="false" aria-invalid={!!errors.cc_name} /></Field>
+        <Field id="mw-cc-print" label="Header with the fingerprint" error={errors.cc_print} hint="Optional, such as X-Client-Fingerprint."><input id="mw-cc-print" class="input mono" bind:value={f.cc_print} autocomplete="off" spellcheck="false" aria-invalid={!!errors.cc_print} /></Field>
+      </div>
+      <p class="text-xs text-muted">Needs HTTPS listeners without HTTP/3. Clients without a valid certificate get 403. Revocation lists are not read: to shut out one certificate, name the others above.</p>
+    {/if}
+  </section>
+
   <section class="flex flex-col gap-2.5" aria-label="Forward auth">
     <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.fa_on} /> Ask a sign-in service about every request (forward auth)</label>
     {#if f.fa_on}

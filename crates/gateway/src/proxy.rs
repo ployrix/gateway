@@ -30,6 +30,8 @@ pub struct ConnInfo {
     pub tls: bool,
     /// Lower-cased SNI of a TLS connection.
     pub sni: Option<String>,
+    /// The certificate the client showed, unverified (`client_cert`).
+    pub client_cert: crate::client_cert::ClientCert,
     /// The listener's trusted proxies, when the peer is one of them: its
     /// forwarding headers are believed.
     pub trusted: Option<Arc<crate::net::Networks>>,
@@ -530,10 +532,13 @@ async fn route_and_forward<'a>(
             return (r, None, None, None, unmatched);
         }
     }
-    let Some(route) = table
-        .router
-        .find(host, req.method(), req.uri().path(), req.headers())
-    else {
+    let Some(route) = table.router.find(
+        host,
+        req.method(),
+        req.uri().path(),
+        req.uri().query(),
+        req.headers(),
+    ) else {
         return (no_route(), None, None, None, unmatched);
     };
     // Read before the request is handed on.
@@ -639,6 +644,7 @@ pub(crate) fn route_tail(
             .is_some();
         p.apply(resp.headers_mut(), cors, preflight);
     }
+    crate::sticky::finish(resp);
     // Last, so whatever the upstream, the route's response headers or the
     // gateway's refusals set is kept.
     if let Some(s) = &route.security {
@@ -711,6 +717,16 @@ pub(crate) fn route_entry<'a, B>(
         .map(|p| (p, p.ask(req)));
     if let Some(mw) = &route.middlewares
         && let Some(resp) = mw.check_sync(req, client)
+    {
+        return Err(resp);
+    }
+    // The first thing that asks who the client is; after the access checks
+    // and preflights, before anything that serves or waits.
+    if let Some(c) = route
+        .middlewares
+        .as_ref()
+        .and_then(|m| m.client_certificate.as_deref())
+        && let Some(resp) = c.check(req, conn)
     {
         return Err(resp);
     }
@@ -1976,6 +1992,10 @@ pub(crate) async fn forward(
     // zero header cloning). On a bodyless connect failure, `UpstreamFailure`
     // hands the unsent request back so round 1 reuses these prepared headers.
     let mut in_headers = std::mem::take(&mut parts.headers);
+    let kept = up.sticky.as_deref().map(|s| {
+        let https = forwarded_https(origin.trusted, &in_headers, conn.tls);
+        (s, s.ask(&in_headers, https))
+    });
     upstream_request_headers(
         &mut in_headers,
         parts.uri.authority(),
@@ -2052,7 +2072,10 @@ pub(crate) async fn forward(
         }
         let picked = match first.take() {
             Some(attempt) => Some(attempt),
-            None => match up.balancer.pick(client, tried.as_ref()) {
+            None => match kept
+                .and_then(|(_, asked)| up.balancer.pick_kept(asked.target?, tried.as_ref()))
+                .or_else(|| up.balancer.pick(client, tried.as_ref()))
+            {
                 // A policy retries the same target when it is the only one left.
                 None if policy.is_some() && tried.is_some() => up.balancer.pick(client, None),
                 p => p,
@@ -2127,6 +2150,8 @@ pub(crate) async fn forward(
         match result {
             Ok(Ok(resp)) => {
                 attempt.count(resp.status());
+                let new_cookie =
+                    kept.and_then(|(s, asked)| s.cookie(asked, attempt.index(), resp.status()));
                 if policy.is_some_and(|p| p.on_status(resp.status()))
                     && retry_now(crate::retry::Reason::Status)
                 {
@@ -2141,21 +2166,23 @@ pub(crate) async fn forward(
                 if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
                     attempt.report(true);
                     let mut resp = resp.map(Body::from);
-                    return (
-                        switch_protocols(
-                            &mut resp,
-                            client_upgrade,
-                            attempt,
-                            (conn.clone(), slot.take(), place.take()),
-                            tunnel_idle,
-                        ),
-                        Some(addr),
+                    let mut out = switch_protocols(
+                        &mut resp,
+                        client_upgrade,
+                        attempt,
+                        (conn.clone(), slot.take(), place.take()),
+                        tunnel_idle,
                     );
+                    if let Some(c) = new_cookie {
+                        out.extensions_mut().insert(c);
+                    }
+                    return (out, Some(addr));
                 }
-                return (
-                    accepted(resp, parts.version, attempt, up, place.take()),
-                    Some(addr),
-                );
+                let mut resp = accepted(resp, parts.version, attempt, up, place.take());
+                if let Some(c) = new_cookie {
+                    resp.extensions_mut().insert(c);
+                }
+                return (resp, Some(addr));
             }
             Ok(Err(mut e)) if e.is_connect() => {
                 attempt.report(false);
@@ -3113,6 +3140,7 @@ mod tests {
             peer: "192.0.2.7:5555".parse().expect("addr"),
             tls: true,
             sni: None,
+            client_cert: Default::default(),
             trusted: None,
             slot: None,
             places: None,

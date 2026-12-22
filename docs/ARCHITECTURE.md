@@ -84,7 +84,7 @@ Per listener: an exact-host map and a wildcard map (keyed by the parent of `*.`)
 1. exact host before single-label wildcard (`*.example.com` matches `a.example.com`, not `example.com` or `a.b.example.com`), and both before the catch-all host `*`;
 2. higher priority;
 3. an exact path (`path_exact`) before a prefix, then the longer path prefix (segment boundary: `/api` matches `/api` and `/api/x`, not `/apix`);
-4. a route with `methods` before one without, then more header conditions, as in Gateway API's HTTPRoute precedence (a route that does not list the request's method, or whose headers do not all match, is skipped);
+4. a route with `methods` before one without, then more header conditions, then more `query` conditions, as in Gateway API's HTTPRoute precedence (a route that does not list the request's method, or whose headers or query do not all match, is skipped);
 5. route id.
 
 Before routing, a request must have one unambiguous host (URI authority and Host header agree, no userinfo, valid name or IP literal) and a path without dot segments (also `..;` and `.;x`, as servlet containers read them), encoded slashes or backslashes, percent-encoded unreserved characters (`%61dmin`: every application decodes it, so it would match another route than `/admin`), or NUL; all refused with 400. A path prefix also matches at a `;` (`/admin;x` is on the route for `/admin`). On TLS, the host must map to the same certificate as the connection's SNI, else 421 (stops one tenant's TLS session from reaching another tenant's host through HTTP/2 connection reuse or a forged Host).

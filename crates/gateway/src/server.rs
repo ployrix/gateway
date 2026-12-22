@@ -69,6 +69,10 @@ pub struct DataPlane {
     /// Flips to true when the process starts draining.
     pub draining: watch::Receiver<bool>,
     pub tls_provider: Arc<rustls::crypto::CryptoProvider>,
+    /// Which handshakes ask for a client certificate (set just before the
+    /// snapshot whose routes want one; a connection made in between is
+    /// refused by those routes, never let in).
+    pub client_certs: Arc<arc_swap::ArcSwapOption<crate::client_cert::Asking>>,
     /// Open connections per client, across listeners.
     pub client_connections: Arc<crate::limits::ClientCounter>,
     /// Requests in flight per client.
@@ -418,6 +422,7 @@ async fn serve_plain(
         peer,
         tls: false,
         sni: None,
+        client_cert: Default::default(),
         trusted,
         slot,
         places: Some(places),
@@ -486,12 +491,27 @@ async fn serve_tls(
     };
     let handshake = tokio::time::timeout(
         Duration::from_millis(limits.tls_handshake_timeout_ms),
-        acc.accept(stream),
+        async {
+            let asking = plane.client_certs.load_full().filter(|a| a.on(&name));
+            let Some(asking) = asking else {
+                return acc.accept(stream).await.map(|tls| (tls, false));
+            };
+            let start = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream).await?;
+            let ask = asking.config(&name, start.client_hello().server_name());
+            let asked = ask.is_some();
+            let config = ask.unwrap_or_else(|| acc.config().clone());
+            start.into_stream(config).await.map(|tls| (tls, asked))
+        },
     )
     .await;
     match handshake {
-        Ok(Ok(tls)) => {
+        Ok(Ok((tls, asked))) => {
             let (_, session) = tls.get_ref();
+            let client_cert = if asked {
+                crate::client_cert::presented(session)
+            } else {
+                Default::default()
+            };
             let alpn = match session.alpn_protocol() {
                 Some(b"http/1.1") => AlpnProto::H1,
                 Some(b"h2") => AlpnProto::H2,
@@ -503,6 +523,7 @@ async fn serve_tls(
                 peer,
                 tls: true,
                 sni,
+                client_cert,
                 trusted,
                 slot,
                 places: Some(places),

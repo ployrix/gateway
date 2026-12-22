@@ -50,13 +50,17 @@ describe('matching', () => {
   it('round-trips and omits defaults', () => {
     const r = { path_exact: true, priority: 5, methods: ['GET'], headers: [{ name: 'X', value: 'y' }] };
     const f = matchToForm(r);
-    expect(f).toEqual({ path_exact: true, priority: '5', methods: ['GET'], headers: [{ name: 'X', value: 'y' }] });
-    expect(matchFields(f)).toEqual(r);
-    expect(matchFields(matchToForm({}))).toEqual({ path_exact: undefined, priority: undefined, methods: undefined, headers: undefined });
+    expect(f).toEqual({ path_exact: true, priority: '5', methods: ['GET'], headers: [{ name: 'X', value: 'y' }], query: [] });
+    expect(matchFields(f)).toEqual({ ...r, query: undefined });
+    expect(matchFields(matchToForm({}))).toEqual({ path_exact: undefined, priority: undefined, methods: undefined, headers: undefined, query: undefined });
     expect(matchFields({ ...f, priority: '0' }).priority).toBeUndefined();
   });
   it('validates', () => {
     expect(validateMatch(matchToForm({}))).toEqual({});
+    const q = { query: [{ name: 'v', value: 'a b' }, { name: 'debug', value: '' }] };
+    expect(matchFields(matchToForm(q)).query).toEqual(q.query);
+    expect(validateMatch(matchToForm(q))).toEqual({});
+    expect(validateMatch(matchToForm({ query: [...q.query, { name: 'v', value: '2' }] }))['q.2']).toBeDefined();
     expect(validateMatch({ ...matchToForm({}), priority: 'x' }).priority).toBeDefined();
     const e = validateMatch({ ...matchToForm({}), headers: [{ name: 'Host', value: 'a' }, { name: 'X', value: '' }, { name: 'X', value: 'b' }, { name: 'bad name', value: 'a' }] });
     expect(e['h.0']).toMatch(/cannot be matched/);
@@ -391,6 +395,26 @@ describe('forward auth', () => {
     expect(validateForwardAuth(form(), { ...c, apiAuth: true }).fa_on).toBeTruthy();
     expect(validateForwardAuth(form({}, { basic_auth: [{ username: 'a', hash: HASH }] }), c).fa_on).toBeTruthy();
     expect(validateForwardAuth(form({}, { cache: {} }), c).fa_on).toBeTruthy();
+  });
+});
+
+describe('client certificate', () => {
+  const ca = '-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n';
+  const cc = { ca, allow: ['Doe, Ann', `sha256:${'aB'.repeat(32)}`], name_header: 'X-Client-Name', fingerprint_header: 'X-Client-Print' };
+  const errors = (more: object) => Object.keys(validateMiddleware(middlewareToForm({ client_certificate: { ...cc, ...more } })));
+  it('round-trips and keeps fields the panel does not know', () => {
+    const m = { client_certificate: { ...cc, future: 1 } };
+    expect(formToMiddlewares(m, middlewareToForm(m))).toEqual(m);
+    expect(formToMiddlewares(m, { ...middlewareToForm(m), cc_on: false })).toBeUndefined();
+    expect(middlewareSummary(m)).toBe('client certificate');
+  });
+  it('refuses what the gateway refuses', () => {
+    expect(errors({})).toEqual([]);
+    expect(errors({ ca: '' })).toEqual(['cc_ca']);
+    expect(errors({ ca: `${ca}-----BEGIN PRIVATE KEY-----` })).toEqual(['cc_ca']);
+    expect(errors({ allow: ['sha256:12'] })).toEqual(['cc_allow']);
+    for (const h of ['Host', 'Authorization', 'x_forwarded_for', 'a b']) expect(errors({ name_header: h })).toEqual(['cc_name']);
+    expect(errors({ name_header: 'X-A', fingerprint_header: 'x_a' })).toEqual(['cc_print']);
   });
 });
 

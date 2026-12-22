@@ -337,6 +337,10 @@ pub fn lines(v: &Value) -> Vec<Line> {
                 if !headers.is_empty() {
                     needs.push(format!("header {}", headers.join(", ")));
                 }
+                let query: Vec<String> = arr(&r["query"]).map(|h| text(&h["name"])).collect();
+                if !query.is_empty() {
+                    needs.push(format!("query {}", query.join(", ")));
+                }
                 if let Some(p) = r["priority"].as_i64().filter(|p| *p != 0) {
                     needs.push(format!("priority {p}"));
                 }

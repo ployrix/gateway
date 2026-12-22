@@ -341,6 +341,7 @@ fn upstream(d: &Directive, body: &[Directive], imp: &mut Import) {
     };
     let mut targets = Vec::new();
     let mut balancing = None;
+    let mut sticky = None;
     for s in body {
         match s.name.as_str() {
             "server" => {
@@ -379,6 +380,14 @@ fn upstream(d: &Directive, body: &[Directive], imp: &mut Import) {
                     "hashing uses the client address, not this key",
                 );
             }
+            "sticky" if s.args.first().is_some_and(|a| a == "cookie") => {
+                let age = s
+                    .args
+                    .iter()
+                    .find_map(|a| a.strip_prefix("expires="))
+                    .and_then(seconds);
+                sticky = Some(super::sticky(s.args.get(1).map(String::as_str), age));
+            }
             "keepalive" | "keepalive_timeout" | "keepalive_requests" => {
                 imp.default_applies(at(s), text(s));
             }
@@ -389,7 +398,22 @@ fn upstream(d: &Directive, body: &[Directive], imp: &mut Import) {
         name: name.clone(),
         targets,
         balancing,
+        sticky,
     });
+}
+
+/// `expires=` of a sticky cookie in seconds: digits and one unit.
+/// Anything else (`max`, `1h 30m`): until the browser is closed.
+fn seconds(t: &str) -> Option<u64> {
+    let digits = t.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match &t[digits.len()..] {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(unit)
 }
 
 /// `host` alone means port 80; `unix:` stays as it is.
@@ -890,6 +914,14 @@ fn context(s: &Directive, ctx: &mut Ctx, imp: &mut Import) {
         }
         "auth_jwt" => {
             ctx.guards.insert("auth_jwt", (403, text(s)));
+        }
+        "ssl_verify_client" if off(s) => {
+            ctx.guards.remove("ssl_verify_client");
+        }
+        // Optional ones too: the application was told the outcome in a
+        // header, which nobody would set now.
+        "ssl_verify_client" => {
+            ctx.guards.insert("ssl_verify_client", (403, text(s)));
         }
         "limit_except" => {
             ctx.guards.insert("limit_except", (403, text(s)));
@@ -1441,6 +1473,19 @@ server {
             vec![("10.0.0.1:8080".into(), 3), ("10.0.0.2:8080".into(), 1)]
         );
         assert_eq!(g.balancing, Some("least_connections"));
+        assert_eq!(
+            ["90", "2m", "1h", "3d", "max", "", "h", "1h30m"].map(seconds),
+            [
+                Some(90),
+                Some(120),
+                Some(3_600),
+                Some(259_200),
+                None,
+                None,
+                None,
+                None
+            ]
+        );
 
         let tls = imp.sites.iter().find(|s| s.tls).expect("tls site");
         assert_eq!(tls.hosts, vec!["example.com"]);
@@ -1852,6 +1897,12 @@ server {
             Action::Respond(403),
             "an allow list cannot widen a loopback listen"
         );
+        for (verify, code) in [("on", 403), ("optional", 403), ("off", 0)] {
+            let r = routes(&one(&format!(
+                "server {{ listen 443 ssl; server_name a.test; root /srv; ssl_client_certificate /ca.pem; ssl_verify_client {verify}; }}"
+            )));
+            assert_eq!(r["/"] == Action::Respond(403), code == 403, "{verify}");
+        }
         for guard in ["auth_basic", "auth_request"] {
             let imp = one(&format!(
                 "server {{ listen 127.0.0.1:80; server_name a.test; root /srv; {guard} x; location /pub/ {{ {guard} off; }} }}"

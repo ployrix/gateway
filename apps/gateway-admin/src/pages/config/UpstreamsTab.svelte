@@ -144,6 +144,15 @@
       </select>
     </Field>
     <div class="flex flex-col gap-2">
+      <label class="flex items-center gap-2"><input type="checkbox" bind:checked={f.sticky_on} /> Keep each visitor on one target (sticky cookie)</label>
+      {#if f.sticky_on}
+        <div class="grid gap-3.5 sm:grid-cols-2">
+          <Field id="up-st-cookie" label="Cookie name" error={shown.sticky_cookie} hint="Empty: made from the upstream's id. Not a cookie of the application."><input id="up-st-cookie" class="input mono" bind:value={f.sticky_cookie} autocomplete="off" spellcheck="false" aria-invalid={!!shown.sticky_cookie} /></Field>
+          <Field id="up-st-age" label="Lifetime (s)" error={shown.sticky_age} hint="Empty: until the browser is closed."><input id="up-st-age" class="input mono" inputmode="numeric" bind:value={f.sticky_age} autocomplete="off" aria-invalid={!!shown.sticky_age} /></Field>
+        </div>
+      {/if}
+    </div>
+    <div class="flex flex-col gap-2">
       <label class="flex items-center gap-2"><input type="checkbox" bind:checked={f.hc_enabled} /> Check targets with an HTTP health check</label>
       {#if f.hc_enabled}
         <div class="grid gap-3.5 sm:grid-cols-2">

@@ -5,7 +5,7 @@
 use base64::Engine as _;
 use serde_json::Value;
 
-use super::{Action, Group, Import, Location, Mw, Site, prefix_of};
+use super::{Action, Import, Location, Mw, Site, prefix_of};
 
 const MAX_DEPTH: usize = 16;
 
@@ -61,6 +61,19 @@ pub fn read(text: &str) -> Result<Import, String> {
                 );
                 closed = Some(403);
             }
+        }
+        if s["tls_connection_policies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|p| p.get("client_authentication").is_some_and(|c| !c.is_null()))
+        {
+            imp.skip(
+                format!("server {name}"),
+                "client_authentication",
+                "client certificates are not converted: the server's routes answer 403 until you add client_certificate to them",
+            );
+            closed = Some(403);
         }
         let ctx = Ctx {
             at: format!("server {name}"),
@@ -856,7 +869,12 @@ fn proxy(h: &Value, ctx: &mut Ctx, imp: &mut Import) -> Option<Action> {
                     .and_then(Value::as_str)
                     && !matches!(
                         p,
-                        "round_robin" | "random" | "least_conn" | "ip_hash" | "client_ip_hash"
+                        "round_robin"
+                            | "random"
+                            | "least_conn"
+                            | "ip_hash"
+                            | "client_ip_hash"
+                            | "cookie"
                     )
                 {
                     imp.skip(
@@ -878,23 +896,13 @@ fn proxy(h: &Value, ctx: &mut Ctx, imp: &mut Import) -> Option<Action> {
         Some("ip_hash" | "client_ip_hash") => Some("consistent_hash"),
         _ => None,
     };
-    let group = if balancing.is_some() {
-        let name = format!(
-            "{}-{}",
-            targets
-                .first()
-                .map_or("backend", |t: &(String, u32)| t.0.as_str()),
-            balancing.unwrap_or_default()
-        );
-        imp.add_group(Group {
-            name: name.clone(),
-            targets,
-            balancing,
-        });
-        name
-    } else {
-        imp.group_for(targets)
-    };
+    // The cookie policy's `max_age` is in nanoseconds.
+    let policy = h.pointer("/load_balancing/selection_policy");
+    let sticky = policy.filter(|p| p["policy"] == "cookie").map(|p| {
+        let age = p["max_age"].as_u64().map(|n| n / 1_000_000_000);
+        super::sticky(p["name"].as_str(), age)
+    });
+    let group = imp.group_with(targets, balancing, sticky);
     for (k, vals) in h
         .pointer("/headers/request/set")
         .and_then(Value::as_object)
@@ -1041,6 +1049,25 @@ mod tests {
                     .map(|l| (l.prefix.clone(), l.action.clone()))
             })
             .collect()
+    }
+
+    #[test]
+    fn a_server_that_wants_client_certificates_is_closed() {
+        for (policy, closed) in [
+            (
+                serde_json::json!({"client_authentication": {"mode": "require_and_verify"}}),
+                true,
+            ),
+            (serde_json::json!({"match": {"sni": ["a.test"]}}), false),
+        ] {
+            let doc = serde_json::json!({"apps": {"http": {"servers": {"s": {
+                "listen": [":443"], "tls_connection_policies": [policy],
+                "routes": [{"match": [{"host": ["a.test"]}], "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:9000"}]}]}]
+            }}}}});
+            let imp = read(&doc.to_string()).expect("read");
+            let site = imp.sites.iter().find(|s| s.tls).expect("site");
+            assert_eq!(site.locations[0].action == Action::Respond(403), closed);
+        }
     }
 
     #[test]

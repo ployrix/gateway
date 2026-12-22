@@ -509,6 +509,9 @@ impl GatewayConfig {
                     if u.balancing != crate::Balancing::default() {
                         push(format!("upstreams[{i}].balancing"), what.clone());
                     }
+                    if u.sticky.is_some() {
+                        push(format!("upstreams[{i}].sticky"), what.clone());
+                    }
                     if u.health_check.is_some() {
                         push(format!("upstreams[{i}].health_check"), what.clone());
                     }

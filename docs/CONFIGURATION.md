@@ -221,6 +221,7 @@ A group of interchangeable backends.
 | `tenant` | string | none | yes | Valid identifier. Routes may only use upstreams of their own tenant. |
 | `targets` | array of Target | none | yes | 1 to 1,024 entries; no duplicate addresses; total weight at most 65,536. |
 | `balancing` | `"round_robin"`, `"least_connections"`, `"consistent_hash"` | `"round_robin"` | no | See below. |
+| `sticky` | Sticky | absent | no | Keeps each visitor on one target by a cookie. See "Sticky". |
 | `health_check` | HealthCheck | absent | no | Active HTTP health check. |
 | `passive_health` | PassiveHealth | absent | no | Circuit breaker. |
 | `timeouts` | UpstreamTimeouts | defaults below | no | |
@@ -233,6 +234,29 @@ Balancing:
 - `round_robin`: smooth weighted round robin (plain round robin with equal weights).
 - `least_connections`: fewest requests in flight relative to weight; ties rotate.
 - `consistent_hash`: rendezvous hashing of the client address; a client stays on one target while it is available; weights scale each target's share.
+
+### Sticky
+
+`"sticky": {}` keeps a visitor on the target that answered first, by a cookie
+the gateway sets. For applications that keep sessions in memory.
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `cookie` | string | `gw_` and 8 hex digits made of the upstream's id | 1-64 letters, digits, `-`, `_`, `.`; not a cookie the application uses |
+| `max_age_seconds` | integer | until the browser is closed | 1-31536000, from when the target was chosen |
+
+- `balancing` chooses the target of a visitor without the cookie. A target that
+  is unhealthy, ejected, unreachable or gone gives its visitors to another one,
+  with a new cookie. So does a named target whose address changed.
+- The value is a hash of the target's address, not the address. It grants
+  nothing.
+- The cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` when the
+  visitor uses HTTPS. The application sees it too.
+- It is never stored in the response cache, and is not set on answers with a
+  5xx status or with `public` or `s-maxage` in `Cache-Control`.
+- It has no effect on TCP routes and on routes with `waf` (a warning).
+
+See ADR [G0017](adr/G0017-sticky-sessions.md).
 
 ### Target
 
@@ -333,6 +357,7 @@ Matches HTTP requests and says what to do with them.
 | `path_exact` | bool | `false` | no | `path_prefix` must equal the whole path. Exact paths are tried before prefixes of the same priority. |
 | `priority` | integer (i32) | `0` | no | Higher wins among routes for the same host kind. |
 | `headers` | array of HeaderMatch | `[]` | no | At most 8; all must match. |
+| `query` | array of QueryMatch | `[]` | no | At most 8 query parameters; all must match. See "QueryMatch". |
 | `methods` | array of strings | `[]` (every method) | no | At most 9 HTTP method names (letters, `-`, `_`), matched exactly after upper-casing (`HEAD` is not implied by `GET`). Among routes with the same host, priority, path and headers, one with methods is tried first; a request whose method it does not list goes on to the next route. |
 | `middlewares` | Middlewares | none | no | See section 6. |
 | `action` | RouteAction | none | yes | See "Actions". |
@@ -343,7 +368,7 @@ Matches HTTP requests and says what to do with them.
 
 Uniqueness and ownership rules:
 
-- Two routes may not share the same (listener, host, `path_prefix`, `path_exact`, `priority`, `headers`, `methods`).
+- Two routes may not share the same (listener, host, `path_prefix`, `path_exact`, `priority`, `headers`, `query`, `methods`).
 - A non-wildcard-`*` host belongs to one tenant: another tenant's route (or TCP route `sni`) naming the same host is rejected.
 - A wildcard `*.parent` owned by one tenant must not cover an exact host owned by a different tenant.
 - A route that has middlewares must use a `forward`, `static`, `php`, `respond`, `redirect` or `ai` action; `redirect_https` routes cannot have middlewares.
@@ -410,6 +435,17 @@ A copy of sampled requests of a route goes to a second upstream, for testing a n
 | `max_in_flight` | integer | `32` | 1 to 1,024. |
 
 Metrics: `gateway_mirror_requests_total{route, outcome}` with `sent`, `failed`, `timeout`, `dropped_busy` and `skipped` (a body it could not copy).
+
+### QueryMatch (`query`)
+
+`{"name": "v", "value": "2"}` matches `/page?v=2`. Name (1-128 bytes) and
+value (at most 256) are written decoded: `a b` matches `a+b` and `a%20b`. Case
+counts in both. Without `value` the parameter must be there without one
+(`?debug`). A parameter sent more than once matches with any of its values.
+
+Do not protect something with a query condition alone: applications read
+queries in different ways (other separators, other names for the same
+parameter), and a request that does not match goes on to the next route.
 
 ### HeaderMatch (`headers`)
 
@@ -590,6 +626,7 @@ when empty. All keys are optional.
 | `security_headers` | SecurityHeaders | absent (the document's `security_headers`, else none) |
 | `login_guard` | LoginGuard | absent |
 | `errors` | ErrorPages | absent |
+| `client_certificate` | ClientCertificate | absent |
 | `api_key` | ApiKeyAuth | absent |
 | `jwt` | JwtAuth | absent |
 | `introspection` | JwtAuth (provider = an introspection provider) | absent |
@@ -730,6 +767,46 @@ At most 64 users.
 |---|---|---|
 | `username` | string | 1-64 printable ASCII characters without `:`; listed once. |
 | `hash` | string | A bcrypt hash: exactly 60 characters, prefix `$2a$`, `$2b$` or `$2y$`, cost 4 to 14, characters `[A-Za-z0-9$./]`. |
+
+### `client_certificate`
+
+Lets in only clients with a certificate of your authority (mutual TLS).
+
+```json
+"middlewares": {"client_certificate": {
+  "ca": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+  "allow": ["warehouse-7", "sha256:5f0c..."],
+  "name_header": "X-Client-Name"}}
+```
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `ca` | string | required | the authorities' certificates as PEM, at most 64 KiB, no private key |
+| `allow` | array of strings | `[]` (every certificate of `ca`) | at most 256: `sha256:` and the certificate's fingerprint (64 hex digits), or a name equal to the subject's common name or a DNS, e-mail or URI alternative name (case counts, no patterns) |
+| `name_header` | string | absent | request header that gets the common name, percent-encoded; left out if the certificate has none or several |
+| `fingerprint_header` | string | absent | request header that gets the SHA-256 fingerprint, 64 lower-case hex digits |
+
+- The certificate must chain to `ca`, be in its validity period and allow client
+  authentication. Everyone else gets 403 with the route's error page.
+- It is checked for every request at the route, not once per connection. A
+  request that arrives on a connection opened for a name without this setting
+  gets 421, and browsers then open a new one. So does a refused request on a
+  connection that was made for another name.
+- The handshake names the authorities of the asked name only, so a browser
+  offers fitting certificates. It names none if several kinds of routes
+  (exact, wildcard, `*`) may answer, or if the names are longer than 16 KiB.
+- Clients are asked for a certificate only on names whose route wants one.
+- Every listener of the route must be `https` without `http3`.
+- It runs after the access checks and before other authentication, which it can
+  be combined with. The client's own copies of the two headers are always
+  removed.
+- Revocation lists and OCSP are not read. Issue short-lived certificates, or
+  list the good ones in `allow`.
+
+The fingerprint of a certificate file:
+`openssl x509 -in client.crt -outform DER | openssl dgst -sha256`
+
+See ADR [G0016](adr/G0016-client-certificates.md).
 
 ### `forward_auth`
 

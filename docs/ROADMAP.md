@@ -16,14 +16,6 @@ The long-term roadmap below is built in this order. A release does not wait for 
 | 6 | Cluster: reuse Ployrix's agent, mTLS and control plane; no second distributed system; standalone nodes keep serving their last known good document (ADR G0010) | first part built: remote nodes fed every applied version over mutual TLS (ADR G0013); shared rate limits, shared certificate state and rolling software updates not built |
 | 7 | MCP Gateway | later |
 
-### Next: access control and routing
-
-Not in the gateway today, planned before steps 6 and 7 go on, in this order:
-
-1. Client certificates (mutual TLS) on site listeners; today only the admin connection has them.
-2. Sticky sessions by cookie; today a client can only be kept on a target by its address (`consistent_hash`).
-3. Routing by query parameter.
-
 Performance gate for every step: `scripts/bench.sh` against the round-3 baseline (BENCHMARKS.md). A disabled module must cost nothing measurable on the plain proxy path.
 
 ## Done
@@ -103,7 +95,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 **6. Advanced authentication and authorization**
 - JWT, JWKS caching, API keys — have (ADR G0011). JWKS discovery from OIDC metadata, token introspection (RFC 7662), OpenID Connect login for browsers (authorization code with PKCE) — have. Token refresh, RP-initiated logout at the provider, back-channel logout — missing.
 - LDAP, HMAC request signing, external authorization, Open Policy Agent — missing.
-- Mutual TLS client authentication — missing (server-side TLS only).
+- Mutual TLS client authentication — have, per route (ADR G0016); no revocation lists.
 - Role-based access control — have for the panel, missing for routes. Tenant-specific permissions — partial (tenants own hosts and upstreams). Route-specific access policies — partial (IP allow list, countries, basic auth). Group-based authorization — missing.
 - Identity providers (Keycloak, Authentik, Authelia, Microsoft Entra ID, other OIDC) — missing.
 - Checks of issuer, audience, expiry, allowed algorithms, signatures and replay — missing; no custom cryptography.

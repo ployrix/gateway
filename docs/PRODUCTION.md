@@ -105,7 +105,7 @@ above all on a hand-made or container setup.
 
 ## Known limits
 
-- The first release is a beta (`0.1.0-beta.1`).
+- Every release so far is a beta (`0.1.0-beta.N`).
 - "Connect to Ployrix Platform" in the installer only explains the agent path.
 - Breached passwords: checked online through a k-anonymity range service (Have I Been Pwned by default; only 5 hex digits of the SHA-1 leave the server). On a server without outbound access set `--breached-passwords off` (or a local mirror); if the service cannot be reached, passwords stand on the local rules and that is logged and audited.
 - Volumetric DDoS protection is out of scope; use the network provider's.

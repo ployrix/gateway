@@ -79,7 +79,7 @@ Tam liste: [Yönlendirme](/tr/configure/routing/#gateway-pathleri-nasıl-okur).
 1. Host. Tam ad, tek seviyeli jokerden (`*.example.com`) üstündür; ikisi de her şeyi yakalayan `*`'dan üstündür.
 2. `priority` (yüksek olan kazanır).
 3. Path. Tam path önek'ten, uzun önek kısa önek'ten üstündür.
-4. `methods` olan rota, sonra daha çok `headers` koşulu olan rota.
+4. `methods` olan rota, sonra daha çok `headers` koşulu, sonra daha çok `query` koşulu olan rota.
 5. Rota `id`'si; böylece sıra asla şansa bağlı olmaz.
 
 Hiçbir rota uymazsa ziyaretçi gateway'in yerleşik sayfasıyla `404` alır. Gateway'in kendi sayfasıyla gelen `404`, "bu host ve path için rota yok" demektir ve uygulamanızla ilgisi yoktur.
@@ -92,7 +92,7 @@ Rotanın middleware'leri sabit bir sırayla çalışır. İsteği reddeden bir d
 |---|---|---|
 | Bağlantı | Başlık ve gövde sınırları, yalnızca güvenilen vekillerden gelen `X-Forwarded-*`. | `431`, `413`, `408` |
 | Erişim | `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, yönlendirme |
-| Kimlik doğrulama | `basic_auth`, sonra `api_key`, `jwt`, `introspection`, `oidc`'den biri; ya da tek başına `forward_auth` | `401`, giriş sayfasına yönlendirme |
+| Kimlik doğrulama | `client_certificate`, sonra `basic_auth`, sonra `api_key`, `jwt`, `introspection`, `oidc`'den biri; ya da tek başına `forward_auth` | `403` ya da `401`, giriş sayfasına yönlendirme |
 | Yetkilendirme | Kapsamlar, kotalar, tüketiciye göre hız sınırları | `403`, `429` |
 | Sınırlar | Rotanın ve tenant'ın eşzamanlı istek sınırları | `503` |
 | Önbellek | Cevap önbellekte aranır. İsabet olursa yolculuk burada biter. | |

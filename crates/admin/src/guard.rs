@@ -472,17 +472,18 @@ fn route_wafs(doc: &Value) -> std::collections::BTreeMap<&str, &Value> {
 }
 
 /// The fields that decide which route serves a request.
-const MATCH_FIELDS: [&str; 7] = [
+const MATCH_FIELDS: [&str; 8] = [
     "listeners",
     "hosts",
     "path_prefix",
     "path_exact",
     "priority",
     "headers",
+    "query",
     "methods",
 ];
 
-fn match_fields(r: &Value) -> [&Value; 7] {
+fn match_fields(r: &Value) -> [&Value; 8] {
     MATCH_FIELDS.map(|f| &r[f])
 }
 
@@ -2011,6 +2012,7 @@ mod tests {
         for (f, v) in [
             ("priority", json!(10)),
             ("methods", json!(["GET"])),
+            ("query", json!([{"name": "a", "value": "b"}])),
             ("path_prefix", json!("/shop")),
             ("listeners", json!(["other"])),
         ] {

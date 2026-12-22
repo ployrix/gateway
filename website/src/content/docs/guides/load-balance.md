@@ -99,7 +99,7 @@ The fallback must be an upstream of the same tenant and have no fallback of its 
 |---|---|
 | Every request gets `503` right after applying. | The health path answers an error. A new target gets traffic only after it passed its checks. Test the path with `curl`. |
 | All requests go to one copy. | The other copy is unhealthy. Look at `upstream list`. |
-| Visitors lose their login when requests change copy. | The application keeps sessions in memory. Use `"balancing": "consistent_hash"` to keep a client address on one copy, or share the sessions. |
+| Visitors lose their login when requests change copy. | The application keeps sessions in memory. Add `"sticky": {}` to the upstream to keep each visitor on one copy, or share the sessions. |
 
 ## Next
 

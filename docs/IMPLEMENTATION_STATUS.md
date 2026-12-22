@@ -20,6 +20,8 @@ Status words: **implemented + tested** (code and automated tests with real socke
 | Routing | HTTPS redirect | implemented + tested | `redirects_to_https` |
 | Routing | header conditions (exact value, all must match; more conditions win at equal priority and prefix) | implemented + tested | `router.rs` tests, `a_header_gated_verify_route_reaches_the_new_target_before_the_switch` |
 | Routing | method conditions (`methods`, exact, upper-cased; routes with methods tried first at equal host, priority, path and headers; part of the uniqueness key); Gateway API HTTPRoute `method` matches translated | implemented + tested | `method_conditions_pick_the_route`, `a_route_with_methods_takes_only_those_and_goes_first`, `method_conditions_are_normalized_checked_and_part_of_the_match_key`, `a_method_match_becomes_the_routes_methods` |
+| Routing | query conditions (`query`, exact, decoded; more win after headers); Gateway API `queryParams` matches of type `Exact` translated | implemented + tested | `router.rs` tests, `a_query_parameter_picks_the_route`, `query_parameter_matches_become_query_conditions` |
+| Load balancing | sticky sessions by cookie (`sticky`, stateless, never in the response cache) | implemented + tested | `crates/gateway/tests/sticky.rs` |
 | Routing | gRPC upstreams (h2c), TCP, TLS passthrough | implemented + tested (TCP, TLS passthrough and Gateway API rows below) | `grpc_style_requests_reach_h2c_upstreams_with_trailers`, `tls_passthrough_routes_by_server_name` |
 | Protocols | HTTP/1.1 and HTTP/2 to clients (ALPN) | implemented + tested | `http2_clients_are_routed_by_authority` |
 | Protocols | WebSocket / HTTP/1.1 Upgrade | implemented + tested | `websocket_style_upgrade_is_tunnelled` |

@@ -29,14 +29,14 @@ To make the same folder yourself (`--bin-dir` takes binaries already built by `s
 
 ```bash
 (umask 077; openssl genpkey -algorithm ed25519 -out release-key.pem)
-scripts/release.sh --version 0.1.0-beta.1 --base-url https://downloads.example/gateway/0.1.0-beta.1 \
-  --key release-key.pem --out gateway-0.1.0-beta.1
+scripts/release.sh --version 0.1.0-beta.2 --base-url https://downloads.example/gateway/0.1.0-beta.2 \
+  --key release-key.pem --out gateway-0.1.0-beta.2
 ```
 
 `--expect-public-key` refuses a key other than the one installers pin; a tree with uncommitted changes is refused unless `--allow-dirty` (a test release). The script ends by checking the folder with `verify-release.sh` and prints the public key to give installers (`--public-key`).
 
 ```bash
-scripts/verify-release.sh gateway-0.1.0-beta.1 --public-key <base64>   # a POSIX shell, OpenSSL 3 and coreutils only
+scripts/verify-release.sh gateway-0.1.0-beta.2 --public-key <base64>   # a POSIX shell, OpenSSL 3 and coreutils only
 ```
 
 The rules of this check are the `release_verify` function of `scripts/install.sh`; `verify-release.sh` reads that file (next to it) and calls the function, so a person and the one-line installer check a release by the same code (`scripts/test-install.sh` fails if `verify-release.sh` grows a rule of its own).
@@ -44,7 +44,7 @@ The rules of this check are the `release_verify` function of `scripts/install.sh
 It checks the Ed25519 signature of `manifest.json`, the product name, every file's SHA-256 against the manifest, and `SHA256SUMS`; any mismatch exits non-zero (`scripts/test-verify-release.sh` tests it). By hand (the public key is 32 raw bytes, wrapped as SPKI with the RFC 8410 prefix):
 
 ```bash
-cd gateway-0.1.0-beta.1
+cd gateway-0.1.0-beta.2
 { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf '%s' "$PUBLIC_KEY" | base64 -d; } > release.pub.der
 base64 -d manifest.json.sig > manifest.sig.bin
 openssl pkeyutl -verify -pubin -inkey release.pub.der -keyform DER -rawin \

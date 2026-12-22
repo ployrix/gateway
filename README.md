@@ -6,6 +6,7 @@ Ployrix Gateway is a reverse proxy, TLS terminator, ACME client and PHP/static w
 - Reverse proxy over HTTP/1.1 and HTTP/2 (HTTP/3 as a build option), load balancing, health checks, path rewrites, header rules, rate and connection limits, WebSocket and TCP/TLS passthrough.
 - Automatic HTTPS: ACME HTTP-01 and DNS-01 (ten providers: Cloudflare, DigitalOcean, Hetzner, deSEC, Gandi, Vultr, Linode, Porkbun, Hostinger and Route 53, or a hook), wildcard certificates, hot-reloaded certificates; optional post-quantum key exchange.
 - Atomic configuration: an immutable snapshot replaced in one step; invalid documents, certificates or listeners are refused before they reach traffic. `--check-config` validates offline.
+- Access control per route: basic auth, sign-in services such as Authelia and Authentik (forward auth), client certificates (mutual TLS), IP allow and deny lists, CORS. Routing by host, path, method, header and query; sticky sessions by cookie.
 - Static files and PHP (FastCGI), response compression, a page cache with purge and WordPress/WooCommerce presets, country filtering (MaxMind DB).
 - Routes from Docker labels, Swarm, Consul and Nomad, or the Kubernetes Gateway API.
 - Prometheus metrics, JSON access logs, OpenTelemetry traces (build option).

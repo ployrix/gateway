@@ -19,7 +19,7 @@ Son sürümü indirir, imzasını doğrular ve kurulum programını çalıştır
 
 ## 1. İmajı alın
 
-Her sürüm `linux/amd64` ve `linux/arm64` için bir imaj yayımlar. `<version>` yerine bir sürüm numarası yazın, örneğin `0.1.0-beta.1`:
+Her sürüm `linux/amd64` ve `linux/arm64` için bir imaj yayımlar. `<version>` yerine bir sürüm numarası yazın, örneğin `0.1.0-beta.2`:
 
 ```bash
 docker pull ghcr.io/ployrix/gateway:<version>

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { certificateToForm, describeAction, formToCertificate, formToListener, formToRoute, formToUpstream, listenerToForm, routeToForm, upstreamToForm } from './forms';
+import { validateUpstream } from './validation';
 
 const route = { id: 'r', tenant: 't', listeners: ['web'], hosts: ['a.com'], path_prefix: '/api', priority: 3, middlewares: { compress: true }, action: { type: 'forward', upstream: 'app', rewrite: { type: 'replace_prefix', with: '/' } } };
 
@@ -52,6 +53,16 @@ describe('upstream', () => {
     expect(out.health_check).toEqual({ path: '/h', interval_ms: 2000, timeout_ms: 500 });
     expect(out.targets).toEqual([{ address: '10.0.0.1:80', weight: 2 }, { address: 'app:80' }]);
     expect('balancing' in out).toBe(false);
+  });
+  it('round-trips a sticky cookie', () => {
+    for (const sticky of [{}, { cookie: 'node', max_age_seconds: 60, future: 1 }]) {
+      const u = { ...up, sticky };
+      expect(formToUpstream(u, upstreamToForm(u, { tenant: 't' })).sticky).toEqual(sticky);
+      expect(formToUpstream(u, { ...upstreamToForm(u, { tenant: 't' }), sticky_on: false }).sticky).toBeUndefined();
+      expect(validateUpstream(upstreamToForm(u, { tenant: 't' }), { otherIds: [] }).sticky_cookie).toBeUndefined();
+    }
+    const bad = { ...up, sticky: { cookie: 'a=b', max_age_seconds: 0 } };
+    expect(validateUpstream(upstreamToForm(bad, { tenant: 't' }), { otherIds: [] })).toMatchObject({ sticky_cookie: expect.any(String), sticky_age: expect.any(String) });
   });
   it('removes the health check when disabled and sets balancing when chosen', () => {
     const f = upstreamToForm(up, { tenant: '' });

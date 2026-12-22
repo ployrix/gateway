@@ -31,6 +31,7 @@ mod conn_watch;
 mod park;
 #[doc(hidden)]
 pub use park::debug_parks;
+pub mod client_cert;
 pub mod connection_workers;
 pub mod content;
 pub mod control;
@@ -81,6 +82,7 @@ pub mod server;
 pub mod snapshot;
 #[cfg(feature = "hosting")]
 pub mod static_files;
+pub mod sticky;
 pub mod subcommand;
 pub mod tcp;
 pub mod tls;

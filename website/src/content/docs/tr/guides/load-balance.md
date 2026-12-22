@@ -99,7 +99,7 @@ Fallback, aynı tenant'a (kiracı) ait bir upstream olmalı ve kendi fallback'i 
 |---|---|
 | Uygulamadan hemen sonra her istek `503` alıyor. | Sağlık yolu hata döndürüyor. Yeni bir target ancak kontrolleri geçtikten sonra trafik alır. Yolu `curl` ile deneyin. |
 | Tüm istekler tek kopyaya gidiyor. | Diğer kopya sağlıksız. `upstream list` çıktısına bakın. |
-| İstekler kopya değiştirince ziyaretçiler girişini kaybediyor. | Uygulama oturumları bellekte tutuyor. Bir istemci adresini tek kopyada tutmak için `"balancing": "consistent_hash"` kullanın ya da oturumları paylaşın. |
+| İstekler kopya değiştirince ziyaretçiler girişini kaybediyor. | Uygulama oturumları bellekte tutuyor. Her ziyaretçiyi tek kopyada tutmak için upstream'e `"sticky": {}` ekleyin ya da oturumları paylaşın. |
 
 ## Sonraki adım
 

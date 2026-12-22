@@ -69,6 +69,7 @@ pub struct Group {
     /// `host:port` or `unix:/path`, with a weight.
     pub targets: Vec<(String, u32)>,
     pub balancing: Option<&'static str>,
+    pub sticky: Option<ployrix_gateway_config::Sticky>,
 }
 
 /// Host names served together, with their paths.
@@ -166,6 +167,23 @@ pub struct Skip {
     pub harmless: bool,
 }
 
+/// The gateway's cookie with the source's name and age, as far as it takes
+/// them; a source's own default name is not kept.
+pub(super) fn sticky(name: Option<&str>, age: Option<u64>) -> ployrix_gateway_config::Sticky {
+    ployrix_gateway_config::Sticky {
+        cookie: name
+            .filter(|n| {
+                (1..=64).contains(&n.len())
+                    && n.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .map(str::to_owned),
+        max_age_seconds: age
+            .and_then(|a| u32::try_from(a).ok())
+            .filter(|a| (1..=ployrix_gateway_config::MAX_STICKY_AGE_SECONDS).contains(a)),
+    }
+}
+
 impl Import {
     /// Counts one step; `false` once [`MAX_WORK`] is used up.
     pub fn spend(&mut self) -> bool {
@@ -204,13 +222,23 @@ impl Import {
     /// The group with these targets, added if new; inline backends get a
     /// name from their first address.
     pub fn group_for(&mut self, targets: Vec<(String, u32)>) -> String {
+        self.group_with(targets, None, None)
+    }
+
+    /// [`Import::group_for`] with a way to choose among the targets.
+    pub fn group_with(
+        &mut self,
+        targets: Vec<(String, u32)>,
+        balancing: Option<&'static str>,
+        sticky: Option<ployrix_gateway_config::Sticky>,
+    ) -> String {
         // Each lookup scans the groups: counted, so a source with many
         // backends and many `proxy_pass` lines is refused, not ground through.
         self.work = self.work.saturating_add(self.groups.len() / 64 + 1);
         if let Some(g) = self
             .groups
             .iter()
-            .find(|g| g.targets == targets && g.balancing.is_none())
+            .find(|g| g.targets == targets && g.balancing == balancing && g.sticky == sticky)
         {
             return g.name.clone();
         }
@@ -227,7 +255,8 @@ impl Import {
         self.add_group(Group {
             name: name.clone(),
             targets,
-            balancing: None,
+            balancing,
+            sticky,
         });
         name
     }
@@ -461,6 +490,9 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
         if let Some(b) = g.balancing {
             up["balancing"] = json!(b);
         }
+        if let Some(s) = &g.sticky {
+            up["sticky"] = json!(s);
+        }
         let note = format!(
             "upstream {id}: {}",
             g.targets
@@ -474,7 +506,7 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
     }
 
     // Listener, host and path the operator's own routes already serve, with
-    // their methods. A route that needs a header leaves the rest to others,
+    // their methods. A route that needs a header or parameter leaves the rest to others,
     // and so does one with a negative priority: imported ones come first.
     let mut taken: BTreeMap<(String, String, String, bool), Vec<Owner>> = BTreeMap::new();
     for r in doc["routes"].as_array().into_iter().flatten() {
@@ -484,7 +516,9 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
         }
         let prefix = r["path_prefix"].as_str().unwrap_or("/").to_owned();
         let exact = r["path_exact"].as_bool().unwrap_or(false);
-        if r["headers"].as_array().is_some_and(|h| !h.is_empty())
+        if ["headers", "query"]
+            .iter()
+            .any(|k| r[*k].as_array().is_some_and(|h| !h.is_empty()))
             || r["priority"].as_i64().is_some_and(|p| p < 0)
         {
             continue;
