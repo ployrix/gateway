@@ -904,10 +904,7 @@ async fn access_log_file_uses_traefik_field_names_and_follows_rotation() {
     let l = &lines[0];
     assert_eq!(l["RequestMethod"], "POST");
     assert_eq!(l["RequestHost"], "log.test");
-    assert_eq!(
-        l["RequestPath"], "/a/b?token=secret",
-        "the reader redacts query values"
-    );
+    assert_eq!(l["RequestPath"], "/a/b", "a query can hold a secret");
     assert_eq!(l["RequestProtocol"], "HTTP/1.1");
     assert_eq!(l["DownstreamStatus"], 200);
     assert_eq!(l["DownstreamContentSize"], body.len());

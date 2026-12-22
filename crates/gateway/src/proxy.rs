@@ -310,15 +310,19 @@ pub(crate) fn identify<B>(
     started: Instant,
 ) -> Identity {
     let uri = req.uri().clone();
-    let logged = snap.access_log.as_ref().map(|_| {
+    let logged = snap.access_log.as_ref().map(|log| {
         (
             crate::access_log::wall_time_for(started),
             crate::access_log::SmallStr::from_str_slice(host.unwrap_or_default()),
-            logged_target(
-                uri.path_and_query()
-                    .map_or(uri.path(), PathAndQuery::as_str),
-                &snap.log_masked_query,
-            ),
+            if log.keeps_query() {
+                logged_target(
+                    uri.path_and_query()
+                        .map_or(uri.path(), PathAndQuery::as_str),
+                    &snap.log_masked_query,
+                )
+            } else {
+                crate::access_log::SmallStr::from_path_truncated(uri.path())
+            },
             req.version(),
             req.headers()
                 .get(header::CONTENT_LENGTH)

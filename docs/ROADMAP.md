@@ -95,7 +95,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 **6. Advanced authentication and authorization**
 - JWT, JWKS caching, API keys — have (ADR G0011). JWKS discovery from OIDC metadata, token introspection (RFC 7662), OpenID Connect login for browsers (authorization code with PKCE) — have. Token refresh, RP-initiated logout at the provider, back-channel logout — missing.
 - LDAP, HMAC request signing, external authorization, Open Policy Agent — missing.
-- Mutual TLS client authentication — have, per route (ADR G0016); no revocation lists.
+- Mutual TLS client authentication — have, per route (ADR G0016), with revocation lists from the document; they are not fetched, and there is no OCSP.
 - Role-based access control — have for the panel, missing for routes. Tenant-specific permissions — partial (tenants own hosts and upstreams). Route-specific access policies — partial (IP allow list, countries, basic auth). Group-based authorization — missing.
 - Identity providers (Keycloak, Authentik, Authelia, Microsoft Entra ID, other OIDC) — missing.
 - Checks of issuer, audience, expiry, allowed algorithms, signatures and replay — missing; no custom cryptography.

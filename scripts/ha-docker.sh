@@ -610,7 +610,6 @@ pass "n2 restarted on its last known good version (site two) while cut off"
 say "the partition heals: reconciled without manual action"
 probe_start heal n2 site.test
 docker network connect --alias n2 "$run" "$run-n2"
-healed_at=$(date +%s)
 # One failed rollout puts the node in backoff (60 s, then doubling up to
 # 10 min); the scheduled reconcile runs every 30 s.
 took=$(until_true 200 shows n2 "site three") || die "n2 was not reconciled to site three within 200 s of the heal"
@@ -658,9 +657,9 @@ docker logs "$run-ctl2" 2>&1 | grep "older than the running one" | tail -1 | sed
 pass "n2 (sequence $seq_n2) refused the second controller's version $v and serves ctl's version"
 # Keep writing until the copy's ids reach n2's sequence: another document
 # under the sequence a node runs is refused too.
-tag=rogue-a
+tag='rogue-a'
 while [ "$v" -lt "$seq_n2" ]; do
-  if [ "$tag" = rogue-a ]; then tag=rogue-b; else tag=rogue-a; fi
+  if [ "$tag" = rogue-a ]; then tag='rogue-b'; else tag='rogue-a'; fi
   out=$(cli2 config apply "/ctl/r${tag#rogue-}.json" --note "second controller") || die "second panel apply: $out"
   v=$(printf '%s' "$out" | version_of)
 done

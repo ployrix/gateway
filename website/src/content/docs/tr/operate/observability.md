@@ -62,7 +62,7 @@ Bu durumda, `RUST_LOG` açmadıkça süreç günlüğündeki istek satırları k
 | `ClientAddr` | Gateway'in kullandığı istemci adresi (bkz. [Güvenlik ayarları](/tr/configure/security/#güvenilen-proxyler) içindeki `trusted_proxies`). |
 | `entryPointName` | Listener adı. |
 
-Klasör var olmalı ve gateway'in hesabı tarafından yazılabilmelidir. Dosyayı her zamanki aracınızla döndürün (rotate) ve ardından gateway'in silinmiş bir dosyaya değil yeni dosyaya yazdığını kontrol edin. Sorgu dizesi hiçbir zaman günlüğe yazılmaz; böylece adreslerdeki belirteçler günlüğün dışında kalır.
+Klasör var olmalı ve gateway'in hesabı tarafından yazılabilmelidir. Dosyayı her zamanki aracınızla döndürün (rotate) ve ardından gateway'in silinmiş bir dosyaya değil yeni dosyaya yazdığını kontrol edin. Sorgu dizesi günlüğe yazılmaz; böylece adreslerdeki belirteçler günlüğün dışında kalır. Bir araç sorguya ihtiyaç duyuyorsa, örneğin saldırı aramak için, `--access-log-query` ekleyin ve dosyayı gizli bilgi gibi koruyun.
 
 ## Durum
 

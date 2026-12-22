@@ -144,6 +144,7 @@ A `422` answer lists the errors with their paths. Send `X-Expected-Generation: <
 | `--drain-seconds <n>` | How long open connections may finish on shutdown. Default 30. |
 | `--log-format <text\|json>` | Default `text`. `RUST_LOG` sets the filter (default `info`). |
 | `--access-log-file <file>` | One JSON object per request. |
+| `--access-log-query` | Keeps query strings in that file. They can hold secrets. |
 | `--healthcheck` | As the first option: ask a running gateway's `/healthz` and exit `0` (healthy) or `1`. With `--ready`: `/readyz`. |
 | `--version`, `--help` | Version and usage. |
 

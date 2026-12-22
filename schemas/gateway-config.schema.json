@@ -1302,6 +1302,20 @@
           "description": "The authorities' certificates (PEM, one or more; no private key).",
           "type": "string"
         },
+        "crl": {
+          "description": "The authorities' revocation lists (PEM, one or more). With it a\ncertificate gets in only if a list of its issuer covers it and does\nnot name it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deny": {
+          "description": "Certificates refused although the authority issued them, written\nlike `allow` and stronger than it: a lost device is shut out at once.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "fingerprint_header": {
           "description": "Request header that tells the application the certificate's SHA-256\nfingerprint (64 lower-case hex digits). The client's own is always\nremoved.",
           "type": [

@@ -16,11 +16,7 @@ fn the_socket_proxy_is_pinned_by_digest() {
         let (_, digest) = image
             .split_once("@sha256:")
             .unwrap_or_else(|| panic!("{image}: not pinned by digest"));
-        // A real digest, or the placeholder the text tells readers to fill in.
         let real = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
-        assert!(
-            real || digest == "REPLACE-WITH-DIGEST",
-            "{image}: not a sha256 digest"
-        );
+        assert!(real, "{image}: not a sha256 digest");
     }
 }

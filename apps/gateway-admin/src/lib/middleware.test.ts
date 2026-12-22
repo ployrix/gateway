@@ -400,7 +400,7 @@ describe('forward auth', () => {
 
 describe('client certificate', () => {
   const ca = '-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n';
-  const cc = { ca, allow: ['Doe, Ann', `sha256:${'aB'.repeat(32)}`], name_header: 'X-Client-Name', fingerprint_header: 'X-Client-Print' };
+  const cc = { ca, allow: ['Doe, Ann', `sha256:${'aB'.repeat(32)}`], deny: ['Roe, Al'], crl: '-----BEGIN X509 CRL-----\nAA==\n-----END X509 CRL-----\n', name_header: 'X-Client-Name', fingerprint_header: 'X-Client-Print' };
   const errors = (more: object) => Object.keys(validateMiddleware(middlewareToForm({ client_certificate: { ...cc, ...more } })));
   it('round-trips and keeps fields the panel does not know', () => {
     const m = { client_certificate: { ...cc, future: 1 } };
@@ -413,6 +413,9 @@ describe('client certificate', () => {
     expect(errors({ ca: '' })).toEqual(['cc_ca']);
     expect(errors({ ca: `${ca}-----BEGIN PRIVATE KEY-----` })).toEqual(['cc_ca']);
     expect(errors({ allow: ['sha256:12'] })).toEqual(['cc_allow']);
+    expect(errors({ deny: ['sha256:12'] })).toEqual(['cc_deny']);
+    expect(errors({ crl: ca })).toEqual(['cc_crl']);
+    expect(errors({ crl: '-----BEGIN X509 CRL-----\nAA==\n-----END X509 CRL-----\n' })).toEqual([]);
     for (const h of ['Host', 'Authorization', 'x_forwarded_for', 'a b']) expect(errors({ name_header: h })).toEqual(['cc_name']);
     expect(errors({ name_header: 'X-A', fingerprint_header: 'x_a' })).toEqual(['cc_print']);
   });

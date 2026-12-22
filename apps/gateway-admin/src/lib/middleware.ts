@@ -188,6 +188,8 @@ export interface MiddlewareForm {
   cc_ca: string;
   /** Names or `sha256:` fingerprints, one per line (a name may hold a comma); empty: every one. */
   cc_allow: string;
+  cc_deny: string;
+  cc_crl: string;
   cc_name: string;
   cc_print: string;
   /** An external sign-in service asked about every request (`forward_auth`). */
@@ -320,6 +322,8 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
     cc_on: cc !== null,
     cc_ca: str(cc ?? {}, 'ca'),
     cc_allow: strs(cc ?? {}, 'allow').join('\n'),
+    cc_deny: strs(cc ?? {}, 'deny').join('\n'),
+    cc_crl: str(cc ?? {}, 'crl'),
     cc_name: str(cc ?? {}, 'name_header'),
     cc_print: str(cc ?? {}, 'fingerprint_header'),
     fa_on: fa !== null,
@@ -406,7 +410,7 @@ export function formToMiddlewares(original: Item | null, f: MiddlewareForm): Ite
     redirect: f.redirect_on ? merge(obj(original?.redirect), { to: f.redirect_to.trim(), ...redirectFields(f.redirect_status) }) : undefined,
     basic_auth: f.users.length ? f.users.map((u) => ({ username: u.username.trim(), hash: u.hash })) : undefined,
     client_certificate: f.cc_on
-      ? merge(obj(original?.client_certificate), { ca: f.cc_ca, allow: optLines(f.cc_allow), name_header: f.cc_name.trim() || undefined, fingerprint_header: f.cc_print.trim() || undefined })
+      ? merge(obj(original?.client_certificate), { ca: f.cc_ca, allow: optLines(f.cc_allow), deny: optLines(f.cc_deny), crl: f.cc_crl.trim() === '' ? undefined : f.cc_crl, name_header: f.cc_name.trim() || undefined, fingerprint_header: f.cc_print.trim() || undefined })
       : undefined,
     forward_auth: f.fa_on
       ? merge(obj(original?.forward_auth), { upstream: f.fa_upstream.trim(), path: f.fa_path.trim(), response_headers: optList(f.fa_headers), timeout_ms: optNum(f.fa_timeout), max_in_flight: optNum(f.fa_max) })
@@ -504,10 +508,17 @@ function validateClientCertificate(f: MiddlewareForm): Record<string, string> {
   if (f.cc_ca.length > 64 * 1024) e.cc_ca = 'At most 64 KiB.';
   else if (f.cc_ca.includes('PRIVATE KEY-----')) e.cc_ca = "This holds a private key. Paste only the authority's certificate.";
   else if (!f.cc_ca.includes('-----BEGIN CERTIFICATE-----')) e.cc_ca = "Paste the authority's certificate (PEM).";
-  const allow = lines(f.cc_allow);
-  const bad = allow.find((a) => (a.startsWith('sha256:') ? !/^sha256:[0-9a-fA-F]{64}$/.test(a) : new TextEncoder().encode(a).length > 512));
-  if (allow.length > 256) e.cc_allow = 'At most 256 entries.';
-  else if (bad !== undefined) e.cc_allow = bad.startsWith('sha256:') ? 'A fingerprint is sha256: and 64 hex digits, without colons between them.' : 'A name has at most 512 bytes.';
+  if (f.cc_crl.trim() !== '') {
+    if (f.cc_crl.length > 256 * 1024) e.cc_crl = 'At most 256 KiB.';
+    else if (f.cc_crl.includes('PRIVATE KEY-----')) e.cc_crl = 'This holds a private key. Paste only the revocation list.';
+    else if (!f.cc_crl.includes('-----BEGIN X509 CRL-----')) e.cc_crl = 'Paste the revocation list as PEM (BEGIN X509 CRL).';
+  }
+  for (const key of ['cc_allow', 'cc_deny'] as const) {
+    const list = lines(f[key]);
+    const bad = list.find((a) => (a.startsWith('sha256:') ? !/^sha256:[0-9a-fA-F]{64}$/.test(a) : new TextEncoder().encode(a).length > 512));
+    if (list.length > 256) e[key] = 'At most 256 entries.';
+    else if (bad !== undefined) e[key] = bad.startsWith('sha256:') ? 'A fingerprint is sha256: and 64 hex digits, without colons between them.' : 'A name has at most 512 bytes.';
+  }
   const names = [f.cc_name.trim(), f.cc_print.trim()];
   const folded = names.map((n) => n.toLowerCase().replaceAll('_', '-'));
   (['cc_name', 'cc_print'] as const).forEach((key, i) => {

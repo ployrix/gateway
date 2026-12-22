@@ -9,6 +9,17 @@ Before you update:
 - An import from Traefik, NGINX or Caddy is stricter: what may have been protected in the source and cannot be converted now answers 403 or 503. Read its report.
 - PHP routes no longer pass on request headers whose names have anything but letters, digits and dashes.
 - With `--kubernetes-controller`, `PUT /config` answers 409.
+- The access log file has no query strings any more; `--access-log-query` brings them back.
+
+### Many routes
+- A host with many routes no longer slows down with their number: the route is looked up by path instead of trying one after another.
+- A document with thousands of routes takes 14 to 23 % less memory than with beta.1 (docs/BENCHMARKS.md). Counters of a route are made when its first request comes.
+
+### Deployment
+- The Compose file bounds the container's log (5 files of 20 MB) and its number of processes.
+
+### Access log
+- Security: the file written with `--access-log-file` kept query strings, although the guide said it did not. Password reset and sign-in links carry their secret there. They are left out now; `--access-log-query` keeps them for tools that need them.
 
 ### Routing by query parameter
 - New route setting `query`: parameters that must be present with exactly these values. After methods and headers in the routing order, as in Gateway API. In the panel's route dialog, the request inspector and `route explain`.
@@ -20,6 +31,7 @@ Before you update:
 
 ### Client certificates
 - New route middleware `client_certificate` (mutual TLS): only clients with a certificate of your authority reach the route, optionally only some names or fingerprints. It is checked for every request, so a connection opened for another name is no way around it. The application can be told the name and the fingerprint. In the panel's route dialog.
+- Shutting a certificate out: `deny` names single certificates and works at once, `crl` takes the authority's revocation lists; of several for the same certificates the newest counts, lists for different ones all count.
 - Security: the import read an NGINX server with `ssl_verify_client`, a Traefik router with `clientAuth` and a Caddy server with `client_authentication` as open ones. They answer 403 now until you add `client_certificate`.
 
 ### CORS and IP deny lists

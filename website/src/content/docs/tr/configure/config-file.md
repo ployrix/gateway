@@ -144,6 +144,7 @@ curl -X PUT --data-binary @gateway.json \
 | `--drain-seconds <n>` | Kapanışta açık bağlantıların bitmesi için ne kadar beklenir. Varsayılan 30. |
 | `--log-format <text\|json>` | Varsayılan `text`. Filtreyi `RUST_LOG` belirler (varsayılan `info`). |
 | `--access-log-file <file>` | Her istek için bir JSON nesnesi. |
+| `--access-log-query` | Bu dosyada sorgu dizelerini tutar. İçlerinde gizli bilgi olabilir. |
 | `--healthcheck` | İlk seçenek olarak: çalışan bir gateway'in `/healthz` adresine sorar ve `0` (sağlıklı) ya da `1` ile çıkar. `--ready` ile: `/readyz`. |
 | `--version`, `--help` | Sürüm ve kullanım. |
 

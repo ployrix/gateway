@@ -35,6 +35,13 @@ services:
       - ../examples:/etc/ployrix-gateway:ro
       - gateway-state:/var/lib/ployrix-gateway
     stop_grace_period: 45s
+    # Docker keeps a container's output without a limit by default; the
+    # gateway writes a line per request, which would fill the disk.
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+    # Threads, not requests: the gateway runs a few per CPU.
+    pids_limit: 1024
 
 volumes:
   gateway-state:

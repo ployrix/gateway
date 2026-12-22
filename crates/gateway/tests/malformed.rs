@@ -295,3 +295,66 @@ async fn an_upstream_400_that_closes_the_connection_is_not_replaced() {
         assert!(!r.contains("<!doctype"), "{r}");
     }
 }
+
+/// Threat T7 on the paths that build a header from the request: nothing
+/// sent in the host, path or query becomes a header or a second response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirects_cannot_be_split() {
+    let (_gw, a) = start(json!({"routes": [
+        {"id": "s", "tenant": "a", "listeners": ["web"], "hosts": ["*.app.test", "app.test"],
+         "action": {"type": "redirect_https"}},
+        {"id": "l", "tenant": "a", "listeners": ["web"], "hosts": ["moved.test"],
+         "action": {"type": "redirect", "to": "https://new.test/", "status": 302, "keep_query": true}}
+    ]}))
+    .await;
+    let evil = [
+        "%0d%0aSet-Cookie:%20evil=1",
+        "\rSet-Cookie: evil=1",
+        "\nSet-Cookie: evil=1",
+        "%0d%0a%0d%0aHTTP/1.1 200 OK",
+        "\u{560a}\u{560d}Set-Cookie:evil=1",
+        "\0",
+        "\t",
+    ];
+    for e in evil {
+        for (host, target) in [
+            ("app.test".to_owned(), format!("/{e}")),
+            ("app.test".to_owned(), format!("/?q={e}")),
+            ("moved.test".to_owned(), format!("/?q={e}")),
+            (format!("{e}.app.test"), "/".to_owned()),
+            (format!("app.test{e}"), "/".to_owned()),
+        ] {
+            let mut s = TcpStream::connect(a).await.expect("connect");
+            let req = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).await.expect("write");
+            let mut out = Vec::new();
+            // A refused request may end in a reset after the answer.
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut out))
+                    .await
+                    .expect("answered");
+            let out = String::from_utf8_lossy(&out);
+            let head = out.split("\r\n\r\n").next().unwrap_or_default();
+            assert!(head.starts_with("HTTP/1.1 "), "{req:?}: {out:?}");
+            assert_eq!(
+                out.matches("HTTP/1.1 ").count() - head[9..].matches("HTTP/1.1 ").count(),
+                1,
+                "one response: {req:?}: {out:?}"
+            );
+            for line in head.split(['\r', '\n']) {
+                let name = line.split(':').next().unwrap_or_default();
+                assert!(!name.eq_ignore_ascii_case("set-cookie"), "{req:?}: {out:?}");
+            }
+            if let Some(l) = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("location:"))
+            {
+                let to = l[9..].trim();
+                assert!(
+                    to.starts_with("https://app.test/") || to.starts_with("https://new.test/"),
+                    "{req:?}: {l}"
+                );
+            }
+        }
+    }
+}

@@ -1378,3 +1378,138 @@ async fn the_healthcheck_mode_reports_a_running_gateway_and_a_missing_one() {
     }
     let _ = std::fs::remove_file(&sock);
 }
+
+/// `--access-log-query` brings queries back, for readers that look for
+/// attacks in them; API keys stay masked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_access_log_keeps_queries_only_when_asked() {
+    let one = upstream("one").await;
+    let (_gw, dir, web, _) = start_owned("log-query", one.addr, |dir, _, admin| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ployrix-gateway"));
+        cmd.arg("--config")
+            .arg(dir.path().join("gateway.json"))
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
+            .arg("--admin")
+            .arg(admin.to_string())
+            .arg("--admin-token-file")
+            .arg(dir.path().join("token"))
+            .arg("--access-log-query")
+            .arg("--access-log-file")
+            .arg(dir.path().join("access.log"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    })
+    .await;
+    assert_eq!(
+        HttpClient::new(web).get("h.test", "/p?a=1").await.0,
+        StatusCode::OK
+    );
+    for _ in 0..200 {
+        let log = std::fs::read_to_string(dir.path().join("access.log")).unwrap_or_default();
+        if log.contains("\"RequestPath\":\"/p?a=1\"") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no line with the query");
+}
+
+/// Threat T14: nothing a visitor or an operator keeps secret reaches the
+/// logs, neither the process log at the gateway's most talkative level nor
+/// the access log, whether requests succeed, are refused or fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_of_requests_and_the_admin_token_are_never_logged() {
+    let one = upstream("one").await;
+    for format in ["text", "json"] {
+        let (gw, dir, web, admin) = start_owned("log-secrets", one.addr, |dir, _, admin| {
+            let out = std::fs::File::create(dir.path().join("log.txt")).expect("log file");
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ployrix-gateway"));
+            cmd.arg("--config")
+                .arg(dir.path().join("gateway.json"))
+                .arg("--state-dir")
+                .arg(dir.path().join("state"))
+                .arg("--admin")
+                .arg(admin.to_string())
+                .arg("--admin-token-file")
+                .arg(dir.path().join("token"))
+                .args(["--log-format", format])
+                .arg("--access-log-file")
+                .arg(dir.path().join("access.log"))
+                .env("RUST_LOG", "info,ployrix_gateway=trace")
+                .stdout(out.try_clone().expect("clone"))
+                .stderr(out);
+            cmd
+        })
+        .await;
+        // A route that answers, one that wants a password, one whose
+        // application is away.
+        let mut d = doc(web, one.addr, "secrets");
+        d["upstreams"]
+            .as_array_mut()
+            .expect("upstreams")
+            .push(json!({"id": "away", "tenant": "t", "targets": [{"address": "127.0.0.1:1"}]}));
+        for (id, host, upstream, mw) in [
+            (
+                "locked",
+                "locked.test",
+                "u",
+                json!({"basic_auth": [{"username": "a",
+                "hash": "$2b$04$abcdefghijklmnopqrstuuPWd0Z4qkUu0c1dJbTg0m0N5kq1bXv6S"}]}),
+            ),
+            ("away", "away.test", "away", json!({})),
+        ] {
+            d["routes"].as_array_mut().expect("routes").push(json!({
+                "id": id, "tenant": "t", "listeners": ["web"], "hosts": [host],
+                "middlewares": mw, "action": {"type": "forward", "upstream": upstream}}));
+        }
+        let (code, body) = admin_put(admin, &d).await;
+        assert!(code.is_success(), "{code} {body}");
+        let (code, _) = admin_get(admin, "/config", Some("wrong-S3CR3T-admin")).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        for (host, want) in [
+            ("h.test", 200),
+            ("locked.test", 401),
+            ("away.test", 502),
+            ("no.test", 404),
+        ] {
+            let (code, _, _) = HttpClient::new(web)
+                .send(
+                    host,
+                    http::Method::POST,
+                    "/probe-path?reset=S3CR3T-query",
+                    bytes::Bytes::from_static(b"password=S3CR3T-body"),
+                    &[
+                        // a:S3CR3T-pass
+                        ("authorization", "Basic YTpTM0NSM1QtcGFzcw=="),
+                        ("cookie", "sid=S3CR3T-cookie"),
+                        ("x-api-key", "S3CR3T-key"),
+                    ],
+                )
+                .await;
+            assert_eq!(code.as_u16(), want, "{host}");
+        }
+        let access = dir.path().join("access.log");
+        let mut requests = String::new();
+        for _ in 0..200 {
+            requests = std::fs::read_to_string(&access).unwrap_or_default();
+            if requests.matches("/probe-path").count() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(requests.matches("/probe-path").count(), 4, "{requests}");
+        drop(gw);
+        let process = std::fs::read_to_string(dir.path().join("log.txt")).expect("process log");
+        assert!(
+            process.contains("/probe-path"),
+            "requests are in it: {process}"
+        );
+        for log in [&process, &requests] {
+            for secret in ["S3CR3T", "YTpTM0NSM1", TOKEN, "$2b$04$"] {
+                assert!(!log.contains(secret), "{format}: {secret} in {log}");
+            }
+        }
+    }
+}

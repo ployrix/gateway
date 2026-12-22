@@ -23,7 +23,7 @@ services:
     volumes: ["gateway-state:/var/lib/ployrix-gateway"]
     networks: [web, docker-api]
   docker-proxy:
-    image: tecnativa/docker-socket-proxy@sha256:REPLACE-WITH-DIGEST
+    image: tecnativa/docker-socket-proxy@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459  # v0.5.0
     environment: { CONTAINERS: 1, NETWORKS: 1, EVENTS: 1, POST: 0 }
     volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
     networks: [docker-api]

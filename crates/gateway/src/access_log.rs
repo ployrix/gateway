@@ -110,7 +110,7 @@ pub struct Record {
     pub start: SystemTime,
     pub method: http::Method,
     pub host: String,
-    /// Path and query as received.
+    /// Path, and the query where the log keeps it.
     pub path: String,
     pub version: Version,
     pub status: u16,
@@ -362,6 +362,7 @@ pub struct AccessLog {
     queue: Arc<LogQueue>,
     dropped: AtomicU64,
     path: PathBuf,
+    query: bool,
 }
 
 impl Drop for AccessLog {
@@ -372,8 +373,15 @@ impl Drop for AccessLog {
 
 impl AccessLog {
     /// Opens (creating, mode 0640) `path` for appending and starts the
-    /// writer thread.
+    /// writer thread. Query strings are left out: links that reset a
+    /// password or sign someone in carry their secret there.
     pub fn open(path: &Path) -> std::io::Result<Arc<Self>> {
+        Self::open_with(path, false)
+    }
+
+    /// Like [`Self::open`]; `query`: paths are written with their query, as
+    /// received but for API keys.
+    pub fn open_with(path: &Path, query: bool) -> std::io::Result<Arc<Self>> {
         let file = open_append(path)?;
         let queue = LogQueue::new();
         let writer_queue = queue.clone();
@@ -385,11 +393,16 @@ impl AccessLog {
             queue,
             dropped: AtomicU64::new(0),
             path: path.to_path_buf(),
+            query,
         }))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn keeps_query(&self) -> bool {
+        self.query
     }
 
     /// Records dropped because the writer fell behind.

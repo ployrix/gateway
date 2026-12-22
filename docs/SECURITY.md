@@ -32,7 +32,7 @@ Accepted and documented:
 - names are resolved by the system resolver: run the gateway container without search domains (`ndots:0`) so single-label container names never go to outside resolvers. An upstream name other than `localhost` never stands for this machine, a link-local address or a cloud metadata service: loopback, `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`, the unspecified addresses, and IPv6 addresses that carry one of those IPv4 addresses (IPv4-mapped, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, IPv4-compatible `::a.b.c.d`) are dropped from what the resolver answers. Other providers' metadata addresses inside ordinary ranges (for example Azure's `168.63.129.16`), local-use NAT64 prefixes and Teredo are not: keep untrusted DNS away from upstream names.
 
 ### Access log (2026-12-09)
-- The file is created with mode 0640. Like Traefik's, `RequestPath` keeps the query string as received; Ployrix's reader replaces query values before showing them. Headers and bodies are never logged.
+- The file is created with mode 0640. `RequestPath` is the path without the query string: password reset and sign-in links carry their secret there. `--access-log-query` keeps it (API keys sent as a parameter stay masked), for tools that look for attacks in queries; treat that file as a secret then. Headers and bodies are never logged.
 - Requests never wait for the disk: a full queue (65,536 records) drops records and counts them (`AccessLog::dropped`).
 
 ### ACME (2026-12-09)

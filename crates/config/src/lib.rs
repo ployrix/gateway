@@ -29,7 +29,8 @@ pub use api_gateway::{
     ApiGatewaySettings, ApiKeyAuth, IntrospectionAuth, JwtAuth, OidcAuth, Quota,
 };
 pub use client_certificate::{
-    ClientCertificate, MAX_CLIENT_CA_BYTES, MAX_CLIENT_CERTIFICATES, fingerprint_entry,
+    ClientCertificate, MAX_CLIENT_CA_BYTES, MAX_CLIENT_CERTIFICATES, MAX_CLIENT_CRL_BYTES,
+    fingerprint_entry,
 };
 pub use cors::{Cors, CorsOrigin, MAX_CORS_AGE_SECONDS};
 pub use forward_auth::{ForwardAuth, MAX_FORWARD_AUTH_HEADERS};
@@ -2221,7 +2222,7 @@ pub struct Middlewares {
     /// fonts, images, media) whose response carries no caching policy of
     /// its own: what browsers keep, separate from the response cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_cache: Option<BrowserCache>,
+    pub browser_cache: Option<Box<BrowserCache>>,
     /// Security headers (HSTS, nosniff, ...) added to responses that do
     /// not carry them; beats the document's `security_headers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2242,35 +2243,35 @@ pub struct Middlewares {
     /// `api_gateway`); refused requests get 401 or, without a needed
     /// scope, 403.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<ApiKeyAuth>,
+    pub api_key: Option<Box<ApiKeyAuth>>,
     /// Require a JWT of an `api_gateway.jwt_providers` issuer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jwt: Option<JwtAuth>,
+    pub jwt: Option<Box<JwtAuth>>,
     /// Require an opaque OAuth 2.0 access token that an
     /// `api_gateway.introspection_providers` server says is active
     /// (RFC 7662).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub introspection: Option<IntrospectionAuth>,
+    pub introspection: Option<Box<IntrospectionAuth>>,
     /// Require a browser session of an `api_gateway.oidc_clients` login
     /// (OpenID Connect authorization code with PKCE); visitors without
     /// one are sent to the identity provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oidc: Option<OidcAuth>,
+    pub oidc: Option<Box<OidcAuth>>,
     /// Ask an external sign-in service (Authelia, Authentik,
     /// oauth2-proxy, ...) about every request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forward_auth: Option<ForwardAuth>,
+    pub forward_auth: Option<Box<ForwardAuth>>,
     /// Let in only clients with a certificate of this authority (mutual
     /// TLS; `https` listeners without `http3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_certificate: Option<ClientCertificate>,
+    pub client_certificate: Option<Box<ClientCertificate>>,
     /// Which websites' scripts may read this route's answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cors: Option<Cors>,
+    pub cors: Option<Box<Cors>>,
     /// Request quota on this route, per consumer, instead of the
     /// consumers' and keys' own quotas (an empty one exempts the route).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota: Option<Quota>,
+    pub quota: Option<Box<Quota>>,
     /// The order of the route's access checks, which answer from the
     /// client's address and the request line before anything else runs.
     /// Listed checks run first, in this order; the others follow in the
@@ -3605,6 +3606,21 @@ impl GatewayConfig {
         } else {
             Err(ValidationErrors(v.errors))
         }
+    }
+
+    /// Gives back the room its lists were read into and do not use: the
+    /// document stays in memory for as long as it runs, and a list of one
+    /// host is read into room for four.
+    pub fn compact(&mut self) {
+        for r in &mut self.routes {
+            r.listeners.shrink_to_fit();
+            r.hosts.shrink_to_fit();
+        }
+        for u in &mut self.upstreams {
+            u.targets.shrink_to_fit();
+        }
+        self.routes.shrink_to_fit();
+        self.upstreams.shrink_to_fit();
     }
 
     /// The document as the gateway runs it: borrowed unchanged unless a

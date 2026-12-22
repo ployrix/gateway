@@ -62,7 +62,7 @@ The per-request lines in the process log are then off unless `RUST_LOG` turns th
 | `ClientAddr` | The client address the gateway used (see `trusted_proxies` in [Security settings](/configure/security/#trusted-proxies)). |
 | `entryPointName` | The listener name. |
 
-The directory must exist and be writable by the gateway's account. Rotate the file with your usual tool, and check afterwards that the gateway writes to the new file and not to a deleted one. The query string is never logged, so tokens in URLs stay out of the log.
+The directory must exist and be writable by the gateway's account. Rotate the file with your usual tool, and check afterwards that the gateway writes to the new file and not to a deleted one. The query string is not logged, so tokens in URLs stay out of the log. If a tool needs it, for example to look for attacks, add `--access-log-query` and treat the file as a secret.
 
 ## Status
 

@@ -287,7 +287,7 @@ for r in $(seq 1 "$rounds"); do
       path=/; envs=(-e "LOADGEN_HEADERS=Accept-Encoding: br, gzip"); conns=$PHP_CONNS; ck=""
       case "$sc" in
         hit) conns=$HIT_CONNS ;;
-        miss) envs+=(-e LOADGEN_UNIQUE=1); path=/?bench=1 ;;
+        miss) envs+=(-e LOADGEN_UNIQUE=1); path='/?bench=1' ;;
         logged) ck=$cookie; envs=(-e "LOADGEN_HEADERS=Accept-Encoding: br, gzip
 Cookie: $cookie") ;;
       esac

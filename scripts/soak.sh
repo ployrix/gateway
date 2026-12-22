@@ -66,7 +66,6 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 
-reloads=0
 ( n=0; while :; do
     sleep 20
     n=$((n + 1))

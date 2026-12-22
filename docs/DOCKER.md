@@ -16,8 +16,8 @@ services:
     volumes: ["gateway-state:/var/lib/ployrix-gateway"]
     networks: [web, docker-api]
   docker-proxy:                         # read-only Docker API: see "Docker access"
-    # Pinned by digest; REPLACE-WITH-DIGEST is a placeholder, see "Pinning the socket proxy".
-    image: tecnativa/docker-socket-proxy@sha256:REPLACE-WITH-DIGEST
+    # Pinned by digest: see "Pinning the socket proxy".
+    image: tecnativa/docker-socket-proxy@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459  # v0.5.0
     environment: { CONTAINERS: 1, NETWORKS: 1, EVENTS: 1, POST: 0 }
     volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
     networks: [docker-api]
@@ -153,7 +153,7 @@ Listing exposes nothing. Two ways to route a container, both explicit:
 The gateway sends only `GET /containers/json` and `GET /events`. Docker's socket, however, grants root on the host to whoever can write to it, so prefer not to give the gateway the socket itself:
 
 - **Recommended:** a socket proxy that allows only these reads (`tecnativa/docker-socket-proxy` with `CONTAINERS=1 NETWORKS=1 EVENTS=1 POST=0`, as above) on an internal network, and `--docker tcp://docker-proxy:2375`.
-- **Pinning the socket proxy.** The proxy stands between the gateway and a root-equivalent socket, so run an image you chose, not whatever `:latest` points to today. These documents carry no digest yet (none was verified for them): the example above has the placeholder `REPLACE-WITH-DIGEST` and Compose refuses it until you fill it in. Take the digest of the release you reviewed from the registry (the index digest covers amd64 and arm64):
+- **Pinning the socket proxy.** The proxy stands between the gateway and a root-equivalent socket, so run an image you chose, not whatever `:latest` points to today. The example names the digest the registry gave for release v0.5.0 on 2026-12-22 (amd64 and arm64); it was looked up, not reviewed by us. To use another release: take the digest of the release you reviewed from the registry (the index digest covers amd64 and arm64):
 
   ```bash
   docker buildx imagetools inspect tecnativa/docker-socket-proxy:<release tag> | grep '^Digest:'

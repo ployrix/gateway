@@ -138,7 +138,7 @@ With `client_certificate` only devices that hold a certificate of your own autho
 - `allow` is optional. Without it every certificate of that authority is let in.
 - `name_header` tells your application who is calling. A visitor cannot fake it: the gateway removes their copy first.
 - The route needs an `https` listener without `http3`.
-- Revocation lists are not read. Use short-lived certificates, or list the good ones in `allow`.
+- A certificate was lost or stolen? Put its fingerprint into `deny`; it is refused at once. If your authority issues revocation lists, paste them into `crl`. The gateway does not fetch them, so replace them when a new one comes out.
 
 Try it:
 

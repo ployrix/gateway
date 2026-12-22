@@ -76,6 +76,7 @@ Options:
   --drain-seconds <n>        grace period for open connections on SIGTERM (default 30)
   --log-format <text|json>   default text; RUST_LOG sets the filter (default info)
   --access-log-file <file>   one JSON object per request, Traefik's field names
+  --access-log-query         keep query strings in that file (they can hold secrets)
   --node-id <name>           this node's name in /status (several nodes)
   --content-dir <dir>        releases the panel copies to this node (absolute; the same
                              path as the panel's --sites-dir); static and PHP roots in it
@@ -115,6 +116,7 @@ struct Args {
     drain: Duration,
     json_logs: bool,
     access_log: Option<PathBuf>,
+    access_log_query: bool,
     node_id: Option<String>,
     content_dir: Option<PathBuf>,
     content_php: bool,
@@ -160,6 +162,7 @@ fn parse_args() -> Result<Args, String> {
         drain: Duration::from_secs(30),
         json_logs: false,
         access_log: None,
+        access_log_query: false,
         node_id: None,
         content_dir: None,
         content_php: false,
@@ -212,6 +215,7 @@ fn parse_args() -> Result<Args, String> {
             "--content-dir" => a.content_dir = Some(value()?.into()),
             "--content-php" => a.content_php = true,
             "--access-log-file" => a.access_log = Some(value()?.into()),
+            "--access-log-query" => a.access_log_query = true,
             "--admin" => {
                 let v = value()?;
                 a.admin = if v == "off" {
@@ -1067,7 +1071,7 @@ async fn run(
     }
     register_process_modules(&gw, &args);
     if let Some(p) = &args.access_log {
-        let log = ployrix_gateway::access_log::AccessLog::open(p)
+        let log = ployrix_gateway::access_log::AccessLog::open_with(p, args.access_log_query)
             .map_err(|e| format!("cannot open the access log {}: {e}", p.display()))?;
         gw.set_access_log(log);
     }

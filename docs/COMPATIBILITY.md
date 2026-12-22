@@ -41,7 +41,7 @@ Ployrix refuses, rather than drops, any rule the gateway lacks (`IngressCapabili
 |---|---|---|
 | GatewayClass | `controllerName` match; Accepted | |
 | Gateway | listeners HTTP, HTTPS (Terminate, Secret certificates, cross-namespace with ReferenceGrant), TLS Passthrough, TCP; `allowedRoutes` (Same, All, Selector with labels and expressions; kinds); ports shared by listeners of one protocol with distinct host names | `spec.addresses`, UDP, TLS Terminate on `TLS` listeners, protocol and host conflicts on a port |
-| HTTPRoute | path PathPrefix and Exact, exact header matches, method matches, RequestHeaderModifier, ResponseHeaderModifier, RequestRedirect (scheme https, or host name and port; 301/302), URLRewrite path (ReplaceFullPath; ReplacePrefixMatch on prefix matches), weighted Service backends, cross-namespace backends with ReferenceGrant | regular expressions, query parameter matches, RequestMirror, ExtensionRef, CORS, URLRewrite host name, redirect path changes, backend filters, rule timeouts |
+| HTTPRoute | path PathPrefix and Exact, exact header and query parameter matches, method matches, RequestHeaderModifier, ResponseHeaderModifier, RequestRedirect (scheme https, or host name and port; 301/302), URLRewrite path (ReplaceFullPath; ReplacePrefixMatch on prefix matches), weighted Service backends, cross-namespace backends with ReferenceGrant | regular expressions, RequestMirror, ExtensionRef, CORS, URLRewrite host name, redirect path changes, backend filters, rule timeouts |
 | GRPCRoute | exact service/method matches, header matches, header modifiers; backends over h2c | regular-expression method matches, other filters |
 | TLSRoute, TCPRoute | one rule, weighted backends; TLS by server name | more than one rule |
 

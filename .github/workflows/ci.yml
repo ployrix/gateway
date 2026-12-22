@@ -47,6 +47,10 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/check-workflows.sh
+      # Every shell script, and the Compose files' syntax (both tools are
+      # part of the runner image).
+      - run: shellcheck --severity=warning scripts/*.sh deploy/waf/*.sh
+      - run: docker compose -f deploy/docker/compose.yaml config --quiet
       - run: scripts/test-check-workflows.sh
       - run: scripts/test-check-release-ref.sh
       - run: scripts/test-verify-release.sh

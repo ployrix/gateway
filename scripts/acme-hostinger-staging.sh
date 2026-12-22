@@ -120,8 +120,8 @@ log ""
 log "zone $ZONE: $(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' zone-before.json) record sets before; challenge name $REL empty"
 
 check_zone() { # <step>: cleanup may finish just after the state changes
-  local n i
-  for i in $(seq 12); do
+  local n
+  for _ in $(seq 12); do
     zone "zone-$1.json"
     [ "$(others "zone-$1.json")" = "$BEFORE" ] || die "$1: other records of the zone changed (zone-before.json vs zone-$1.json)"
     n="$(challenge_values "zone-$1.json")"
@@ -158,8 +158,7 @@ stop() { kill "$gw"; wait "$gw" 2>/dev/null || true; gw=""; }
 admin() { curl -sS --max-time 10 -H @admin.hdr "$@"; }
 state() { admin http://127.0.0.1:19911/status | python3 -I -c 'import json,sys; a=[x for x in json.load(sys.stdin).get("acme",[]) if x["name"]=="hs"]; print(a[0]["state"] if a else "none")'; }
 wait_state() { # <state> <seconds>
-  local i
-  for i in $(seq "$2"); do [ "$(state 2>/dev/null)" = "$1" ] && return 0; sleep 1; done
+  for _ in $(seq "$2"); do [ "$(state 2>/dev/null)" = "$1" ] && return 0; sleep 1; done
   die "state $1 not reached in $2 s (last: $(state 2>/dev/null)); see gateway.log"
 }
 served() { # <sni>: serial|issuer|SANs of the served leaf
@@ -169,8 +168,8 @@ served() { # <sni>: serial|issuer|SANs of the served leaf
 }
 serial() { served "$1" | sed -n 's/.*serial=\([0-9A-F]*\).*/\1/p'; }
 wait_serial_change() { # <old> <seconds>
-  local i s
-  for i in $(seq "$2"); do s="$(serial "x.$NAME")"; [ -n "$s" ] && [ "$s" != "$1" ] && { echo "$s"; return 0; }; sleep 1; done
+  local s
+  for _ in $(seq "$2"); do s="$(serial "x.$NAME")"; [ -n "$s" ] && [ "$s" != "$1" ] && { echo "$s"; return 0; }; sleep 1; done
   die "no new certificate within $2 s"
 }
 

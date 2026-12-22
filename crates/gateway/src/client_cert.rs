@@ -14,11 +14,11 @@ use ployrix_gateway_config::{ConfigError, GatewayConfig, MiddlewareKind};
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ServerConfig, WebPkiClientVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -55,14 +55,16 @@ pub struct Presented {
 }
 
 /// Which authority was asked, when, and whether it took the certificate.
-type Checked = (Arc<dyn ClientCertVerifier>, Instant, bool);
+type Checked = (Arc<Authority>, Instant, bool);
 
 #[derive(Debug)]
 struct Identity {
     fingerprint: [u8; 32],
-    /// The subject's common name, when it has exactly one.
-    common_name: Option<String>,
+    /// The subject's common names; nearly always one.
+    common_names: Vec<String>,
     alternative: Vec<String>,
+    /// Every name could be read: `deny` can be answered.
+    readable: bool,
 }
 
 impl Identity {
@@ -73,26 +75,44 @@ impl Identity {
             .copy_from_slice(ring::digest::digest(&ring::digest::SHA256, der.as_ref()).as_ref());
         let mut me = Self {
             fingerprint,
-            common_name: None,
+            common_names: Vec::new(),
             alternative: Vec::new(),
+            readable: false,
         };
         let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
             return me;
         };
-        let mut names = cert.subject().iter_common_name();
-        if let (Some(cn), None) = (names.next(), names.next()) {
-            me.common_name = cn.as_str().ok().map(str::to_owned);
+        me.readable = true;
+        for cn in cert.subject().iter_common_name() {
+            match cn.as_str() {
+                Ok(cn) => me.common_names.push(cn.to_owned()),
+                Err(_) => me.readable = false,
+            }
         }
-        if let Ok(Some(san)) = cert.subject_alternative_name() {
+        let san = cert.subject_alternative_name();
+        me.readable &= san.is_ok();
+        if let Ok(Some(san)) = san {
             for n in &san.value.general_names {
-                if let GeneralName::DNSName(s) | GeneralName::RFC822Name(s) | GeneralName::URI(s) =
-                    n
-                {
-                    me.alternative.push((*s).to_owned());
+                match n {
+                    GeneralName::DNSName(s) | GeneralName::RFC822Name(s) | GeneralName::URI(s) => {
+                        me.alternative.push((*s).to_owned());
+                    }
+                    // Its bytes are no text.
+                    GeneralName::Invalid(..) => me.readable = false,
+                    _ => {}
                 }
             }
         }
         me
+    }
+
+    /// The common name, when there is exactly one: with several, or one that
+    /// does not read, nobody could say which the application means.
+    fn common_name(&self) -> Option<&String> {
+        match &self.common_names[..] {
+            [one] if self.readable => Some(one),
+            _ => None,
+        }
     }
 }
 
@@ -109,20 +129,13 @@ impl Presented {
         self.identity.get_or_init(|| Identity::of(&self.chain[0]))
     }
 
-    fn good_for(&self, authority: &Arc<dyn ClientCertVerifier>) -> bool {
+    fn good_for(&self, authority: &Arc<Authority>) -> bool {
         let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
         checked.retain(|(_, at, _)| at.elapsed() < CHECKED_FOR);
         if let Some((_, _, good)) = checked.iter().find(|(by, ..)| Arc::ptr_eq(by, authority)) {
             return *good;
         }
-        let good =
-            match authority.verify_client_cert(&self.chain[0], &self.chain[1..], UnixTime::now()) {
-                Ok(_) => true,
-                Err(e) => {
-                    tracing::debug!(error = %e, "client certificate refused");
-                    false
-                }
-            };
+        let good = authority.takes(&self.chain);
         if checked.len() == MAX_CHECKED {
             checked.remove(0);
         }
@@ -141,10 +154,146 @@ pub(crate) fn presented(session: &rustls::ServerConnection) -> ClientCert {
     )
 }
 
+/// Serial numbers by the issuer's name (DER).
+type Revoked = HashMap<Box<[u8]>, HashSet<Vec<u8>>>;
+
+/// Who a route takes certificates from.
+#[derive(Debug)]
+struct Authority {
+    verifier: Arc<dyn ClientCertVerifier>,
+    /// Every certificate a current list names.
+    /// The verifier reads only the first list that speaks for a certificate;
+    /// an authority can have several that do (a full one and one per
+    /// distribution point), and each of them counts.
+    revoked: Revoked,
+}
+
+impl Authority {
+    fn takes(&self, chain: &[CertificateDer<'static>]) -> bool {
+        if let Err(e) = (self.verifier).verify_client_cert(&chain[0], &chain[1..], UnixTime::now())
+        {
+            tracing::debug!(error = %e, "client certificate refused");
+            return false;
+        }
+        self.revoked.is_empty() || !chain.iter().any(|c| self.names(c))
+    }
+
+    fn names(&self, cert: &CertificateDer<'_>) -> bool {
+        let Ok((_, cert)) = x509_parser::parse_x509_certificate(cert) else {
+            return true;
+        };
+        let found = (self.revoked.get(cert.issuer().as_raw()))
+            .is_some_and(|s| s.contains(&cert.tbs_certificate.serial.to_bytes_be()));
+        if found {
+            tracing::debug!("client certificate refused: revoked");
+        }
+        found
+    }
+}
+
+/// The authority of `c`; the error names the field it is about.
 fn authority(
-    pem: &str,
+    c: &ployrix_gateway_config::ClientCertificate,
     provider: Arc<CryptoProvider>,
-) -> Result<Arc<dyn ClientCertVerifier>, String> {
+) -> Result<Arc<Authority>, (&'static str, String)> {
+    let roots = roots(&c.ca).map_err(|e| ("ca", e))?;
+    let (lists, revoked) = match &c.crl {
+        Some(pem) => current_lists(pem).map_err(|e| ("crl", e))?,
+        None => Default::default(),
+    };
+    // The library's defaults, on purpose: the whole chain is looked up, and
+    // a certificate no list covers is refused. A list past its next update
+    // still counts: refusing everyone would turn a late list into an outage.
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+        .with_crls(lists)
+        .build()
+        .map_err(|e| (if c.crl.is_some() { "crl" } else { "ca" }, e.to_string()))?;
+    Ok(Arc::new(Authority { verifier, revoked }))
+}
+
+type Lists = (Vec<CertificateRevocationListDer<'static>>, Revoked);
+
+/// The lists in `pem` without those a newer one replaces (same issuer, key
+/// and scope), in whatever order they were pasted, and what they name.
+fn current_lists(pem: &str) -> Result<Lists, String> {
+    use x509_parser::prelude::FromDer;
+    use x509_parser::revocation_list::CertificateRevocationList;
+    let ders = CertificateRevocationListDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("bad PEM: {e}"))?;
+    if ders.is_empty() {
+        return Err("holds no revocation list".into());
+    }
+    let mut current: HashMap<_, (_, usize)> = HashMap::new();
+    let mut lists = Vec::with_capacity(ders.len());
+    for (i, der) in ders.iter().enumerate() {
+        let (_, l) = CertificateRevocationList::from_der(der)
+            .map_err(|e| format!("not a revocation list: {e}"))?;
+        // issuingDistributionPoint and authorityKeyIdentifier, as they are.
+        let part = |oid: [u64; 4]| {
+            (l.extensions().iter())
+                .find(|e| e.oid.iter().is_some_and(|o| o.eq(oid)))
+                .map(|e| e.value.to_vec())
+        };
+        let scope = (
+            l.issuer().as_raw().to_vec(),
+            part([2, 5, 29, 28]),
+            part([2, 5, 29, 35]),
+        );
+        // The number settles two of the same second.
+        let issued = (l.last_update().timestamp(), l.crl_number().cloned());
+        match current.entry(scope) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((issued, i));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if issued > e.get().0 {
+                    e.insert((issued, i));
+                }
+            }
+        }
+        lists.push(l);
+    }
+    let mut kept: Vec<usize> = current.into_values().map(|(_, i)| i).collect();
+    kept.sort_unstable();
+    let mut revoked = Revoked::new();
+    for l in kept.iter().map(|i| &lists[*i]) {
+        revoked
+            .entry(l.issuer().as_raw().into())
+            .or_default()
+            .extend(
+                l.iter_revoked_certificates()
+                    .map(|r| r.serial().to_bytes_be()),
+            );
+    }
+    let kept = kept.iter().map(|i| ders[*i].clone()).collect();
+    Ok((kept, revoked))
+}
+
+/// Says in the log which of `c`'s revocation lists should have been
+/// replaced by now.
+fn report_old_lists(route: &str, c: &ployrix_gateway_config::ClientCertificate) {
+    use x509_parser::prelude::FromDer;
+    for l in c
+        .crl
+        .iter()
+        .flat_map(|pem| CertificateRevocationListDer::pem_slice_iter(pem.as_bytes()))
+    {
+        let Ok(l) = l else { continue };
+        let Ok((_, l)) = x509_parser::revocation_list::CertificateRevocationList::from_der(&l)
+        else {
+            continue;
+        };
+        if let Some(next) = l.next_update()
+            && next < x509_parser::time::ASN1Time::now()
+        {
+            tracing::warn!(route, issuer = %l.issuer(), next_update = %next,
+                "client_certificate.crl is past its next update; certificates revoked since are still accepted");
+        }
+    }
+}
+
+fn roots(pem: &str) -> Result<RootCertStore, String> {
     let mut roots = RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
         let c = c.map_err(|e| format!("bad PEM: {e}"))?;
@@ -155,30 +304,72 @@ fn authority(
     if roots.is_empty() {
         return Err("holds no certificate".into());
     }
-    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-        .build()
-        .map_err(|e| e.to_string())
+    Ok(roots)
 }
 
 /// Whether every route's authorities load, before a document is applied.
 pub fn check_document(cfg: &GatewayConfig) -> Result<(), ConfigError> {
     for (i, r) in cfg.routes.iter().enumerate() {
         if let Some(c) = &r.middlewares.client_certificate {
-            authority(&c.ca, crate::tls::provider()).map_err(|message| ConfigError {
-                path: format!("routes[{i}].middlewares.client_certificate.ca"),
+            authority(c, crate::tls::provider()).map_err(|(field, message)| ConfigError {
+                path: format!("routes[{i}].middlewares.client_certificate.{field}"),
                 message,
             })?;
+            report_old_lists(&r.id, c);
         }
     }
     Ok(())
 }
 
+/// The entries of `allow` or `deny`.
+#[derive(Debug)]
+struct Listed {
+    fingerprints: Box<[[u8; 32]]>,
+    names: Box<[String]>,
+}
+
+impl Listed {
+    fn compile(entries: &[String]) -> Result<Self, String> {
+        let (mut fingerprints, mut names) = (Vec::new(), Vec::new());
+        for e in entries {
+            match ployrix_gateway_config::fingerprint_entry(e) {
+                Some(f) => fingerprints.push(f?),
+                None => names.push(e.clone()),
+            }
+        }
+        Ok(Self {
+            fingerprints: fingerprints.into(),
+            names: names.into(),
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fingerprints.is_empty() && self.names.is_empty()
+    }
+
+    fn name(&self, who: &Identity) -> bool {
+        self.fingerprints.contains(&who.fingerprint)
+            || self
+                .names
+                .iter()
+                .any(|n| who.common_name() == Some(n) || who.alternative.contains(n))
+    }
+
+    /// As a list of refusals: any of several common names counts, and so
+    /// does a name that cannot be read.
+    fn may_name(&self, who: &Identity) -> bool {
+        self.name(who)
+            || (!self.names.is_empty() && !who.readable)
+            || self.names.iter().any(|n| who.common_names.contains(n))
+    }
+}
+
 /// A route's compiled `client_certificate`.
 #[derive(Debug)]
 pub struct Policy {
-    authority: Arc<dyn ClientCertVerifier>,
-    fingerprints: Box<[[u8; 32]]>,
-    names: Box<[String]>,
+    authority: Arc<Authority>,
+    allow: Listed,
+    deny: Listed,
     name_header: Option<HeaderName>,
     fingerprint_header: Option<HeaderName>,
 }
@@ -190,28 +381,17 @@ impl Policy {
                 .map(|h| HeaderName::try_from(h).map_err(|e| e.to_string()))
                 .transpose()
         };
-        let (mut fingerprints, mut names) = (Vec::new(), Vec::new());
-        for e in &c.allow {
-            match ployrix_gateway_config::fingerprint_entry(e) {
-                Some(f) => fingerprints.push(f?),
-                None => names.push(e.clone()),
-            }
-        }
         Ok(Self {
-            authority: authority(&c.ca, crate::tls::provider())?,
-            fingerprints: fingerprints.into(),
-            names: names.into(),
+            authority: authority(c, crate::tls::provider()).map_err(|(_, e)| e)?,
+            allow: Listed::compile(&c.allow)?,
+            deny: Listed::compile(&c.deny)?,
             name_header: header(&c.name_header)?,
             fingerprint_header: header(&c.fingerprint_header)?,
         })
     }
 
     fn allows(&self, who: &Identity) -> bool {
-        (self.fingerprints.is_empty() && self.names.is_empty())
-            || self.fingerprints.contains(&who.fingerprint)
-            || self.names.iter().any(|n| {
-                who.common_name.as_ref() == Some(n) || who.alternative.iter().any(|a| a == n)
-            })
+        !self.deny.may_name(who) && (self.allow.is_empty() || self.allow.name(who))
     }
 
     /// `None`: the request goes on, with what the application is told of
@@ -255,7 +435,7 @@ impl Policy {
 
     fn tell(&self, h: &mut HeaderMap, who: &Identity) {
         let mut set = Vec::new();
-        if let (Some(name), Some(cn)) = (&self.name_header, &who.common_name)
+        if let (Some(name), Some(cn)) = (&self.name_header, who.common_name())
             && let Ok(v) = HeaderValue::try_from(encoded(cn))
         {
             h.insert(name.clone(), v);
@@ -356,8 +536,10 @@ impl Asking {
             if !r.middlewares.runs(MiddlewareKind::ClientCertificate) {
                 continue;
             }
-            let a = authority(&c.ca, provider.clone());
-            let names = a.as_ref().map_or(&[][..], |a| a.root_hint_subjects());
+            let a = authority(c, provider.clone());
+            let names = a
+                .as_ref()
+                .map_or(&[][..], |a| a.verifier.root_hint_subjects());
             for l in &r.listeners {
                 let hosts = listeners.entry(l.as_str().into()).or_default();
                 r.hosts.iter().for_each(|h| hosts.add(h, names));

@@ -158,7 +158,9 @@ impl ShardedCounter {
 /// `Arc<parking_lot::Mutex<Inner>>` locked on every request).
 #[derive(Debug, Clone)]
 pub struct LatencyHistogram {
-    shards: Arc<[HistShard; HIST_SHARDS]>,
+    /// Made by the first request that needs one: most routes of a large
+    /// document see none, and four shards are 768 bytes.
+    shards: Arc<[std::sync::OnceLock<Box<HistShard>>; HIST_SHARDS]>,
 }
 
 impl Default for LatencyHistogram {
@@ -170,8 +172,13 @@ impl Default for LatencyHistogram {
 impl LatencyHistogram {
     pub fn new() -> Self {
         Self {
-            shards: Arc::new(std::array::from_fn(|_| HistShard::default())),
+            shards: Arc::default(),
         }
+    }
+
+    #[inline]
+    fn shard(&self) -> &HistShard {
+        self.shards[current_hist_shard()].get_or_init(Box::default)
     }
 
     #[inline]
@@ -183,13 +190,13 @@ impl LatencyHistogram {
             let q = (nanos - 1) / LATENCY_BASE_NS;
             ((64 - q.leading_zeros()) as usize).min(HIST_BUCKETS - 1)
         };
-        let shard = &self.shards[current_hist_shard()];
+        let shard = self.shard();
         shard.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
         shard.buckets[idx].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn observe(&self, v: f64) {
-        let shard = &self.shards[current_hist_shard()];
+        let shard = self.shard();
         let idx = if v.is_nan() {
             HIST_BUCKETS - 1
         } else {
@@ -221,7 +228,7 @@ impl EncodeMetric for LatencyHistogram {
         let mut counts = [0u64; HIST_BUCKETS];
         let mut total_nanos = 0u128;
         let mut extra_sum = 0.0f64;
-        for shard in self.shards.iter() {
+        for shard in self.shards.iter().filter_map(|s| s.get()) {
             total_nanos += u128::from(shard.sum_nanos.load(Ordering::Relaxed));
             extra_sum += f64::from_bits(shard.extra_sum_bits.load(Ordering::Relaxed));
             for (dst, src) in counts.iter_mut().zip(shard.buckets.iter()) {

@@ -1110,6 +1110,7 @@ impl Gateway {
         left_out: Vec<ModuleUse>,
         stored: bool,
     ) -> Result<Applied, ApplyError> {
+        cfg.compact();
         // Roots in the content folder must be committed releases; the hold
         // keeps any from being removed until the document is applied. It is
         // taken before the control lock (never while holding it), so a busy
@@ -2544,6 +2545,46 @@ fn write_state(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
 /// rebinds the port.
 fn same_socket(a: &Listener, b: &Listener) -> bool {
     a.name == b.name && a.address == b.address && a.protocol == b.protocol
+}
+
+#[cfg(all(test, unix))]
+mod state_file_tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    /// Threat T20: what the state directory holds is the owner's alone, also
+    /// when an older file was readable by all, and a planted link is
+    /// replaced instead of followed.
+    #[test]
+    fn state_files_are_the_owners_alone_and_links_are_not_followed() {
+        let dir = std::env::temp_dir().join(format!("pgw-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "untouched").expect("write");
+        let mode = |p: &std::path::Path| {
+            std::fs::symlink_metadata(p)
+                .expect("there")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let lkg = dir.join(super::LKG_FILE);
+        std::fs::write(&lkg, "old").expect("write");
+        std::fs::set_permissions(&lkg, std::fs::Permissions::from_mode(0o666)).expect("mode");
+        super::write_state(&dir, super::LKG_FILE, b"new").expect("state");
+        assert_eq!(mode(&lkg), 0o600);
+        let tmp = dir.join(format!(
+            ".{}.{}.tmp",
+            super::PUSHED_FILE,
+            std::process::id()
+        ));
+        symlink(&elsewhere, &tmp).expect("link");
+        symlink(&elsewhere, dir.join(super::PUSHED_FILE)).expect("link");
+        super::write_state(&dir, super::PUSHED_FILE, b"new").expect("state");
+        assert_eq!(mode(&dir.join(super::PUSHED_FILE)), 0o600);
+        assert_eq!(std::fs::read(&elsewhere).expect("read"), b"untouched");
+        std::fs::remove_dir_all(&dir).expect("clean");
+    }
 }
 
 #[cfg(test)]

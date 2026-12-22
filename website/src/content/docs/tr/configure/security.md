@@ -138,7 +138,7 @@ htpasswd -nbB admin 'your password' | cut -d: -f2
 - `allow` isteğe bağlıdır. Verilmezse o otoritenin her sertifikası kabul edilir.
 - `name_header` uygulamanıza kimin bağlandığını söyler. Ziyaretçi bunu taklit edemez: gateway önce onun gönderdiğini siler.
 - Route'un `http3` olmayan bir `https` listener'ı olmalıdır.
-- İptal listeleri okunmaz. Kısa ömürlü sertifikalar kullanın ya da geçerli olanları `allow` içinde sayın.
+- Bir sertifika kayboldu ya da çalındı mı? Parmak izini `deny` listesine yazın, hemen reddedilir. Sertifika kurumunuz iptal listesi yayınlıyorsa onu `crl` alanına yapıştırın. Gateway listeyi kendisi indirmez; yenisi çıkınca değiştirin.
 
 Deneyin:
 

@@ -360,7 +360,7 @@ impl Shared {
                         subject_route(&r.id, &c.id),
                         "route",
                         &format!("{}/{}", r.id, c.id),
-                        q.into(),
+                        (&**q).into(),
                     );
                 }
             }
@@ -721,7 +721,7 @@ impl RouteApi {
                 average: r.average,
                 period: r.period_seconds,
             }),
-            route_quota: m.quota.as_ref().map(quota::Limits::from),
+            route_quota: m.quota.as_deref().map(quota::Limits::from),
             quotas: api.quotas.clone(),
             analytics: api.analytics.clone(),
             metrics: api.metrics.clone(),

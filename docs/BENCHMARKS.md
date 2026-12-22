@@ -437,6 +437,21 @@ The gateway and NGINX had no failed request in any round. What the numbers say, 
 
 Soak of the same build (2048 connections, 3,000 requests per second, configuration reload every 20 s, 120 minutes, development VM): no failed request, memory 9.0 → 10.2 MiB (highest 11.4), p99 median 2.0 ms (`bench/results/2026-12-18-gwsoak-1797576969.jsonl`).
 
+## Many routes: 0.1.0-beta.2 vs 0.1.0-beta.1 (2026-12-22)
+Host: the development Mac's Linux VM (arm64), shared with other work (load average 5 to 6). Gateway limited to 2 CPUs, 64 connections, access log off, two alternating runs per version with two measurements each; medians. `scripts/bench-scale.py`.
+
+| Document | req/s beta.1 | req/s beta.2 | idle memory beta.1 | idle memory beta.2 |
+|---|---|---|---|---|
+| 1 route | 159,127 | 155,707 | 2.4 MiB | 2.9 MiB |
+| 10,000 hosts, an upstream each | 156,943 | 167,837 | 89.7 MiB | 77.0 MiB |
+| 10,000 hosts, one upstream | 153,461 | 170,496 | 67.1 MiB | 52.0 MiB |
+| one host, 1,000 paths | 140,931 | 169,478 | 11.1 MiB | 8.6 MiB |
+| one host, 5,000 paths | 87,588 | 168,604 | 39.0 MiB | 32.3 MiB |
+
+- The request goes to the last route of the list (hosts) or to `/`, behind all others (paths): the worst case of going through them one by one, which beta.1 does and beta.2 does not.
+- Only the two rows with many paths on one host differ by more than this host's noise in speed. Memory does not depend on the load.
+- One route, seven interleaved rounds (`scripts/bench-gate.sh`): median -2.3 % requests per second at 5.1 % noise, p99 +0.2 % at 18.3 %: no difference that can be told from noise (`bench/results/2026-12-22-gwbench-1797945286.jsonl`).
+
 ## Noise and limits
 - The direct baseline moved between 216 k and 311 k req/s across rounds, and the gateway between 67 k and 99 k: the VM, the load generator and the proxies share one machine. Compare medians, not single rounds; differences under about 30 % are not meaningful on this setup.
 - The early runs above were HTTP only; TLS, HTTP/2, WebSocket, cache and reload are measured in the release-candidate section.

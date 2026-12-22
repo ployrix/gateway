@@ -2935,10 +2935,10 @@ mod api_gateway {
         );
         // Checked on their own too (control planes that store middlewares).
         let only = Middlewares {
-            api_key: Some(crate::ApiKeyAuth {
+            api_key: Some(Box::new(crate::ApiKeyAuth {
                 header: Some("Host".into()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
         assert!(GatewayConfig::validate_middlewares(&only).is_err());

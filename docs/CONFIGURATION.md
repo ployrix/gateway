@@ -783,6 +783,8 @@ Lets in only clients with a certificate of your authority (mutual TLS).
 |---|---|---|---|
 | `ca` | string | required | the authorities' certificates as PEM, at most 64 KiB, no private key |
 | `allow` | array of strings | `[]` (every certificate of `ca`) | at most 256: `sha256:` and the certificate's fingerprint (64 hex digits), or a name equal to the subject's common name or a DNS, e-mail or URI alternative name (case counts, no patterns) |
+| `deny` | array of strings | `[]` | written like `allow` and stronger than it: these certificates are refused from the next request on, also on open connections |
+| `crl` | string | absent | the authorities' revocation lists as PEM (`BEGIN X509 CRL`), at most 256 KiB |
 | `name_header` | string | absent | request header that gets the common name, percent-encoded; left out if the certificate has none or several |
 | `fingerprint_header` | string | absent | request header that gets the SHA-256 fingerprint, 64 lower-case hex digits |
 
@@ -795,13 +797,21 @@ Lets in only clients with a certificate of your authority (mutual TLS).
 - The handshake names the authorities of the asked name only, so a browser
   offers fitting certificates. It names none if several kinds of routes
   (exact, wildcard, `*`) may answer, or if the names are longer than 16 KiB.
+- With `crl` a certificate gets in only if a list signed by its issuer covers
+  it and does not name it. That holds for the whole chain: intermediates the
+  client sends need the list of their own issuer too. The gateway does not
+  fetch lists; put the new one into the document when the authority issues it.
+  A list past its next update still counts, and applying it logs a warning.
+  Of several lists by one issuer for the same certificates the newest counts;
+  lists for different ones (distribution points) all count.
+- To shut out one certificate without a list, put its fingerprint into `deny`.
 - Clients are asked for a certificate only on names whose route wants one.
 - Every listener of the route must be `https` without `http3`.
 - It runs after the access checks and before other authentication, which it can
   be combined with. The client's own copies of the two headers are always
   removed.
-- Revocation lists and OCSP are not read. Issue short-lived certificates, or
-  list the good ones in `allow`.
+- OCSP is not asked. Without a list, issue short-lived certificates or list
+  the good ones in `allow`.
 
 The fingerprint of a certificate file:
 `openssl x509 -in client.crt -outform DER | openssl dgst -sha256`
@@ -2654,6 +2664,7 @@ ployrix-gateway [options]
 | `--admin-token-file <file>` | Bearer token (at least 32 characters, surrounding whitespace trimmed) for the protected admin endpoints. A regular file of at most 64 KiB; one that group or others can read is used with a warning. |
 | `--drain-seconds <n>` | Grace period for open connections on SIGTERM (default 30). |
 | `--log-format <text\|json>` | Default `text`. `RUST_LOG` sets the filter (default `info`; `info,access=off` with `--access-log-file`, so requests are not logged twice). |
+| `--access-log-query` | Keeps query strings in the access log file. Off: `RequestPath` ends before the `?`, because links can carry secrets there. |
 | `--access-log-file <file>` | One JSON object per request, Traefik's field names. The per-request `access` lines in the process log are then off unless `RUST_LOG` turns them on. |
 | `--node-id <name>` | This node's name in `/status` (several nodes). 1-128 characters of `A-Za-z0-9._-`. |
 | `--content-dir <dir>` | Static site releases the management panel copies to this node (absolute, an existing folder reached without a link; give the same path as the panel's `--sites-dir`). Enables the `/content` admin endpoints, and every applied document's `static` and `php` roots inside this folder must then be releases committed here (`<site>/releases/<id>` with its `<id>.digest` stamp), else the document is refused with `422` and the previous one stays. Reported as `content_dir` in `GET /status`. The folder must be owned by the gateway's account and not writable by group or others (nor any folder above it, unless sticky), else the gateway does not start. Guarantees: [admin/HA.md → Static site content](admin/HA.md#static-site-content). |

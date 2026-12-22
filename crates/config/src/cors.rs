@@ -49,7 +49,7 @@ impl Cors {
         v.cors(
             "",
             &Middlewares {
-                cors: Some(self.clone()),
+                cors: Some(Box::new(self.clone())),
                 ..Middlewares::default()
             },
         );

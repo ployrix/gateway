@@ -165,6 +165,12 @@
       <Field id="mw-cc-allow" label="Only these certificates" error={errors.cc_allow} hint="One per line: a common or alternative name, or sha256: and the fingerprint. Empty: every certificate of the authority.">
         <textarea id="mw-cc-allow" class="input mono h-20" bind:value={f.cc_allow} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cc_allow}></textarea>
       </Field>
+      <Field id="mw-cc-deny" label="Never these certificates" error={errors.cc_deny} hint="Same form. Wins over the list above: enter a lost device here and it is shut out at once.">
+        <textarea id="mw-cc-deny" class="input mono h-20" bind:value={f.cc_deny} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cc_deny}></textarea>
+      </Field>
+      <Field id="mw-cc-crl" label="Revocation list (PEM)" error={errors.cc_crl} hint="Optional. The authority's current list; with it, only certificates the list covers get in. Paste a new one when the authority issues it.">
+        <textarea id="mw-cc-crl" class="input mono h-20" bind:value={f.cc_crl} placeholder="-----BEGIN X509 CRL-----" spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cc_crl}></textarea>
+      </Field>
       <div class="grid gap-3.5 sm:grid-cols-2">
         <Field id="mw-cc-name" label="Header with the name" error={errors.cc_name} hint="Optional, such as X-Client-Name. Percent-encoded."><input id="mw-cc-name" class="input mono" bind:value={f.cc_name} autocomplete="off" spellcheck="false" aria-invalid={!!errors.cc_name} /></Field>
         <Field id="mw-cc-print" label="Header with the fingerprint" error={errors.cc_print} hint="Optional, such as X-Client-Fingerprint."><input id="mw-cc-print" class="input mono" bind:value={f.cc_print} autocomplete="off" spellcheck="false" aria-invalid={!!errors.cc_print} /></Field>

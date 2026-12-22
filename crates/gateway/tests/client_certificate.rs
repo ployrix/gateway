@@ -29,7 +29,7 @@ fn ca(name: &str) -> Ca {
     let mut p = CertificateParams::default();
     p.distinguished_name.push(DnType::CommonName, name);
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let cert = p.self_signed(&key).expect("ca");
     Ca {
         pem: cert.pem(),
@@ -398,6 +398,165 @@ async fn the_allow_list_names_people_or_certificates() {
             let got = l.get(Some(who), "guarded.test", "guarded.test").await.0;
             assert_eq!(got, code, "{allow}");
         }
+    }
+}
+
+/// A revocation list of `ca` that names `serials` and was due `next_year`.
+fn crl(ca: &Ca, serials: &[u64], next_year: i32) -> String {
+    issued_crl(ca, serials, next_year, 1, 1, None)
+}
+
+/// The same, issued on a day of January 2025 with this number.
+fn issued_crl(
+    ca: &Ca,
+    serials: &[u64],
+    next_year: i32,
+    day: u8,
+    number: u64,
+    part: Option<&str>,
+) -> String {
+    let at = rcgen::date_time_ymd(2025, 1, day);
+    rcgen::CertificateRevocationListParams {
+        this_update: at,
+        next_update: rcgen::date_time_ymd(next_year, 1, 1),
+        crl_number: number.into(),
+        issuing_distribution_point: part.map(|uri| rcgen::CrlIssuingDistributionPoint {
+            distribution_point: rcgen::CrlDistributionPoint {
+                uris: vec![uri.into()],
+            },
+            scope: None,
+        }),
+        revoked_certs: serials
+            .iter()
+            .map(|s| rcgen::RevokedCertParams {
+                serial_number: (*s).into(),
+                revocation_time: at,
+                reason_code: None,
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&ca.issuer)
+    .expect("list")
+    .pem()
+    .expect("pem")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_certificate_is_refused_also_on_an_open_connection() {
+    let (ours, theirs) = (ca("ours"), ca("theirs"));
+    let numbered = |n: u64| move |p: &mut CertificateParams| p.serial_number = Some(n.into());
+    let alice = leaf(&ours, "alice", numbered(7));
+    let bob = leaf(&ours, "bob", numbered(8));
+    let l = Lab::new(
+        "mtls-crl",
+        true,
+        &[("guarded.test", wants(&ours, json!({})))],
+    )
+    .await;
+    let (cfg, _) = l.client(Some(&alice), false);
+    let mut open = l.connect(&cfg, "guarded.test").await;
+    assert_eq!(open.get("guarded.test", "").await.0, 200);
+    let forged = {
+        let same_name = ca("ours");
+        crl(&same_name, &[], 2090)
+    };
+    let old = issued_crl(&ours, &[], 2090, 1, 255, None);
+    let new = issued_crl(&ours, &[7], 2090, 2, 256, None);
+    let next = issued_crl(&ours, &[7], 2090, 1, 1 << 40, None);
+    let part = |uri, serials: &[u64]| issued_crl(&ours, serials, 2090, 3, 300, Some(uri));
+    let (one, two) = (part("http://a.test/1", &[]), part("http://a.test/2", &[7]));
+    for (list, a, b) in [
+        (crl(&ours, &[7], 2090), 403, 200),
+        // Late, but what it names stays revoked.
+        (crl(&ours, &[7], 2026), 403, 200),
+        // Covers neither: nothing is known of them.
+        (crl(&theirs, &[], 2090), 403, 403),
+        (forged, 403, 403),
+        (crl(&ours, &[], 2090), 200, 200),
+        (crl(&theirs, &[], 2090) + &crl(&ours, &[8], 2090), 200, 403),
+        // Two of one issuer: the newer one counts, wherever it stands.
+        (old.clone() + &new, 403, 200),
+        (new.clone() + &old, 403, 200),
+        (old.clone() + &next, 403, 200),
+        (next + &old, 403, 200),
+        // A newer one for a part of the certificates replaces neither the
+        // full one nor another part.
+        (new.clone() + &one, 403, 200),
+        (one.clone() + &new, 403, 200),
+        (one.clone() + &two, 403, 200),
+        (two + &one, 403, 200),
+    ] {
+        l.apply(&[("guarded.test", wants(&ours, json!({"crl": list})))])
+            .await;
+        assert_eq!(open.get("guarded.test", "").await.0, a);
+        for (who, code) in [(&alice, a), (&bob, b)] {
+            assert_eq!(
+                l.get(Some(who), "guarded.test", "guarded.test").await.0,
+                code
+            );
+        }
+    }
+    let broken = "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
+    let bad = [("guarded.test", wants(&ours, json!({"crl": broken})))];
+    let e =
+        l.gw.apply(config(document(&l, &bad)))
+            .await
+            .expect_err("refused");
+    assert!(e.to_string().contains("client_certificate.crl"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deny_is_stronger_than_allow_and_sees_every_name() {
+    let ours = ca("ours");
+    let alice = leaf(&ours, "alice", |_| {});
+    let two = leaf(&ours, "x", |p| {
+        let mut n = rcgen::DistinguishedName::new();
+        n.push(DnType::CommonName, "bob");
+        n.push(DnType::CustomDnType(vec![2, 5, 4, 3]), "alice");
+        p.distinguished_name = n;
+        p.subject_alt_names = vec![SanType::Rfc822Name("bob@a.test".try_into().expect("mail"))];
+    });
+    // An e-mail name that is no text: whom it means, nobody can say.
+    let garbled = leaf(&ours, "carol", |p| {
+        let san = vec![0x30, 3, 0x81, 1, 0xe9];
+        p.custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 17],
+                san,
+            ));
+    });
+    let l = Lab::new("mtls-deny", true, &[]).await;
+    let print = format!("sha256:{}", fingerprint(&alice));
+    for (more, a, b) in [
+        (json!({"deny": ["alice"]}), 403, 403),
+        (json!({"deny": ["bob"]}), 200, 403),
+        (json!({"deny": ["bob@a.test"]}), 200, 403),
+        (json!({"deny": [print]}), 403, 200),
+        (json!({"deny": [print], "allow": ["alice"]}), 403, 403),
+        (json!({"deny": ["Alice"]}), 200, 200),
+    ] {
+        l.apply(&[("guarded.test", wants(&ours, more.clone()))])
+            .await;
+        for (who, code) in [(&alice, a), (&two, b)] {
+            let got = l.get(Some(who), "guarded.test", "guarded.test").await.0;
+            assert_eq!(got, code, "{more}");
+        }
+        let by_name = !more["deny"][0].as_str().expect("name").contains("sha256");
+        let got = l
+            .get(Some(&garbled), "guarded.test", "guarded.test")
+            .await
+            .0;
+        assert_eq!(
+            got,
+            if by_name || more["allow"].is_array() {
+                403
+            } else {
+                200
+            },
+            "{more}"
+        );
     }
 }
 

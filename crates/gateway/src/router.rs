@@ -201,13 +201,83 @@ impl Rewrite {
     }
 }
 
-type RouteBucket = Vec<Arc<CompiledRoute>>;
+/// The routes of one host pattern, in match order.
+#[derive(Debug, Default)]
+struct RouteBucket {
+    routes: Vec<Arc<CompiledRoute>>,
+    /// For a host with many routes: where to look, instead of at each.
+    index: Option<PathIndex>,
+}
+
+/// Routes of a host from which on they are indexed; fewer are faster to go
+/// through one by one.
+const INDEX_FROM: usize = 24;
+
+/// Which routes of a bucket can match a path, by their own path. It only
+/// proposes: [`matches`] decides on each, and the first in match order wins.
+#[derive(Debug)]
+struct PathIndex {
+    /// By the route's path without slashes at its end; positions ascending.
+    by_path: HashMap<Box<str>, Vec<u32>>,
+    /// The lengths of the keys, each once: a request costs at most one
+    /// lookup per length, whatever its path looks like.
+    lengths: Box<[usize]>,
+}
+
+fn index_key(path: &str) -> &str {
+    path.trim_end_matches('/')
+}
+
+impl PathIndex {
+    fn of(routes: &[Arc<CompiledRoute>]) -> Option<Self> {
+        if routes.len() < INDEX_FROM {
+            return None;
+        }
+        let mut by_path: HashMap<Box<str>, Vec<u32>> = HashMap::new();
+        let mut lengths = std::collections::BTreeSet::new();
+        for (i, r) in routes.iter().enumerate() {
+            let key = index_key(&r.path_prefix);
+            lengths.insert(key.len());
+            by_path
+                .entry(key.into())
+                .or_default()
+                .push(u32::try_from(i).ok()?);
+        }
+        Some(Self {
+            by_path,
+            lengths: lengths.into_iter().collect(),
+        })
+    }
+
+    /// The first position that `ok` takes, among the routes whose path is
+    /// where `path` or one of its segments ends.
+    fn first(&self, path: &str, ok: impl Fn(usize) -> bool) -> Option<usize> {
+        let mut best = usize::MAX;
+        for &len in &self.lengths {
+            // `/` and `;` end a segment, as in `prefix_matches`. The empty
+            // key is the route for `/`.
+            let ends = len == 0 || matches!(path.as_bytes().get(len), None | Some(b'/' | b';'));
+            let Some(key) = path.get(..len).filter(|_| ends) else {
+                continue;
+            };
+            // Beyond the best so far nothing can win.
+            if let Some(i) = (self.by_path.get(key).into_iter().flatten())
+                .map(|i| *i as usize)
+                .take_while(|i| *i < best)
+                .find(|i| ok(*i))
+            {
+                best = i;
+            }
+        }
+        (best != usize::MAX).then_some(best)
+    }
+}
 
 /// Routes of one listener.
 #[derive(Debug, Default)]
 pub struct Router {
     exact: HashMap<Box<str>, RouteBucket>,
-    /// Compact flat slice populated by [`Router::finish`] when `exact.len() <= 8`
+    /// Compact flat slice that takes over `exact` in [`Router::finish`] when it has at most 8 hosts,
     /// so small host tables avoid SipHash-1-3 on every request while larger
     /// multi-tenant tables retain `O(1)` HashDoS-resistant `HashMap` lookup.
     exact_small: Box<[(Box<str>, RouteBucket)]>,
@@ -220,25 +290,26 @@ pub struct Router {
 impl Router {
     pub fn insert(&mut self, host_pattern: &str, route: Arc<CompiledRoute>) {
         if host_pattern == "*" {
-            self.any.push(route);
+            self.any.routes.push(route);
             return;
         }
         let (map, key) = match host_pattern.strip_prefix("*.") {
             Some(parent) => (&mut self.wildcard, parent),
             None => (&mut self.exact, host_pattern),
         };
-        map.entry(key.into()).or_default().push(route);
+        map.entry(key.into()).or_default().routes.push(route);
     }
 
     /// Sorts every bucket into match order. Call once after all inserts.
     pub fn finish(&mut self) {
+        debug_assert!(self.exact_small.is_empty(), "finished twice");
         for bucket in self
             .exact
             .values_mut()
             .chain(self.wildcard.values_mut())
             .chain(std::iter::once(&mut self.any))
         {
-            bucket.sort_by(|a, b| {
+            bucket.routes.sort_by(|a, b| {
                 b.priority
                     .cmp(&a.priority)
                     .then_with(|| b.path_exact.cmp(&a.path_exact))
@@ -248,15 +319,11 @@ impl Router {
                     .then_with(|| b.query.len().cmp(&a.query.len()))
                     .then_with(|| a.id.cmp(&b.id))
             });
+            bucket.routes.shrink_to_fit();
+            bucket.index = PathIndex::of(&bucket.routes);
         }
         if self.exact.len() <= 8 {
-            self.exact_small = self
-                .exact
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-        } else {
-            self.exact_small = Box::new([]);
+            self.exact_small = std::mem::take(&mut self.exact).into_iter().collect();
         }
     }
 
@@ -363,40 +430,58 @@ impl Router {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.wildcard.is_empty() && self.any.is_empty()
+        self.exact.is_empty()
+            && self.exact_small.is_empty()
+            && self.wildcard.is_empty()
+            && self.any.routes.is_empty()
     }
 
     /// Every route once per host pattern it is on: `Some(host)` for an
     /// exact host, `None` for a wildcard or `*`.
     pub fn each(&self, mut f: impl FnMut(Option<&str>, &Arc<CompiledRoute>)) {
-        for (h, b) in &self.exact {
-            b.iter().for_each(|r| f(Some(h), r));
+        let small = self.exact_small.iter().map(|(h, b)| (h, b));
+        for (h, b) in self.exact.iter().chain(small) {
+            b.routes.iter().for_each(|r| f(Some(h), r));
         }
-        for r in self.wildcard.values().flatten().chain(&self.any) {
-            f(None, r);
+        for b in self.wildcard.values().chain([&self.any]) {
+            b.routes.iter().for_each(|r| f(None, r));
         }
     }
 }
 
 fn first_match<'a>(
-    bucket: &'a [Arc<CompiledRoute>],
+    bucket: &'a RouteBucket,
     method: &http::Method,
     path: &str,
     query: &Query<'_>,
     headers: &http::HeaderMap,
 ) -> Option<&'a Arc<CompiledRoute>> {
-    bucket.iter().find(|r| {
-        (r.methods.is_empty() || r.methods.contains(method))
-            && (if r.path_exact {
-                *r.path_prefix == *path
-            } else {
-                prefix_matches(&r.path_prefix, path)
-            })
-            && r.headers
-                .iter()
-                .all(|(name, value)| headers.get_all(name).iter().any(|v| v == value))
-            && r.query.iter().all(|c| query.has(c))
-    })
+    let ok = |r: &CompiledRoute| matches(r, method, path, query, headers);
+    match &bucket.index {
+        None => bucket.routes.iter().find(|r| ok(r)),
+        Some(index) => index
+            .first(path, |i| ok(&bucket.routes[i]))
+            .map(|i| &bucket.routes[i]),
+    }
+}
+
+fn matches(
+    r: &CompiledRoute,
+    method: &http::Method,
+    path: &str,
+    query: &Query<'_>,
+    headers: &http::HeaderMap,
+) -> bool {
+    (r.methods.is_empty() || r.methods.contains(method))
+        && (if r.path_exact {
+            *r.path_prefix == *path
+        } else {
+            prefix_matches(&r.path_prefix, path)
+        })
+        && r.headers
+            .iter()
+            .all(|(name, value)| headers.get_all(name).iter().any(|v| v == value))
+        && r.query.iter().all(|c| query.has(c))
 }
 
 /// A query condition as [`Query`] looks it up: decoded name, NUL, value.
@@ -581,6 +666,40 @@ mod tests {
             tenant_gate: None,
             security: None,
         })
+    }
+
+    proptest::proptest! {
+        /// The index of a large bucket finds what going through its routes
+        /// one by one does.
+        #[test]
+        fn the_path_index_finds_the_same_route(
+            routes in proptest::collection::vec(
+                ("(/[ab;é]{0,2}){0,3}/?", proptest::bool::ANY, 0..2i32, 0..3u8), INDEX_FROM..60),
+            paths in proptest::collection::vec("(/[abc;é]{0,2}){0,5}/?|\\*", 1..20),
+        ) {
+            let mut r = Router::default();
+            for (i, (path, exact, priority, method)) in routes.iter().enumerate() {
+                let path = if path.is_empty() { "/" } else { path };
+                let mut one = Arc::into_inner(route(&format!("r{i}"), path, *priority)).expect("one owner");
+                one.path_exact = *exact;
+                one.methods = match method {
+                    0 => [http::Method::GET].into(),
+                    1 => [http::Method::POST].into(),
+                    _ => Box::default(),
+                };
+                r.insert("*", Arc::new(one));
+            }
+            r.finish();
+            proptest::prop_assert!(r.any.index.is_some());
+            let (q, h) = (Query::new(None), http::HeaderMap::new());
+            for path in &paths {
+                for m in [http::Method::GET, http::Method::POST] {
+                    let slow = r.any.routes.iter().find(|r| matches(r, &m, path, &q, &h));
+                    let fast = first_match(&r.any, &m, path, &q, &h);
+                    proptest::prop_assert_eq!(fast.map(|r| &r.id), slow.map(|r| &r.id), "{} {}", m, path);
+                }
+            }
+        }
     }
 
     fn found<'a>(r: &'a Router, host: &str, path: &str) -> Option<&'a str> {

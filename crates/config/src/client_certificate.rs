@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 pub const MAX_CLIENT_CA_BYTES: usize = 64 * 1024;
 /// Most entries of `allow`.
 pub const MAX_CLIENT_CERTIFICATES: usize = 256;
+/// Most bytes of `crl`.
+pub const MAX_CLIENT_CRL_BYTES: usize = 256 * 1024;
 
 /// Lets a request on only when the client proved, on this connection, that
 /// it holds a certificate which chains to `ca`, is in its validity period
@@ -25,6 +27,15 @@ pub struct ClientCertificate {
     /// compared whole and by case. Empty: every one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
+    /// Certificates refused although the authority issued them, written
+    /// like `allow` and stronger than it: a lost device is shut out at once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    /// The authorities' revocation lists (PEM, one or more). With it a
+    /// certificate gets in only if a list of its issuer covers it and does
+    /// not name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crl: Option<String>,
     /// Request header that tells the application the certificate's common
     /// name, percent-encoded. The client's own is always removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,15 +84,33 @@ impl crate::Validator {
         } else if !c.ca.contains("-----BEGIN CERTIFICATE-----") {
             self.err(format!("{q}.ca"), "must be a PEM certificate");
         }
-        if c.allow.len() > MAX_CLIENT_CERTIFICATES {
-            self.err(
-                format!("{q}.allow"),
-                format!("more than {MAX_CLIENT_CERTIFICATES} entries"),
-            );
+        if let Some(crl) = &c.crl {
+            let at = format!("{q}.crl");
+            if crl.len() > MAX_CLIENT_CRL_BYTES {
+                self.err(at, format!("larger than {MAX_CLIENT_CRL_BYTES} bytes"));
+            } else if crl.contains("PRIVATE KEY-----") {
+                self.err(at, "holds a private key: paste only the revocation list");
+            } else if !crl.contains("-----BEGIN X509 CRL-----") {
+                self.err(at, "must be a PEM revocation list (BEGIN X509 CRL)");
+            }
         }
-        for (i, e) in c.allow.iter().enumerate() {
-            let at = format!("{q}.allow[{i}]");
-            match fingerprint_entry(e) {
+        for (field, list) in [("allow", &c.allow), ("deny", &c.deny)] {
+            if list.len() > MAX_CLIENT_CERTIFICATES {
+                self.err(
+                    format!("{q}.{field}"),
+                    format!("more than {MAX_CLIENT_CERTIFICATES} entries"),
+                );
+            }
+        }
+        let entries = |field, list: &'_ [String]| {
+            let at = |(i, e): (usize, &String)| (format!("{q}.{field}[{i}]"), e.clone());
+            list.iter().enumerate().map(at).collect::<Vec<_>>()
+        };
+        for (at, e) in entries("allow", &c.allow)
+            .into_iter()
+            .chain(entries("deny", &c.deny))
+        {
+            match fingerprint_entry(&e) {
                 Some(Ok(_)) => {}
                 Some(Err(why)) => self.err(at, why),
                 None if e.trim() != e || e.is_empty() || e.len() > 512 => {
@@ -189,8 +218,12 @@ mod tests {
         refused(&doc(https(), json!({"ca": "no"})), "client_certificate.ca");
         let key = format!("{CA}-----BEGIN PRIVATE KEY-----\n");
         refused(&doc(https(), json!({"ca": key})), "client_certificate.ca");
+        for bad in ["", CA, &key, &"-----BEGIN X509 CRL-----".repeat(20_000)] {
+            refused(&doc(https(), json!({"crl": bad})), "client_certificate.crl");
+        }
         for bad in ["", " a", "a\nb", "sha256:12", "sha256:"] {
             refused(&doc(https(), json!({"allow": [bad]})), "allow[0]");
+            refused(&doc(https(), json!({"deny": [bad]})), "deny[0]");
         }
         for bad in ["Host", "X-Forwarded-For", "Authorization", "a b"] {
             refused(&doc(https(), json!({"name_header": bad})), "name_header");

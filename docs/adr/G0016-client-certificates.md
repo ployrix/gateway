@@ -21,11 +21,12 @@ A route middleware, `middlewares.client_certificate`:
 7. **`allow` narrows it down** to common names, alternative names or fingerprints, compared whole. No patterns.
 8. **It runs after the access checks and CORS preflights and before every other kind of authentication**, which it can be combined with: a certificate for the device, a login for the person. The response cache never serves its answers to others without the check, as the check comes first; answers are stored by the rules for authenticated requests.
 9. **What the application is told** is set by the gateway only after the check. The client's own copies of the two headers are always removed, also spelled with `_` or `.`, and cannot be dropped through `Connection`. The name is percent-encoded, so no name can look like two values. A certificate with no common name, or several, gives no name header.
-10. **Listeners must be `https` without `http3`.** Elsewhere nobody could show a certificate; the document is refused rather than the route closed.
+10. **Revocation has two forms.** `deny` names certificates and works at once with any authority. `crl` holds the authority's lists; a certificate that no list covers is refused, as nothing is known of it. A list past its next update still counts, with a warning in the log: refusing everyone would turn a late list into an outage, and what it names stays revoked.
+11. **Listeners must be `https` without `http3`.** Elsewhere nobody could show a certificate; the document is refused rather than the route closed.
 
 ## Not included
 
-- Revocation lists and OCSP. Use short-lived certificates, or `allow`.
+- OCSP and fetching revocation lists. The gateway would call an address a certificate names, and an authority that is down would decide who gets in.
 - Certificates a load balancer in front has checked and passed on in a header.
 - HTTP/3.
 - Conversion of NGINX, Traefik and Caddy settings: they name files on that server. The import closes what they guard (403) and says so. Traefik's default TLS options, when the pasted configuration does not have them, can only be reported: closing every HTTPS router for them would make the import useless.
