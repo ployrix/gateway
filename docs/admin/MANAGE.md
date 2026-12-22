@@ -537,7 +537,7 @@ The node CA is used only for node management, never for websites, and its key an
 
 ## Middleware order
 
-A route's access checks (IP allow list, countries, rate limit by address,
+A route's access checks (IP deny and allow lists, countries, rate limit by address,
 login guard, redirect) can be reordered and any middleware switched off
 without losing its settings; authentication, authorization, the WAF, the
 cache and the upstream keep the gateway's fixed order, so no arrangement can
@@ -594,6 +594,8 @@ An import never serves what the source refused. Where something that may restric
 - A refusing `if`, an `alias`, an unconverted `proxy_pass`, `fastcgi_pass` or other handler closes or answers 503 for its path rather than falling back to files.
 - A server that listens only on loopback gets an allow list for loopback; one bound to another single address answers 403 (the gateway serves every address). The same applies to Caddy `listen` addresses and to Traefik routers on entry points other than `web` and `websecure`.
 - Traefik: a `basicAuth` user that cannot be read, an empty user list, an empty `ipAllowList` or two different allow lists on one router make the router answer 403. Caddy: a matcher other than host and path (`remote_ip`, `not`, headers), authentication with no readable account, and plugin handlers (rate limits, forward authentication) do the same.
+- NGINX: `deny` lines before the first `allow` become an `ip_denylist`; one after an `allow` (an exception to a denied range) closes the location (403), and so does a `deny` where `real_ip` is used: set the listener's `trusted_proxies` first.
+- Traefik: the `accessControl*` options of a `headers` middleware become `cors`. Origins given as regular expressions, or `*` with credentials, are reported and not converted: browsers then get no permission.
 - Traefik: a `forwardAuth` becomes `forward_auth`, its `address` an upstream. One at an `https://` address, a second one on the same router, one beside `basicAuth`, one with `authResponseHeadersRegex` or one after a `stripPrefix` makes the router answer 403. Its other options without a counterpart are reported.
 - Traefik: routers are read in the order of their priority (their own, or the length of the rule), and one that a higher priority hides is left out. When a router that may refuse visitors has a rule that cannot be converted, its hosts answer 403 as a whole (every host, when the rule does not name them). A protected router without `tls` of its own is kept on both HTTP and HTTPS where it listens on both. A route whose backend is not converted answers 503. `PathPrefix(/admin)` also covers `/administrator` in Traefik but not in the gateway; the report says so for protected routers. Middlewares of an entry point are only visible in `/api/rawdata`.
 - Traefik: a `rateLimit` by header, host or forwarded address (`sourceCriterion`), a period under a second, another `redirectRegex`, or a `stripPrefix` that does not match the rule's `PathPrefix` make the router answer 403. NGINX: a `limit_req` whose zone counts something other than the client address, or several `limit_req` in one location, close the location (403).

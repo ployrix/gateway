@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { lifetimeText, warmPathProblem, formToMiddlewares, headersToRows, ipProblem, listToMatchRows, matchFields, matchRowsToList, matchToForm, middlewareSummary, middlewareToForm, originProblem, rowsToHeaders, validateForwardAuth, validateMatch, validateMiddleware } from './middleware';
+import { corsOriginProblem, lifetimeText, warmPathProblem, formToMiddlewares, headersToRows, ipProblem, listToMatchRows, matchFields, matchRowsToList, matchToForm, middlewareSummary, middlewareToForm, originProblem, rowsToHeaders, validateForwardAuth, validateMatch, validateMiddleware } from './middleware';
 
 const HASH = '$2b$12$' + 'a'.repeat(53);
 const mw = {
@@ -391,5 +391,37 @@ describe('forward auth', () => {
     expect(validateForwardAuth(form(), { ...c, apiAuth: true }).fa_on).toBeTruthy();
     expect(validateForwardAuth(form({}, { basic_auth: [{ username: 'a', hash: HASH }] }), c).fa_on).toBeTruthy();
     expect(validateForwardAuth(form({}, { cache: {} }), c).fa_on).toBeTruthy();
+  });
+});
+
+describe('CORS and the IP deny list', () => {
+  const cors = { allow_origins: ['https://app.test'], allow_methods: ['GET', 'PUT'], allow_headers: ['Authorization'], allow_credentials: true, max_age_seconds: 60 };
+  it('round-trips', () => {
+    const m = { ip_denylist: ['203.0.113.0/24'], cors };
+    expect(formToMiddlewares(m, middlewareToForm(m))).toEqual(m);
+    expect(validateMiddleware(middlewareToForm(m))).toEqual({});
+    expect(middlewareSummary(m)).toBe('IP deny list, CORS');
+    const off = { ...middlewareToForm(m), deny: '', cors_on: false };
+    expect(formToMiddlewares(m, off)).toBeUndefined();
+  });
+  it('keeps an empty list of methods apart from the default', () => {
+    expect(middlewareToForm({ cors: { allow_origins: ['*'] } }).cors_methods).toBe('GET\nHEAD\nPOST');
+    expect(middlewareToForm({ cors: { allow_origins: ['*'], allow_methods: [] } }).cors_methods).toBe('');
+  });
+  it('checks origins as the gateway does', () => {
+    for (const s of ['*', 'https://a.test', 'https://A.test:8443', 'https://*.a.test', 'http://localhost:3000', 'http://[::1]:3000', 'capacitor://localhost']) expect(corsOriginProblem(s), s).toBeNull();
+    for (const s of ['', 'null', 'a.test', 'https://a.test/', 'https://a.test:443', 'http://a.test:80', 'https://a.test:0', 'https://*', 'https://*.com', 'https://a.*.test', 'https://u@a.test', 'https://a..test', 'capacitor://*.a.test', 'https://*.0.0.1']) expect(corsOriginProblem(s), s).not.toBeNull();
+  });
+  it('refuses what the gateway refuses', () => {
+    const f = middlewareToForm({ cors });
+    const bad = (over: Partial<typeof f>) => Object.keys(validateMiddleware({ ...f, ...over }));
+    expect(bad({ deny: '10.0.0.0/33' })).toEqual(['deny']);
+    expect(bad({ cors_origins: '' })).toEqual(['cors_origins']);
+    expect(bad({ cors_origins: '*' })).toEqual(['cors_origins']);
+    expect(bad({ cors_origins: '*', cors_credentials: false })).toEqual([]);
+    expect(bad({ cors_methods: 'put' })).toEqual(['cors_methods']);
+    expect(bad({ cors_headers: '*' })).toEqual(['cors_headers']);
+    expect(bad({ cors_max_age: '86401' })).toEqual(['cors_max_age']);
+    expect(bad({ response_headers: [{ name: 'Access-Control-Allow-Origin', value: '*' }] })).toEqual(['cors_on']);
   });
 });

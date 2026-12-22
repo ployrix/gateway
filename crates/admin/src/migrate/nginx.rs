@@ -420,6 +420,8 @@ struct Ctx {
     request_headers: Option<Vec<(String, String)>>,
     response_headers: Option<Vec<(String, String)>>,
     allow: Option<Vec<String>>,
+    /// Addresses refused before `allow` is looked at.
+    deny: Vec<String>,
     compress: bool,
     /// `allow`/`deny` rules of this level, in order; a level with any
     /// replaces its parent's (as NGINX does).
@@ -432,6 +434,9 @@ struct Ctx {
     /// `limit_except`, `satisfy`, a refusing `if`, an unread `include`, a
     /// `listen` on one address): `auth_basic off` clears only its own.
     guards: BTreeMap<&'static str, (u16, String)>,
+    /// NGINX takes the client's address from a header here (`real_ip`):
+    /// a deny list would be compared with the proxy's.
+    real_ip: bool,
     /// The server listens on loopback only: only local clients reached it.
     bind_only: Option<Vec<String>>,
     /// `limit_req_zone`s (the `http` level).
@@ -515,6 +520,15 @@ impl Ctx {
         if let Some(c) = self.access_closed.as_ref().or(self.guards.values().next()) {
             return Some(c.clone());
         }
+        if self.real_ip && !self.deny.is_empty() {
+            return Some((
+                403,
+                format!(
+                    "deny {} with real_ip (set the listener's trusted_proxies and the route's ip_denylist by hand)",
+                    self.deny.join(" ")
+                ),
+            ));
+        }
         // A level's own allow list replaces its parent's, but a server on
         // loopback only was never reachable from anywhere else.
         if let (Some(bind), Some(allow)) = (&self.bind_only, &self.allow)
@@ -534,6 +548,7 @@ impl Ctx {
         let rules = self.rules_here.get_or_insert_with(Vec::new);
         rules.push((allow, who.to_owned()));
         let mut list = Vec::new();
+        let mut denied = Vec::new();
         let mut closed = None;
         let mut open = false;
         for (allow, who) in rules.iter() {
@@ -549,15 +564,27 @@ impl Ctx {
                     }
                     break;
                 }
+                // The gateway's deny list wins over its allow list, as a
+                // rule that comes first does.
+                (false, w) if list.is_empty() && ployrix_gateway_config::parse_cidr(w).is_ok() => {
+                    denied.push(w.to_owned());
+                }
                 (false, w) => {
-                    closed = Some((403, format!("deny {w} (deny lists are not converted)")));
+                    closed = Some((
+                        403,
+                        format!(
+                            "deny {w} after an allow rule (an exception to a deny list is not converted)"
+                        ),
+                    ));
                     break;
                 }
             }
         }
         self.access_closed = closed;
+        self.deny = denied;
         self.allow = if open || list.is_empty() {
-            None
+            // Nobody else reached a loopback listen, whatever its rules.
+            self.bind_only.clone()
         } else {
             Some(list)
         };
@@ -672,7 +699,9 @@ fn server(d: &Directive, imp: &mut Import, top: &Ctx) {
         let only: Vec<&str> = binds.iter().flatten().map(String::as_str).collect();
         if only.iter().all(|h| is_loopback(h)) {
             ctx.bind_only = Some(LOOPBACK.iter().map(|x| (*x).to_owned()).collect());
-            if ctx.allow.is_none() && ctx.closed().is_none() {
+            // Also when something else closes the server: a location may
+            // lift that (`auth_basic off`), but not the listen.
+            if ctx.allow.is_none() {
                 ctx.allow = ctx.bind_only.clone();
             }
         } else {
@@ -822,6 +851,14 @@ fn context(s: &Directive, ctx: &mut Ctx, imp: &mut Import) {
                     "headers built from variables are not converted",
                 ),
             }
+        }
+        "set_real_ip_from" | "real_ip_header" => {
+            ctx.real_ip = true;
+            imp.skip(
+                at(s),
+                text(s),
+                "not converted: set the listener's trusted_proxies by hand",
+            );
         }
         "allow" | "deny" => {
             if let Some(a) = s.args.first() {
@@ -1001,6 +1038,9 @@ fn mw(ctx: &Ctx) -> Mw {
             .into_iter()
             .collect(),
         allow: ctx.allow.clone().unwrap_or_default(),
+        deny: ctx.deny.clone(),
+        // `add_header` lines stay response headers.
+        cors: None,
         compress: ctx.compress,
         basic_auth: Vec::new(),
         forward_auth: None,
@@ -1162,7 +1202,11 @@ fn location(
         // NGINX prefixes match inside names (`/admin` covers `/admin.php`),
         // the gateway's whole segments: a restricted one closes its parent.
         let refuses = matches!(action, Action::Respond(s) if s >= 400);
-        if !exact && path != "/" && !path.ends_with('/') && (refuses || ctx.allow.is_some()) {
+        if !exact
+            && path != "/"
+            && !path.ends_with('/')
+            && (refuses || ctx.allow.is_some() || !ctx.deny.is_empty())
+        {
             let parent = match prefix.rsplit_once('/') {
                 Some(("", _)) | None => "/".to_owned(),
                 Some((dir, _)) => dir.to_owned(),
@@ -1549,6 +1593,9 @@ server {
     location /in/ { internal; }
     location /mixed/ { deny 10.1.0.0/16; allow all; }
     location /open/ { allow all; }
+    location /most/ { deny 10.1.0.0/16; allow 10.0.0.0/8; deny all; }
+    location /except/ { allow 10.1.2.3; deny 10.1.0.0/16; allow all; }
+    location /unix/ { deny unix:; }
 }
 "#,
         )
@@ -1568,7 +1615,22 @@ server {
         assert!(matches!(get("/lan").action, Action::Static { .. }));
         assert!(matches!(get("/admin").action, Action::Respond(403)));
         assert!(matches!(get("/in").action, Action::Respond(404)));
-        assert!(matches!(get("/mixed").action, Action::Respond(403)));
+        for (p, deny, allow) in [
+            ("/mixed", vec!["10.1.0.0/16"], vec![]),
+            ("/most", vec!["10.1.0.0/16"], vec!["10.0.0.0/8"]),
+        ] {
+            assert_eq!(
+                (&get(p).mw.deny, &get(p).mw.allow),
+                (
+                    &deny.iter().map(|s| (*s).to_owned()).collect(),
+                    &allow.iter().map(|s: &&str| (*s).to_owned()).collect()
+                ),
+                "{p}"
+            );
+            assert!(matches!(get(p).action, Action::Static { .. }), "{p}");
+        }
+        assert!(matches!(get("/except").action, Action::Respond(403)));
+        assert!(matches!(get("/unix").action, Action::Respond(403)));
         assert!(
             get("/open").mw.allow.is_empty()
                 && matches!(get("/open").action, Action::Static { .. })
@@ -1790,6 +1852,35 @@ server {
             Action::Respond(403),
             "an allow list cannot widen a loopback listen"
         );
+        for guard in ["auth_basic", "auth_request"] {
+            let imp = one(&format!(
+                "server {{ listen 127.0.0.1:80; server_name a.test; root /srv; {guard} x; location /pub/ {{ {guard} off; }} }}"
+            ));
+            let open = imp.sites[0]
+                .locations
+                .iter()
+                .find(|l| l.prefix.starts_with("/pub"))
+                .expect("location");
+            assert_eq!(open.mw.allow, LOOPBACK.to_vec(), "{guard}");
+        }
+        for rules in [
+            "deny 10.0.0.0/8;",
+            "allow all;",
+            "deny 10.0.0.0/8; allow all;",
+        ] {
+            let imp = one(&format!(
+                "server {{ listen 127.0.0.1:80; server_name a.test; root /srv; location /x/ {{ {rules} }} }}"
+            ));
+            for l in &imp.sites[0].locations {
+                assert_eq!(l.mw.allow, LOOPBACK.to_vec(), "{rules} {}", l.prefix);
+            }
+        }
+        for doc in [
+            "http { set_real_ip_from 10.0.0.0/8; server { listen 80; server_name a.test; root /srv; deny 203.0.113.0/24; } }",
+            "server { listen 80; server_name a.test; root /srv; deny 203.0.113.0/24; real_ip_header X-Forwarded-For; }",
+        ] {
+            assert_eq!(routes(&one(doc))["/"], Action::Respond(403), "{doc}");
+        }
         let r = routes(&one(
             r#"server { listen 10.0.0.5:80; server_name a.test; root /srv; }"#,
         ));

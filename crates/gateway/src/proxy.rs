@@ -538,8 +538,9 @@ async fn route_and_forward<'a>(
     };
     // Read before the request is handed on.
     let https = route_https(route, origin, req.headers(), conn);
+    let cors = crate::cors::ask(route, req.headers());
     let mut out = on_route(req, conn, origin, slot, snap, route, host, client).await;
-    route_tail(&mut out.0, route, https);
+    route_tail(&mut out.0, route, https, cors);
     out
 }
 
@@ -621,12 +622,22 @@ pub(crate) fn route_tail(
     resp: &mut Response<Body>,
     route: &crate::router::CompiledRoute,
     https: bool,
+    cors: crate::cors::Asked,
 ) {
     // The gateway's own errors on this route get the route's pages, and
     // only this route's.
     if let Some(p) = route.middlewares.as_ref().and_then(|m| m.errors.clone()) {
         resp.extensions_mut()
             .insert(crate::error_page::RouteErrorPages(p));
+    }
+    // The policy's headers in place of the application's, on refusals too:
+    // a script could not tell a 401 from a broken network otherwise.
+    if let Some(p) = route.middlewares.as_ref().and_then(|m| m.cors.as_deref()) {
+        let preflight = resp
+            .extensions_mut()
+            .remove::<crate::cors::Preflight>()
+            .is_some();
+        p.apply(resp.headers_mut(), cors, preflight);
     }
     // Last, so whatever the upstream, the route's response headers or the
     // gateway's refusals set is kept.

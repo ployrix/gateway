@@ -141,8 +141,8 @@ While the listener is served this way, the real client address is unknown
 (the peer may be a load balancer that relays every client): on that listener a
 route with an address-based allow rule (`ip_allowlist`, `countries` with
 `allow`) answers 403 to every request until `trusted_proxies` is corrected.
-The same route on other listeners is not affected. Deny rules (`countries`
-with only `deny`), rate limits and the login guard keep working, but they see
+The same route on other listeners is not affected. Deny rules (`ip_denylist`,
+`countries` with only `deny`), rate limits and the login guard keep working, but they see
 the peer's address (the balancer's), so one limit is shared by every client
 behind it.
 
@@ -563,19 +563,20 @@ or `\`; no `.` or `..` segments; must not end with `/` (except the single path
 ## 6. Route `middlewares`
 
 Checks and changes applied to matched requests, in the gateway's phase
-order: access checks (IP allow list, country filter, rate limit by address,
+order: access checks (IP deny list, IP allow list, country filter, rate limit by address,
 login guard, redirect; reorderable with `order`), basic auth and API
 authentication (`api_key`, `jwt`, `introspection` or `oidc`), scopes, rate
 limits by consumer, key or subject and quotas, the in-flight limits, the
 cache, request headers, the WAF and the upstream, response headers, the
-browser cache, compression, then error pages and security headers. See
+browser cache, compression, then error pages, CORS and security headers. See
 [admin/MIDDLEWARE_ORDER.md](admin/MIDDLEWARE_ORDER.md). The object is omitted
 when empty. All keys are optional.
 
 | Key | Type | Default |
 |---|---|---|
+| `ip_denylist` | array of strings | `[]` |
 | `ip_allowlist` | array of strings | `[]` |
-| `order` | array of `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect`: these access checks run first, in this order; the others follow in that canonical order. Each set on the route, not disabled, once | `[]` |
+| `order` | array of `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect`: these access checks run first, in this order; the others follow in that canonical order. Each set on the route, not disabled, once | `[]` |
 | `disabled` | array of middleware names (`compress`, `cache`, `basic_auth`, ...): kept in the document, not run. Each set on the route, once; the route must stay valid without them | `[]` |
 | `countries` | Countries | absent |
 | `rate_limit` | RateLimit | absent |
@@ -594,6 +595,7 @@ when empty. All keys are optional.
 | `introspection` | JwtAuth (provider = an introspection provider) | absent |
 | `oidc` | OidcAuth | absent |
 | `forward_auth` | ForwardAuth | absent |
+| `cors` | Cors | absent |
 | `quota` | Quota | absent |
 
 Middlewares apply to `forward`, `static`, `php`, `respond`, `redirect` and `ai`
@@ -607,6 +609,57 @@ get 403. The client is the connection's peer address, or, behind a listener's
 `trusted_proxies`, the address they forward (see SECURITY.md, "Trusted
 proxies"). At most 256 entries, each
 a valid IP or CIDR (same CIDR rules as `trusted_proxies`).
+
+### `ip_denylist`
+
+Client addresses or CIDR ranges refused with 403, in the form and number of
+`ip_allowlist`. It wins over the allow list in every order. On a listener that
+does not see its clients' addresses it matches nobody (a warning).
+
+```json
+"middlewares": {"ip_denylist": ["203.0.113.0/24"], "ip_allowlist": ["203.0.0.0/8"]}
+```
+
+### `cors`
+
+Which other websites' scripts may read this route's answers.
+
+```json
+"middlewares": {"cors": {
+  "allow_origins": ["https://app.example.com", "https://*.shop.example"],
+  "allow_methods": ["GET", "PUT"],
+  "allow_headers": ["Content-Type", "Authorization"],
+  "allow_credentials": true}}
+```
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `allow_origins` | array of strings | required | 1-64 entries: an origin as browsers send it (`https://host[:port]`, no path, no default port), `https://*.example.com` (every subdomain at any depth, not `example.com` itself), or `*` alone. `null` is refused. |
+| `allow_methods` | array of strings | `["GET", "HEAD", "POST"]` | at most 16, upper case, not `CONNECT` or `TRACE`; or `*` |
+| `allow_headers` | array of strings | `[]` | at most 64 request header names; `*` is any but `Authorization` |
+| `expose_headers` | array of strings | `[]` | at most 64 response headers scripts may read besides the basic ones, or `*` |
+| `allow_credentials` | bool | `false` | cookies and other credentials may be sent; not with `*` in any list |
+| `max_age_seconds` | integer | `600` | 0-86400: how long browsers keep the answer to a preflight |
+
+- The gateway answers preflight requests (204, or 403 for a site that is not
+  listed) after the route's access checks and before authentication. They need
+  no `OPTIONS` in the route's `methods` and never reach the application. A
+  preflight for a request that another route without `cors` would take gets no
+  permission from this one: that route's application answers it, or the gateway
+  with 404. It names custom headers but not their values, so a route
+  matched by `headers` never answers one; the route without that condition
+  does, and listing the header in its `allow_headers` permits such requests.
+- The application's `Access-Control-*` headers are replaced on every answer,
+  and the gateway's own refusals carry the policy too. `response_headers` may
+  not set these headers beside `cors`.
+- `Vary: Origin` is added unless the policy is `*`.
+- It is no access control: requests of other websites still reach the
+  application, and it does not apply to WebSocket connections.
+- A wildcard on a domain where others can register names (`https://*.github.io`)
+  allows all of them.
+- An `http://` origin with `allow_credentials` is a warning.
+
+See ADR [G0015](adr/G0015-cors-and-deny-lists.md).
 
 ### `countries`
 

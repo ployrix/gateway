@@ -467,13 +467,28 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
                         }
                     }
                 }
+                match cors(cfg) {
+                    None => {}
+                    Some(Ok(c)) if mw.cors.as_ref().is_none_or(|was| *was == c) => {
+                        mw.cors = Some(c);
+                    }
+                    Some(Ok(_)) => imp.skip(
+                        at.clone(),
+                        format!("{mat}: a second CORS policy"),
+                        "a route has one CORS policy: the first is converted",
+                    ),
+                    Some(Err(why)) => imp.skip(at.clone(), format!("{mat}: CORS"), &why),
+                }
                 let other: Vec<&String> = cfg
                     .as_object()
                     .into_iter()
                     .flatten()
                     .map(|(k, _)| k)
                     .filter(|k| {
-                        !matches!(k.as_str(), "customRequestHeaders" | "customResponseHeaders")
+                        !matches!(
+                            k.as_str(),
+                            "customRequestHeaders" | "customResponseHeaders" | "addVaryHeader"
+                        ) && !k.starts_with("accessControl")
                     })
                     .collect();
                 if !other.is_empty() {
@@ -840,6 +855,67 @@ fn www_redirect(cfg: &Value) -> Option<WwwRedirect> {
     .then(|| WwwRedirect::To {
         from,
         origin: format!("https://{apex}"),
+    })
+}
+
+/// The CORS policy of a `headers` middleware; `None` when it has none.
+fn cors(cfg: &Value) -> Option<Result<ployrix_gateway_config::Cors, String>> {
+    let has = |k: &str| match &cfg[k] {
+        Value::Null | Value::Bool(false) => false,
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    };
+    if has("accessControlAllowOriginListRegex") {
+        return Some(Err(
+            "origins given as regular expressions are not converted: list them in the route's cors.allow_origins (https://*.example.com takes every subdomain)".into(),
+        ));
+    }
+    if !has("accessControlAllowOriginList") {
+        return cfg
+            .as_object()
+            .is_some_and(|o| o.keys().any(|k| k.starts_with("accessControl") && has(k)))
+            .then(|| Err("no allowed origins, so browsers got no permission there either".into()));
+    }
+    let list = |k: &str| -> Vec<String> {
+        cfg[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let origins = list("accessControlAllowOriginList");
+    // Traefik compares the text, so such an entry matched no site.
+    if let Some(o) = origins.iter().find(|o| {
+        matches!(
+            ployrix_gateway_config::CorsOrigin::parse(o),
+            Ok(ployrix_gateway_config::CorsOrigin::Subdomains { .. })
+        )
+    }) {
+        return Some(Err(format!(
+            "{o} is no wildcard in Traefik but would be one here: set the route's cors by hand"
+        )));
+    }
+    let c = ployrix_gateway_config::Cors {
+        allow_origins: origins,
+        allow_methods: list("accessControlAllowMethods"),
+        allow_headers: list("accessControlAllowHeaders"),
+        expose_headers: list("accessControlExposeHeaders"),
+        allow_credentials: cfg["accessControlAllowCredentials"].as_bool() == Some(true),
+        max_age_seconds: cfg["accessControlMaxAge"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0)
+            .min(ployrix_gateway_config::MAX_CORS_AGE_SECONDS),
+    };
+    Some(match c.problems().first() {
+        None => Ok(c),
+        Some(e) => Err(format!(
+            "{}: {}; browsers get no permission until you set the route's cors by hand",
+            e.path.trim_start_matches(".cors."),
+            e.message
+        )),
     })
 }
 
@@ -1898,5 +1974,65 @@ mod tests {
         ] {
             assert_eq!(run(partial), all);
         }
+    }
+
+    #[test]
+    fn a_cors_policy_is_converted_or_named() {
+        let run = |headers: serde_json::Value| {
+            let api = serde_json::json!({
+                "routers": {"r@file": {"rule": "Host(`a.test`)", "service": "s", "entryPoints": ["web"],
+                                       "middlewares": ["h@file"], "provider": "file"}},
+                "services": {"s@file": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}}},
+                "middlewares": {"h@file": {"headers": headers}},
+            });
+            let imp = read(&api.to_string()).expect("read");
+            let mw = imp.sites[0].locations[0].mw.clone();
+            let said: Vec<String> = imp
+                .skipped
+                .iter()
+                .map(|s| format!("{} {}", s.what, s.reason))
+                .collect();
+            (mw, said.join("\n"))
+        };
+        let (mw, said) = run(serde_json::json!({
+            "accessControlAllowOriginList": ["https://app.test"],
+            "accessControlAllowMethods": ["GET", "PUT"],
+            "accessControlAllowHeaders": ["Authorization"],
+            "accessControlAllowCredentials": true, "accessControlMaxAge": 100, "addVaryHeader": true}));
+        let c = mw.cors.expect("cors");
+        assert_eq!(c.allow_origins, ["https://app.test"]);
+        assert_eq!(c.allow_methods, ["GET", "PUT"]);
+        assert_eq!((c.allow_credentials, c.max_age_seconds), (true, 100));
+        assert!(
+            !said.contains("accessControl") && !said.contains("addVary"),
+            "{said}"
+        );
+        for (bad, why) in [
+            (
+                serde_json::json!({"accessControlAllowOriginListRegex": ["https://.*"]}),
+                "regular expressions",
+            ),
+            (
+                serde_json::json!({"accessControlAllowOriginList": ["*"], "accessControlAllowCredentials": true}),
+                "allow_credentials",
+            ),
+            (
+                serde_json::json!({"accessControlAllowOriginList": ["https://*.a.test"]}),
+                "no wildcard in Traefik",
+            ),
+            (
+                serde_json::json!({"accessControlAllowMethods": ["PUT"]}),
+                "no allowed origins",
+            ),
+        ] {
+            let (mw, said) = run(bad);
+            assert!(mw.cors.is_none() && said.contains(why), "{said}");
+        }
+        assert!(
+            run(serde_json::json!({"customResponseHeaders": {"X-A": "1"}}))
+                .0
+                .cors
+                .is_none()
+        );
     }
 }

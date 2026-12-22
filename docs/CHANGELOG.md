@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### CORS and IP deny lists
+- New route middleware `cors`: which websites' scripts may read a route's answers (single origins, `https://*.example.com`, or `*`). The gateway answers preflight requests itself, before authentication, and replaces the application's own `Access-Control-*` headers.
+- New route middleware `ip_denylist`: addresses and ranges refused with 403, even if the allow list has them. Also the Docker label `deny`.
+- Both are in the panel and can be part of a shared middleware set; the terminal editor has the deny list. The import takes CORS policies from Traefik and `deny` lines from NGINX, which closed the location before.
+
 ### Import from Traefik
 - A router that may refuse visitors (authentication, an address list, a plugin) and has a rule the import cannot convert closes its hosts with 403; it was only reported, and an open router could serve its paths.
 - Routers are taken in Traefik's order of priority. Of two with the same rule the first by name was kept, which could be the unprotected one.

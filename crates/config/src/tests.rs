@@ -3687,3 +3687,112 @@ fn module_texts_name_no_internal_planning_documents() {
         }
     }
 }
+
+#[test]
+fn cors_and_deny_lists_are_checked() {
+    let cfg = |mw: serde_json::Value| -> GatewayConfig {
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "127.0.0.1:80", "protocol": "http"},
+                          {"name": "lb", "address": "127.0.0.1:81", "protocol": "http"}],
+            "routes": [{"id": "r", "tenant": "t", "listeners": ["web", "lb"], "hosts": ["a.test"],
+                        "middlewares": mw, "action": {"type": "respond", "status": 200}}]
+        }))
+        .expect("schema")
+    };
+    let problems = |mw: serde_json::Value| -> String {
+        match cfg(mw).validate() {
+            Ok(()) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    };
+    let ok = serde_json::json!({
+        "ip_denylist": ["203.0.113.0/24", "2001:db8::1"], "ip_allowlist": ["203.0.0.0/8"],
+        "order": ["ip_denylist"],
+        "cors": {"allow_origins": ["https://a.test", "https://*.b.test"], "allow_methods": ["PUT"],
+                 "allow_headers": ["Authorization"], "allow_credentials": true}});
+    assert_eq!(problems(ok.clone()), "");
+    let mut c = cfg(ok);
+    assert!(c.warnings().is_empty());
+    c.listeners[1].client_address_unknown = true;
+    assert_eq!(
+        c.routes[0]
+            .middlewares
+            .cors
+            .as_ref()
+            .expect("cors")
+            .max_age_seconds,
+        600
+    );
+    let warned: Vec<String> = c.warnings().iter().map(|w| w.path.clone()).collect();
+    assert_eq!(
+        warned,
+        ["routes[0].middlewares.ip_denylist"],
+        "the balancer hides its clients"
+    );
+    let any = serde_json::json!({"cors": {"allow_origins": ["*"], "allow_methods": ["*"], "allow_headers": ["*"]}});
+    assert_eq!(problems(any), "");
+    for (mw, want) in [
+        (serde_json::json!({"ip_denylist": ["x"]}), "ip_denylist[0]"),
+        (
+            serde_json::json!({"cors": {"allow_origins": []}}),
+            "allow_origins",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["*"], "allow_credentials": true}}),
+            "every website could act",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["*", "https://a.test"]}}),
+            "list it alone",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["https://a.test", "https://A.test"]}}),
+            "allow_origins[1]",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["null"]}}),
+            "sandboxed",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["https://a.test"], "allow_methods": ["put"]}}),
+            "allow_methods[0]",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["https://a.test"], "allow_methods": ["TRACE"]}}),
+            "never allowed",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["https://a.test"], "allow_methods": ["*"], "allow_credentials": true}}),
+            "allow_methods[0]",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["https://a.test"], "allow_headers": ["*"], "allow_credentials": true}}),
+            "allow_headers[0]",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["https://a.test"], "expose_headers": ["a b"]}}),
+            "expose_headers[0]",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["https://a.test"], "max_age_seconds": 86401}}),
+            "max_age_seconds",
+        ),
+        (
+            serde_json::json!({"cors": {"allow_origins": ["https://a.test"]},
+                               "response_headers": {"Access-Control-Allow-Origin": "*"}}),
+            "response_headers.Access-Control-Allow-Origin",
+        ),
+    ] {
+        let got = problems(mw.clone());
+        assert!(got.contains(want), "{mw}: {got}");
+    }
+    let http = cfg(
+        serde_json::json!({"cors": {"allow_origins": ["http://localhost:1", "http://a.test"], "allow_credentials": true}}),
+    );
+    assert!(
+        http.warnings()
+            .iter()
+            .any(|w| w.path.ends_with("cors.allow_origins[1]"))
+    );
+}

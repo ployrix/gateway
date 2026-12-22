@@ -91,7 +91,7 @@ The route's [middlewares](/start/concepts/#middleware) run in a fixed order. A c
 | Phase | What runs | Typical refusal |
 |---|---|---|
 | Connection | Header and body limits, `X-Forwarded-*` from trusted proxies only. | `431`, `413`, `408` |
-| Access | `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, a redirect |
+| Access | `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, a redirect |
 | Authentication | `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`; or `forward_auth` alone | `401`, a redirect to a login page |
 | Authorization | Scopes, quotas, rate limits by consumer | `403`, `429` |
 | Limits | In-flight limits of the route and the tenant | `503` |
@@ -100,7 +100,7 @@ The route's [middlewares](/start/concepts/#middleware) run in a fixed order. A c
 | Upstream | The WAF, then the action. | `403` from the WAF |
 | Response | `response_headers`, `browser_cache` | |
 | Compression | `compress` | |
-| Finish | Error pages, security headers, access log | |
+| Finish | Error pages, `cors` headers, security headers, access log | |
 
 Only the access checks can be reordered (with `order`). The rest keep their place on purpose: for example authentication always comes before the cache, so a cached page is never given to someone who is not allowed to see it. The full table is in [MIDDLEWARE_ORDER.md](https://github.com/ployrix/gateway/blob/main/docs/admin/MIDDLEWARE_ORDER.md).
 

@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 pub mod ai_gateway;
 pub mod api_gateway;
+mod cors;
 mod forward_auth;
 pub mod modules;
 pub mod security_headers;
@@ -25,6 +26,7 @@ pub use ai_gateway::{AiGatewaySettings, AiRoute};
 pub use api_gateway::{
     ApiGatewaySettings, ApiKeyAuth, IntrospectionAuth, JwtAuth, OidcAuth, Quota,
 };
+pub use cors::{Cors, CorsOrigin, MAX_CORS_AGE_SECONDS};
 pub use forward_auth::{ForwardAuth, MAX_FORWARD_AUTH_HEADERS};
 pub use modules::{ModuleId, ModuleSet, Modules};
 pub use security_headers::{
@@ -2174,6 +2176,10 @@ pub struct Middlewares {
     /// others get 403. The client is the connection's peer address.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ip_allowlist: Vec<String>,
+    /// Client addresses or CIDR ranges refused with 403, the allow list's
+    /// among them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ip_denylist: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimit>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2238,6 +2244,9 @@ pub struct Middlewares {
     /// oauth2-proxy, ...) about every request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_auth: Option<ForwardAuth>,
+    /// Which websites' scripts may read this route's answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<Cors>,
     /// Request quota on this route, per consumer, instead of the
     /// consumers' and keys' own quotas (an empty one exempts the route).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2245,7 +2254,7 @@ pub struct Middlewares {
     /// The order of the route's access checks, which answer from the
     /// client's address and the request line before anything else runs.
     /// Listed checks run first, in this order; the others follow in the
-    /// canonical order (`ip_allowlist`, `countries`, `rate_limit`,
+    /// canonical order (`ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`,
     /// `login_guard`, `redirect`). Authentication, authorization, quotas,
     /// limits, the cache, the WAF and the upstream always follow, in a
     /// fixed order no setting changes.
@@ -2265,6 +2274,7 @@ pub struct Middlewares {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AccessStep {
+    IpDenylist,
     IpAllowlist,
     Countries,
     RateLimit,
@@ -2274,7 +2284,8 @@ pub enum AccessStep {
 
 impl AccessStep {
     /// The order without an `order` setting.
-    pub const CANONICAL: [AccessStep; 5] = [
+    pub const CANONICAL: [AccessStep; 6] = [
+        AccessStep::IpDenylist,
         AccessStep::IpAllowlist,
         AccessStep::Countries,
         AccessStep::RateLimit,
@@ -2284,6 +2295,7 @@ impl AccessStep {
 
     pub fn kind(self) -> MiddlewareKind {
         match self {
+            AccessStep::IpDenylist => MiddlewareKind::IpDenylist,
             AccessStep::IpAllowlist => MiddlewareKind::IpAllowlist,
             AccessStep::Countries => MiddlewareKind::Countries,
             AccessStep::RateLimit => MiddlewareKind::RateLimit,
@@ -2298,6 +2310,7 @@ impl AccessStep {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MiddlewareKind {
+    IpDenylist,
     IpAllowlist,
     Countries,
     RateLimit,
@@ -2317,10 +2330,12 @@ pub enum MiddlewareKind {
     BrowserCache,
     Compress,
     Errors,
+    Cors,
 }
 
 impl MiddlewareKind {
-    pub const ALL: [MiddlewareKind; 19] = [
+    pub const ALL: [MiddlewareKind; 21] = [
+        MiddlewareKind::IpDenylist,
         MiddlewareKind::IpAllowlist,
         MiddlewareKind::Countries,
         MiddlewareKind::RateLimit,
@@ -2340,11 +2355,13 @@ impl MiddlewareKind {
         MiddlewareKind::BrowserCache,
         MiddlewareKind::Compress,
         MiddlewareKind::Errors,
+        MiddlewareKind::Cors,
     ];
 
     /// The field name in `middlewares`.
     pub fn name(self) -> &'static str {
         match self {
+            MiddlewareKind::IpDenylist => "ip_denylist",
             MiddlewareKind::IpAllowlist => "ip_allowlist",
             MiddlewareKind::Countries => "countries",
             MiddlewareKind::RateLimit => "rate_limit",
@@ -2364,13 +2381,15 @@ impl MiddlewareKind {
             MiddlewareKind::BrowserCache => "browser_cache",
             MiddlewareKind::Compress => "compress",
             MiddlewareKind::Errors => "errors",
+            MiddlewareKind::Cors => "cors",
         }
     }
 
     /// The phase of the request it runs in (see [`Route::pipeline`]).
     pub fn phase(self) -> Phase {
         match self {
-            MiddlewareKind::IpAllowlist
+            MiddlewareKind::IpDenylist
+            | MiddlewareKind::IpAllowlist
             | MiddlewareKind::Countries
             | MiddlewareKind::RateLimit
             | MiddlewareKind::LoginGuard
@@ -2388,7 +2407,9 @@ impl MiddlewareKind {
                 Phase::ResponseTransform
             }
             MiddlewareKind::Compress => Phase::Compression,
-            MiddlewareKind::SecurityHeaders | MiddlewareKind::Errors => Phase::Finish,
+            MiddlewareKind::SecurityHeaders | MiddlewareKind::Errors | MiddlewareKind::Cors => {
+                Phase::Finish
+            }
         }
     }
 }
@@ -2435,6 +2456,7 @@ impl Middlewares {
     /// Whether the middleware is set (whether or not it is disabled).
     pub fn has(&self, k: MiddlewareKind) -> bool {
         match k {
+            MiddlewareKind::IpDenylist => !self.ip_denylist.is_empty(),
             MiddlewareKind::IpAllowlist => !self.ip_allowlist.is_empty(),
             MiddlewareKind::Countries => self.countries.is_some(),
             MiddlewareKind::RateLimit => self.rate_limit.is_some(),
@@ -2454,11 +2476,13 @@ impl Middlewares {
             MiddlewareKind::BrowserCache => self.browser_cache.is_some(),
             MiddlewareKind::Compress => self.compress,
             MiddlewareKind::Errors => self.errors.is_some(),
+            MiddlewareKind::Cors => self.cors.is_some(),
         }
     }
 
     fn clear(&mut self, k: MiddlewareKind) {
         match k {
+            MiddlewareKind::IpDenylist => self.ip_denylist.clear(),
             MiddlewareKind::IpAllowlist => self.ip_allowlist.clear(),
             MiddlewareKind::Countries => self.countries = None,
             MiddlewareKind::RateLimit => self.rate_limit = None,
@@ -2478,6 +2502,7 @@ impl Middlewares {
             MiddlewareKind::BrowserCache => self.browser_cache = None,
             MiddlewareKind::Compress => self.compress = false,
             MiddlewareKind::Errors => self.errors = None,
+            MiddlewareKind::Cors => self.cors = None,
         }
     }
 
@@ -3608,6 +3633,25 @@ impl GatewayConfig {
                 }),
         );
         out.extend(forward_auth::warnings(self));
+        out.extend(cors::warnings(self));
+        // Every client looks like the balancer there, so the list would
+        // never match one.
+        for (i, r) in self.routes.iter().enumerate() {
+            if r.middlewares.runs(MiddlewareKind::IpDenylist)
+                && let Some(l) = self
+                    .listeners
+                    .iter()
+                    .find(|l| l.client_address_unknown && r.listeners.contains(&l.name))
+            {
+                out.push(ConfigError {
+                    path: format!("routes[{i}].middlewares.ip_denylist"),
+                    message: format!(
+                        "listener {} does not see its clients' addresses, so this list refuses nobody there",
+                        l.name
+                    ),
+                });
+            }
+        }
         for (i, r) in self.routes.iter().enumerate() {
             out.extend(order_warnings(
                 &r.middlewares,
@@ -3689,7 +3733,10 @@ fn order_warnings(m: &Middlewares, p: &str) -> Vec<ConfigError> {
         .into_iter()
         .filter(|k| {
             k.phase() > Phase::Access
-                && !matches!(k, MiddlewareKind::SecurityHeaders | MiddlewareKind::Errors)
+                && !matches!(
+                    k,
+                    MiddlewareKind::SecurityHeaders | MiddlewareKind::Errors | MiddlewareKind::Cors
+                )
         })
         .filter(|k| m.runs(*k))
         .map(|k| k.name())
@@ -5423,17 +5470,23 @@ impl Validator {
         if let Some(s) = &m.security_headers {
             self.security_headers(&format!("{p}.security_headers"), s);
         }
-        if m.ip_allowlist.len() > MAX_IP_ALLOWLIST {
-            self.err(
-                format!("{p}.ip_allowlist"),
-                format!("more than {MAX_IP_ALLOWLIST} entries"),
-            );
-        }
-        for (i, e) in m.ip_allowlist.iter().enumerate() {
-            if let Err(why) = parse_cidr(e) {
-                self.err(format!("{p}.ip_allowlist[{i}]"), why);
+        for (what, list) in [
+            ("ip_allowlist", &m.ip_allowlist),
+            ("ip_denylist", &m.ip_denylist),
+        ] {
+            if list.len() > MAX_IP_ALLOWLIST {
+                self.err(
+                    format!("{p}.{what}"),
+                    format!("more than {MAX_IP_ALLOWLIST} entries"),
+                );
+            }
+            for (i, e) in list.iter().enumerate() {
+                if let Err(why) = parse_cidr(e) {
+                    self.err(format!("{p}.{what}[{i}]"), why);
+                }
             }
         }
+        self.cors(&p, m);
         if let Some(rl) = &m.rate_limit {
             self.rate_limit(&format!("{p}.rate_limit"), rl);
         }

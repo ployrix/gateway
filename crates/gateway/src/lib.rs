@@ -34,6 +34,7 @@ pub use park::debug_parks;
 pub mod connection_workers;
 pub mod content;
 pub mod control;
+pub(crate) mod cors;
 #[cfg(feature = "dns-check")]
 pub mod dns_check;
 #[cfg(feature = "acme")]

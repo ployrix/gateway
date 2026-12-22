@@ -150,6 +150,16 @@ export function validateMatch(f: MatchForm): Record<string, string> {
 
 export interface MiddlewareForm {
   ips: string;
+  /** Refused addresses (`ip_denylist`). */
+  deny: string;
+  /** Which websites' scripts may read the answers (`cors`); lists one per line. */
+  cors_on: boolean;
+  cors_origins: string;
+  cors_methods: string;
+  cors_headers: string;
+  cors_expose: string;
+  cors_credentials: boolean;
+  cors_max_age: string;
   rl_on: boolean;
   rl_average: string;
   rl_burst: string;
@@ -261,6 +271,7 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
   const g = obj(m?.login_guard);
   const fa = obj(m?.forward_auth);
   const co = obj(m?.countries);
+  const cors = obj(m?.cors);
   const unknown = str(co ?? {}, 'unknown');
   const preset = str(c ?? {}, 'preset');
   const gp = str(g ?? {}, 'preset');
@@ -268,6 +279,15 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
   const bcPreset = str(bc ?? {}, 'preset');
   return {
     ips: strs(m ?? {}, 'ip_allowlist').join('\n'),
+    deny: strs(m ?? {}, 'ip_denylist').join('\n'),
+    cors_on: cors !== null,
+    cors_origins: strs(cors ?? {}, 'allow_origins').join('\n'),
+    // Absent is the gateway's default; an empty list is one of its own.
+    cors_methods: (Array.isArray(cors?.allow_methods) ? strs(cors, 'allow_methods') : ['GET', 'HEAD', 'POST']).join('\n'),
+    cors_headers: strs(cors ?? {}, 'allow_headers').join('\n'),
+    cors_expose: strs(cors ?? {}, 'expose_headers').join('\n'),
+    cors_credentials: cors?.allow_credentials === true,
+    cors_max_age: numStr(cors?.max_age_seconds),
     rl_on: rl !== null,
     rl_average: numStr(rl?.average),
     rl_burst: numStr(rl?.burst),
@@ -337,6 +357,17 @@ export function formToMiddlewares(original: Item | null, f: MiddlewareForm): Ite
   else if (!f.c_warm && f.cache_preset) warm = warmOrig && !strs(warmOrig, 'paths').length && !str(warmOrig, 'sitemap') ? warmOrig : { paths: [] };
   const out = merge(original, {
     ip_allowlist: optList(f.ips),
+    ip_denylist: optList(f.deny),
+    cors: f.cors_on
+      ? merge(obj(original?.cors), {
+          allow_origins: splitList(f.cors_origins),
+          allow_methods: splitList(f.cors_methods),
+          allow_headers: optList(f.cors_headers),
+          expose_headers: optList(f.cors_expose),
+          allow_credentials: f.cors_credentials ? true : undefined,
+          max_age_seconds: optNum(f.cors_max_age),
+        })
+      : undefined,
     rate_limit: f.rl_on ? merge(obj(original?.rate_limit), { average: optNum(f.rl_average), burst: optNum(f.rl_burst), period_seconds: optNum(f.rl_period), key: f.rl_key === 'ip' ? undefined : f.rl_key }) : undefined,
     redirect: f.redirect_on ? merge(obj(original?.redirect), { to: f.redirect_to.trim(), ...redirectFields(f.redirect_status) }) : undefined,
     basic_auth: f.users.length ? f.users.map((u) => ({ username: u.username.trim(), hash: u.hash })) : undefined,
@@ -430,14 +461,68 @@ export function validateForwardAuth(f: MiddlewareForm, c: { upstreams: readonly 
   return e;
 }
 
+/** Why the gateway would refuse an entry of `cors.allow_origins`, or null (crates/config `cors.rs`). */
+export function corsOriginProblem(origin: string): string | null {
+  if (origin === '*') return null;
+  if (origin === 'null') return "'null' is what any sandboxed page sends; name the real origins.";
+  const shape = `'${origin.slice(0, 80)}' is not an origin such as https://app.example.com or https://*.example.com.`;
+  const m = /^([a-z][a-z0-9+.-]*):\/\/(\[[0-9a-f:.]+\]|[a-z0-9*._-]+)(?::(\d{1,5}))?$/.exec(origin.toLowerCase());
+  const [, scheme = '', host = '', port] = m ?? [];
+  if (!m || origin.length > 300) return shape;
+  const web = scheme === 'http' || scheme === 'https';
+  if (port !== undefined && (Number(port) < 1 || Number(port) > 65_535 || port.startsWith('0'))) return shape;
+  if ((scheme === 'https' && port === '443') || (scheme === 'http' && port === '80')) return `Browsers leave out the default port: drop ':${port}'.`;
+  if (host.startsWith('[')) return web && ipProblem(host.slice(1, -1)) === null ? null : shape;
+  const wild = host.startsWith('*.');
+  const labels = (wild ? host.slice(2) : host).split('.');
+  if (labels.some((l) => !/^[a-z0-9_-]{1,63}$/.test(l))) return shape;
+  if (wild && (!web || labels.length < 2 || /^\d+$/.test(labels.at(-1) ?? ''))) return 'A wildcard needs http or https and a domain of at least two names (https://*.example.com).';
+  return null;
+}
+
+/** The gateway's rules for `cors`. */
+function validateCors(f: MiddlewareForm): Record<string, string> {
+  const e: Record<string, string> = {};
+  const twice = (l: string[]) => new Set(l.map((x) => x.toLowerCase())).size !== l.length;
+  const origins = splitList(f.cors_origins);
+  const bad = origins.map(corsOriginProblem).find(Boolean);
+  if (origins.length === 0) e.cors_origins = 'List the websites that may read this route, or * for any.';
+  else if (origins.length > 64) e.cors_origins = 'At most 64 origins.';
+  else if (bad) e.cors_origins = bad;
+  else if (origins.includes('*') && origins.length > 1) e.cors_origins = "'*' allows every website; list it alone.";
+  else if (origins.includes('*') && f.cors_credentials) e.cors_origins = "'*' cannot be used with cookies: every website could act as the signed-in visitor. Name the origins.";
+  else if (twice(origins)) e.cors_origins = 'An origin is listed twice.';
+  const methods = splitList(f.cors_methods);
+  const badMethod = methods.find((x) => x !== '*' && (!/^[A-Z]{1,32}$/.test(x) || x === 'CONNECT' || x === 'TRACE'));
+  if (methods.length > 16) e.cors_methods = 'At most 16 methods.';
+  else if (badMethod !== undefined) e.cors_methods = `'${badMethod.slice(0, 80)}' cannot be allowed; methods are in upper case, such as PUT.`;
+  else if (twice(methods)) e.cors_methods = 'A method is listed twice.';
+  const headers = splitList(f.cors_headers);
+  const expose = splitList(f.cors_expose);
+  for (const [key, list] of [['cors_headers', headers], ['cors_expose', expose]] as const) {
+    const name = list.find((h) => h !== '*' && !TOKEN.test(h));
+    if (list.length > 64) e[key] = 'At most 64 headers.';
+    else if (name !== undefined) e[key] = `'${name.slice(0, 80)}' is not an HTTP header name.`;
+    else if (twice(list)) e[key] = 'A header is listed twice.';
+  }
+  if (f.cors_credentials) {
+    for (const [key, list] of [['cors_methods', methods], ['cors_headers', headers], ['cors_expose', expose]] as const) if (list.includes('*')) e[key] = "Browsers do not read '*' as any when cookies are allowed; name them.";
+  }
+  if (f.cors_max_age.trim() !== '' && !isInt(f.cors_max_age, 0, 86_400)) e.cors_max_age = '0 to 86400 seconds (a day).';
+  const own = f.response_headers.find((r) => r.name.trim().toLowerCase().startsWith('access-control-'));
+  if (own) e.cors_on = `The response header ${own.name.trim()} is written by this policy; remove it from the list of response headers.`;
+  return e;
+}
+
 export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
   const e: Record<string, string> = {};
-  const ips = splitList(f.ips);
-  if (ips.length > 256) e.ips = 'At most 256 entries.';
-  else {
+  for (const [key, text] of [['ips', f.ips], ['deny', f.deny]] as const) {
+    const ips = splitList(text);
     const bad = ips.map(ipProblem).find(Boolean);
-    if (bad) e.ips = bad;
+    if (ips.length > 256) e[key] = 'At most 256 entries.';
+    else if (bad) e[key] = bad;
   }
+  if (f.cors_on) Object.assign(e, validateCors(f));
   if (f.rl_on) {
     if (!isInt(f.rl_average, 1, 1_000_000)) e.rl_average = 'Required: 1 to 1000000.';
     if (!isInt(f.rl_burst, 1, 1_000_000)) e.rl_burst = 'Required: 1 to 1000000.';
@@ -536,6 +621,7 @@ export function middlewareSummary(m: unknown): string {
   const map = (v: unknown) => isObject(v) && Object.keys(v).length > 0;
   // [kind as in `middlewares.disabled`, label, set on this route]
   const kinds: [string, string, boolean][] = [
+    ['ip_denylist', 'IP deny list', list(m.ip_denylist)],
     ['ip_allowlist', 'IP allow list', list(m.ip_allowlist)],
     ['rate_limit', 'rate limit', !!m.rate_limit],
     ['redirect', 'redirect', !!m.redirect],
@@ -550,6 +636,7 @@ export function middlewareSummary(m: unknown): string {
     ['countries', 'countries', !!m.countries],
     ['login_guard', 'login guard', !!m.login_guard],
     ['errors', 'error pages', !!m.errors],
+    ['cors', 'CORS', isObject(m.cors)],
     ['api_key', 'API key', isObject(m.api_key)],
     ['jwt', 'JWT', isObject(m.jwt)],
   ];

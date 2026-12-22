@@ -45,9 +45,12 @@ pub struct GeoCtx<'a> {
 pub struct CompiledMiddlewares {
     /// The access checks in the order they run (`order`), the first
     /// `access_len` of them.
-    access: [AccessStep; 5],
+    access: [AccessStep; 6],
     access_len: u8,
+    deny: Box<[(IpAddr, u8)]>,
     allow: Option<Box<[(IpAddr, u8)]>>,
+    /// The route's CORS policy (`cors`).
+    pub(crate) cors: Option<Box<crate::cors::Policy>>,
     countries: Option<CountryFilter>,
     /// The buckets outlive the snapshot while the route's limit stays as
     /// it is (`keep_rate_state`).
@@ -112,15 +115,16 @@ impl CompiledMiddlewares {
         if api.is_none() && m.uses_api_gateway() {
             return Err("this gateway was built without the API Gateway".into());
         }
+        let networks = |list: &[String]| {
+            list.iter()
+                .map(|e| parse_cidr(e))
+                .collect::<Result<Box<[_]>, _>>()
+        };
+        let deny = networks(&m.ip_denylist)?;
         let allow = if m.ip_allowlist.is_empty() {
             None
         } else {
-            Some(
-                m.ip_allowlist
-                    .iter()
-                    .map(|e| parse_cidr(e))
-                    .collect::<Result<Box<[_]>, _>>()?,
-            )
+            Some(networks(&m.ip_allowlist)?)
         };
         let countries = match (&m.countries, geo) {
             (None, _) => None,
@@ -148,12 +152,18 @@ impl CompiledMiddlewares {
                 .collect::<Result<Box<[_]>, String>>()
         };
         let order = m.access_order();
-        let mut access = [AccessStep::IpAllowlist; 5];
+        let mut access = [AccessStep::IpAllowlist; 6];
         access[..order.len()].copy_from_slice(&order);
         Ok(Some(Self {
             access,
             access_len: order.len() as u8,
+            deny,
             allow,
+            cors: m
+                .cors
+                .as_ref()
+                .map(|c| crate::cors::Policy::compile(c).map(Box::new))
+                .transpose()?,
             countries,
             rate: m
                 .rate_limit
@@ -251,27 +261,44 @@ impl CompiledMiddlewares {
             .then(|| status(StatusCode::SERVICE_UNAVAILABLE))
     }
 
-    /// Synchronous middleware checks (IP allowlist, GeoIP country filter,
-    /// rate limiter, login guard, redirects) with zero async state.
+    /// Synchronous middleware checks (IP lists, GeoIP country filter,
+    /// rate limiter, login guard, redirects, CORS preflight) with zero
+    /// async state.
     pub(crate) fn check_sync<B>(
         &self,
         req: &mut Request<B>,
         peer: IpAddr,
     ) -> Option<Response<Body>> {
         let peer = peer.to_canonical();
+        // Browsers follow no redirect of a preflight: it is answered here,
+        // by whatever refuses its client or by the policy.
+        let preflight = self
+            .cors
+            .as_deref()
+            .filter(|_| crate::cors::preflight(req.method(), req.headers()).is_some());
         for step in &self.access[..usize::from(self.access_len)] {
             let refused = match step {
+                AccessStep::IpDenylist => self.check_deny(peer),
                 AccessStep::IpAllowlist => self.check_allow(peer),
                 AccessStep::Countries => self.check_countries(peer),
                 AccessStep::RateLimit => self.check_rate(peer),
                 AccessStep::LoginGuard => self.check_guard(req, peer),
+                AccessStep::Redirect if preflight.is_some() => None,
                 AccessStep::Redirect => self.check_redirect(req),
             };
             if refused.is_some() {
                 return refused;
             }
         }
-        None
+        preflight.map(|p| p.answer(req.headers()))
+    }
+
+    #[inline]
+    fn check_deny(&self, peer: IpAddr) -> Option<Response<Body>> {
+        self.deny
+            .iter()
+            .any(|(net, bits)| in_network(peer, *net, *bits))
+            .then(|| status(StatusCode::FORBIDDEN))
     }
 
     #[inline]
@@ -399,7 +426,11 @@ impl CompiledMiddlewares {
             // The access checks `check_sync` runs.
             access: _,
             access_len: _,
+            deny: _,
             allow: _,
+            // Preflights are answered by `check_sync`, headers are set by
+            // `proxy::route_tail`.
+            cors: _,
             countries: _,
             rate: _,
             redirect: _,

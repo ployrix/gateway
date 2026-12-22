@@ -258,7 +258,36 @@ impl Router {
     }
 
     /// `host` must already be normalized by [`crate::host::normalize`].
+    ///
+    /// A CORS preflight belongs to the route of the request it asks about:
+    /// with a policy, that route answers it (`OPTIONS` need not be among
+    /// its methods, and never reaches its action). No other route's policy
+    /// may, or a wide one would permit requests to a route that has none.
     pub fn find(
+        &self,
+        host: &str,
+        method: &http::Method,
+        path: &str,
+        headers: &http::HeaderMap,
+    ) -> Option<&Arc<CompiledRoute>> {
+        let has_policy =
+            |r: &&Arc<CompiledRoute>| r.middlewares.as_ref().is_some_and(|m| m.cors.is_some());
+        if let Some(asked) = crate::cors::preflight(method, headers) {
+            if let Some(r) = http::Method::from_bytes(asked)
+                .ok()
+                .and_then(|m| self.find_for(host, &m, path, headers))
+                .filter(has_policy)
+            {
+                return Some(r);
+            }
+            return self
+                .find_for(host, method, path, headers)
+                .filter(|r| !has_policy(r));
+        }
+        self.find_for(host, method, path, headers)
+    }
+
+    fn find_for(
         &self,
         host: &str,
         method: &http::Method,

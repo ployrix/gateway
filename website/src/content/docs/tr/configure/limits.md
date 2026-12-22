@@ -64,6 +64,14 @@ Birçok ziyaretçi tek bir adresi paylaşıyorsa (bir ofis, bir mobil ağ ya da 
 
 Adreslerin ya da aralıkların (CIDR) listesi. Diğer istemciler `403` alır. İstemci adresi `trusted_proxies` ayarına bağlıdır: bkz. [Güvenlik ayarları](/tr/configure/security/).
 
+## IP engelleme listesi
+
+```json
+"middlewares": {"ip_denylist": ["198.51.100.7", "203.0.113.128/25"]}
+```
+
+Bu istemciler, izin listesinde olsalar bile `403` alır. Tek tek adresleri dışarıda tutmak için kullanın; bütün bir ülke için [ülke filtresi](/tr/configure/security/#ülke-filtresi) vardır.
+
 ## Bağlantı ve istek sınırları
 
 Bunları üst düzey `limits` nesnesi altında ayarlayın. Tüm gateway'e uygulanırlar.

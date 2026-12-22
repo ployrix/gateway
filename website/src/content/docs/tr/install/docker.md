@@ -121,6 +121,7 @@ Tüm etiketler `ployrix.gateway.` ile başlar. Adlar küçük harflidir ve alt �
 | `network` | Kapsayıcıya ulaşılacak Docker ağı. Varsayılan: `--docker-network`, yoksa kapsayıcının tek ağı. |
 | `compress` | `true` sıkıştırmayı açar. |
 | `allow` | İçeri izin verilen, virgülle ayrılmış IP'ler veya CIDR'ler. Varsayılan: herkes. |
+| `deny` | `allow` listesinde olsa bile `403` ile reddedilen, virgülle ayrılmış IP'ler veya CIDR'ler. |
 | `rate_limit` | İstemci başına `<saniyede>` veya `<saniyede>/<burst>`. |
 | `basic_auth` | Virgülle ayrılmış `user:<bcrypt hash>`. Compose'da her `$` işaretini `$$` olarak yazın. |
 | `request_headers.<Name>`, `response_headers.<Name>` | Atanacak değer. Boş değer başlığı kaldırır. |

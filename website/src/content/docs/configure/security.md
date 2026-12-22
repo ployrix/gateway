@@ -120,6 +120,28 @@ The output is the hash only. Use basic auth only over HTTPS: the browser sends t
 
 `middlewares.forward_auth` asks Authelia, Authentik or a similar service about every request. Only its yes lets the request on. If the service is down, the route is closed, not open. Step by step: [Protect a login page](/guides/protect-login/#optional-single-sign-on-with-authelia-or-authentik). All fields: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#forward_auth).
 
+## CORS: let another website read a route
+
+A browser does not let a script on `https://app.example.com` read answers from `https://api.example.com` unless the API allows it. `cors` gives that permission:
+
+```json
+"middlewares": {
+  "cors": {
+    "allow_origins": ["https://app.example.com"],
+    "allow_methods": ["GET", "POST", "PUT", "DELETE"],
+    "allow_headers": ["Content-Type", "Authorization"],
+    "allow_credentials": true
+  }
+}
+```
+
+- `https://*.example.com` allows every subdomain. `*` alone allows any website, but not together with `allow_credentials` (cookies).
+- The gateway answers the browser's preflight request (`OPTIONS`) itself, so it works on routes with authentication too.
+- The application's own CORS headers are replaced. Set the policy in one place.
+- CORS is no protection. It tells browsers who may read; requests from other websites still reach your application.
+
+All fields: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#cors).
+
 ## Country filter
 
 `middlewares.countries` allows or blocks by country. It needs the top-level `geoip` section with a MaxMind DB country database. Blocked clients get `403`. Details: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#countries).

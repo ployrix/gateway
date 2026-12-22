@@ -121,6 +121,7 @@ All labels start with `ployrix.gateway.`. Names are lower case with underscores.
 | `network` | The Docker network to reach the container on. Default: `--docker-network`, else its only network. |
 | `compress` | `true` turns on compression. |
 | `allow` | Comma-separated IPs or CIDRs allowed in. Default: everyone. |
+| `deny` | Comma-separated IPs or CIDRs refused with `403`, even if `allow` has them. |
 | `rate_limit` | `<per second>` or `<per second>/<burst>` per client. |
 | `basic_auth` | Comma-separated `user:<bcrypt hash>`. In Compose write each `$` as `$$`. |
 | `request_headers.<Name>`, `response_headers.<Name>` | The value to set. An empty value removes the header. |

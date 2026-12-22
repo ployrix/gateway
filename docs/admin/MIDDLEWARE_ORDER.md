@@ -9,7 +9,8 @@ is what the gateway runs.
 | # | Phase | What runs | Can be reordered |
 |---|---|---|---|
 | 1 | Connection | header and body limits, `X-Forwarded-*` from `trusted_proxies` only, memory shedding | no |
-| 2 | Access | `ip_allowlist`, `countries`, `rate_limit` (by address), `login_guard`, `redirect` | **yes** (`order`) |
+| 2 | Access | `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit` (by address), `login_guard`, `redirect` | **yes** (`order`) |
+| | | CORS preflights of a route with `cors` are answered here, after these checks; a `redirect` is skipped for them | no |
 | 3 | Authentication | `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`; or `forward_auth` alone | no |
 | 4 | Authorization | scopes of the caller, `rate_limit` by consumer or key, `quota` | no |
 | 5 | Limits | the route's and the tenant's in-flight limits (`limits`) | no |
@@ -18,7 +19,7 @@ is what the gateway runs.
 | 8 | Upstream | the WAF hop (`waf`), then the action (forward with `retry` and `mirror`, static files, PHP, AI, a fixed answer) | no |
 | 9 | Response | `response_headers`, `browser_cache` | no |
 | 10 | Compression | `compress` | no |
-| 11 | Finish | error pages, security headers (last, so they cover the gateway's own refusals), access log | no |
+| 11 | Finish | error pages, `cors` headers, security headers (last, so they cover the gateway's own refusals), access log | no |
 
 A route behind the WAF cannot have a `mirror`: copies are sent before the WAF judges the request, so a blocked attack would still reach the mirror. Validation refuses the combination.
 
@@ -39,7 +40,7 @@ WAF and the cache keep a fixed place:
   it counts after authentication and cannot be ordered among the access
   checks.
 
-`order` accepts only `ip_allowlist`, `countries`, `rate_limit`,
+`order` accepts only `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`,
 `login_guard` and `redirect`; anything else (`basic_auth`, `waf`, `cache`,
 ...) does not parse.
 
@@ -54,7 +55,7 @@ WAF and the cache keep a fixed place:
 ```
 
 Listed checks run first, in the order given; checks that are set but not
-listed follow in the canonical order (`ip_allowlist`, `countries`,
+listed follow in the canonical order (`ip_denylist`, `ip_allowlist`, `countries`,
 `rate_limit`, `login_guard`, `redirect`). Every entry must be set on the
 route and not switched off, and may appear once. The result is
 deterministic: the same document always runs the same order.

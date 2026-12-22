@@ -120,6 +120,28 @@ htpasswd -nbB admin 'your password' | cut -d: -f2
 
 `middlewares.forward_auth`, her isteği Authelia, Authentik ya da benzeri bir servise sorar. İstek yalnızca servis izin verirse geçer. Servis çalışmıyorsa route açık değil, kapalı kalır. Adım adım: [Giriş sayfasını koruma](/tr/guides/protect-login/#authelia-ya-da-authentik-ile-tek-oturum-açma-isteğe-bağlı). Tüm alanlar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#forward_auth).
 
+## CORS: başka bir sitenin route'u okumasına izin vermek
+
+Tarayıcı, `https://app.example.com` üzerindeki bir betiğin `https://api.example.com` cevaplarını okumasına, API izin vermedikçe engel olur. Bu izni `cors` verir:
+
+```json
+"middlewares": {
+  "cors": {
+    "allow_origins": ["https://app.example.com"],
+    "allow_methods": ["GET", "POST", "PUT", "DELETE"],
+    "allow_headers": ["Content-Type", "Authorization"],
+    "allow_credentials": true
+  }
+}
+```
+
+- `https://*.example.com` bütün alt alan adlarına izin verir. Tek başına `*` her siteye izin verir, ama `allow_credentials` (çerezler) ile birlikte kullanılamaz.
+- Tarayıcının ön isteğini (`OPTIONS`) gateway kendisi cevaplar; bu yüzden kimlik doğrulaması olan route'larda da çalışır.
+- Uygulamanın kendi CORS başlıklarının yerine bunlar geçer. Kuralı tek yerde tutun.
+- CORS bir koruma değildir. Tarayıcıya kimin okuyabileceğini söyler; başka sitelerden gelen istekler uygulamanıza yine ulaşır.
+
+Bütün alanlar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#cors).
+
 ## Ülke filtresi
 
 `middlewares.countries` ülkeye göre izin verir ya da engeller. Bir MaxMind DB ülke veritabanıyla üst düzey `geoip` bölümünü gerektirir. Engellenen istemciler `403` alır. Ayrıntılar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#countries).

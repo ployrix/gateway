@@ -76,6 +76,10 @@
     <textarea id="mw-ips" class="input mono h-20" bind:value={f.ips} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.ips}></textarea>
   </Field>
 
+  <Field id="mw-deny" label="IP deny list" error={errors.deny} hint="One address or CIDR range per line. These clients get 403, even if the allow list has them.">
+    <textarea id="mw-deny" class="input mono h-20" bind:value={f.deny} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.deny}></textarea>
+  </Field>
+
   <section class="flex flex-col gap-2.5" aria-label="Countries">
     <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.co_on} /> Filter by country</label>
     {#if f.co_on}
@@ -183,6 +187,33 @@
 
   <RowsEditor bind:rows={f.request_headers} errors={errors} prefix="req" legend="Request headers" hint="Set on the request sent upstream. An empty value removes the header." />
   <RowsEditor bind:rows={f.response_headers} errors={errors} prefix="res" legend="Response headers" hint="Set on the response sent to the client. An empty value removes the header." />
+
+  <section class="flex flex-col gap-2.5" aria-label="CORS">
+    <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.cors_on} /> Let scripts of other websites read this route (CORS)</label>
+    {#if f.cors_on}
+      {#if errors.cors_on}<p class="field-error" role="alert">{errors.cors_on}</p>{/if}
+      <Field id="mw-cors-origins" label="Allowed websites" error={errors.cors_origins} hint="One origin per line: https://app.example.com, or https://*.example.com for every subdomain. * alone: any website.">
+        <textarea id="mw-cors-origins" class="input mono h-20" bind:value={f.cors_origins} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cors_origins}></textarea>
+      </Field>
+      <div>
+        <label class="flex items-center gap-2"><input type="checkbox" bind:checked={f.cors_credentials} /> Allow cookies and other credentials</label>
+        <p class="field-hint">Scripts of the websites above can then act as the signed-in visitor.</p>
+      </div>
+      <div class="grid gap-3.5 sm:grid-cols-2">
+        <Field id="mw-cors-methods" label="Methods" error={errors.cors_methods} hint="One per line.">
+          <textarea id="mw-cors-methods" class="input mono h-20" bind:value={f.cors_methods} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cors_methods}></textarea>
+        </Field>
+        <Field id="mw-cors-headers" label="Request headers" error={errors.cors_headers} hint="One per line, such as Content-Type or Authorization.">
+          <textarea id="mw-cors-headers" class="input mono h-20" bind:value={f.cors_headers} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cors_headers}></textarea>
+        </Field>
+        <Field id="mw-cors-expose" label="Readable response headers" error={errors.cors_expose} hint="Besides the basic ones. One per line.">
+          <textarea id="mw-cors-expose" class="input mono h-20" bind:value={f.cors_expose} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.cors_expose}></textarea>
+        </Field>
+        <Field id="mw-cors-age" label="Browsers remember this for (s)" error={errors.cors_max_age} hint="Empty: 600."><input id="mw-cors-age" class="input mono" inputmode="numeric" bind:value={f.cors_max_age} autocomplete="off" aria-invalid={!!errors.cors_max_age} /></Field>
+      </div>
+      <p class="text-xs text-muted">The gateway answers the browser's preflight request itself and replaces the application's own CORS headers. CORS is no protection: requests from other websites still reach the application.</p>
+    {/if}
+  </section>
 
   <Field id="mw-sh" label="Security headers" error={errors.security_headers} hint={shHint}>
     <select id="mw-sh" class="input sm:max-w-md" bind:value={f.sh_profile}>

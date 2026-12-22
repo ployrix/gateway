@@ -1125,19 +1125,21 @@ pub enum MwKind {
     Redirect,
     BasicAuth,
     IpAllowlist,
+    IpDenylist,
     Compress,
     Cache,
     Waf,
 }
 
 impl MwKind {
-    pub const ALL: [MwKind; 9] = [
+    pub const ALL: [MwKind; 10] = [
         MwKind::RateLimit,
         MwKind::ResponseHeaders,
         MwKind::RequestHeaders,
         MwKind::Redirect,
         MwKind::BasicAuth,
         MwKind::IpAllowlist,
+        MwKind::IpDenylist,
         MwKind::Compress,
         MwKind::Cache,
         MwKind::Waf,
@@ -1151,6 +1153,7 @@ impl MwKind {
             MwKind::Redirect => "redirect",
             MwKind::BasicAuth => "basic_auth",
             MwKind::IpAllowlist => "ip_allowlist",
+            MwKind::IpDenylist => "ip_denylist",
             MwKind::Compress => "compress",
             MwKind::Cache => "cache",
             MwKind::Waf => "waf",
@@ -1192,6 +1195,7 @@ impl MwKind {
                 "Password (8-72 characters; hashed by the API, never shown)",
             ],
             MwKind::IpAllowlist => &["Allowed addresses or CIDR ranges (comma-separated)"],
+            MwKind::IpDenylist => &["Refused addresses or CIDR ranges (comma-separated)"],
             MwKind::Compress => &[],
             MwKind::Cache => &[
                 "Preset: none, wordpress or woocommerce",
@@ -1220,7 +1224,7 @@ impl MwKind {
 
 /// Fields of the middleware builder's first step.
 pub const MW_PICK_FIELDS: [&str; 2] = [
-    "Middleware: rate_limit, response_headers, request_headers, redirect, basic_auth, ip_allowlist, compress, cache or waf",
+    "Middleware: rate_limit, response_headers, request_headers, redirect, basic_auth, ip_allowlist, ip_denylist, compress, cache or waf",
     "Remove it: yes or no",
 ];
 
@@ -1272,8 +1276,8 @@ pub fn middleware_values(doc: &Value, id: &str, kind: MwKind) -> Result<Vec<Stri
             vec![rd["to"].as_str().unwrap_or_default().to_owned(), status]
         }
         MwKind::BasicAuth => vec![String::new(), String::new()],
-        MwKind::IpAllowlist => vec![
-            arr(&m["ip_allowlist"])
+        MwKind::IpAllowlist | MwKind::IpDenylist => vec![
+            arr(&m[kind.name()])
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(", "),
@@ -1382,12 +1386,12 @@ pub fn with_middleware(
             }
             m.insert("basic_auth".into(), Value::Array(users));
         }
-        MwKind::IpAllowlist => {
+        MwKind::IpAllowlist | MwKind::IpDenylist => {
             let list = csv_list(get(fields, 0));
             if list.is_empty() {
-                remove_middleware(route, "ip_allowlist");
+                remove_middleware(route, kind.name());
             } else {
-                middlewares_mut(route).insert("ip_allowlist".into(), json!(list));
+                middlewares_mut(route).insert(kind.name().into(), json!(list));
             }
         }
         MwKind::Compress => {

@@ -396,6 +396,7 @@ where
     let origin = id.origin();
     let head = req.method() == Method::HEAD;
     let https = proxy::route_https(route, origin, req.headers(), conn);
+    let cors = crate::cors::ask(route, req.headers());
     let mut answer: proxy::Outcome<'_> = 'route: {
         // `on_route`.
         let entered = match proxy::route_entry(&mut req, conn, origin.ip, snap, route) {
@@ -582,7 +583,7 @@ where
         )
     };
     // `route_and_forward`, `handle_ref`.
-    proxy::route_tail(&mut answer.0, route, https);
+    proxy::route_tail(&mut answer.0, route, https, cors);
     proxy::hold_slot(&mut answer.0, slot);
     let resp = proxy::conclude(
         answer,

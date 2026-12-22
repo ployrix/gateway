@@ -16,6 +16,7 @@
 //! | `health_path` | active health check path |
 //! | `compress` | `true` |
 //! | `allow` | comma-separated IPs or CIDRs allowed; others get 403 |
+//! | `deny` | comma-separated IPs or CIDRs refused with 403, those `allow` names among them |
 //! | `rate_limit` | `<average>` or `<average>/<burst>` requests per second |
 //! | `basic_auth` | comma-separated `user:bcrypt-hash` |
 //! | `request_headers.<Name>` / `response_headers.<Name>` | header value (empty removes it) |
@@ -102,6 +103,7 @@ pub struct Site {
     pub health_path: Option<String>,
     pub compress: bool,
     pub allow: Vec<String>,
+    pub deny: Vec<String>,
     pub rate_limit: Option<(u32, u32)>,
     pub basic_auth: Vec<(String, String)>,
     pub request_headers: BTreeMap<String, String>,
@@ -209,6 +211,7 @@ fn parse(ours: &[(&str, &str)]) -> Result<Site, String> {
         health_path: None,
         compress: false,
         allow: Vec::new(),
+        deny: Vec::new(),
         rate_limit: None,
         basic_auth: Vec::new(),
         request_headers: BTreeMap::new(),
@@ -341,6 +344,7 @@ fn parse(ours: &[(&str, &str)]) -> Result<Site, String> {
             },
             "cache.ttl" => ttl = Some(duration(key, v)?),
             "allow" => s.allow = list(key, v, MAX_LIST)?,
+            "deny" => s.deny = list(key, v, MAX_LIST)?,
             "rate_limit" => {
                 let (a, b) = v.split_once('/').unwrap_or((v, v));
                 let n = |x: &str| x.trim().parse::<u32>().ok().filter(|n| *n > 0);
@@ -573,6 +577,7 @@ mod tests {
             ("ployrix.gateway.priority", "5"),
             ("ployrix.gateway.compress", "true"),
             ("ployrix.gateway.allow", "10.0.0.0/8, 192.168.1.1"),
+            ("ployrix.gateway.deny", "10.1.0.0/16"),
             ("ployrix.gateway.rate_limit", "100/200"),
             ("ployrix.gateway.health_path", "/health"),
             ("ployrix.gateway.request_headers.X-Env", "prod"),
@@ -585,6 +590,7 @@ mod tests {
             (Some(8080), "/api", true)
         );
         assert_eq!(s.allow, ["10.0.0.0/8", "192.168.1.1"]);
+        assert_eq!(s.deny, ["10.1.0.0/16"]);
         assert_eq!(s.rate_limit, Some((100, 200)));
         assert_eq!(s.request_headers["x-env"], "prod");
         assert!(https(&s));

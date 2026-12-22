@@ -99,6 +99,8 @@ pub struct Mw {
     pub request_headers: BTreeMap<String, String>,
     pub response_headers: BTreeMap<String, String>,
     pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub cors: Option<ployrix_gateway_config::Cors>,
     pub compress: bool,
     /// Username and bcrypt hash.
     pub basic_auth: Vec<(String, String)>,
@@ -703,8 +705,27 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             if !loc.mw.request_headers.is_empty() {
                 mw.insert("request_headers".into(), json!(loc.mw.request_headers));
             }
-            if !loc.mw.response_headers.is_empty() {
-                mw.insert("response_headers".into(), json!(loc.mw.response_headers));
+            let mut response_headers = loc.mw.response_headers.clone();
+            if loc.mw.cors.is_some() {
+                let before = response_headers.len();
+                response_headers
+                    .retain(|k, _| !k.to_ascii_lowercase().starts_with("access-control-"));
+                if response_headers.len() < before {
+                    imp.skip(
+                        loc.at.clone(),
+                        "Access-Control response headers".to_owned(),
+                        "the route's CORS policy writes these headers",
+                    );
+                }
+            }
+            if !response_headers.is_empty() {
+                mw.insert("response_headers".into(), json!(response_headers));
+            }
+            if !loc.mw.deny.is_empty() {
+                mw.insert("ip_denylist".into(), json!(loc.mw.deny));
+            }
+            if let Some(c) = &loc.mw.cors {
+                mw.insert("cors".into(), json!(c));
             }
             if !loc.mw.allow.is_empty() {
                 mw.insert("ip_allowlist".into(), json!(loc.mw.allow));

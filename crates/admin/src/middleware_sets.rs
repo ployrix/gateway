@@ -17,9 +17,10 @@ use ployrix_gateway_config::{GatewayConfig, Middlewares};
 use serde_json::{Map, Value};
 
 /// Fields a set may carry, with their labels. Access checks (address
-/// allow-list, countries, rate limit) run before anything else; the
+/// deny-list and allow-list, countries, rate limit) run before anything else; the
 /// gateway's order is fixed and a set cannot change it.
-pub const FIELDS: [(&str, &str); 11] = [
+pub const FIELDS: [(&str, &str); 13] = [
+    ("ip_denylist", "Client address deny-list"),
     ("ip_allowlist", "Client address allow-list"),
     ("countries", "Countries"),
     ("login_guard", "Login guard"),
@@ -31,6 +32,7 @@ pub const FIELDS: [(&str, &str); 11] = [
     ("browser_cache", "Browser cache"),
     ("compress", "Compression"),
     ("errors", "Error pages"),
+    ("cors", "CORS policy"),
 ];
 
 /// Most sets a panel keeps.

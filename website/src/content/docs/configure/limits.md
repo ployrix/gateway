@@ -64,6 +64,14 @@ If many visitors share one address (an office, a mobile network, or a proxy that
 
 A list of addresses or ranges (CIDR). Other clients get `403`. The client address depends on `trusted_proxies`: see [Security settings](/configure/security/).
 
+## IP deny list
+
+```json
+"middlewares": {"ip_denylist": ["198.51.100.7", "203.0.113.128/25"]}
+```
+
+These clients get `403`, even if the allow list has them. Use it to shut out single addresses; for whole countries there is the [country filter](/configure/security/#country-filter).
+
 ## Connection and request limits
 
 Set these under the top-level `limits` object. They apply to the whole gateway.

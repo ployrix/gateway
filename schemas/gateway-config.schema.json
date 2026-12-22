@@ -204,6 +204,7 @@
       "description": "A check of a route's access phase (see [`Middlewares::order`]). Each\none either lets the request on or answers it (403, 429, a redirect)\nwithout serving content, so no order can expose what a later phase\nprotects.",
       "type": "string",
       "enum": [
+        "ip_denylist",
         "ip_allowlist",
         "countries",
         "rate_limit",
@@ -1370,6 +1371,60 @@
         "name"
       ]
     },
+    "Cors": {
+      "description": "The route's CORS policy. The gateway answers preflight requests itself\nand writes the `Access-Control-*` headers of every answer; the\napplication's own are replaced. It tells browsers what other websites\nmay read and is no access control: requests are not refused by it.",
+      "type": "object",
+      "properties": {
+        "allow_credentials": {
+          "description": "Requests may carry cookies and other credentials. Not with `*`.",
+          "type": "boolean"
+        },
+        "allow_headers": {
+          "description": "Request headers allowed, such as `Content-Type` and\n`Authorization`. `*` allows any but `Authorization`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow_methods": {
+          "description": "Methods allowed besides what browsers always send; `*` allows any.",
+          "type": "array",
+          "default": [
+            "GET",
+            "HEAD",
+            "POST"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "allow_origins": {
+          "description": "Websites allowed: an origin (`https://app.example.com`), every\nsubdomain (`https://*.example.com`, any depth, not `example.com`\nitself), or `*` alone for any website.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expose_headers": {
+          "description": "Response headers scripts may read besides the basic ones.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_age_seconds": {
+          "description": "How long browsers may keep a preflight answer (0-86400, default\n600).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 600,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "allow_origins"
+      ]
+    },
     "Countries": {
       "description": "Country filter of a route. The client address is the one the IP allow\nlist sees (the connection's peer, or the address a trusted proxy\nforwarded). `deny` wins; with a non-empty `allow` only those countries\npass. Private, loopback and unlisted addresses have no country and\nfollow `unknown`.",
       "type": "object",
@@ -2374,6 +2429,7 @@
       "description": "A route middleware, by its field name.",
       "type": "string",
       "enum": [
+        "ip_denylist",
         "ip_allowlist",
         "countries",
         "rate_limit",
@@ -2392,7 +2448,8 @@
         "security_headers",
         "browser_cache",
         "compress",
-        "errors"
+        "errors",
+        "cors"
       ]
     },
     "Middlewares": {
@@ -2441,6 +2498,17 @@
         "compress": {
           "description": "Compress text-like responses with Brotli or gzip. Off by default:\na page that reflects input next to a secret can leak the secret\nthrough its compressed size (BREACH).",
           "type": "boolean"
+        },
+        "cors": {
+          "description": "Which websites' scripts may read this route's answers.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Cors"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "countries": {
           "description": "Allow or block clients by country (needs the top-level `geoip`);\nrefused clients get 403.",
@@ -2500,6 +2568,13 @@
             "type": "string"
           }
         },
+        "ip_denylist": {
+          "description": "Client addresses or CIDR ranges refused with 403, the allow list's\namong them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "jwt": {
           "description": "Require a JWT of an `api_gateway.jwt_providers` issuer.",
           "anyOf": [
@@ -2534,7 +2609,7 @@
           ]
         },
         "order": {
-          "description": "The order of the route's access checks, which answer from the\nclient's address and the request line before anything else runs.\nListed checks run first, in this order; the others follow in the\ncanonical order (`ip_allowlist`, `countries`, `rate_limit`,\n`login_guard`, `redirect`). Authentication, authorization, quotas,\nlimits, the cache, the WAF and the upstream always follow, in a\nfixed order no setting changes.",
+          "description": "The order of the route's access checks, which answer from the\nclient's address and the request line before anything else runs.\nListed checks run first, in this order; the others follow in the\ncanonical order (`ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`,\n`login_guard`, `redirect`). Authentication, authorization, quotas,\nlimits, the cache, the WAF and the upstream always follow, in a\nfixed order no setting changes.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/AccessStep"

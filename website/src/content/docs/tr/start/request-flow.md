@@ -91,7 +91,7 @@ Rotanın middleware'leri sabit bir sırayla çalışır. İsteği reddeden bir d
 | Aşama | Ne çalışır | Tipik ret |
 |---|---|---|
 | Bağlantı | Başlık ve gövde sınırları, yalnızca güvenilen vekillerden gelen `X-Forwarded-*`. | `431`, `413`, `408` |
-| Erişim | `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, yönlendirme |
+| Erişim | `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, yönlendirme |
 | Kimlik doğrulama | `basic_auth`, sonra `api_key`, `jwt`, `introspection`, `oidc`'den biri; ya da tek başına `forward_auth` | `401`, giriş sayfasına yönlendirme |
 | Yetkilendirme | Kapsamlar, kotalar, tüketiciye göre hız sınırları | `403`, `429` |
 | Sınırlar | Rotanın ve tenant'ın eşzamanlı istek sınırları | `503` |
@@ -100,7 +100,7 @@ Rotanın middleware'leri sabit bir sırayla çalışır. İsteği reddeden bir d
 | Upstream | Önce WAF, sonra eylem. | WAF'tan `403` |
 | Cevap | `response_headers`, `browser_cache` | |
 | Sıkıştırma | `compress` | |
-| Bitiş | Hata sayfaları, güvenlik başlıkları, erişim günlüğü | |
+| Bitiş | Hata sayfaları, `cors` başlıkları, güvenlik başlıkları, erişim günlüğü | |
 
 Yalnızca erişim denetimlerinin sırası (`order` ile) değiştirilebilir. Geri kalanlar bilerek yerinde durur: örneğin kimlik doğrulama her zaman önbellekten önce gelir; böylece önbellekteki bir sayfa görmeye hakkı olmayan birine verilmez. Tam tablo: [MIDDLEWARE_ORDER.md](https://github.com/ployrix/gateway/blob/main/docs/admin/MIDDLEWARE_ORDER.md).
 

@@ -55,6 +55,7 @@ Only containers with `ployrix.gateway.enable=true` are read. Every other `ployri
 | `health_path` | active health check path, e.g. `/healthz` | passive checks only |
 | `compress` | `true` | `false` |
 | `allow` | comma-separated IPs or CIDRs allowed in | everyone |
+| `deny` | comma-separated IPs or CIDRs refused with 403, even if `allow` has them | nobody |
 | `rate_limit` | `<per second>` or `<per second>/<burst>` per client | none |
 | `basic_auth` | comma-separated `user:<bcrypt hash>` (in Compose write `$` as `$$`) | none |
 | `request_headers.<Name>` / `response_headers.<Name>` | value to set (empty removes) | none |

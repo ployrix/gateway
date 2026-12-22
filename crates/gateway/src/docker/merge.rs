@@ -370,6 +370,9 @@ fn add(doc: &Value, svc: &Service<'_>, s: &Settings) -> Result<Value, String> {
     if site.compress {
         mw.insert("compress".into(), json!(true));
     }
+    if !site.deny.is_empty() {
+        mw.insert("ip_denylist".into(), json!(site.deny));
+    }
     if !site.allow.is_empty() {
         mw.insert("ip_allowlist".into(), json!(site.allow));
     }

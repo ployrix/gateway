@@ -20,10 +20,9 @@ The long-term roadmap below is built in this order. A release does not wait for 
 
 Not in the gateway today, planned before steps 6 and 7 go on, in this order:
 
-1. CORS policies and IP deny lists (allow lists exist).
-2. Client certificates (mutual TLS) on site listeners; today only the admin connection has them.
-3. Sticky sessions by cookie; today a client can only be kept on a target by its address (`consistent_hash`).
-4. Routing by query parameter.
+1. Client certificates (mutual TLS) on site listeners; today only the admin connection has them.
+2. Sticky sessions by cookie; today a client can only be kept on a target by its address (`consistent_hash`).
+3. Routing by query parameter.
 
 Performance gate for every step: `scripts/bench.sh` against the round-3 baseline (BENCHMARKS.md). A disabled module must cost nothing measurable on the plain proxy path.
 
@@ -96,7 +95,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 - Per-consumer quotas — have, local (per consumer, key and route; minute/hour/day/month; day and month counters persisted; ADR G0011); cluster-wide later (ADR G0010). Per-endpoint rate limiting — have (per route by address, consumer, key or subject; per consumer on every route).
 - Request and response transformations — partial (path rewrites, header set and remove; no body transformations). Header transformations — have.
 - Request schema validation, response schema validation — missing.
-- Request size limits — have (`limits.max_request_body_bytes`, header count). CORS policies — missing.
+- Request size limits — have (`limits.max_request_body_bytes`, header count). CORS policies — have (ADR G0015).
 - API usage and error analytics — have (per route, consumer and key: status classes, latency percentiles, top errors, last hour and day in memory; admin and panel API; Prometheus with an opt-in consumer label). Long-term storage — missing.
 - Deprecation management — missing. Endpoint health monitoring — have (active and passive health per upstream).
 - Developer portal (documentation, interactive OpenAPI, credentials, usage, authentication instructions, code examples, versions; optional and separately configured) — missing.
@@ -115,7 +114,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 **7. WAF** — missing in the gateway; ADR G0009 decides to reuse Ployrix's Coraza + OWASP CRS 4.25.2 engine as an optional hop, not a new engine. Detection of SQL injection, XSS, path traversal, LFI/RFI, malicious patterns, protocol anomalies, suspicious headers, body abuse, bots and known vulnerable endpoints; detection-only and blocking modes, rule groups, custom rules, exclusions, per-route and per-tenant policies, inspection limits, severity, anomaly scoring, rule versions, false-positive investigation, rule updates: these exist in Ployrix's WAF (CRS plus typed exclusions), none in the gateway. No claim of full CRS compatibility without conformance tests.
 
 **8. Advanced traffic protection**
-- IP allow lists — have; deny lists — missing; CIDR policies — have (allow lists).
+- IP allow and deny lists — have; CIDR policies — have.
 - Country filtering — have (MaxMind DB format; monthly DB-IP updates in the panel). ASN filtering — missing. IP reputation — missing.
 - User-agent policies — missing. Login brute-force protection — have (login guard).
 - Connection limits, request rate limits, concurrent requests per client, bursts — have. Slow HTTP attacks — have (header deadline; body idle, rate and total deadlines).
