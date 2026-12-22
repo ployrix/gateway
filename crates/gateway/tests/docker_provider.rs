@@ -38,6 +38,18 @@ fn docker(args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// `docker` beside the runtime. On a busy host a command can outlast the
+/// gateway's idle limit (10 s); a blocked runtime would hide the closed
+/// connection from the test's client, which would then send on it.
+async fn docker_beside(args: &[&str]) -> Result<String, String> {
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        docker(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    })
+    .await
+    .expect("docker task")
+}
+
 struct Cleanup {
     containers: Vec<String>,
     network: String,
@@ -291,7 +303,7 @@ async fn labelled_containers_are_routed_and_conflicts_reported() {
     );
 
     // A container of another run (no constraint label) never claims a host.
-    docker(&[
+    docker_beside(&[
         "run",
         "-d",
         "--name",
@@ -304,10 +316,13 @@ async fn labelled_containers_are_routed_and_conflicts_reported() {
         "ployrix.gateway.hosts=other.lan",
         IMAGE,
     ])
+    .await
     .expect("other");
 
     // The older container stops: its host goes to the next claimant.
-    docker(&["stop", "-t", "1", &names[0]]).expect("stop a");
+    docker_beside(&["stop", "-t", "1", &names[0]])
+        .await
+        .expect("stop a");
     let mut took_over = false;
     for _ in 0..100 {
         if body(&client, "a.lan").await == (StatusCode::OK, "late".into()) {
