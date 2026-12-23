@@ -559,8 +559,8 @@ pub fn admin_unit(a: &Answers) -> String {
     if a.site_uploads {
         proxy.push_str(&format!(" \\\n    --sites-dir {SITES_DIR}"));
         writable.push_str(&format!(" {SITES_DIR}"));
-        // After the hardening's `~@privileged`, which kills a process that
-        // calls fchown (SIGSYS): the panel gives each release folder and
+        // After the hardening's `~@privileged`, which refuses fchown
+        // (EPERM): the panel gives each release folder and
         // file the gateway's group with fchown on its own handle, since
         // `RestrictSUIDSGID=yes` refuses the setgid bit a folder would need
         // to pass the group on. Without a capability, fchown can only give
@@ -1327,7 +1327,7 @@ mod tests {
         };
         assert!(admin_unit(&terminal).contains("--sites-dir /srv/ployrix-sites"));
         // The panel sets its release files' group with fchown, which the
-        // hardening's `~@privileged` kills (SIGSYS): allowed back after it,
+        // hardening's `~@privileged` refuses (EPERM): allowed back after it,
         // and only with site uploads on.
         let filters = directive(&on, "SystemCallFilter");
         assert_eq!(filters.last(), Some(&"@chown"), "{on}");

@@ -144,7 +144,7 @@ pub fn write_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         std::fs::rename(&tmp, path)
     })();

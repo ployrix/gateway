@@ -32,6 +32,32 @@ pub fn is_terminal_account(email: &str) -> bool {
     email.trim().eq_ignore_ascii_case(TERMINAL_ACCOUNT)
 }
 
+/// Second factors, sessions and API tokens of an account are gone.
+async fn mfa_reset_in(tx: &mut sqlx::SqliteConnection, user_id: i64) -> Result<()> {
+    sqlx::query("UPDATE users SET totp_sealed = NULL, totp_pending_sealed = NULL, totp_pending_at = NULL, totp_last_step = NULL WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM passkeys WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
+        .bind(now())
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
 /// After a change in `tx` (its write already made, so concurrent changes
 /// are serialized behind it): whether an enabled owner is left and, when
 /// the change was to a person's owner (`person`), an enabled owner account
@@ -479,6 +505,53 @@ impl Store {
         Ok(())
     }
 
+    /// What an administrator changes of another account, all of it or
+    /// nothing: a stop halfway must not leave an account enabled with a
+    /// role it was to have only while disabled. Its sessions end.
+    pub async fn change_user(
+        &self,
+        user_id: i64,
+        role: Option<Role>,
+        disabled: Option<bool>,
+        reset_mfa: bool,
+    ) -> Result<()> {
+        let person = self.is_persons_owner(user_id).await?;
+        let mut tx = self.pool.begin().await?;
+        if let Some(role) = role {
+            sqlx::query("UPDATE users SET role = ? WHERE id = ?")
+                .bind(role.as_str())
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            if !owners_left(&mut tx, person).await? {
+                return Err(StoreError::Other("the last owner cannot be demoted".into()));
+            }
+        }
+        if let Some(disabled) = disabled {
+            sqlx::query("UPDATE users SET disabled = ? WHERE id = ?")
+                .bind(i64::from(disabled))
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            if !owners_left(&mut tx, person).await? {
+                return Err(StoreError::Other(
+                    "the last owner cannot be disabled".into(),
+                ));
+            }
+        }
+        if reset_mfa {
+            mfa_reset_in(&mut tx, user_id).await?;
+        }
+        if role.is_some() || disabled == Some(true) {
+            sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Whether `user_id` is an enabled owner account of a person (not the
     /// terminal account): changes to one are held to [`owners_left`].
     pub async fn is_persons_owner(&self, user_id: i64) -> Result<bool> {
@@ -671,29 +744,7 @@ impl Store {
     /// necessary may have made one).
     pub async fn mfa_reset(&self, user_id: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE users SET totp_sealed = NULL, totp_pending_sealed = NULL, totp_pending_at = NULL, totp_last_step = NULL WHERE id = ?")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM passkeys WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
-        )
-        .bind(now())
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+        mfa_reset_in(&mut tx, user_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1302,6 +1353,55 @@ pub struct Revoked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A role given together with "disabled" never stands without it.
+    #[tokio::test]
+    async fn changing_an_account_is_all_or_nothing() {
+        let s = store("change-user").await;
+        s.create_user("o@example.com", "a long enough password 1", Role::Owner)
+            .await
+            .expect("owner");
+        let u = s
+            .create_user("a@example.com", "a long enough password 1", Role::Viewer)
+            .await
+            .expect("user");
+        s.session_create(u.id, true, "198.51.100.7", "test")
+            .await
+            .expect("session");
+        let rename = |from: &'static str, to: &'static str| {
+            let q = format!("ALTER TABLE {from} RENAME TO {to}");
+            let pool = s.pool.clone();
+            async move {
+                sqlx::query(sqlx::AssertSqlSafe(q))
+                    .execute(&pool)
+                    .await
+                    .expect("rename");
+            }
+        };
+        // The last part fails: its table is gone.
+        rename("recovery_codes", "gone").await;
+        s.change_user(u.id, Some(Role::Administrator), Some(true), true)
+            .await
+            .expect_err("fails half-way");
+        rename("gone", "recovery_codes").await;
+        let now = s.user(u.id).await.expect("q").expect("user");
+        assert_eq!((now.role, now.disabled), (Role::Viewer, false));
+        assert_eq!(s.sessions_of(u.id).await.expect("q").len(), 1, "kept");
+        s.change_user(u.id, Some(Role::Administrator), Some(true), false)
+            .await
+            .expect("changed");
+        let now = s.user(u.id).await.expect("q").expect("user");
+        assert_eq!((now.role, now.disabled), (Role::Administrator, true));
+        assert!(s.sessions_of(u.id).await.expect("q").is_empty());
+        // Enabling alone ends no session.
+        s.session_create(u.id, true, "198.51.100.7", "test")
+            .await
+            .expect("session");
+        s.change_user(u.id, None, Some(false), false)
+            .await
+            .expect("enabled");
+        assert_eq!(s.sessions_of(u.id).await.expect("q").len(), 1);
+    }
 
     /// Revoking every way in is one transaction: when a part fails, nothing
     /// was revoked, so a caller can say so.

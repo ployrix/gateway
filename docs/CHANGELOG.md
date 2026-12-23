@@ -55,13 +55,16 @@ Before you update:
 - The Compose file bounds the container's log (5 files of 20 MB) and its number of processes.
 - `memory_shedding` works with the systemd unit in `deploy/systemd` as well. The unit hides `/proc/meminfo`, so without `MemoryMax` or a limit of its own the gateway did not know the machine's memory, said so once in its log, and never shed.
 - The gateway's unit that the installer writes hides other processes (`ProtectProc=invisible`, `ProcSubset=pid`), as the one in `deploy/systemd` does.
-- A second panel started on a data folder in use ends without having changed anything there. It could write its own address into the running panel's settings and replace the setup token first.
+- `memory_shedding` also counts the memory limit of the cgroups above the gateway's own, such as `MemoryMax=` on its systemd slice, and logs once which limit it found.
+- A second panel started on a data folder in use ends without having changed anything there. It could write its own address into the running panel's settings, replace the setup token and delete a site that was just being uploaded.
+- `--public-url http://…` is accepted for this machine's own addresses only (`localhost`, `127.0.0.1`, `[::1]`). A panel behind the gateway could be given a public name with `http://`; its session cookie then went over the network in the clear. Such a panel no longer starts: give it `https://`.
+- What an administrator changes of another account (role, disabled, second factors) is applied together or not at all.
 
 ### Kept connections
 - `idle_connection_timeout_ms` (75 s) now holds for HTTP/1.1 too. The header timeout (10 s) also ran between two requests, so an idle connection was closed long before; a load balancer that keeps connections for 60 s could send a request on one just being closed and answer 502. A connection without any request still has the header timeout only, and so has every head from its first byte. With `0` an idle HTTP/1.1 connection now stays open, as HTTP/2 ones did.
 - HTTP/1.1 over TLS without ALPN, which many load balancers and health checks speak, is served like any other HTTP/1.1 connection: same speed, same timeouts, and no buffers held while it is idle.
 - The first request's head has one deadline from the connection's start (over TLS: from the end of the handshake), however it arrives. A connection that agreed on HTTP/2 and then sends nothing is closed by it as well.
-- A client that vanished without closing (power, NAT, network) is found by TCP keepalive after about three minutes on Linux, so it no longer holds its place in a quiet tunnel or where the idle timeout is off.
+- A client or an application that vanished without closing (power, NAT, network) is found by TCP keepalive after about three minutes on Linux, so it no longer holds its place in a quiet tunnel or where the idle timeout is off.
 - A client that stops taking the last part of an answer is dropped after `client_write_timeout_ms` in every case; with the idle timeout off, some connections had no limit there.
 - A client that takes a long answer slowly but steadily is no longer cut off. An answer from the cache goes out as one piece, and the time for a piece ran for all of it: 10 MB at 1 Mbit/s ended after a minute. The time starts anew whenever the client takes some, and the connection is idle only once the answer is out.
 - Over HTTPS, the end of what an application has sent so far no longer waits in the gateway until the application sends more, when the client's connection was full at that moment.

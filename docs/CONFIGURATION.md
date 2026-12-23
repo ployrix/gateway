@@ -863,7 +863,7 @@ At most 64 users.
 | Field | Type | Rule |
 |---|---|---|
 | `username` | string | 1-64 printable ASCII characters without `:`; listed once. |
-| `hash` | string | A bcrypt hash: exactly 60 characters, prefix `$2a$`, `$2b$` or `$2y$`, cost 4 to 14, characters `[A-Za-z0-9$./]`. Use one cost for all users of a list: a wrong name then takes exactly as long as a wrong password. |
+| `hash` | string | A bcrypt hash: exactly 60 characters, prefix `$2a$`, `$2b$` or `$2y$`, cost 4 to 14, characters `[A-Za-z0-9$./]`. Use one cost for all users of a list: a wrong name then takes as long as a wrong password. |
 
 ### `client_certificate`
 
@@ -1471,9 +1471,9 @@ Precedence, highest first: a field set explicitly (`0` turns that limit off unde
 
 Refuses new requests while the gateway is close to its memory limit, so the kernel's OOM killer does not end the process (and every connection with it). A background task samples memory every `interval_ms`:
 
-- in a cgroup v2 container or unit: the cgroup's working set (`memory.current` less the reclaimable `inactive_file` from `memory.stat`) against `memory.max`;
-- in a cgroup without a limit, or without cgroup v2: the process's resident set (`VmRSS`) against the host's memory (`MemTotal`);
-- `limit_bytes` replaces the detected limit in either case.
+- in a cgroup v2 container or unit: the cgroup's working set (`memory.current` less the reclaimable `inactive_file` from `memory.stat`) against the smallest `memory.max` of the cgroup and those above it that the process can see (a `MemoryMax=` on its systemd slice);
+- in a cgroup without a limit, or without cgroup v2: the process's resident set (`VmRSS`) against the host's memory (`MemTotal`; where the unit hides `/proc/meminfo`, the kernel's own figure, on 64-bit Linux and with the `hosting` feature);
+- `limit_bytes` replaces the detected limit in either case. Set it in a system container (LXC, Proxmox) whose limit is not visible inside: the host's memory would be taken there. The limit found and where it came from are logged once (`memory shedding: limit`) and are in `gateway_memory_limit_bytes`.
 
 At `high_percent` of the limit shedding starts; it stops only once use is at or below `low_percent` (hysteresis, so it does not flap around one mark). While shedding, requests to routes get **503** with `Retry-After: 1` before any work is done for them (`gateway_overload_rejections_total{kind="memory"}`), and the response cache stores nothing new (entries already stored are still served). ACME HTTP-01 challenges are answered before routing and the admin API is a separate listener, so neither is refused, but while shedding only challenges this node holds are answered: the `cluster.challenge_peers` are not asked about other tokens (any client can make up tokens, and each would be outbound work); such a request goes on to routing and is shed like any other. Active health checks are the gateway's own outbound requests and keep running. Gauges: `gateway_memory_shedding` (0/1), `gateway_memory_used_bytes`, `gateway_memory_limit_bytes`. A reading that fails keeps the last state: memory files can fail to open exactly under overload (out of file descriptors in a connection flood), and shedding must not stop then. Only after 3 failed readings in a row is shedding given up (with a warning, once per run of failures) until a reading succeeds again; where memory cannot be read at all (not Linux), the warning comes after the first three samples and nothing is shed. Off by default; when off, requests never look at it.
 

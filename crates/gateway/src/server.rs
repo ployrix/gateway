@@ -109,10 +109,14 @@ pub struct BoundListener {
 /// backlog and trigger 1-second TCP SYN retransmission stalls.
 const TCP_LISTEN_BACKLOG: u32 = 4096;
 
-/// A quiet client connection is probed after this long, then every 15
-/// seconds; the system gives up after its own number of unanswered probes
-/// (Linux: 9, so a vanished client is gone after about three minutes).
-const CLIENT_KEEPALIVE: Duration = Duration::from_secs(60);
+/// A quiet connection is probed after a minute, then every 15 seconds; the
+/// system gives up after its own number of unanswered probes (Linux: 9, so a
+/// peer that vanished is gone after about three minutes).
+pub(crate) fn keepalive() -> socket2::TcpKeepalive {
+    socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15))
+}
 
 impl BoundListener {
     pub async fn bind(spec: &Listener) -> std::io::Result<Self> {
@@ -126,11 +130,7 @@ impl BoundListener {
         // its places are freed, also where no idle timeout would do it: a
         // tunnel, or `idle_connection_timeout_ms` at 0. Accepted sockets
         // inherit it, so it costs nothing per connection.
-        socket2::SockRef::from(&sock).set_tcp_keepalive(
-            &socket2::TcpKeepalive::new()
-                .with_time(CLIENT_KEEPALIVE)
-                .with_interval(Duration::from_secs(15)),
-        )?;
+        socket2::SockRef::from(&sock).set_tcp_keepalive(&keepalive())?;
         // Linux hands this on to accepted sockets too.
         sock.set_nodelay(true)?;
         let socket = sock.listen(TCP_LISTEN_BACKLOG)?;

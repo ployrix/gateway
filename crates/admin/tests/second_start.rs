@@ -3,7 +3,8 @@
 use std::process::Command;
 
 /// It ends at once and changes nothing: neither the database, nor the
-/// address links are made with, nor the token the first owner is made with.
+/// address links are made with, nor the token the first owner is made with,
+/// nor a site that is being uploaded.
 #[test]
 fn a_second_panel_leaves_the_folder_as_it_is() {
     let dir = std::env::temp_dir().join(format!(
@@ -14,6 +15,13 @@ fn a_second_panel_leaves_the_folder_as_it_is() {
     let data = dir.join("data");
     let lock = ployrix_gateway_admin::store::lock(&data).expect("the running panel's lock");
     let before = names(&data);
+    let sites = dir.join("sites");
+    let staging = sites.join("shop/.staging-1");
+    std::fs::create_dir_all(&staging).expect("staging");
+    std::fs::create_dir_all(sites.join(".uploads")).expect("uploads");
+    for f in [staging.join("index.html"), sites.join(".uploads/part")] {
+        std::fs::write(f, "half").expect("upload");
+    }
     let token = dir.join("token");
     std::fs::write(&token, "second-start-admin-token-0123456789").expect("token");
     #[cfg(unix)]
@@ -26,12 +34,16 @@ fn a_second_panel_leaves_the_folder_as_it_is() {
         .arg(&data)
         .arg("--gateway-token-file")
         .arg(&token)
+        .arg("--sites-dir")
+        .arg(&sites)
         .output()
         .expect("run");
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("the panel is running"), "{said}");
     assert_eq!(names(&data), before);
+    assert!(staging.join("index.html").is_file());
+    assert!(sites.join(".uploads/part").is_file());
     drop(lock);
     std::fs::remove_dir_all(&dir).expect("clean");
 }

@@ -3,10 +3,11 @@
 //! A sampler reads the process's memory use at an interval: the cgroup v2
 //! working set (`memory.current` less the inactive file cache from
 //! `memory.stat`, what the kernel cannot reclaim cheaply) against
-//! `memory.max`, or, outside a limited cgroup, the resident set against
-//! the host's memory (or a configured limit). Crossing the high watermark
-//! turns shedding on; it turns off only at the low watermark. Requests read
-//! one atomic flag, and only when shedding is configured.
+//! the smallest `memory.max` of the cgroup and those above it, or, without
+//! one, the resident set against the host's memory (or a configured limit).
+//! Crossing the high watermark turns shedding on; it turns off only at the
+//! low watermark. Requests read one atomic flag, and only when shedding is
+//! configured.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,13 +93,19 @@ pub fn next_state(shedding: bool, used: u64, limit: u64, high: u8, low: u8) -> b
 #[derive(Debug)]
 pub struct SystemSource {
     cgroup: Option<PathBuf>,
+    /// The cgroups above it that can be seen: their limits hold for this
+    /// process too (`MemoryMax=` on a systemd slice).
+    above: Vec<PathBuf>,
     limit: Option<u64>,
 }
 
 impl SystemSource {
     pub fn new(limit: Option<u64>) -> Self {
+        let root = Path::new("/sys/fs/cgroup");
+        let cgroup = cgroup_dir(Path::new("/proc/self/cgroup"), root);
         Self {
-            cgroup: cgroup_dir(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup")),
+            above: cgroup.as_deref().map_or_else(Vec::new, |d| above(d, root)),
+            cgroup,
             limit,
         }
     }
@@ -109,6 +116,14 @@ impl Source for SystemSource {
         if let Some(dir) = &self.cgroup
             && let Some((used, max)) = cgroup_reading(dir)
         {
+            // This process's own use, also against a limit it shares: what
+            // its neighbours use is not for it to refuse requests over.
+            let max = self
+                .above
+                .iter()
+                .filter_map(|d| cgroup_max(d).flatten())
+                .chain(max)
+                .min();
             match (self.limit, max) {
                 (Some(l), _) => {
                     return Some(Reading {
@@ -161,6 +176,20 @@ fn cgroup_dir(proc_cgroup: &Path, root: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The directories from above `dir` up to `root`, `root` included.
+fn above(dir: &Path, root: &Path) -> Vec<PathBuf> {
+    dir.ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(root))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// `memory.max` of a cgroup v2 directory (the real root has none).
+fn cgroup_max(dir: &Path) -> Option<Option<u64>> {
+    parse_max(&std::fs::read_to_string(dir.join("memory.max")).ok()?)
+}
+
 /// Working set and limit (`None`: `max`) of a cgroup v2 directory.
 fn cgroup_reading(dir: &Path) -> Option<(u64, Option<u64>)> {
     let current: u64 = std::fs::read_to_string(dir.join("memory.current"))
@@ -172,7 +201,7 @@ fn cgroup_reading(dir: &Path) -> Option<(u64, Option<u64>)> {
         .ok()
         .and_then(|s| stat_field(&s, "inactive_file"))
         .unwrap_or(0);
-    let max = parse_max(&std::fs::read_to_string(dir.join("memory.max")).ok()?)?;
+    let max = cgroup_max(dir)?;
     Some((current.saturating_sub(inactive), max))
 }
 
@@ -291,10 +320,17 @@ pub(crate) async fn sample(
 ) {
     let interval = Duration::from_millis(settings.interval_ms);
     let mut sampler = Sampler::default();
+    let mut told = None;
     loop {
         let reading = source.read();
         if let Some(r) = reading {
             metrics.memory(r.used, r.limit);
+            // Which limit was found is the one thing to check by eye: in
+            // some containers it is the host's.
+            if told != Some((r.limit, r.source)) {
+                told = Some((r.limit, r.source));
+                tracing::info!(limit = r.limit, source = r.source, "memory shedding: limit");
+            }
         }
         match sampler.step(
             reading,
@@ -456,6 +492,31 @@ mod tests {
         assert_eq!(cgroup_reading(&found), Some((750_000, Some(2_000_000))));
         std::fs::write(dir.join("sub/memory.max"), "max\n").expect("w");
         assert_eq!(cgroup_reading(&found), Some((750_000, None)));
+        // The limits above it count too, up to the root and no further.
+        std::fs::create_dir_all(dir.join("a.slice/b.service")).expect("dir");
+        let up = above(&dir.join("a.slice/b.service"), &dir);
+        assert_eq!(up, [dir.join("a.slice"), dir.clone()]);
+        assert!(above(&dir, &dir).is_empty());
+        for (f, v) in [
+            ("a.slice/memory.max", "3000000\n"),
+            ("a.slice/b.service/memory.max", "max\n"),
+            ("a.slice/b.service/memory.current", "1000000\n"),
+        ] {
+            std::fs::write(dir.join(f), v).expect("w");
+        }
+        let source = |limit| SystemSource {
+            cgroup: Some(dir.join("a.slice/b.service")),
+            above: up.clone(),
+            limit,
+        };
+        let read = source(None).read().expect("reading");
+        assert_eq!(
+            (read.used, read.limit, read.source),
+            (1_000_000, 3_000_000, "cgroup")
+        );
+        std::fs::write(dir.join("memory.max"), "2500000\n").expect("w");
+        assert_eq!(source(None).read().expect("reading").limit, 2_500_000);
+        assert_eq!(source(Some(7)).read().expect("reading").limit, 7);
         // A cgroup file that names a path outside the root is not followed.
         std::fs::write(dir.join("cgroup"), "0::/../../etc\n").expect("w");
         assert_eq!(cgroup_dir(&dir.join("cgroup"), &dir), None);

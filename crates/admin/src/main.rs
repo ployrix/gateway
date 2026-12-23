@@ -387,6 +387,23 @@ fn tls(cert: &Path, key: &Path) -> Result<rustls::ServerConfig, String> {
         .map_err(|e| format!("TLS certificate: {e}"))
 }
 
+/// Whether an `http://` address is this machine's own: a loopback address or
+/// a `localhost` name, which browsers treat as one.
+fn names_this_machine(url: &str) -> bool {
+    let Some(host) = url
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|u| u.host().map(str::to_ascii_lowercase))
+    else {
+        return false;
+    };
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    ip.parse::<std::net::IpAddr>().map_or_else(
+        |_| host == "localhost" || host.ends_with(".localhost"),
+        |ip| ip.is_loopback(),
+    )
+}
+
 async fn serve(o: Opts) -> Result<(), String> {
     let token_file = o
         .gateway_token_file
@@ -399,19 +416,6 @@ async fn serve(o: Opts) -> Result<(), String> {
             r.display()
         ));
     }
-    let sites = match &o.sites_dir {
-        None => None,
-        Some(d) => {
-            let s = ployrix_gateway_admin::sites::Sites::open(d)?;
-            if protected.refuses_root(s.dir()) {
-                return Err(format!(
-                    "--sites-dir {}: overlaps a protected place (system folders, the panel's data or the gateway token's folder); give a folder of its own, such as /srv/ployrix-sites",
-                    s.dir().display()
-                ));
-            }
-            Some(Arc::new(s))
-        }
-    };
     let mut gateway = GatewayApi::new(o.gateway_admin.clone(), token_file)?;
     if let Some(opts) = waf_options(&o)? {
         gateway = gateway.with_waf(Arc::new(ployrix_gateway_admin::waf::WafControl::new(opts)?));
@@ -443,13 +447,29 @@ async fn serve(o: Opts) -> Result<(), String> {
     if !(public_url.starts_with("https://") || public_url.starts_with("http://")) {
         return Err("--public-url must start with https:// or http://".into());
     }
-    if public_url.starts_with("http://") && !local {
+    // Also behind the gateway on this machine: with http:// the session
+    // cookie is not `Secure` and sign-in crosses the network in the clear.
+    if public_url.starts_with("http://") && !(local && names_this_machine(&public_url)) {
         return Err(
-            "--public-url must be https:// when the panel is reachable from the network".into(),
+            "--public-url must be https:// when the panel is reachable from the network; http:// is for this machine only (localhost, 127.0.0.1, [::1])".into(),
         );
     }
-    // First: a second panel on this folder changes nothing in it.
+    // Before anything is changed: a second panel on this folder leaves it,
+    // and the sites being uploaded, as they are.
     let lock = ployrix_gateway_admin::store::lock(&o.data_dir).map_err(|e| e.to_string())?;
+    let sites = match &o.sites_dir {
+        None => None,
+        Some(d) => {
+            let s = ployrix_gateway_admin::sites::Sites::open(d)?;
+            if protected.refuses_root(s.dir()) {
+                return Err(format!(
+                    "--sites-dir {}: overlaps a protected place (system folders, the panel's data or the gateway token's folder); give a folder of its own, such as /srv/ployrix-sites",
+                    s.dir().display()
+                ));
+            }
+            Some(Arc::new(s))
+        }
+    };
     let store = Store::open(&o.data_dir).await.map_err(|e| e.to_string())?;
     if o.root_socket.is_some() {
         // The account requests on root's socket act as.
@@ -1252,6 +1272,30 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn plain_http_is_for_addresses_of_this_machine() {
+        for own in [
+            "http://127.0.0.1:9443",
+            "http://127.8.0.1",
+            "http://[::1]:9443",
+            "http://localhost",
+            "http://Panel.LocalHost:9443",
+        ] {
+            assert!(names_this_machine(own), "{own}");
+        }
+        for other in [
+            "http://panel.example.com",
+            "http://192.168.1.4:9443",
+            "http://[2001:db8::1]",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com",
+            "http://localhost@panel.example.com",
+            "http://",
+        ] {
+            assert!(!names_this_machine(other), "{other}");
+        }
     }
 
     #[test]

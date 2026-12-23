@@ -2109,59 +2109,29 @@ async fn user_update(
             "you can only change accounts below your role",
         ));
     }
+    if let Some(r) = body.role
+        && !a.user.role.may_grant(r)
+    {
+        return Err(ApiError::forbidden(
+            "you can only give roles below your own",
+        ));
+    }
+    st.store
+        .change_user(target.id, body.role, body.disabled, body.reset_mfa)
+        .await?;
+    let mut done = Vec::new();
     if let Some(r) = body.role {
-        if !a.user.role.may_grant(r) {
-            return Err(ApiError::forbidden(
-                "you can only give roles below your own",
-            ));
-        }
-        st.store.set_role(target.id, r).await?;
-        st.store.sessions_revoke(target.id, None).await?;
-        st.store
-            .audit(
-                &a.name(),
-                "user.role",
-                &target.email,
-                json!({"from": target.role, "to": r}),
-                &a.ip,
-            )
-            .await?;
+        done.push(("user.role", json!({"from": target.role, "to": r})));
     }
     if let Some(d) = body.disabled {
-        let person = st.store.is_persons_owner(target.id).await?;
-        let mut tx = st
-            .store
-            .pool
-            .begin()
-            .await
-            .map_err(crate::store::StoreError::from)?;
-        sqlx::query("UPDATE users SET disabled = ? WHERE id = ?")
-            .bind(i64::from(d))
-            .bind(target.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(crate::store::StoreError::from)?;
-        if !crate::accounts::owners_left(&mut tx, person).await? {
-            return Err(ApiError::bad("the last owner cannot be disabled"));
-        }
-        tx.commit().await.map_err(crate::store::StoreError::from)?;
-        if d {
-            st.store.sessions_revoke(target.id, None).await?;
-        }
-        st.store
-            .audit(
-                &a.name(),
-                if d { "user.disabled" } else { "user.enabled" },
-                &target.email,
-                json!({}),
-                &a.ip,
-            )
-            .await?;
+        done.push((if d { "user.disabled" } else { "user.enabled" }, json!({})));
     }
     if body.reset_mfa {
-        st.store.mfa_reset(target.id).await?;
+        done.push(("user.mfa_reset", json!({})));
+    }
+    for (what, detail) in done {
         st.store
-            .audit(&a.name(), "user.mfa_reset", &target.email, json!({}), &a.ip)
+            .audit(&a.name(), what, &target.email, detail, &a.ip)
             .await?;
     }
     Ok(HttpResponse::Ok().json(st.store.user(target.id).await?))

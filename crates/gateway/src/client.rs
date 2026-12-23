@@ -400,6 +400,14 @@ impl tokio::io::AsyncWrite for UpstreamIo {
     }
 }
 
+/// Options of a connection to an application. A host that vanished (no FIN:
+/// power, network) is found as a vanished client is, also where no timeout
+/// would do it: a tunnel with `tunnel_idle_timeout_ms` at 0.
+pub(crate) fn tune(s: &TcpStream) {
+    let _ = s.set_nodelay(true);
+    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&crate::server::keepalive());
+}
+
 /// Opens a connection to `addr`, giving up after `timeout`, the TLS
 /// handshake included. `tls`: how the upstream's `https://` targets are
 /// recognized; without it a connection to one fails, it is never made in
@@ -416,7 +424,7 @@ pub(crate) async fn connect_endpoint(
             let s = tokio::time::timeout(timeout, TcpStream::connect(a))
                 .await
                 .map_err(|_| timed_out())??;
-            let _ = s.set_nodelay(true);
+            tune(&s);
             Ok(UpstreamIo::Tcp(TokioIo::new(s)))
         }
         EndpointAddr::Unix(u) => {
@@ -435,7 +443,7 @@ pub(crate) async fn connect_endpoint(
             // have none.
             let connect = Box::pin(async {
                 let s = TcpStream::connect(target.addr()).await?;
-                let _ = s.set_nodelay(true);
+                tune(&s);
                 tls.handshake(target, s, purpose).await
             });
             let s = tokio::time::timeout(timeout, connect)
@@ -1976,6 +1984,24 @@ pub fn empty() -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An application that vanished is probed for, as a client is.
+    #[tokio::test]
+    async fn connections_to_applications_are_kept_alive() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = EndpointAddr::Tcp(l.local_addr().expect("addr"));
+        let io = connect_endpoint(&addr, Duration::from_secs(5), None, Purpose::Requests)
+            .await
+            .expect("connected");
+        let UpstreamIo::Tcp(io) = io else {
+            panic!("not plain TCP")
+        };
+        let s = socket2::SockRef::from(io.inner());
+        assert!(s.keepalive().expect("option"));
+        assert!(s.tcp_nodelay().expect("option"));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 

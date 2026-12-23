@@ -245,7 +245,7 @@ async fn connect(up: &Arc<UpstreamRt>, peer: SocketAddr) -> Option<(TcpStream, A
             Ok(Ok(s)) => {
                 attempt.connected();
                 attempt.report(true);
-                let _ = s.set_nodelay(true);
+                crate::client::tune(&s);
                 return Some((s, attempt));
             }
             Ok(Err(e)) => {
