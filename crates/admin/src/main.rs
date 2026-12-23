@@ -460,14 +460,15 @@ async fn serve(o: Opts) -> Result<(), String> {
     let sites = match &o.sites_dir {
         None => None,
         Some(d) => {
-            let s = ployrix_gateway_admin::sites::Sites::open(d)?;
-            if protected.refuses_root(s.dir()) {
+            // Before it is opened: opening tidies up what is in it, modes
+            // and groups included. (`open` takes the real path only.)
+            if protected.refuses_root(d) {
                 return Err(format!(
                     "--sites-dir {}: overlaps a protected place (system folders, the panel's data or the gateway token's folder); give a folder of its own, such as /srv/ployrix-sites",
-                    s.dir().display()
+                    d.display()
                 ));
             }
-            Some(Arc::new(s))
+            Some(Arc::new(ployrix_gateway_admin::sites::Sites::open(d)?))
         }
     };
     let store = Store::open(&o.data_dir).await.map_err(|e| e.to_string())?;

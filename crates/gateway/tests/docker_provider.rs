@@ -223,11 +223,17 @@ async fn labelled_containers_are_routed_and_conflicts_reported() {
     }
     assert!(ok, "a.lan never routed: {}", gw.provider_reports());
 
+    // (One that was slow to answer the first time is passed over for some
+    // seconds, so a few requests in a row may go to the other.)
     let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..6 {
+    for _ in 0..300 {
         let (code, b) = body(&client, "b.lan").await;
         assert_eq!(code, StatusCode::OK);
         seen.insert(b);
+        if seen.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
         seen.into_iter().collect::<Vec<_>>(),

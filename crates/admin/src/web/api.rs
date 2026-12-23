@@ -2116,24 +2116,14 @@ async fn user_update(
             "you can only give roles below your own",
         ));
     }
+    let change = crate::accounts::AccountChange {
+        role: body.role,
+        disabled: body.disabled,
+        reset_mfa: body.reset_mfa,
+    };
     st.store
-        .change_user(target.id, body.role, body.disabled, body.reset_mfa)
+        .change_user(&target, change, &a.name(), &a.ip)
         .await?;
-    let mut done = Vec::new();
-    if let Some(r) = body.role {
-        done.push(("user.role", json!({"from": target.role, "to": r})));
-    }
-    if let Some(d) = body.disabled {
-        done.push((if d { "user.disabled" } else { "user.enabled" }, json!({})));
-    }
-    if body.reset_mfa {
-        done.push(("user.mfa_reset", json!({})));
-    }
-    for (what, detail) in done {
-        st.store
-            .audit(&a.name(), what, &target.email, detail, &a.ip)
-            .await?;
-    }
     Ok(HttpResponse::Ok().json(st.store.user(target.id).await?))
 }
 

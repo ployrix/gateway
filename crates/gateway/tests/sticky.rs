@@ -66,7 +66,9 @@ fn document(targets: &[SocketAddr], sticky: Value, mw: Value) -> Value {
         "version": 1,
         "cache": {},
         "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
-        "upstreams": [{"id": "u", "tenant": "t", "targets": targets, "sticky": sticky}],
+        // (Plain turns: the default one looks at how the targets answer.)
+        "upstreams": [{"id": "u", "tenant": "t", "balancing": "strict_round_robin",
+                       "targets": targets, "sticky": sticky}],
         "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
                     "middlewares": mw, "action": {"type": "forward", "upstream": "u"}}]
     })

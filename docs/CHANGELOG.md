@@ -55,9 +55,10 @@ Before you update:
 - The Compose file bounds the container's log (5 files of 20 MB) and its number of processes.
 - `memory_shedding` works with the systemd unit in `deploy/systemd` as well. The unit hides `/proc/meminfo`, so without `MemoryMax` or a limit of its own the gateway did not know the machine's memory, said so once in its log, and never shed.
 - The gateway's unit that the installer writes hides other processes (`ProtectProc=invisible`, `ProcSubset=pid`), as the one in `deploy/systemd` does.
-- `memory_shedding` also counts the memory limit of the cgroups above the gateway's own, such as `MemoryMax=` on its systemd slice, and logs once which limit it found.
+- `memory_shedding` also counts the memory limit of the cgroups above the gateway's own, such as `MemoryMax=` on its systemd slice, and logs which limit it found. A limit that cannot be read for a moment no longer counts as none: shedding could end in a flood of connections, when file descriptors run out.
 - A second panel started on a data folder in use ends without having changed anything there. It could write its own address into the running panel's settings, replace the setup token and delete a site that was just being uploaded.
 - `--public-url http://…` is accepted for this machine's own addresses only (`localhost`, `127.0.0.1`, `[::1]`). A panel behind the gateway could be given a public name with `http://`; its session cookie then went over the network in the clear. Such a panel no longer starts: give it `https://`.
+- A `--sites-dir` that is refused (a system folder) is refused before anything in it is changed.
 - What an administrator changes of another account (role, disabled, second factors) is applied together or not at all.
 
 ### Kept connections
@@ -86,6 +87,12 @@ Before you update:
 - A second target has the whole `response_header_ms`, and an upload its whole time, when the first target could not be reached. The time the first took was counted before, and so was the time a request waited in the queue of a full upstream.
 - An application that works on an upload with a `Content-Length` for longer than `request_body_idle_timeout_ms` (30 s) is waited for as `response_header_ms` says. It got a 504, and the target counted as failing.
 - The cache never puts an answer that was read slowly in the place of a newer one, and counts its age from when it began. Those who waited for a page that was no longer fresh once it had arrived get it, instead of all asking for it again at once.
+
+### Answers that come before the upload is over
+- An application, or the gateway itself, may answer an upload before all of it has arrived: too large, not signed in. The client now gets the whole answer. The connection was closed at once before, which could reset it under the client. The gateway closes its side, then reads what still comes for up to 30 seconds, 5 without a byte; one second when the client was too slow or the gateway is overloaded or stopping.
+- An application that answers so and hangs up at once: a short answer now arrives where it was often a 502. In a test on Linux with uploads of 20 KB to 20 MB it arrived 360 of 360 times.
+- HTTP/2, HTTP/3 and chunked answers are no longer broken off when the application closes the connection right after a complete answer to an unfinished upload.
+- HTTP/3: a client is told to stop such an upload with the code for "no error". It could get another one and give up the answer.
 
 ### Terminal screens
 - `ployrix-gateway manage` and the setup wizard end when their terminal goes away (a closed window, a dropped SSH connection). They stayed behind with one processor core busy. An installation that is running is finished first.

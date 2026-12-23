@@ -43,6 +43,9 @@ const LAST_PIECES: Duration = Duration::from_secs(5);
 /// How long a connection that is told to go stays without a request, once
 /// its last answer has arrived; and how often that is looked at.
 const GOING: Duration = Duration::from_secs(1);
+/// How long a request that is answered keeps its place for the next piece its
+/// client sends of it.
+const UNREAD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Http3Error {
@@ -524,6 +527,7 @@ async fn request(
     // chunked upstream request, safe to retry on another target).
     let (tx, rx) = mpsc::channel(4);
     let mut ended = false;
+    let mut reading = false;
     if declared == Some(0) || declared.is_none() {
         match tokio::time::timeout(Duration::from_millis(50), recv.recv_data()).await {
             Ok(Ok(None)) => ended = true,
@@ -544,11 +548,12 @@ async fn request(
                 tracing::debug!(error = %e, "HTTP/3 request body failed");
                 return;
             }
-            Err(_) => {}
+            // The read goes on, `read_body` takes it over.
+            Err(_) => reading = true,
         }
     }
     if !ended {
-        tokio::spawn(read_body(recv, tx, declared));
+        tokio::spawn(read_body(recv, tx, declared, reading));
     }
     let body = RequestBody {
         rx,
@@ -575,24 +580,36 @@ async fn request(
     send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
 }
 
-/// `left`: what of a declared length has not arrived.
+/// `left`: what of a declared length has not arrived. `reading`: a read is
+/// under way already.
 async fn read_body(
     mut recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
     tx: mpsc::Sender<Result<Frame<Bytes>, BoxError>>,
     mut left: Option<u64>,
+    mut reading: bool,
 ) {
     loop {
+        // With no read under way it is told to stop at once.
+        if !std::mem::take(&mut reading) && tx.is_closed() && left != Some(0) {
+            recv.stop_sending(h3::error::Code::H3_NO_ERROR);
+            return;
+        }
         let next = tokio::select! {
             next = recv.recv_data() => next,
             // Nobody reads the rest: the answer is given, or this was all.
             // Then only the end of the stream is missing, and a client
             // that is told to stop there may take its upload for failed.
             () = tx.closed() => {
-                if left == Some(0) {
-                    let _ = tokio::time::timeout(GOING, recv.recv_data()).await;
-                    return;
+                // A read is under way and has the stream. Dropped with it,
+                // the stream would be stopped with code 0, which is none of
+                // HTTP/3: a client may take the request for failed and throw
+                // the answer away. So the read comes back first. After the
+                // stop there must be none: it would find the end of the
+                // stream in the middle of a frame, for which the library
+                // closes the whole connection.
+                if let Ok(Ok(Some(_))) = tokio::time::timeout(UNREAD, recv.recv_data()).await {
+                    recv.stop_sending(h3::error::Code::H3_NO_ERROR);
                 }
-                recv.stop_sending(h3::error::Code::H3_NO_ERROR);
                 return;
             }
         };

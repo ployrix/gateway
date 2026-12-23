@@ -182,9 +182,15 @@ async fn consul_services_are_routed_from_their_tags() {
     let (gw, c, task) = gateway(catalog::Kind::Consul, &url, Some(token), &state).await;
 
     served(&c, "web.lan", "a", &gw).await;
+    // (One that was slow to answer the first time is passed over for some
+    // seconds, so a few requests in a row may go to the other.)
     let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..6 {
+    for _ in 0..300 {
         seen.insert(c.get("web.lan", "/").await.1);
+        if seen.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
         seen.into_iter().collect::<Vec<_>>(),

@@ -11,7 +11,6 @@ use http_body_util::Full;
 use http_body_util::combinators::BoxBody;
 use hyper::body::Incoming;
 use hyper::client::conn::http2::SendRequest;
-use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::collections::HashMap;
 use std::future::Future;
@@ -192,65 +191,112 @@ pub enum UpstreamIo {
     Duplex(TokioIo<tokio::io::DuplexStream>),
 }
 
-impl Read for UpstreamIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
-            #[cfg(test)]
-            Self::Duplex(s) => Pin::new(s).poll_read(cx, buf),
+/// An upstream connection as hyper has it for HTTP/1.1.
+///
+/// An application may answer before it has read all of an upload, and hang
+/// up. Its answer is then still there to be read, but hyper gives up at the
+/// first write that fails, without looking. So such a write is not told:
+/// reading finds the end of the connection as well, after the answer.
+#[derive(Debug)]
+struct Heard {
+    io: UpstreamIo,
+    /// A write met a reset. The kernel tells of one only once, so the read
+    /// that finds the end has to: an answer without a length would pass for
+    /// a whole one.
+    reset: bool,
+    /// The end has been read: a write that fails from here on is told.
+    ended: bool,
+    /// The connection has become a tunnel, which has no answer to wait for:
+    /// a write that fails is told. The end may never be read there, when the
+    /// client takes nothing of what the application had sent.
+    tunnel: Option<Arc<AtomicBool>>,
+}
+
+impl Heard {
+    fn new(io: UpstreamIo) -> TokioIo<Self> {
+        TokioIo::new(Self {
+            io,
+            reset: false,
+            ended: false,
+            tunnel: None,
+        })
+    }
+
+    /// For a request that may switch protocols, and what to set when it did.
+    fn until_tunnel(io: UpstreamIo) -> (TokioIo<Self>, Arc<AtomicBool>) {
+        let tunnel = Arc::new(AtomicBool::new(false));
+        let mut heard = Self::new(io);
+        heard.inner_mut().tunnel = Some(tunnel.clone());
+        (heard, tunnel)
+    }
+
+    /// Whether a write that fails is news: there is no answer left to read.
+    fn tells(&self) -> bool {
+        self.ended
+            || self
+                .tunnel
+                .as_ref()
+                .is_some_and(|t| t.load(Ordering::Acquire))
+    }
+
+    /// What hyper is told of a write: `all` of it went when the application
+    /// no longer listens.
+    fn told<T>(&mut self, r: Poll<std::io::Result<T>>, all: T) -> Poll<std::io::Result<T>> {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+        match r {
+            Poll::Ready(Err(e))
+                if !self.tells() && matches!(e.kind(), BrokenPipe | ConnectionReset) =>
+            {
+                self.reset |= e.kind() == ConnectionReset;
+                Poll::Ready(Ok(all))
+            }
+            r => r,
         }
     }
 }
 
-impl Write for UpstreamIo {
+impl tokio::io::AsyncRead for Heard {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.io).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() == before && buf.remaining() > 0 {
+            this.ended = true;
+            if this.reset {
+                return Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+            }
+        }
+        r
+    }
+}
+
+impl tokio::io::AsyncWrite for Heard {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
-            #[cfg(test)]
-            Self::Duplex(s) => Pin::new(s).poll_write(cx, buf),
-        }
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.io).poll_write(cx, buf);
+        this.told(r, buf.len())
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
-            Self::Unix(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
-            #[cfg(test)]
-            Self::Duplex(s) => Pin::new(s).poll_flush(cx),
-        }
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.io).poll_flush(cx);
+        this.told(r, ())
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
-            #[cfg(test)]
-            Self::Duplex(s) => Pin::new(s).poll_shutdown(cx),
-        }
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 
     fn is_write_vectored(&self) -> bool {
-        match self {
-            Self::Tcp(s) => s.is_write_vectored(),
-            Self::Unix(s) => s.is_write_vectored(),
-            Self::Tls(s) => s.is_write_vectored(),
-            #[cfg(test)]
-            Self::Duplex(s) => s.is_write_vectored(),
-        }
+        self.io.is_write_vectored()
     }
 
     fn poll_write_vectored(
@@ -258,13 +304,9 @@ impl Write for UpstreamIo {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
-            Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
-            Self::Tls(s) => Pin::new(&mut **s).poll_write_vectored(cx, bufs),
-            #[cfg(test)]
-            Self::Duplex(s) => Pin::new(s).poll_write_vectored(cx, bufs),
-        }
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        this.told(r, bufs.iter().map(|b| b.len()).sum())
     }
 }
 
@@ -396,6 +438,30 @@ impl tokio::io::AsyncWrite for UpstreamIo {
             Self::Tls(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(s) => s.inner().is_write_vectored(),
+            Self::Unix(s) => s.inner().is_write_vectored(),
+            Self::Tls(s) => s.inner().is_write_vectored(),
+            #[cfg(test)]
+            Self::Duplex(s) => s.inner().is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s.inner_mut()).poll_write_vectored(cx, bufs),
+            Self::Unix(s) => Pin::new(s.inner_mut()).poll_write_vectored(cx, bufs),
+            Self::Tls(s) => Pin::new(s.inner_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(test)]
+            Self::Duplex(s) => Pin::new(s.inner_mut()).poll_write_vectored(cx, bufs),
         }
     }
 }
@@ -534,7 +600,7 @@ pub(crate) fn proxy_client(
 const H1_IDLE: Duration = Duration::from_secs(90);
 /// The sending side of one upstream HTTP/1.1 connection.
 type H1Send = hyper::client::conn::http1::SendRequest<Body>;
-type H1Conn = hyper::client::conn::http1::Connection<UpstreamIo, Body>;
+type H1Conn = hyper::client::conn::http1::Connection<TokioIo<Heard>, Body>;
 
 /// An HTTP/1.1 upstream connection driven inline by the active request task
 /// (spawning a background task only on `101 Switching Protocols` upgrades),
@@ -1094,7 +1160,7 @@ impl H1Pool {
     async fn handshake(io: UpstreamIo) -> Result<Box<DrivenConn>, UpstreamFailure> {
         let watch = io.watch();
         let (send, conn) = hyper::client::conn::http1::Builder::new()
-            .handshake(io)
+            .handshake(Heard::new(io))
             .await
             .map_err(|e| UpstreamFailure {
                 connect: true,
@@ -1165,6 +1231,7 @@ impl H1Pool {
                 });
             }
         };
+        let (io, tunnel) = Heard::until_tunnel(io);
         let (mut send, conn) = match hyper::client::conn::http1::Builder::new()
             .handshake(io)
             .await
@@ -1189,6 +1256,9 @@ impl H1Pool {
                 unsent: None,
                 source: e.into_error().into(),
             })?;
+        if resp.status() == http::StatusCode::SWITCHING_PROTOCOLS {
+            tunnel.store(true, Ordering::Release);
+        }
         tokio::spawn(async move {
             let _ = std::future::poll_fn(|cx| send.poll_ready(cx)).await;
         });
@@ -1708,20 +1778,17 @@ impl Returning {
                                 .map_err(BoxError::from);
                         }
                         Poll::Ready(Ok(())) => continue,
+                        // The body knows whether it is whole: hyper told it
+                        // of the error if not. An application may answer an
+                        // upload early and close, and the connection then
+                        // fails after a complete answer.
                         Poll::Ready(Err(e)) => {
-                            if let Poll::Ready(Some(Ok(f))) =
-                                Pin::new(&mut self.inner).poll_frame(cx)
-                            {
-                                self.back = None;
-                                self.pending_err = Some(e.into());
-                                return Poll::Ready(Some(Ok(f)));
-                            }
-                            if let Poll::Ready(Some(Err(ie))) =
-                                Pin::new(&mut self.inner).poll_frame(cx)
-                            {
-                                return Poll::Ready(Some(Err(ie.into())));
-                            }
-                            return Poll::Ready(Some(Err(e.into())));
+                            return match Pin::new(&mut self.inner).poll_frame(cx) {
+                                Poll::Ready(frame) => {
+                                    Poll::Ready(frame.map(|f| f.map_err(BoxError::from)))
+                                }
+                                Poll::Pending => Poll::Ready(Some(Err(e.into()))),
+                            };
                         }
                     }
                 }
@@ -1897,7 +1964,7 @@ impl H2Pool {
             .timer(TokioTimer::new())
             .keep_alive_interval(Duration::from_secs(30))
             .keep_alive_timeout(Duration::from_secs(20))
-            .handshake(io)
+            .handshake(TokioIo::new(io))
             .await
             .map_err(|e| failed(e.into()))?;
         let name = target.clone();
@@ -2396,7 +2463,7 @@ mod tests {
         for _ in 0..n {
             let (near, far) = tokio::io::duplex(64);
             let (send, conn) = hyper::client::conn::http1::Builder::new()
-                .handshake(UpstreamIo::Duplex(TokioIo::new(near)))
+                .handshake(Heard::new(UpstreamIo::Duplex(TokioIo::new(near))))
                 .await
                 .expect("handshake");
             sends.push(Pooled::Hyper(Box::new(DrivenConn {

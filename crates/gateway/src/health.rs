@@ -763,7 +763,7 @@ async fn ask(
     let io = connect_endpoint(addr, timeout, tls, Purpose::Checks)
         .await
         .map_err(|e| e.to_string())?;
-    let (mut send, conn) = hyper::client::conn::http1::handshake(io)
+    let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
         .await
         .map_err(|e| e.to_string())?;
     // Driven here and not by a task: dropped with this future, a target

@@ -271,7 +271,7 @@ fn set_mode(fd: impl AsFd, mode: Mode) -> Result<(), Errno> {
 /// a setgid parent, and no mode carries a setuid or setgid bit: the admin
 /// unit's `RestrictSUIDSGID=yes` refuses such a mode (`EPERM`). The unit
 /// allows the `@chown` system calls for this when site uploads are on
-/// (`~@privileged` alone kills the process at its first `fchown`).
+/// (`~@privileged` alone refuses `fchown`).
 ///
 /// A parent with another group than the sites folder is refused
 /// (`EPERM`): the group is pinned, never copied from whatever group a

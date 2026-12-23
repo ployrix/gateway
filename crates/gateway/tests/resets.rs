@@ -44,6 +44,9 @@ async fn app() -> SocketAddr {
 
 async fn h2(addr: SocketAddr) -> Sender {
     let io = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    // As every HTTP/2 client: otherwise Linux may hold back the requests
+    // until they are sent together with their resets, which h2 itself ends.
+    io.set_nodelay(true).expect("nodelay");
     let (send, conn) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io))
             .await

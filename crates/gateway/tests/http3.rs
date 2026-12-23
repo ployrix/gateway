@@ -638,3 +638,115 @@ async fn an_http3_upload_is_over_with_its_last_byte() {
     let answer = stream.recv_response().await.expect("answer");
     assert_eq!(answer.status(), StatusCode::OK);
 }
+
+/// An application may answer before it has the whole upload (too large, not
+/// signed in). The client is then told to stop with the code that says
+/// nothing went wrong, so it keeps the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http3_upload_answered_early_is_stopped_without_an_error() {
+    let dir = TempDir::new("h3-early");
+    let cert = self_signed(dir.path(), "site", &["h3.test"]);
+    let other = self_signed(dir.path(), "other", &["other.test"]);
+    let gw = Gateway::new(None);
+    gw.apply(config(doc(app().await, &cert, &other, true)))
+        .await
+        .expect("apply");
+    let udp = gw.http3_addr("secure").await.expect("HTTP/3 runs");
+    let mut c = h3_client(udp, &[&cert], "h3.test").await;
+    let req = Request::post("https://h3.test/big")
+        .header("content-length", 50_000_000)
+        .body(())
+        .expect("request");
+    let mut stream = c.send_request(req).await.expect("send");
+    let answer = stream.recv_response().await.expect("answer");
+    assert_eq!(answer.status(), StatusCode::OK);
+    let mut got = 0;
+    while let Some(chunk) = stream.recv_data().await.expect("answer") {
+        got += chunk.remaining();
+    }
+    assert_eq!(got, 1 << 20);
+    // The client goes on a little later.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let mut end = None;
+    for _ in 0..200 {
+        if let Err(e) = stream.send_data(Bytes::from_static(&[b'x'; 1000])).await {
+            end = Some(e);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let end = end.expect("told to stop");
+    assert!(end.is_h3_no_error(), "{end}");
+}
+
+/// Being told to stop concerns that upload alone, wherever it was at that
+/// moment, also in the middle of a frame: what else runs on the connection
+/// goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http3_upload_answered_early_leaves_the_connection_alone() {
+    let dir = TempDir::new("h3-early-many");
+    let cert = self_signed(dir.path(), "site", &["h3.test"]);
+    let other = self_signed(dir.path(), "other", &["other.test"]);
+    let gw = Gateway::new(None);
+    let mut d = doc(app().await, &cert, &other, true);
+    d["routes"] = json!([{"id": "no", "tenant": "t", "listeners": ["secure"], "hosts": ["h3.test"],
+                          "action": {"type": "respond", "status": 403}}]);
+    gw.apply(config(d)).await.expect("apply");
+    let udp = gw.http3_addr("secure").await.expect("HTTP/3 runs");
+    let mut c = h3_client(udp, &[&cert], "h3.test").await;
+    for round in 0..150 {
+        let req = Request::post("https://h3.test/up")
+            .header("content-length", 50_000_000)
+            .body(())
+            .expect("request");
+        let mut stream = c
+            .send_request(req)
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        // One frame, sent in more than one packet; or stopped before.
+        match stream.send_data(Bytes::from(vec![b'x'; 5_000])).await {
+            Err(e) if !e.is_h3_no_error() => panic!("round {round}: {e}"),
+            _ => {}
+        }
+        let answer = stream
+            .recv_response()
+            .await
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+/// The same for an upload without a length whose first piece comes late:
+/// the gateway was already waiting for it as it answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http3_upload_without_a_length_is_stopped_without_an_error() {
+    let dir = TempDir::new("h3-early-open");
+    let cert = self_signed(dir.path(), "site", &["h3.test"]);
+    let other = self_signed(dir.path(), "other", &["other.test"]);
+    let gw = Gateway::new(None);
+    let mut d = doc(app().await, &cert, &other, true);
+    d["routes"] = json!([{"id": "no", "tenant": "t", "listeners": ["secure"], "hosts": ["h3.test"],
+                          "action": {"type": "respond", "status": 403}}]);
+    gw.apply(config(d)).await.expect("apply");
+    let udp = gw.http3_addr("secure").await.expect("HTTP/3 runs");
+    let mut c = h3_client(udp, &[&cert], "h3.test").await;
+    for round in 0..5 {
+        let req = Request::post("https://h3.test/up")
+            .body(())
+            .expect("request");
+        let mut stream = c.send_request(req).await.expect("send");
+        let answer = stream.recv_response().await.expect("answer");
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut end = None;
+        for _ in 0..200 {
+            if let Err(e) = stream.send_data(Bytes::from_static(&[b'x'; 1000])).await {
+                end = Some(e);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let end = end.expect("told to stop");
+        assert!(end.is_h3_no_error(), "round {round}: {end}");
+    }
+}

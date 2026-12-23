@@ -180,6 +180,11 @@ pub(crate) struct ParkState {
     /// [`DRAINING`] while it does. (hyper drains what is there in that one
     /// turn, or ends the connection.)
     undrained: AtomicU8,
+    /// The last request's body was let go of before its end: its client may
+    /// still be sending.
+    unread: AtomicBool,
+    /// The gateway has no time for the last request's client.
+    curt: AtomicBool,
     /// Bytes of empty lines read since the last head.
     blank: AtomicU32,
     /// Bytes the socket took.
@@ -207,6 +212,8 @@ impl ParkState {
             writes: AtomicU32::new(0),
             begun: AtomicBool::new(false),
             undrained: AtomicU8::new(0),
+            unread: AtomicBool::new(false),
+            curt: AtomicBool::new(false),
             blank: AtomicU32::new(0),
             taken: AtomicU64::new(0),
             parking: AtomicBool::new(false),
@@ -293,6 +300,18 @@ impl ParkState {
         self.clean.store(false, Ordering::Release);
         self.begun.store(false, Ordering::Relaxed);
         self.undrained.store(0, Ordering::Relaxed);
+        self.unread.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the client may still be sending the last request's body.
+    pub(crate) fn left_unread(&self) -> bool {
+        self.unread.load(Ordering::Acquire)
+    }
+
+    /// Whether the gateway's last answer was that the request took too long,
+    /// or that it is overloaded: its client is not waited for.
+    pub(crate) fn curt(&self) -> bool {
+        self.curt.load(Ordering::Acquire)
     }
 
     /// hyper runs for one turn, `turn`.
@@ -398,6 +417,8 @@ impl ParkState {
         self.heads.fetch_add(1, Ordering::AcqRel);
         self.clean.store(false, Ordering::Release);
         self.begun.store(false, Ordering::Relaxed);
+        self.unread.store(false, Ordering::Relaxed);
+        self.curt.store(false, Ordering::Relaxed);
         self.blank.store(0, Ordering::Relaxed);
         let keep = req.version() == http::Version::HTTP_11 && !asks_close(req.headers());
         (
@@ -434,6 +455,15 @@ impl OutGuard {
     /// The response is known: one that closes the connection, or switches
     /// protocols, rules parking out.
     pub(crate) fn response<B>(&mut self, resp: &http::Response<B>) {
+        // (Its own: an application's page may take its client longer.)
+        if crate::error_page::is_marked(resp)
+            && matches!(
+                resp.status(),
+                http::StatusCode::REQUEST_TIMEOUT | http::StatusCode::SERVICE_UNAVAILABLE
+            )
+        {
+            self.state.curt.store(true, Ordering::Release);
+        }
         if resp.status().is_informational() || asks_close(resp.headers()) {
             self.keep = false;
         }
@@ -543,6 +573,10 @@ impl Drop for TrackedIn {
                     .inner
                     .as_ref()
                     .is_none_or(http_body::Body::is_end_stream);
+            // (Before hyper learns of it, which may end the connection.)
+            if !whole {
+                guard.0.unread.store(true, Ordering::Release);
+            }
             // hyper learns of it first, then this, then that the exchange
             // is over: whatever turn of hyper's falls in between, the rest
             // of the body is not taken for a head.

@@ -2188,13 +2188,21 @@ mod h3_checks {
                 .send_request(req)
                 .await
                 .map_err(|e| format!("send: {e}"))?;
+            // Told that the rest is not needed, a client goes on to the
+            // answer (RFC 9114 section 4.1.1).
+            let mut needed = true;
             if let Some(b) = body {
-                stream
-                    .send_data(Bytes::copy_from_slice(b))
-                    .await
-                    .map_err(|e| format!("data: {e}"))?;
+                match stream.send_data(Bytes::copy_from_slice(b)).await {
+                    Err(e) if e.is_h3_no_error() => needed = false,
+                    r => r.map_err(|e| format!("data: {e}"))?,
+                }
             }
-            stream.finish().await.map_err(|e| format!("finish: {e}"))?;
+            if needed {
+                match stream.finish().await {
+                    Err(e) if e.is_h3_no_error() => {}
+                    r => r.map_err(|e| format!("finish: {e}"))?,
+                }
+            }
             let resp = stream
                 .recv_response()
                 .await

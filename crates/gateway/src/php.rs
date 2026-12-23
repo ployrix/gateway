@@ -268,7 +268,7 @@ impl PhpSite {
                 .await
                 .map(|r| {
                     r.map(|s| {
-                        let _ = s.set_nodelay(true);
+                        crate::client::tune(&s);
                         Conn::Tcp(s)
                     })
                 }),

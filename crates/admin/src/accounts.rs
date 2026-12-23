@@ -505,32 +505,33 @@ impl Store {
         Ok(())
     }
 
-    /// What an administrator changes of another account, all of it or
-    /// nothing: a stop halfway must not leave an account enabled with a
-    /// role it was to have only while disabled. Its sessions end.
+    /// What an administrator (`actor`, at `ip`) changes of another account,
+    /// all of it with its audit entries or nothing: a stop halfway must not
+    /// leave an account enabled with a role it was to have only while
+    /// disabled. A new role, disabling and a reset end its sessions.
     pub async fn change_user(
         &self,
-        user_id: i64,
-        role: Option<Role>,
-        disabled: Option<bool>,
-        reset_mfa: bool,
+        user: &User,
+        change: AccountChange,
+        actor: &str,
+        ip: &str,
     ) -> Result<()> {
-        let person = self.is_persons_owner(user_id).await?;
+        let person = self.is_persons_owner(user.id).await?;
         let mut tx = self.pool.begin().await?;
-        if let Some(role) = role {
+        if let Some(role) = change.role {
             sqlx::query("UPDATE users SET role = ? WHERE id = ?")
                 .bind(role.as_str())
-                .bind(user_id)
+                .bind(user.id)
                 .execute(&mut *tx)
                 .await?;
             if !owners_left(&mut tx, person).await? {
                 return Err(StoreError::Other("the last owner cannot be demoted".into()));
             }
         }
-        if let Some(disabled) = disabled {
+        if let Some(disabled) = change.disabled {
             sqlx::query("UPDATE users SET disabled = ? WHERE id = ?")
                 .bind(i64::from(disabled))
-                .bind(user_id)
+                .bind(user.id)
                 .execute(&mut *tx)
                 .await?;
             if !owners_left(&mut tx, person).await? {
@@ -539,14 +540,35 @@ impl Store {
                 ));
             }
         }
-        if reset_mfa {
-            mfa_reset_in(&mut tx, user_id).await?;
+        if change.reset_mfa {
+            mfa_reset_in(&mut tx, user.id).await?;
         }
-        if role.is_some() || disabled == Some(true) {
+        if change.role.is_some() || change.disabled == Some(true) {
             sqlx::query("DELETE FROM sessions WHERE user_id = ?")
-                .bind(user_id)
+                .bind(user.id)
                 .execute(&mut *tx)
                 .await?;
+        }
+        let mut entries = Vec::new();
+        if let Some(role) = change.role {
+            entries.push((
+                "user.role",
+                serde_json::json!({"from": user.role, "to": role}),
+            ));
+        }
+        if let Some(disabled) = change.disabled {
+            let what = if disabled {
+                "user.disabled"
+            } else {
+                "user.enabled"
+            };
+            entries.push((what, serde_json::json!({})));
+        }
+        if change.reset_mfa {
+            entries.push(("user.mfa_reset", serde_json::json!({})));
+        }
+        for (what, detail) in entries {
+            crate::store::audit_in(&mut tx, actor, what, &user.email, &detail, ip).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1341,6 +1363,14 @@ pub struct Session {
     pub user_agent: String,
 }
 
+/// What [`Store::change_user`] changes; `None` leaves it as it is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AccountChange {
+    pub role: Option<Role>,
+    pub disabled: Option<bool>,
+    pub reset_mfa: bool,
+}
+
 /// What [`Store::revoke_every_way_in`] ended.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Revoked {
@@ -1378,26 +1408,45 @@ mod tests {
                     .expect("rename");
             }
         };
+        let raise = AccountChange {
+            role: Some(Role::Administrator),
+            disabled: Some(true),
+            reset_mfa: false,
+        };
+        let entries = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT action FROM audit WHERE target = 'a@example.com' ORDER BY id",
+            )
+            .fetch_all(&s.pool)
+            .await
+            .expect("audit")
+        };
         // The last part fails: its table is gone.
-        rename("recovery_codes", "gone").await;
-        s.change_user(u.id, Some(Role::Administrator), Some(true), true)
+        rename("audit", "gone").await;
+        s.change_user(&u, raise, "o@example.com", "198.51.100.7")
             .await
             .expect_err("fails half-way");
-        rename("gone", "recovery_codes").await;
+        rename("gone", "audit").await;
         let now = s.user(u.id).await.expect("q").expect("user");
         assert_eq!((now.role, now.disabled), (Role::Viewer, false));
         assert_eq!(s.sessions_of(u.id).await.expect("q").len(), 1, "kept");
-        s.change_user(u.id, Some(Role::Administrator), Some(true), false)
+        assert!(entries().await.is_empty());
+        s.change_user(&u, raise, "o@example.com", "198.51.100.7")
             .await
             .expect("changed");
         let now = s.user(u.id).await.expect("q").expect("user");
         assert_eq!((now.role, now.disabled), (Role::Administrator, true));
         assert!(s.sessions_of(u.id).await.expect("q").is_empty());
+        assert_eq!(entries().await, ["user.role", "user.disabled"]);
         // Enabling alone ends no session.
         s.session_create(u.id, true, "198.51.100.7", "test")
             .await
             .expect("session");
-        s.change_user(u.id, None, Some(false), false)
+        let enable = AccountChange {
+            disabled: Some(false),
+            ..AccountChange::default()
+        };
+        s.change_user(&u, enable, "o@example.com", "198.51.100.7")
             .await
             .expect("enabled");
         assert_eq!(s.sessions_of(u.id).await.expect("q").len(), 1);

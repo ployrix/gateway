@@ -529,6 +529,30 @@ pub fn lock(dir: &Path) -> Result<std::fs::File> {
     }
 }
 
+/// One audit entry, on a connection of the caller's: in a transaction it
+/// stands or falls with the change it tells of.
+pub(crate) async fn audit_in(
+    conn: &mut sqlx::SqliteConnection,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: &serde_json::Value,
+    ip: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO audit (at, actor, action, target, detail, ip) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(now())
+    .bind(actor)
+    .bind(action)
+    .bind(target)
+    .bind(detail.to_string())
+    .bind(ip)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl Store {
     /// Opens (creating on first use) the database and key in `dir`, and
     /// brings the schema up to date.
@@ -782,18 +806,8 @@ impl Store {
         ip: &str,
     ) -> Result<()> {
         let _turn = self.write_turn().await;
-        sqlx::query(
-            "INSERT INTO audit (at, actor, action, target, detail, ip) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(now())
-        .bind(actor)
-        .bind(action)
-        .bind(target)
-        .bind(detail.to_string())
-        .bind(ip)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        audit_in(&mut conn, actor, action, target, &detail, ip).await
     }
 
     /// As [`Self::audit`] for a change that already happened or was already

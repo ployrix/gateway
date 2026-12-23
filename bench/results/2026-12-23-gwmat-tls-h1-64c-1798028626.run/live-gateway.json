@@ -1,0 +1,7 @@
+{"version":1,
+ "limits":{"max_connections_per_client":0},
+ "certificates":[{"name":"bench","hosts":["bench.test"],"cert_path":"/certs/cert.pem","key_path":"/certs/key.pem","default":true}],
+ "listeners":[{"name":"tls","address":"0.0.0.0:8443","protocol":"https"}],
+ "upstreams":[{"id":"u","tenant":"bench","targets":[{"address":"192.168.237.2:8080"}]}],
+ "routes":[{"id":"r","tenant":"bench","listeners":["tls"],"hosts":["bench.test"],
+            "action":{"type":"forward","upstream":"u"}}]}

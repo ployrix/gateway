@@ -9,6 +9,8 @@
 //! low watermark. Requests read one atomic flag, and only when shedding is
 //! configured.
 
+use std::fs::File;
+use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,8 +26,8 @@ pub struct Reading {
 }
 
 /// Where readings come from (a trait so tests can inject them).
-pub trait Source: Send + Sync + 'static {
-    fn read(&self) -> Option<Reading>;
+pub trait Source: Send + 'static {
+    fn read(&mut self) -> Option<Reading>;
 }
 
 /// The shedding state shared by the sampler, the request path and the
@@ -88,66 +90,162 @@ pub fn next_state(shedding: bool, used: u64, limit: u64, high: u8, low: u8) -> b
     }
 }
 
+/// A small file of `/proc` or a cgroup, opened once and read from its start
+/// each time: a reading then needs no new file descriptor, which a flood of
+/// connections can leave none of.
+#[derive(Debug)]
+struct Kept {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Kept {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            file: None,
+        }
+    }
+
+    fn read(&mut self) -> std::io::Result<String> {
+        let f = match &mut self.file {
+            Some(f) => f,
+            None => self.file.insert(File::open(&self.path)?),
+        };
+        let mut text = String::new();
+        let read = f.rewind().and_then(|()| f.read_to_string(&mut text));
+        if let Err(e) = read {
+            self.file = None;
+            return Err(e);
+        }
+        Ok(text)
+    }
+}
+
+/// Where this process's memory is accounted.
+#[derive(Debug)]
+struct Cgroup {
+    current: Kept,
+    stat: Kept,
+    max: Kept,
+    /// `memory.max` of the cgroups above it that can be seen: their limits
+    /// hold for this process too (`MemoryMax=` on a systemd slice).
+    above: Vec<Kept>,
+}
+
+impl Cgroup {
+    fn at(dir: &Path, root: &Path) -> Self {
+        Self {
+            current: Kept::new(dir.join("memory.current")),
+            stat: Kept::new(dir.join("memory.stat")),
+            max: Kept::new(dir.join("memory.max")),
+            above: above(dir, root).into_iter().map(Kept::new).collect(),
+        }
+    }
+
+    /// The working set, and the smallest limit up to the root (`None`: no
+    /// limit anywhere).
+    fn read(&mut self) -> std::io::Result<Option<(u64, Option<u64>)>> {
+        let current = self.current.read()?;
+        let stat = self.stat.read()?;
+        let mut limit = parse_max(&self.max.read()?);
+        for above in &mut self.above {
+            limit = match (limit, parse_max(&above.read()?)) {
+                (Some(Some(a)), Some(Some(b))) => Some(Some(a.min(b))),
+                (Some(a), Some(b)) => Some(a.or(b)),
+                _ => None,
+            };
+        }
+        let inactive = stat_field(&stat, "inactive_file").unwrap_or(0);
+        Ok(current
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .zip(limit)
+            .map(|(current, limit)| (current.saturating_sub(inactive), limit)))
+    }
+}
+
 /// Readings from Linux: the cgroup v2 the process is in, else the resident
 /// set. `limit` replaces the detected limit when set.
 #[derive(Debug)]
 pub struct SystemSource {
-    cgroup: Option<PathBuf>,
-    /// The cgroups above it that can be seen: their limits hold for this
-    /// process too (`MemoryMax=` on a systemd slice).
-    above: Vec<PathBuf>,
+    proc_cgroup: PathBuf,
+    root: PathBuf,
+    /// `None` until it could be looked up, and again once it is gone.
+    cgroup: Option<Option<Cgroup>>,
+    status: Kept,
+    meminfo: Kept,
     limit: Option<u64>,
 }
 
 impl SystemSource {
     pub fn new(limit: Option<u64>) -> Self {
-        let root = Path::new("/sys/fs/cgroup");
-        let cgroup = cgroup_dir(Path::new("/proc/self/cgroup"), root);
+        Self::at("/proc/self/cgroup".into(), "/sys/fs/cgroup".into(), limit)
+    }
+
+    fn at(proc_cgroup: PathBuf, root: PathBuf, limit: Option<u64>) -> Self {
         Self {
-            above: cgroup.as_deref().map_or_else(Vec::new, |d| above(d, root)),
-            cgroup,
+            proc_cgroup,
+            root,
+            cgroup: None,
+            status: Kept::new("/proc/self/status"),
+            meminfo: Kept::new("/proc/meminfo"),
             limit,
         }
     }
 }
 
+/// `ENODEV`: what reading a file of a removed cgroup says.
+const NO_SUCH_DEVICE: i32 = 19;
+
 impl Source for SystemSource {
-    fn read(&self) -> Option<Reading> {
-        if let Some(dir) = &self.cgroup
-            && let Some((used, max)) = cgroup_reading(dir)
-        {
-            // This process's own use, also against a limit it shares: what
-            // its neighbours use is not for it to refuse requests over.
-            let max = self
-                .above
-                .iter()
-                .filter_map(|d| cgroup_max(d).flatten())
-                .chain(max)
-                .min();
-            match (self.limit, max) {
-                (Some(l), _) => {
-                    return Some(Reading {
-                        used,
-                        limit: l,
-                        source: "configured",
-                    });
-                }
-                (None, Some(max)) => {
-                    return Some(Reading {
-                        used,
-                        limit: max,
-                        source: "cgroup",
-                    });
-                }
-                // An unlimited cgroup: measure the process against the host.
-                (None, None) => {}
+    /// A file of the cgroup that cannot be read fails the reading: taken for
+    /// "no limit", it would end shedding when it is needed most.
+    fn read(&mut self) -> Option<Reading> {
+        let cgroup = match &mut self.cgroup {
+            Some(c) => c,
+            None => {
+                let dir = cgroup_dir(&self.proc_cgroup, &self.root).ok()?;
+                self.cgroup
+                    .insert(dir.map(|dir| Cgroup::at(&dir, &self.root)))
             }
+        };
+        if let Some(g) = cgroup {
+            let (used, found) = match g.read() {
+                Ok(r) => r?,
+                Err(e) => {
+                    // Gone: the process was moved, or memory is no longer
+                    // accounted there. The next reading looks anew.
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(NO_SUCH_DEVICE)
+                    {
+                        self.cgroup = None;
+                    }
+                    return None;
+                }
+            };
+            // The process's own use, also against a limit it shares: what
+            // its neighbours use is not for it to refuse requests over.
+            let limit = match (self.limit, found) {
+                (Some(l), _) => Some((l, "configured")),
+                (None, found) => found.map(|l| (l, "cgroup")),
+            };
+            if let Some((limit, source)) = limit {
+                return Some(Reading {
+                    used,
+                    limit,
+                    source,
+                });
+            }
+            // No limit anywhere: measure the process against the host.
         }
-        let used = rss(&std::fs::read_to_string("/proc/self/status").ok()?)?;
+        let used = rss(&self.status.read().ok()?)?;
         let (limit, source) = match self.limit {
             Some(l) => (l, "configured"),
             None => (
-                std::fs::read_to_string("/proc/meminfo")
+                self.meminfo
+                    .read()
                     .ok()
                     .and_then(|s| mem_total(&s))
                     .or_else(host_memory)?,
@@ -163,46 +261,47 @@ impl Source for SystemSource {
 }
 
 /// The cgroup v2 directory of this process (`0::<path>` in
-/// `/proc/self/cgroup`), if it has the memory controller's files.
-fn cgroup_dir(proc_cgroup: &Path, root: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(proc_cgroup).ok()?;
-    let rel = text.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+/// `/proc/self/cgroup`), if it has the memory controller's files. An error
+/// when that file is there and cannot be read now (one that may never be
+/// read, by a security profile, is as good as none).
+fn cgroup_dir(proc_cgroup: &Path, root: &Path) -> std::io::Result<Option<PathBuf>> {
+    let text = match std::fs::read_to_string(proc_cgroup) {
+        Ok(t) => t,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(rel) = text.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return Ok(None);
+    };
     // Inside a cgroup namespace the path may be relative to an ancestor
     // the process cannot see; the namespace root is then its own.
-    let candidates = [root.join(rel.trim_start_matches('/')), root.to_path_buf()];
-    candidates.into_iter().find(|d| {
+    let candidates = [
+        root.join(rel.trim().trim_start_matches('/')),
+        root.to_path_buf(),
+    ];
+    Ok(candidates.into_iter().find(|d| {
         !d.components().any(|c| c == std::path::Component::ParentDir)
             && d.join("memory.current").is_file()
-    })
+            && d.join("memory.max").is_file()
+    }))
 }
 
-/// The directories from above `dir` up to `root`, `root` included.
+/// `memory.max` of the directories from above `dir` up to `root`, `root`
+/// included, where there is one (the real root has none).
 fn above(dir: &Path, root: &Path) -> Vec<PathBuf> {
     dir.ancestors()
         .skip(1)
         .take_while(|d| d.starts_with(root))
-        .map(Path::to_path_buf)
+        .map(|d| d.join("memory.max"))
+        .filter(|f| f.is_file())
         .collect()
-}
-
-/// `memory.max` of a cgroup v2 directory (the real root has none).
-fn cgroup_max(dir: &Path) -> Option<Option<u64>> {
-    parse_max(&std::fs::read_to_string(dir.join("memory.max")).ok()?)
-}
-
-/// Working set and limit (`None`: `max`) of a cgroup v2 directory.
-fn cgroup_reading(dir: &Path) -> Option<(u64, Option<u64>)> {
-    let current: u64 = std::fs::read_to_string(dir.join("memory.current"))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let inactive = std::fs::read_to_string(dir.join("memory.stat"))
-        .ok()
-        .and_then(|s| stat_field(&s, "inactive_file"))
-        .unwrap_or(0);
-    let max = cgroup_max(dir)?;
-    Some((current.saturating_sub(inactive), max))
 }
 
 /// `memory.max`: a number, or `max` for no limit. `None` when unreadable.
@@ -312,7 +411,7 @@ impl Sampler {
 /// read at all: not Linux, no /proc) it is logged once and shedding is
 /// off until a reading succeeds again.
 pub(crate) async fn sample(
-    source: Box<dyn Source>,
+    mut source: Box<dyn Source>,
     settings: ployrix_gateway_config::MemoryShedding,
     pressure: Arc<Pressure>,
     metrics: Arc<crate::metrics::Metrics>,
@@ -487,46 +586,95 @@ mod tests {
         std::fs::write(dir.join("sub/memory.max"), "2000000\n").expect("w");
         std::fs::write(dir.join("sub/memory.stat"), "inactive_file 250000\n").expect("w");
         std::fs::write(dir.join("cgroup"), "0::/sub\n").expect("w");
-        let found = cgroup_dir(&dir.join("cgroup"), &dir).expect("found");
+        let find = || cgroup_dir(&dir.join("cgroup"), &dir);
+        let found = find().expect("readable").expect("found");
         assert_eq!(found, dir.join("sub"));
-        assert_eq!(cgroup_reading(&found), Some((750_000, Some(2_000_000))));
+        let mut c = Cgroup::at(&found, &dir);
+        assert_eq!(c.read().expect("read"), Some((750_000, Some(2_000_000))));
         std::fs::write(dir.join("sub/memory.max"), "max\n").expect("w");
-        assert_eq!(cgroup_reading(&found), Some((750_000, None)));
-        // The limits above it count too, up to the root and no further.
-        std::fs::create_dir_all(dir.join("a.slice/b.service")).expect("dir");
-        let up = above(&dir.join("a.slice/b.service"), &dir);
-        assert_eq!(up, [dir.join("a.slice"), dir.clone()]);
-        assert!(above(&dir, &dir).is_empty());
+        assert_eq!(c.read().expect("read"), Some((750_000, None)));
+        // A cgroup file that names a path outside the root is not followed.
+        std::fs::write(dir.join("cgroup"), "0::/../../etc\n").expect("w");
+        assert_eq!(find().expect("readable"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The limits of the cgroups above count too, and one that cannot be
+    /// read is no "unlimited": the reading fails, so shedding stays.
+    #[test]
+    fn the_smallest_limit_up_to_the_root_counts() {
+        let dir = std::env::temp_dir().join(format!("ployrix-memabove-{}", std::process::id()));
+        let unit = dir.join("a.slice/b.service");
+        std::fs::create_dir_all(&unit).expect("dir");
         for (f, v) in [
+            ("cgroup", "0::/a.slice/b.service\n"),
             ("a.slice/memory.max", "3000000\n"),
             ("a.slice/b.service/memory.max", "max\n"),
             ("a.slice/b.service/memory.current", "1000000\n"),
+            ("a.slice/b.service/memory.stat", "inactive_file 0\n"),
         ] {
             std::fs::write(dir.join(f), v).expect("w");
         }
-        let source = |limit| SystemSource {
-            cgroup: Some(dir.join("a.slice/b.service")),
-            above: up.clone(),
-            limit,
-        };
-        let read = source(None).read().expect("reading");
+        // The root has no limit of its own here, as the real one.
+        assert_eq!(above(&unit, &dir), [dir.join("a.slice/memory.max")]);
+        let source = |limit| SystemSource::at(dir.join("cgroup"), dir.clone(), limit);
+        let read = |s: &mut SystemSource| s.read().map(|r| (r.used, r.limit, r.source));
+        let mut s = source(None);
+        assert_eq!(read(&mut s), Some((1_000_000, 3_000_000, "cgroup")));
+        std::fs::write(unit.join("memory.max"), "2500000\n").expect("w");
+        assert_eq!(read(&mut s), Some((1_000_000, 2_500_000, "cgroup")));
         assert_eq!(
-            (read.used, read.limit, read.source),
-            (1_000_000, 3_000_000, "cgroup")
+            read(&mut source(Some(7))),
+            Some((1_000_000, 7, "configured"))
         );
-        std::fs::write(dir.join("memory.max"), "2500000\n").expect("w");
-        assert_eq!(source(None).read().expect("reading").limit, 2_500_000);
-        assert_eq!(source(Some(7)).read().expect("reading").limit, 7);
-        // A cgroup file that names a path outside the root is not followed.
-        std::fs::write(dir.join("cgroup"), "0::/../../etc\n").expect("w");
-        assert_eq!(cgroup_dir(&dir.join("cgroup"), &dir), None);
+        // Files that cannot be read (here: folders of that name).
+        for f in [
+            "cgroup",
+            "a.slice/memory.max",
+            "a.slice/b.service/memory.stat",
+        ] {
+            let mut s = source(None);
+            if f != "cgroup" {
+                // Found while the file was still one.
+                s.cgroup = Some(Some(Cgroup::at(&unit, &dir)));
+            }
+            let was = std::fs::read(dir.join(f)).expect("r");
+            std::fs::remove_file(dir.join(f)).expect("rm");
+            std::fs::create_dir(dir.join(f)).expect("mkdir");
+            assert_eq!(read(&mut s), None, "{f}");
+            std::fs::remove_dir(dir.join(f)).expect("rmdir");
+            std::fs::write(dir.join(f), was).expect("w");
+            assert!(read(&mut s).is_some(), "{f}");
+        }
+        // Moved to another cgroup, the old one gone: found again.
+        let mut s = source(None);
+        s.cgroup = Some(Some(Cgroup::at(&dir.join("gone"), &dir)));
+        assert_eq!(read(&mut s), None);
+        assert_eq!(read(&mut s), Some((1_000_000, 2_500_000, "cgroup")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Once open, the files are read without opening them again.
+    #[test]
+    fn a_reading_needs_no_new_file_descriptor() {
+        let dir = std::env::temp_dir().join(format!("ployrix-memkept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("memory.current");
+        std::fs::write(&path, "123\n").expect("w");
+        let mut kept = Kept::new(&path);
+        assert_eq!(kept.read().expect("first"), "123\n");
+        std::fs::write(&path, "4567\n").expect("w");
+        assert_eq!(kept.read().expect("changed"), "4567\n");
+        // Not by its name: that is gone.
+        std::fs::remove_file(&path).expect("rm");
+        assert_eq!(kept.read().expect("kept"), "4567\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct Script(std::sync::Mutex<Vec<u64>>);
 
     impl Source for Script {
-        fn read(&self) -> Option<Reading> {
+        fn read(&mut self) -> Option<Reading> {
             let mut v = self.0.lock().ok()?;
             (!v.is_empty()).then(|| Reading {
                 used: v.remove(0),

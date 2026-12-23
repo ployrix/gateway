@@ -1005,7 +1005,9 @@ async fn with_docker_labels_the_admin_api_refuses_a_pushed_configuration() {
         let (code, body) = admin_get(admin, "/providers", Some(TOKEN)).await;
         assert_eq!(code, StatusCode::OK);
         seen = body;
-        if seen.contains("last_error") && seen.contains("nonexistent") {
+        // (The address, which has the same word in it, is there at once.)
+        let v: serde_json::Value = serde_json::from_str(&seen).expect("json");
+        if v["docker"]["last_error"].is_string() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

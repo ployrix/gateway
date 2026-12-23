@@ -109,12 +109,14 @@ pub struct BoundListener {
 /// backlog and trigger 1-second TCP SYN retransmission stalls.
 const TCP_LISTEN_BACKLOG: u32 = 4096;
 
+const QUIET_BEFORE_PROBES: Duration = Duration::from_secs(60);
+
 /// A quiet connection is probed after a minute, then every 15 seconds; the
 /// system gives up after its own number of unanswered probes (Linux: 9, so a
 /// peer that vanished is gone after about three minutes).
 pub(crate) fn keepalive() -> socket2::TcpKeepalive {
     socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(60))
+        .with_time(QUIET_BEFORE_PROBES)
         .with_interval(Duration::from_secs(15))
 }
 
@@ -1007,6 +1009,8 @@ async fn serve_http_h1<IO>(
     // Stopping, the connection closes after what is under way; and it does
     // for having been idle, with the time a slow reader has.
     let (mut stopping, mut closing) = (false, false);
+    // hyper ended the connection for an error.
+    let mut broken = false;
     // Until when a gateway that stops looks for a last request.
     let mut last_look: Option<Pin<Box<tokio::time::Sleep>>> = None;
     // There while hyper holds the end of an answer that waits for the
@@ -1017,10 +1021,11 @@ async fn serve_http_h1<IO>(
             // A request that has already been read is taken up first: hyper,
             // told to stop before it has seen a byte, closes at once.
             let ended = std::future::poll_fn(|cx| {
-                Poll::Ready(park.hyper_turn(|| Pin::new(&mut conn).poll(cx).is_ready()))
+                Poll::Ready(park.hyper_turn(|| Pin::new(&mut conn).poll(cx)))
             });
-            if ended.await {
-                return;
+            if let Poll::Ready(res) = ended.await {
+                broken = res.is_err();
+                break;
             }
             if park.ready() {
                 last_look = Some(Box::pin(tokio::time::sleep(LAST_LOOK)));
@@ -1042,6 +1047,7 @@ async fn serve_http_h1<IO>(
             }) => {
                 if let Err(e) = res {
                     tracing::debug!(error = %e, "connection closed with error");
+                    broken = true;
                 }
                 false
             }
@@ -1129,7 +1135,7 @@ async fn serve_http_h1<IO>(
             }
         };
         if !idle {
-            return;
+            break;
         }
         // Between two requests: take the socket back from hyper (see
         // `crate::park`). hyper decides whether it really is idle.
@@ -1269,6 +1275,60 @@ async fn serve_http_h1<IO>(
         conn = h1
             .serve_connection(TokioIo::new(io), parts.service)
             .with_upgrades();
+    }
+    // hyper is done with the connection.
+    if broken || park.left_unread() {
+        let Some(parts) = conn.into_parts() else {
+            return;
+        };
+        let mut io = parts.io.into_inner();
+        // (An answer that broke off is left at once: its client is not to
+        // take what it got for all of it.)
+        if !broken || io.refused() {
+            // Not held meanwhile: what hyper had read ahead. `parts.service`
+            // is: it has the connection's place in the limits.
+            drop(parts.read_buf);
+            let most = if park.curt() { LINGER_CURT } else { LINGER };
+            linger(io.inner_mut(), &mut draining, most).await;
+        }
+    }
+}
+
+/// How long a client that is still sending is listened to after its answer;
+/// how long it may pause in that; and how long all of it takes when the
+/// gateway stops, is overloaded or found the client too slow.
+const LINGER: Duration = Duration::from_secs(30);
+const LINGER_PAUSE: Duration = Duration::from_secs(5);
+const LINGER_CURT: Duration = Duration::from_secs(1);
+/// Read at once of what is thrown away.
+const LINGER_READ: usize = 16 * 1024;
+
+/// Reads what a client still sends after the end of its answer, and throws
+/// it away. An answer can be complete before its request is (an upload that
+/// is too large, a sign-in that is missing), and a socket that is closed
+/// with bytes unread resets the connection: the client then loses what it
+/// has not yet read of the answer. The gateway's side is closed already, so
+/// a client that is done closes its own, and that ends this.
+async fn linger<IO: AsyncRead + Unpin>(
+    io: &mut IO,
+    draining: &mut watch::Receiver<bool>,
+    most: Duration,
+) {
+    let rest = async {
+        let mut buf = vec![0; LINGER_READ];
+        while let Ok(Ok(1..)) =
+            tokio::time::timeout(LINGER_PAUSE, tokio::io::AsyncReadExt::read(io, &mut buf)).await
+        {
+        }
+    };
+    let stop = async {
+        stopped(draining).await;
+        tokio::time::sleep(LINGER_CURT).await;
+    };
+    tokio::select! {
+        () = rest => {}
+        () = stop => {}
+        () = tokio::time::sleep(most) => {}
     }
 }
 
@@ -1459,7 +1519,7 @@ mod keepalive_tests {
         #[cfg(target_os = "linux")]
         assert_eq!(
             socket.tcp_keepalive_time().expect("option"),
-            CLIENT_KEEPALIVE
+            QUIET_BEFORE_PROBES
         );
     }
 }

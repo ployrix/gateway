@@ -160,6 +160,8 @@ pub struct Malformed<IO> {
     watch: Option<std::sync::Arc<crate::conn_watch::ConnWatch>>,
     /// What the socket had taken when a write or flush last had to wait.
     sent: Option<u64>,
+    /// The last answer was for a request that could not be read.
+    refused: bool,
 }
 
 impl<IO> Malformed<IO> {
@@ -175,6 +177,7 @@ impl<IO> Malformed<IO> {
             park: None,
             watch: None,
             sent: None,
+            refused: false,
         }
     }
 
@@ -206,6 +209,12 @@ impl<IO> Malformed<IO> {
         !self.prefix.is_empty()
     }
 
+    /// Whether the connection's last answer was for a request that could not
+    /// be read: more of it may be on its way.
+    pub(crate) fn refused(&self) -> bool {
+        self.refused
+    }
+
     pub(crate) fn inner_mut(&mut self) -> &mut IO {
         &mut self.inner
     }
@@ -220,6 +229,7 @@ impl<IO> Malformed<IO> {
         let id = crate::error_page::request_id();
         let branding = self.ctx.snapshot.load().config.error_pages.branding;
         self.pending = replacement(c, &id, branding);
+        self.refused = true;
         self.pos = 0;
         self.ctx.metrics.malformed_request(match c.code {
             414 => "414",

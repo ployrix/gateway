@@ -1,4 +1,4 @@
-//! A second panel on the same data folder.
+//! Starts that are refused, and what they leave alone.
 
 use std::process::Command;
 
@@ -45,6 +45,43 @@ fn a_second_panel_leaves_the_folder_as_it_is() {
     assert!(staging.join("index.html").is_file());
     assert!(sites.join(".uploads/part").is_file());
     drop(lock);
+    std::fs::remove_dir_all(&dir).expect("clean");
+}
+
+/// A sites folder that is refused is not tidied up first.
+#[test]
+fn a_refused_sites_folder_is_left_as_it_is() {
+    let dir = std::env::temp_dir().join(format!(
+        "pgw-refused-{}-{}",
+        std::process::id(),
+        ployrix_security::random_token().expect("rng")[..8].to_owned()
+    ));
+    let data = dir.join("data");
+    let staging = data.join("sites/shop/.staging-1");
+    std::fs::create_dir_all(&staging).expect("staging");
+    let dir = std::fs::canonicalize(&dir).expect("real path");
+    let token = dir.join("token");
+    std::fs::write(&token, "second-start-admin-token-0123456789").expect("token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (p, mode) in [(&token, 0o600), (&dir.join("data"), 0o700)] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).expect("mode");
+        }
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_ployrix-gateway-admin"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--data-dir"])
+        .arg(dir.join("data"))
+        .arg("--gateway-token-file")
+        .arg(&token)
+        .arg("--sites-dir")
+        .arg(dir.join("data/sites"))
+        .output()
+        .expect("run");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("overlaps a protected place"), "{said}");
+    assert!(staging.is_dir());
     std::fs::remove_dir_all(&dir).expect("clean");
 }
 
