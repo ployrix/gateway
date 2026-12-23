@@ -47,7 +47,7 @@ Read the [finding catalogue](DOCTOR.md#checks) for precise thresholds. An `unkno
 
 | Finding | Action |
 |---|---|
-| `HTTP-003`, `UPS-001`, `CFG-009` | Check each target's readiness path, expected status and available capacity. Keep unhealthy targets out of rotation while restoring service. An intentional sign-in response at the root may explain a non-2xx result. |
+| `HTTP-003`, `UPS-001` | Check each target's readiness path, expected status and available capacity. Keep unhealthy targets out of rotation while restoring service. An intentional sign-in response at the root may explain a non-2xx result. |
 | `UPS-002`, `UPS-004` | Check service names, ports and shared networks from the gateway's network namespace. An offline TCP check from the host can miss container-only DNS. A successful connect still needs an application readiness check. |
 | `PRV-001`, `PRV-002` | Check provider connectivity and the reported [Docker label](DOCKER.md) errors. Confirm the intended routes reappear after reconciliation. Preserve socket access restrictions. |
 | `UPS-003`, `CFG-008` | Compare recent application errors and latency with upstream timeout settings. The error ratio covers the target's lifetime since joining. Check fresh requests over a defined interval before increasing timeouts or declaring recovery. |

@@ -6,7 +6,7 @@
 //! route, then replays those bytes to the upstream, which terminates TLS
 //! itself.
 
-use crate::balancer::Attempt;
+use crate::balancer::{Attempt, Tried};
 use crate::metrics::UpstreamError;
 use crate::server::DataPlane;
 use crate::snapshot::UpstreamRt;
@@ -218,13 +218,16 @@ pub async fn serve(mut client: TcpStream, peer: SocketAddr, listener: Arc<str>, 
     drop(attempt);
 }
 
-/// Connects to a target of `up`, trying a second one when the first
-/// refuses. The attempt stays alive with the connection so
-/// least-connections balancing counts it.
+/// Connects to a target of `up`, trying others when it refuses. The attempt
+/// stays alive with the connection so least-connections balancing counts it.
 async fn connect(up: &Arc<UpstreamRt>, peer: SocketAddr) -> Option<(TcpStream, Attempt)> {
-    let mut tried = None;
-    for _ in 0..2 {
-        let Some(mut attempt) = up.balancer.pick(peer.ip(), tried.as_ref()) else {
+    let mut tried = Tried::default();
+    let began = Instant::now();
+    for tries in 0..Tried::MOST {
+        if !crate::proxy::one_more(tries, began.into()) {
+            break;
+        }
+        let Some(mut attempt) = up.balancer.pick(peer.ip(), &tried) else {
             up.metrics
                 .upstream_error(&up.id, UpstreamError::NoHealthyTarget);
             return None;
@@ -235,11 +238,12 @@ async fn connect(up: &Arc<UpstreamRt>, peer: SocketAddr) -> Option<(TcpStream, A
             tracing::warn!(upstream = %up.id, target = %addr, "a unix target cannot serve a tcp route");
             attempt.report(false);
             up.metrics.upstream_error(&up.id, UpstreamError::Connect);
-            tried = Some(addr);
+            tried.push(&attempt);
             continue;
         };
         match tokio::time::timeout(up.connect_timeout, TcpStream::connect(sock)).await {
             Ok(Ok(s)) => {
+                attempt.connected();
                 attempt.report(true);
                 let _ = s.set_nodelay(true);
                 return Some((s, attempt));
@@ -253,7 +257,7 @@ async fn connect(up: &Arc<UpstreamRt>, peer: SocketAddr) -> Option<(TcpStream, A
         }
         attempt.report(false);
         up.metrics.upstream_error(&up.id, UpstreamError::Connect);
-        tried = Some(addr);
+        tried.push(&attempt);
     }
     None
 }

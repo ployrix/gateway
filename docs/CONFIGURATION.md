@@ -37,7 +37,7 @@ Each Doctor finding names the setting of this reference it concerns.
 | Start without `--config` | The last known good document in `--state-dir` is used if present, otherwise the gateway starts empty and waits for `PUT /config`. |
 | `SIGHUP` | The `--config` file is re-read and applied. If it is invalid the reload is skipped and the previous configuration stays live. |
 | `PUT /config` on the admin API | Replaces the whole document atomically (see section 15). There are no partial updates. |
-| `--proxy <from>=<to>[,<to>...]` | Quick start without `--config`: serves `<from>` from `<to>`, repeatable. `example.com` is HTTPS with an ACME certificate (`http-01`) and a redirect from port 80; `http://name` plain HTTP; `:port` every name on that port; names a public CA cannot certify (`localhost`, `*.localhost`, `*.local`, `*.lan`, `*.test`, `*.internal`, `*.home.arpa`, `*.example`, no dot) default to plain HTTP. Targets are `host:port`, `http://host:port`, `unix:/absolute/path` or a bare port (`127.0.0.1:<port>`); `localhost` means `127.0.0.1`. Not with `--config` or `--kubernetes-controller`. Companions: `--email <addr>` (ACME contact), `--acme-staging` or `--acme-ca <url>` (default Let's Encrypt production), `--acme-ca-bundle <pem>`, `--bind <ip>` (default `0.0.0.0`), `--print-config` (prints the document and exits; nothing is created). The ACME account and certificates go to `<state dir>/acme`; the state directory is `--state-dir`, else `$STATE_DIRECTORY`, else `/var/lib/ployrix-gateway` if it exists and belongs to the user running the gateway, else `~/.local/share/ployrix-gateway` (created 0700). The container image sets a state directory and `HOME`, so its state is kept in `/var/lib/ployrix-gateway` (mount a volume there). SIGHUP does nothing in this mode. |
+| `--proxy <from>=<to>[,<to>...]` | Quick start without `--config`: serves `<from>` from `<to>`, repeatable. `example.com` is HTTPS with an ACME certificate (`http-01`) and a redirect from port 80; `http://name` plain HTTP; `:port` every name on that port; names a public CA cannot certify (`localhost`, `*.localhost`, `*.local`, `*.lan`, `*.test`, `*.internal`, `*.home.arpa`, `*.example`, no dot) default to plain HTTP. Targets are `host:port`, `http://host:port`, `https://host[:port]` (its certificate is checked against the system's authorities), `unix:/absolute/path` or a bare port (`127.0.0.1:<port>`); `localhost` means `127.0.0.1`. Not with `--config` or `--kubernetes-controller`. Companions: `--email <addr>` (ACME contact), `--acme-staging` or `--acme-ca <url>` (default Let's Encrypt production), `--acme-ca-bundle <pem>`, `--bind <ip>` (default `0.0.0.0`), `--print-config` (prints the document and exits; nothing is created). The ACME account and certificates go to `<state dir>/acme`; the state directory is `--state-dir`, else `$STATE_DIRECTORY`, else `/var/lib/ployrix-gateway` if it exists and belongs to the user running the gateway, else `~/.local/share/ployrix-gateway` (created 0700). The container image sets a state directory and `HOME`, so its state is kept in `/var/lib/ployrix-gateway` (mount a volume there). SIGHUP does nothing in this mode. |
 | `--docker <endpoint>` | Feature `docker`. Routes running containers labelled `ployrix.gateway.enable=true` (labels and precedence: DOCKER.md) on top of `--config` or `--proxy`, whose routes win. `unix:///path` or `tcp://host:port`; `--docker-tls-ca <pem>` (with `--docker-tls-cert`/`--docker-tls-key` for a client certificate) for TLS. `--docker-allow-host <name or *.domain>` (repeatable) bounds the names containers may claim (recommended: labels are not authenticated); `--docker-network <name>` and `--docker-constraint <label>=<value>` (repeatable) limit which containers are read. Uses `--email`, `--acme-staging`/`--acme-ca`, `--acme-ca-bundle`, `--bind` and the state directory as `--proxy` does. `PUT /config` is refused (409); `GET /providers` reports the endpoint, connection, last sync and each container's outcome. Not with `--kubernetes-controller` or `--print-config`. |
 | `--check-config <file>` | Validates the document and loads every certificate file it names, then exits `0` (usable) or `1` (not). Nothing is bound or written. ACME certificates are not checked (they are checked once issued). |
 
@@ -165,7 +165,7 @@ every listed host and that the key belongs to it.
 | Field | Type | Default | Required | Rule |
 |---|---|---|---|---|
 | `name` | string | none | yes | Valid identifier; unique among `certificates` and not equal to an `acme.certificates` name. |
-| `hosts` | array of strings | none | yes | Host names or `*.` wildcards; must be non-empty unless `default` is true. A host may appear in only one certificate. |
+| `hosts` | array of strings | none | yes | Host names or `*.` wildcards, at most 10,000; must be non-empty unless `default` is true. A host may appear in only one certificate. |
 | `cert_path` | path | none | yes | Absolute. |
 | `key_path` | path | none | yes | Absolute. A key file readable by group or others is loaded with a warning in the log (make it `0600`). |
 | `default` | bool | `false` | no | Answers handshakes whose SNI matches no certificate or that send no SNI. At most one certificate may be the default. |
@@ -220,20 +220,56 @@ A group of interchangeable backends.
 | `id` | string | none | yes | Valid identifier; unique. |
 | `tenant` | string | none | yes | Valid identifier. Routes may only use upstreams of their own tenant. |
 | `targets` | array of Target | none | yes | 1 to 1,024 entries; no duplicate addresses; total weight at most 65,536. |
-| `balancing` | `"round_robin"`, `"least_connections"`, `"consistent_hash"` | `"round_robin"` | no | See below. |
+| `balancing` | `"round_robin"`, `"least_connections"`, `"consistent_hash"`, `"strict_round_robin"` | `"round_robin"` | no | See below. |
+| `hash_by` | `"client"`, `"path"`, `"uri"`, `{"header": name}`, `{"cookie": name}` or `{"query": name}` | `"client"` | no | What `consistent_hash` keeps on one target; only with it. See below. |
 | `sticky` | Sticky | absent | no | Keeps each visitor on one target by a cookie. See "Sticky". |
 | `health_check` | HealthCheck | absent | no | Active HTTP health check. |
-| `passive_health` | PassiveHealth | absent | no | Circuit breaker. |
+| `passive_health` | PassiveHealth | absent (built in with several targets) | no | Circuit breaker. |
 | `timeouts` | UpstreamTimeouts | defaults below | no | |
-| `protocol` | `"http1"` or `"h2c"` | `"http1"` | no | `http1`: HTTP/1.1 (WebSocket upgrades work). `h2c`: HTTP/2 without TLS, prior knowledge (gRPC backends), no upgrades. Active health checks always use HTTP/1.1. |
+| `protocol` | `"http1"`, `"h2c"` or `"h2"` | `"http1"` | no | `http1`: HTTP/1.1 (WebSocket upgrades work). `h2c`: HTTP/2 without TLS, prior knowledge (gRPC backends), no upgrades. `h2`: HTTP/2 over TLS, for `https://` targets only; the application has to agree to it in the handshake (ALPN). Active health checks always use HTTP/1.1. |
+| `tls` | UpstreamTls | absent | no | How the applications behind `https://` targets are recognized. See "HTTPS targets". |
 | `fallback` | string (upstream id) | absent | no | Takes the traffic while no target of this upstream may receive it. Must exist, differ from itself, belong to the same tenant and not have a fallback itself. |
 | `limits` | UpstreamLimits | absent | no | Concurrency toward the upstream (backend isolation). See "UpstreamLimits". |
 
 Balancing:
 
-- `round_robin`: smooth weighted round robin (plain round robin with equal weights).
+- `round_robin`: the targets take turns, by weight (smooth weighted round robin).
+  With equal weights the target whose turn it is is compared with one other, and
+  is passed over when it is clearly worse: it fails (5xx, broken off, no answer
+  in time) in more of its recent requests, or its recent time to an answer times
+  the requests waiting for one is more than twice the other's. What was measured
+  fades within seconds, so it is asked again and its recovery is noticed.
+  Differences below 5 ms do not count. With different weights the shares are what
+  the weights say.
 - `least_connections`: fewest requests in flight relative to weight; ties rotate.
-- `consistent_hash`: rendezvous hashing of the client address; a client stays on one target while it is available; weights scale each target's share.
+- `consistent_hash`: rendezvous hashing of the client address; a client stays on
+  one target while it is available; weights scale each target's share. A target
+  with at least 64 open requests, and more than one and a half times its fair
+  part of all, passes new ones to the next target of the same client. To keep a
+  session in memory use `sticky`, which load never moves.
+  `hash_by` puts something else in the address's place, for targets that keep a
+  cache or data of their own: the path (`"path"`), the path with its query
+  (`"uri"`), or the value of a request header, a cookie or a query parameter
+  (`{"header": "X-User"}`). A request without it goes by its client's address;
+  TCP routes always do. The key is only as trustworthy as who sends it: it
+  spreads load and is no access rule.
+- `strict_round_robin`: the targets take turns whatever they answer and however
+  long they take, as long as they are available.
+
+What holds without any setting (ADR [G0019](adr/G0019-balancing-without-settings.md)):
+
+- **Slow start.** A target that is added to a running upstream, or comes back
+  after a failed health check or an ejection, gets a tenth of its share at first
+  and all of it after 30 seconds. Not with `consistent_hash`, and not when there
+  is no other target to take the rest.
+- **Skipping what fails.** With several targets and no `passive_health`, one
+  whose requests fail five times in a row is left out for 30 seconds, then for
+  longer, two minutes at most. The last ones are never taken away: when all are
+  out, they are tried all the same.
+- **Going on.** A request for which no connection could be made goes to the next
+  target, whatever its method and with its body: nothing of it was sent. Three
+  targets are tried, up to eight while they refuse within a second. `502` when
+  none could be reached.
 
 ### Sticky
 
@@ -262,8 +298,59 @@ See ADR [G0017](adr/G0017-sticky-sessions.md).
 
 | Field | Type | Default | Required | Rule |
 |---|---|---|---|---|
-| `address` | string | none | yes | `ip:port`, `[ipv6]:port`, `name:port` or `unix:/absolute/path`. Port must not be 0. IPs must be unicast (not unspecified or multicast). Names must be valid DNS names and not start with `*`; they are resolved by the control path, never per request. A `unix:` target is an HTTP server on a Unix domain socket (Linux and macOS): the path must be absolute, at most 107 bytes (the `sun_path` limit), without control characters or NUL, and not end in `/`. See "Unix socket targets" below. |
+| `address` | string | none | yes | `ip:port`, `[ipv6]:port`, `name:port`, `https://host[:port]` or `unix:/absolute/path`. Port must not be 0. IPs must be unicast (not unspecified or multicast). Names must be valid DNS names and not start with `*`; they are resolved by the control path, never per request. A `unix:` target is an HTTP server on a Unix domain socket (Linux and macOS): the path must be absolute, at most 107 bytes (the `sun_path` limit), without control characters or NUL, and not end in `/`. See "Unix socket targets" below. |
 | `weight` | integer | `1` | no | 1 to 1,000. |
+
+#### HTTPS targets
+
+`{"address": "https://app.internal:8443"}` reaches the application over TLS 1.2
+or 1.3; without a port it is 443. All targets of an upstream are `https://`, or
+none. The certificate is always checked, and there is no setting that turns the
+check off. Without a `tls` block it has to come from an authority the system
+trusts, be valid now, and be for the host in the address (an IP address has to
+be in the certificate as one).
+
+`upstreams[].tls`:
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `ca` | string (PEM) | the system's authorities | The authorities that sign the applications' certificates, trusted in place of the system's; at most 64 KiB, no private key. |
+| `server_name` | string | the host in the address | The name to ask for (SNI) and to find in the certificate. An IP address is allowed. |
+| `pins` | array of strings | empty | At most 16 `sha256:<64 hex digits>`: the SHA-256 of the only certificates accepted, whatever their names and dates. For a self-signed certificate. Not together with `ca`. |
+| `client_certificate` | object | absent | `cert_path` and `key_path` (absolute, PEM): what the gateway shows to an application that asks who it is. Changed files are picked up like those of `certificates`. |
+
+The fingerprint of a certificate for `pins`:
+
+```
+openssl s_client -connect app.internal:8443 </dev/null 2>/dev/null | openssl x509 -outform der | sha256sum
+```
+
+Take it on the application's own machine: whoever answers this command is who
+will be trusted.
+
+- A handshake counts as connecting: `timeouts.connect_ms` covers it, a failed
+  one goes to the passive breaker and to the next target like a refused
+  connection, and a visitor sees the gateway's own error page, never the reason.
+  The reason is in `check_error` of the target (`GET /upstreams/<id>`, the
+  panel) and in the log when the upstream has a health check; without one, in
+  the log at level `debug`.
+- Nothing falls back to a connection without TLS.
+- The `Host` sent to the application is the visitor's, as always; `server_name`
+  only decides the certificate.
+- A connection is kept and used again only for the same address and name. Two
+  names of one upstream that lead to the same address are one target, by the
+  name written first.
+- A certificate is looked at on every full handshake. Requests resume TLS
+  sessions for up to an hour, so an application whose certificate has expired
+  can go on answering that much longer, and on a connection that is in use all
+  the time for as long as that one lasts; a health check notices at once.
+- The system's authorities are read once, when the first upstream that trusts
+  them is applied. After adding or removing one there, restart the gateway.
+- With a `client_certificate`, only an owner may change the upstream's targets,
+  `tls` and `health_check.port` in the panel.
+- TCP routes, the WAF hop and `fpm` take no `https://` target.
+
+See ADR [G0018](adr/G0018-https-to-applications.md).
 
 #### Unix socket targets
 
@@ -302,6 +389,11 @@ passed `healthy_threshold` consecutive checks.
 | `timeout_ms` | integer | `2000` | no | At least 50 and not longer than `interval_ms`. |
 | `healthy_threshold` | integer | `1` | no | 1 to 100. |
 | `unhealthy_threshold` | integer | `2` | no | 1 to 100. |
+| `expect_status` | integer or string | absent (200 to 399) | no | Statuses of a healthy answer from 200 to 599: `200`, `"2xx"`, `"200-299, 401"`; at most 16. |
+| `expect_body` | string | absent (any) | no | 1 to 256 bytes, compared letter by letter. The answer's first 64 KiB must contain it: an application that sends its error page with `200` is found out. |
+
+A target that fails says why as `check_error` in the status, such as `answered
+200 without the text in expect_body`.
 
 ### PassiveHealth (`passive_health`)
 
@@ -310,6 +402,11 @@ or reset, no response headers in time, a broken response) gets no traffic for
 `ejection_seconds`. Then one trial request is let through: success closes the
 breaker, failure ejects again for twice as long (at most 64 times
 `ejection_seconds`, capped at one hour). HTTP status codes never count.
+
+Without this block an upstream with several targets has a breaker of its own
+with the defaults below, which leaves the last target in place and never ejects
+for more than two minutes. The block is for other numbers, and for a breaker
+that also refuses requests (`503`) when every target is out.
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
@@ -341,7 +438,7 @@ Sizing. Off by default because any fixed limit costs something (measured on one 
 | `connect_ms` | integer | `5000` | 10 to 3,600,000. |
 | `response_header_ms` | integer | `60000` | 10 to 3,600,000. Time from sending the request to receiving response headers. |
 | `response_body_idle_ms` | integer | `300000` | `0` (off) or 10 to 86,400,000. Longest wait for the next piece of the response body once the gateway is ready for more. A target that sends nothing for that long is cut (the client's connection is closed, so it sees an incomplete body), counted as `gateway_upstream_errors_total{kind="timeout"}` and reported to passive health as a failure. Only the target's own silence counts: while a slow client is not reading, the gateway is not asking the target for more and the clock does not run. With the timeout on, passive health records a response's success when its body ends rather than at its headers. Five minutes leaves room for event streams (SSE) and long polls with a heartbeat; raise it or set `0` for streams that can be silent longer (gRPC server streams, for example). |
-| `total_ms` | integer | `0` (off) | `0` or 10 to 86,400,000. Budget for one request from when it is handed to the upstream until its response headers, across every attempt: the connects, the second attempt after a refused connect, sending the request body and waiting. Each attempt keeps its own `connect_ms` and `response_header_ms` inside it. When it runs out the client gets **504**, counted as `gateway_upstream_errors_total{kind="total_timeout"}` and reported to passive health; while the client is still sending its body the time is the client's (**408**, the target is not blamed). The response body is not covered (`response_body_idle_ms` governs it), so long downloads are never cut by it. |
+| `total_ms` | integer | `0` (off) | `0` or 10 to 86,400,000. Budget for one request from when it is handed to the upstream until its response headers, across every attempt: the connects, further attempts after a refused connect, sending the request body and waiting. Each attempt keeps its own `connect_ms` and `response_header_ms` inside it. When it runs out the client gets **504**, counted as `gateway_upstream_errors_total{kind="total_timeout"}` and reported to passive health; while the client is still sending its body the time is the client's (**408**, the target is not blamed). The response body is not covered (`response_body_idle_ms` governs it), so long downloads are never cut by it. |
 
 ## 5. `routes`
 
@@ -417,7 +514,7 @@ A policy must retry something (`on_connect_failure`, `on_timeout` or `statuses`)
 A copy of sampled requests of a route goes to a second upstream, for testing a new version with real traffic. The client sees only the primary answer, which never waits for the copy: the copy is sent from a task of its own and its answer is read (at most 1 MiB) and thrown away.
 
 - The upstream must belong to the route's tenant and differ from the route's own; its targets are operator configuration like any upstream's, so a request cannot choose where a copy goes.
-- Copies never carry `Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key` or `X-Auth-Token`, nor the headers in `exclude_headers`; the query string is dropped unless `include_query`. They carry `X-Ployrix-Mirror: 1`, and a request that already has it is never mirrored (no loops). Forwarding headers the client sent (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`, under any `_` spelling) are not copied: the copy carries the client's address as the gateway resolved it in `X-Forwarded-For` and `X-Real-IP`. A route behind the WAF (`waf` on) cannot be mirrored: copies leave before the WAF judges the request. A mirrored body must arrive within 30 seconds (else 408).
+- Copies never carry `Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key` or `X-Auth-Token`, nor the headers the route's own sign-in reads or sets (`api_key.header`, `consumer_header`, the headers of `jwt`, `introspection`, `oidc`, `client_certificate` and `forward_auth` that name the visitor), nor those in `exclude_headers`; the query string, and `Referer` with it, is dropped unless `include_query` (`Referer` always where `api_key.query_parameter` is set). They carry `X-Ployrix-Mirror: 1`, and a request that already has it is never mirrored (no loops). Forwarding headers the client sent (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`, under any `_` spelling) are not copied: the copy carries the client's address as the gateway resolved it in `X-Forwarded-For` and `X-Real-IP`. A route behind the WAF (`waf` on) cannot be mirrored: copies leave before the WAF judges the request. A mirrored body must arrive within 30 seconds (else 408).
 - By default only `GET` and `HEAD` are copied, without a body. Writes need `allow_writes`; bodies need `body` and a known length within `max_body_bytes` (the primary request's body is then read before it is sent; a larger or unknown-length body is not mirrored).
 - Copies in flight are capped by `max_in_flight`; more are dropped and counted.
 
@@ -766,7 +863,7 @@ At most 64 users.
 | Field | Type | Rule |
 |---|---|---|
 | `username` | string | 1-64 printable ASCII characters without `:`; listed once. |
-| `hash` | string | A bcrypt hash: exactly 60 characters, prefix `$2a$`, `$2b$` or `$2y$`, cost 4 to 14, characters `[A-Za-z0-9$./]`. |
+| `hash` | string | A bcrypt hash: exactly 60 characters, prefix `$2a$`, `$2b$` or `$2y$`, cost 4 to 14, characters `[A-Za-z0-9$./]`. Use one cost for all users of a list: a wrong name then takes exactly as long as a wrong password. |
 
 ### `client_certificate`
 
@@ -1319,7 +1416,7 @@ closed. The others apply to new connections and requests. All fields are optiona
 | `tenant_in_flight` | object (tenant → integer) | `{}` | Exceptions per tenant: a tenant listed here gets its own limit instead of `max_in_flight_per_tenant`; `0` exempts it. Keys must be valid tenant identifiers; at most 10,000 entries, values 0 to 1,000,000. |
 | `memory_shedding` | object | absent (off) | Memory-aware load shedding, see below. |
 | `max_request_body_bytes` | integer | `104857600` (100 MiB) | 0 to 2^40 |
-| `request_header_timeout_ms` | integer | `10000` | 100 to 600,000 |
+| `request_header_timeout_ms` | integer | `10000` | 100 to 600,000; time for a whole request head: from the connection's start for its first request, from the first byte of the head for later ones. Then the connection is closed |
 | `tls_handshake_timeout_ms` | integer | `10000` | 100 to 600,000 |
 | `max_request_headers` | integer | `100` | 8 to 1,000 |
 | `max_request_head_bytes` | integer | absent (HTTP/1: hyper's 417,792-byte read buffer; HTTP/2: 65,536) | 8,192 to 1,048,576; see below |
@@ -1328,9 +1425,9 @@ closed. The others apply to new connections and requests. All fields are optiona
 | `request_body_idle_timeout_ms` | integer | `30000` | 100 to 3,600,000; longest wait for the next piece of a request body. |
 | `min_request_body_rate` | integer | `1024` | 0 to 2^30 bytes per second; slowest average body rate tolerated after the first 10 seconds; `0` turns the check off. |
 | `request_body_timeout_ms` | integer | `600000` | 1,000 to 86,400,000; longest a request body may take in all. |
-| `idle_connection_timeout_ms` | integer | `75000` | `0` (off) or 100 to 86,400,000; how long a client connection may stay open with no request in flight before it is closed (HTTP/2 with a GOAWAY), freeing its listener slot. Requests in flight, long responses and upgraded tunnels (WebSocket) are never cut by it. An HTTP/1.1 connection waiting for its next request is also closed after `request_header_timeout_ms` (hyper starts that timer as soon as it waits for a head), so HTTP/1.1 keep-alive lasts the shorter of the two; HTTP/2 had no bound before this setting. 75 s is nginx's keep-alive timeout and above the 60 s idle timeout of common cloud load balancers. HTTP/3 connections use QUIC's own idle timeout. |
-| `client_write_timeout_ms` | integer | `60000` | `0` (off) or 100 to 86,400,000; longest a piece of a response may wait for the client to take it. A client that stops reading (its TCP window full) or keeps an HTTP/2 stream's window shut is dropped with its connection, and the upstream connections its responses were reading are released (counted as `gateway_client_limit_rejections_total{kind="slow_reader"}`). The clock runs only while the gateway has data the client has not taken, never while the response waits for the upstream, so slow upstreams and quiet streams are unaffected and downloads at any steady speed are not cut. 60 s is nginx's `send_timeout`. On its own it cuts a reader slower than one response piece (up to tens of KiB) per timeout; `min_response_rate` catches readers that take a piece just often enough. On HTTP/2 the rule covers the connection: a stream kept shut while other streams of the same connection keep moving is not detected. Upgraded tunnels (WebSocket) are not covered. When an idle connection is closing, a response still being sent gets at most this long to finish. |
-| `min_response_rate` | integer | `0` (off) | 0 to 2^30 bytes per second; slowest rate at which a client may take responses while the gateway has data waiting for it. The time during which some piece of a response on the connection waits for the client is summed with the bytes the client takes; every 10 seconds of such waiting the rate over them is checked, and a client under it is dropped with its connection like a slow reader (`gateway_client_limit_rejections_total{kind="slow_response_rate"}`), releasing the upstream connection and the places its responses held. Time spent waiting for the upstream is not counted, so slow upstreams and quiet streams are unaffected, and a client that keeps up is never measured long enough to be cut. Off by default like nginx (which has no such check); set it on gateways facing the internet directly, well under your slowest real clients (for example 4096 for phones on poor links), to stop readers that take a few KiB just before each `client_write_timeout_ms` deadline and so hold a connection, an upstream connection and the route's places for the whole of a large response. Covers the connection, like `client_write_timeout_ms`; not upgraded tunnels. |
+| `idle_connection_timeout_ms` | integer | `75000` | `0` (off) or 100 to 86,400,000; how long a client connection may stay open with no request in flight before it is closed (HTTP/2 with a GOAWAY), freeing its listener slot. Requests in flight, long responses and upgraded tunnels (WebSocket) are never cut by it. The clock starts at the last answer; a request whose head has begun by then has `request_header_timeout_ms` to finish it. A connection that has not sent any request yet is bounded by `request_header_timeout_ms` instead. 75 s is nginx's keep-alive timeout and above the 60 s idle timeout of common cloud load balancers: keep it longer than the idle timeout of a load balancer in front, or the balancer may send a request on a connection that is just being closed and answer 502. It holds for HTTP/3 connections as well. |
+| `client_write_timeout_ms` | integer | `60000` | `0` (off) or 100 to 86,400,000; longest a piece of a response may wait for the client to take it. A client that stops reading (its TCP window full) or keeps an HTTP/2 stream's window shut is dropped with its connection, and the upstream connections its responses were reading are released (counted as `gateway_client_limit_rejections_total{kind="slow_reader"}`). The clock runs only while the gateway has data the client has not taken, never while the response waits for the upstream, so slow upstreams and quiet streams are unaffected and downloads at any steady speed are not cut. 60 s is nginx's `send_timeout`. On its own it cuts a reader slower than one response piece (up to tens of KiB) per timeout; `min_response_rate` catches readers that take a piece just often enough. On HTTP/2 the rule covers the connection: a stream kept shut while other streams of the same connection keep moving is not detected. Upgraded tunnels (WebSocket) are not covered. The clock goes on while the gateway stops or a connection is being closed. An HTTP/3 client makes room in steps of up to half its window (megabytes in a browser), so one that has taken a lot has up to ten times as long for the next; with a value of a few seconds a slow line can still be cut. With `0` a client that stops reading in the middle of an answer keeps its connection until it goes away. |
+| `min_response_rate` | integer | `0` (off) | 0 to 2^30 bytes per second; slowest rate at which a client may take responses while the gateway has data waiting for it. The time during which some piece of a response on the connection waits for the client is summed with the bytes the client's socket takes; from 10 seconds of such waiting on the rate over them is checked, and a client that is behind it by more than a minute's worth (1 MiB at most) is dropped with its connection like a slow reader (`gateway_client_limit_rejections_total{kind="slow_response_rate"}`), releasing the upstream connection and the places its responses held. Time spent waiting for the upstream is not counted, so slow upstreams and quiet streams are unaffected, and a client that keeps up is never measured long enough to be cut. The minute is there because a kernel takes in bursts: a client that reads 3 KB a second can seem to take nothing for half a minute. The end of an answer, which the gateway holds itself, counts as well. Off by default like nginx (which has no such check); set it on gateways facing the internet directly, well under your slowest real clients (for example 4096 for phones on poor links), to stop readers that take a few KiB just before each `client_write_timeout_ms` deadline and so hold a connection, an upstream connection and the route's places for the whole of a large response. Covers the connection, like `client_write_timeout_ms`; not upgraded tunnels. |
 | `tunnel_idle_timeout_ms` | integer | `300000` | `0` (off) or 1,000 to 86,400,000; an upgraded tunnel (WebSocket) that passes no byte in either direction for this long is closed. A tunnel holds what its request held (its connection's per-client slot and places in the listener's and the gateway's connection limits, its per-client request slot, the route's, tenant's and upstream's places) until it closes, so an abandoned one is not kept for ever. Five minutes is far above the heartbeat of common WebSocket libraries (Socket.IO 25 s, SignalR 15 s, Phoenix 30 s) and above nginx's 60 s `proxy_read_timeout`, which already closes quieter tunnels; raise it or set `0` for applications that stay silent longer without pings. Applies to tunnels opened after a change. |
 
 `max_request_head_bytes` is the largest HTTP/1 request head (request line and
@@ -1341,7 +1438,7 @@ still pass, in pieces of at most this size), and it is the HTTP/2 header list
 limit (`SETTINGS_MAX_HEADER_LIST_SIZE`; HTTP/2 counts decoded names and values
 plus 32 bytes per field), there at most 256 KiB whatever the HTTP/1 value, so
 a connection's 100 streams hold at most 25 MiB of headers. It applies to
-connections opened after the change. HTTP/3 keeps its own limits.
+connections opened after the change. HTTP/3 keeps its own limit (64 KiB).
 
 **HTTP/2 streams.** One HTTP/2 connection carries at most 100 requests at
 once (`SETTINGS_MAX_CONCURRENT_STREAMS`; nginx's default, the minimum RFC 9113
@@ -1549,7 +1646,7 @@ The process-wide response cache. Routes opt in with `middlewares.cache`.
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
-| `memory_bytes` | integer | `67108864` (64 MiB) | 1 MiB to 1 TiB. |
+| `memory_bytes` | integer | `67108864` (64 MiB) | 1 MiB to 1 TiB. When it is full, what was asked for only once goes first; pages that were asked for again are kept apart from it, so a crawler or a scan does not push out the popular ones. |
 | `max_object_bytes` | integer | `8388608` (8 MiB) | At least 1 and at most a quarter of `memory_bytes`. Larger responses pass through without being stored. |
 | `disk` | DiskCache | absent | Second tier on disk. |
 
@@ -2740,7 +2837,7 @@ only with the token).
 | `GET /ai-gateway/usage` | bearer token | Query `window` (`24h` default, `7d`, `30d`, `total`), `group_by` (`model` default, `provider`, `upstream_model`, `consumer`, `key`, `tenant`), `tenant`, `consumer`, `limit` (1-500, default 50), each once. `200` with `{"window", "group_by", "currency", "cost_note", "rows": [{<group_by>: name, "requests", "errors", "prompt_tokens", "completion_tokens", "estimated_cost"}], "total_rows", "shown_estimated_cost", "series", "max_series"}`; with `window=total` each row adds `cached_tokens`, `reasoning_tokens`, `estimated_token_requests`, `unpriced_requests`, `avg_latency_ms`, `avg_ttft_ms`. Costs are decimal strings in the document's currency. `422` on a bad parameter. |
 | `GET /ai-gateway/budgets` | bearer token | Optional query `consumer`. `200` with `{"currency", "now_unix", "note", "budgets": [{"id", "scope", "subject", "windows": [{"window": "daily" \| "monthly", "resets_at", "spend_limit", "spent", "tokens_limit", "tokens"}], "reserved", "reserved_tokens"}]}`. |
 | `POST /ai-gateway/providers/<id>/test` | bearer token | Lists the provider's models (`GET <base_url>/models`: free for every supported kind). `200` with `{"id", "ok", "billable": false, "latency_ms", "method", "models"}` or `{"id", "ok": false, "billable": false, "latency_ms", "method", "error"}`; `404` for an unknown provider. The result also feeds the provider's health. |
-| `GET /upstreams/<id>` | bearer token | `200` with the upstream's status as JSON, or `404` `no such upstream`: per target its `address`, `name` (`host:port` it was resolved from), `healthy` and `responses`, the answers sent for it by status class (`1xx` to `5xx`; the gateway's own 502 and 504 when it failed included), counted while the target stays in the configuration (weight changes keep them). Other methods: `405`. |
+| `GET /upstreams/<id>` | bearer token | `200` with the upstream's status as JSON, or `404` `no such upstream`: per target its `address`, `name` (`host:port` it was resolved from), `healthy`, `answers_in_ms` (how long it recently took to answer, when that was measured in the last half minute), `starting` (`true` while it gets a growing part of its share) and `responses`, the answers sent for it by status class (`1xx` to `5xx`; the gateway's own 502 and 504 when it failed included), counted while the target stays in the configuration (weight changes keep them). Other methods: `405`. |
 | `POST /acme/import` | bearer token | In builds with the `acme` feature: the body is Traefik's `acme.json` (every resolver; at most 64 MiB). For each certificate of the live document's `acme.certificates`, a certificate of the store that chains to a root the gateway trusts (the system's CA bundle, plus `acme.ca_bundle`; so no staging or self-signed ones), is valid now and for all its hosts, has a matching key and more than a day left is stored (mode 0600) and served at once, unless the gateway holds one that lasts as long. `200` with `imported` (names), `skipped` (`name`, `reason`) and `unreadable` (entries that are not base64 PEM); `422` when the body is not such a store or no ACME certificates are configured. Errors never quote the body; the answer is sent with `Cache-Control: no-store`. |
 | `GET /certificates` | bearer token | Every certificate the live document serves: `certificates` entries (`source: "file"`) and, in builds with `acme`, ACME certificates (`source: "acme"`, with `acme_state` (`valid`, `pending`, `reorder_pending`, `failing`), `acme_directory` (the directory the stored certificate was issued by), `last_error`, `next_attempt_unix`). Each has `name`, `hosts`, `default`, `cert_path` and, read from the certificate file (never the key), `certificate`: `names` (DNS subject alternative names), `issuer`, `not_before_unix`, `not_after_unix`, `self_signed`; `problem` when the file cannot be read or a changed pair was refused. |
 | `POST /certificates/import` | bearer token | In builds with `acme`, and only with `--state-dir`: `{"name", "cert_pem", "key_pem"}` (64 KiB each). The key must match, the certificate must name at least one DNS host and be valid now; the pair is written owner-only (0700 folders, 0600 files) to a new folder `<state-dir>/certificates/<name>/<stamp>/`, never over files a live entry may use. The document is not changed: `200` with `cert_path`, `key_path`, `certificate` and `warnings` (self-signed, expiring within 14 days); point a `certificates` entry at the paths to serve it. `422` with the reason; errors never quote the body; `Cache-Control: no-store`. |

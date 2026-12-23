@@ -1,7 +1,7 @@
 // Conversions between document items and the strings the forms edit. Fields a form does not
 // show stay on the item (`merge` keeps them), so editing a route never drops its middlewares.
 import { isObject, merge, str, strs, type Item } from './gwconfig';
-import type { CertificateForm, ListenerForm, RouteForm, UpstreamForm } from './validation';
+import { HASH_NAMED, isHttpsTarget, lines, type CertificateForm, type ListenerForm, type RouteForm, type UpstreamForm } from './validation';
 
 export const ACTIONS = [
   { value: 'forward', label: 'Forward to an upstream' },
@@ -22,9 +22,20 @@ export const REDIRECT_CHOICES = [
 ] as const;
 
 export const BALANCING = [
-  { value: 'round_robin', label: 'Round robin' },
+  { value: 'round_robin', label: 'Round robin (avoids slow and failing targets)' },
   { value: 'least_connections', label: 'Least connections' },
-  { value: 'consistent_hash', label: 'Consistent hash (by client)' },
+  { value: 'consistent_hash', label: 'Consistent hash (same client or key)' },
+  { value: 'strict_round_robin', label: 'Strict round robin (only takes turns)' },
+] as const;
+
+/** What consistent hash keeps on one target. */
+export const HASH_BY = [
+  { value: 'client', label: "Client's address" },
+  { value: 'path', label: 'Path' },
+  { value: 'uri', label: 'Path and query' },
+  { value: 'header', label: 'Request header' },
+  { value: 'cookie', label: 'Cookie' },
+  { value: 'query', label: 'Query parameter' },
 ] as const;
 
 const action = (i: Item): Item => (isObject(i.action) ? i.action : {});
@@ -73,18 +84,45 @@ export function upstreamToForm(i: Item | null, d: { tenant: string }): UpstreamF
   const targets = Array.isArray(i?.targets) ? (i.targets as unknown[]).filter(isObject) : [];
   const hc = isObject(i?.health_check) ? i.health_check : null;
   const sticky = isObject(i?.sticky) ? i.sticky : null;
+  const tls = isObject(i?.tls) ? i.tls : {};
+  const own = isObject(tls.client_certificate) ? tls.client_certificate : {};
+  const [hashKind, hashName] = isObject(i?.hash_by) ? (Object.entries(i.hash_by)[0] ?? ['client', '']) : [str(i ?? {}, 'hash_by') || 'client', ''];
   return {
     id: str(i ?? {}, 'id'),
     tenant: i ? str(i, 'tenant') : d.tenant,
     targets: targets.length || i ? targets.map((t) => ({ address: str(t, 'address'), weight: numStr(t.weight) })) : [{ address: '', weight: '' }],
     balancing: str(i ?? {}, 'balancing') || 'round_robin',
+    hash_by: hashKind,
+    hash_name: typeof hashName === 'string' ? hashName : '',
     sticky_on: sticky !== null,
     sticky_cookie: str(sticky ?? {}, 'cookie'),
     sticky_age: numStr(sticky?.max_age_seconds),
+    tls_name: str(tls, 'server_name'),
+    tls_ca: str(tls, 'ca'),
+    tls_pins: strs(tls, 'pins').join('\n'),
+    tls_cert: str(own, 'cert_path'),
+    tls_key: str(own, 'key_path'),
     hc_enabled: hc !== null,
     hc_path: hc ? str(hc, 'path') || '/' : '/',
     hc_interval_ms: hc ? numStr(hc.interval_ms) : '',
+    hc_status: hc ? str(hc, 'expect_status') || numStr(hc.expect_status) : '',
+    hc_body: hc ? str(hc, 'expect_body') : '',
   };
+}
+
+/** The `tls` block; none when no target is https:// or nothing is set. */
+function upstreamTls(original: Item | null, f: UpstreamForm): Item | undefined {
+  if (!f.targets.some((t) => isHttpsTarget(t.address))) return undefined;
+  const prev = isObject(original?.tls) ? original.tls : null;
+  const pins = lines(f.tls_pins);
+  const cert = f.tls_cert.trim();
+  const tls = merge(prev, {
+    server_name: f.tls_name.trim() || undefined,
+    ca: f.tls_ca.trim() === '' ? undefined : f.tls_ca,
+    pins: pins.length ? pins : undefined,
+    client_certificate: cert ? { cert_path: cert, key_path: f.tls_key.trim() } : undefined,
+  });
+  return Object.keys(tls).length ? tls : undefined;
 }
 
 export function formToUpstream(original: Item | null, f: UpstreamForm): Item {
@@ -98,8 +136,10 @@ export function formToUpstream(original: Item | null, f: UpstreamForm): Item {
     tenant: f.tenant.trim(),
     targets,
     balancing: f.balancing === 'round_robin' && original?.balancing === undefined ? undefined : f.balancing,
+    hash_by: f.balancing !== 'consistent_hash' || f.hash_by === 'client' ? undefined : HASH_NAMED.has(f.hash_by) ? { [f.hash_by]: f.hash_name.trim() } : f.hash_by,
     sticky: f.sticky_on ? merge(isObject(original?.sticky) ? original.sticky : null, { cookie: f.sticky_cookie.trim() || undefined, max_age_seconds: optNum(f.sticky_age) }) : undefined,
-    health_check: f.hc_enabled ? merge(hcPrev, { path: f.hc_path, interval_ms: optNum(f.hc_interval_ms) }) : undefined,
+    tls: upstreamTls(original, f),
+    health_check: f.hc_enabled ? merge(hcPrev, { path: f.hc_path, interval_ms: optNum(f.hc_interval_ms), expect_status: /^\d+$/.test(f.hc_status.trim()) ? Number(f.hc_status) : f.hc_status.trim() || undefined, expect_body: f.hc_body || undefined }) : undefined,
   });
 }
 

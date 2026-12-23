@@ -30,7 +30,7 @@
 //!   upstream's limit is full, no target, no kept connection) is handed
 //!   to [`crate::proxy::forward`] with what was already taken for it.
 
-use crate::balancer::Attempt;
+use crate::balancer::{Attempt, HashKey, Sent, Tried};
 use crate::client::{ProxyClient, RawLease, empty};
 use crate::conn_watch::ConnWatch;
 use crate::http1_server::client_gone;
@@ -43,7 +43,6 @@ use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use std::future::{Future, poll_fn};
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
@@ -293,7 +292,7 @@ pub(crate) fn claim<'s>(
 /// body, `response_body_idle`, is no obstacle: the body is wrapped by the
 /// same `proxy::accepted` as on the nested path.)
 fn upstream_ok(up: &UpstreamRt) -> bool {
-    matches!(up.client, ProxyClient::Http1(_)) && !up.h2c && up.sticky.is_none()
+    matches!(up.client, ProxyClient::Http1(_)) && !up.h2 && up.sticky.is_none()
 }
 
 /// `fut`'s output, or `None` when the client went away first.
@@ -328,7 +327,7 @@ enum First {
 
 /// The first steps of [`proxy::forward`]'s first round, in its order,
 /// each only as far as it goes without waiting.
-fn first_attempt(up: &UpstreamRt, client: IpAddr, now: Instant, total: Option<Instant>) -> First {
+fn first_attempt(up: &UpstreamRt, key: HashKey, now: Instant, total: Option<Instant>) -> First {
     // An upstream chosen after a wait may be one this path does not ask
     // itself: all of the forward is `forward`'s then.
     if !upstream_ok(up) {
@@ -346,7 +345,7 @@ fn first_attempt(up: &UpstreamRt, client: IpAddr, now: Instant, total: Option<In
     if total.is_some_and(|t| now >= t) {
         return rest(place, None);
     }
-    let Some(attempt) = up.balancer.pick(client, None) else {
+    let Some(attempt) = up.balancer.pick(key, &Tried::default()) else {
         return rest(place, None);
     };
     if !attempt.has_authority() {
@@ -470,30 +469,31 @@ where
             };
             let forward_start = Instant::now();
             let (header_timeout, total) = proxy::deadlines(up, None, forward_start);
-            let (place, mut attempt, mut lease) =
-                match first_attempt(up, origin.ip, forward_start, total) {
-                    First::Mine(place, attempt, lease) => (place, attempt, lease),
-                    First::Chain(resume) => {
-                        // The request is as `on_route` would hand it on.
-                        let mut rest = Box::pin(proxy::forward(
-                            req.map(|_| empty()),
-                            conn,
-                            origin,
-                            &mut slot,
-                            up,
-                            rewrite,
-                            None,
-                            mw,
-                            limits,
-                            proxy::tunnel_idle(snap),
-                            resume,
-                        ));
-                        match unless_gone(io, buf, rest.as_mut()).await {
-                            Some(answer) => break 'forward answer,
-                            None => return None,
-                        }
+            let key = up.balancer.key(origin.ip, req.headers(), req.uri());
+            let (place, mut attempt, mut lease) = match first_attempt(up, key, forward_start, total)
+            {
+                First::Mine(place, attempt, lease) => (place, attempt, lease),
+                First::Chain(resume) => {
+                    // The request is as `on_route` would hand it on.
+                    let mut rest = Box::pin(proxy::forward(
+                        req.map(|_| empty()),
+                        conn,
+                        origin,
+                        &mut slot,
+                        up,
+                        rewrite,
+                        None,
+                        mw,
+                        limits,
+                        proxy::tunnel_idle(snap),
+                        resume,
+                    ));
+                    match unless_gone(io, buf, rest.as_mut()).await {
+                        Some(answer) => break 'forward answer,
+                        None => return None,
                     }
-                };
+                }
+            };
             ctx.served.inc();
             let (mut parts, _) = req.into_parts();
             let mut headers = std::mem::take(&mut parts.headers);
@@ -546,7 +546,7 @@ where
             match result {
                 Ok(Ok(upstream_head)) => {
                     let resp = lease.into_response(upstream_head);
-                    attempt.count(resp.status());
+                    attempt.answered(resp.status(), Sent::NoBody);
                     (
                         proxy::accepted(resp, parts.version, attempt, up, place),
                         Some(addr),

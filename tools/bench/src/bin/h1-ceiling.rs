@@ -217,7 +217,7 @@ impl Engine {
         if c.up.is_some() || c.side.rbuf.is_empty() {
             return Ok(());
         }
-        let Some(req) = parse_simple(&mut c.side.rbuf, 100) else {
+        let Some((req, _)) = parse_simple(&mut c.side.rbuf, 100) else {
             if c.side.rbuf.len() > MAX_HEAD || c.side.rbuf.windows(4).any(|w| w == b"\r\n\r\n") {
                 return Err(ErrorKind::InvalidData.into());
             }
@@ -393,7 +393,7 @@ mod on_tokio {
         let mut out = Vec::new();
         loop {
             let req = loop {
-                if let Some(req) = parse_simple(&mut rbuf, 100) {
+                if let Some((req, _)) = parse_simple(&mut rbuf, 100) {
                     break req;
                 }
                 if rbuf.len() > MAX_HEAD || rbuf.windows(4).any(|w| w == b"\r\n\r\n") {

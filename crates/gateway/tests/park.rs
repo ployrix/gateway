@@ -254,14 +254,13 @@ async fn a_connection_asked_to_close_is_closed() {
 }
 
 /// A parked connection the client closes gives its place back at once, and
-/// one the client leaves open is closed by the header timeout as before.
+/// one the client leaves open is closed by the idle timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_parked_connection_still_ends() {
     let one = upstream("one").await;
     let (_gw, addr) = start(http(
         one.addr,
-        json!({"max_connections_per_listener": 1, "request_header_timeout_ms": 700,
-               "idle_connection_timeout_ms": 0}),
+        json!({"max_connections_per_listener": 1, "idle_connection_timeout_ms": 700}),
     ))
     .await;
     let mut first = TcpStream::connect(addr).await.expect("connect");
@@ -276,14 +275,14 @@ async fn a_parked_connection_still_ends() {
     let before = ployrix_gateway::debug_parks();
     assert!(
         closed(&mut second, Duration::from_secs(3)).await,
-        "header timeout"
+        "idle timeout"
     );
     let took = started.elapsed();
     assert!(
         ployrix_gateway::debug_parks() > before,
         "closed while parked"
     );
-    // Never before the header timeout, at most a sweep after it.
+    // Never before the idle timeout.
     assert!(
         took >= Duration::from_millis(690) && took < Duration::from_millis(1300),
         "{took:?}"
@@ -346,10 +345,10 @@ async fn tls_connections_are_parked_and_resumed() {
     assert_eq!(one.hits.load(Ordering::SeqCst), 12);
 }
 
-/// A byte that ends the parked wait does not start a second header timeout:
-/// the head has been awaited since the connection went idle.
+/// A byte that ends the parked wait starts the header timeout, once: more
+/// bytes of an unfinished head do not extend it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_byte_after_parking_does_not_extend_the_header_timeout() {
+async fn a_byte_after_parking_starts_one_header_timeout() {
     let one = upstream("one").await;
     let (_gw, addr) = start(http(
         one.addr,
@@ -359,11 +358,13 @@ async fn a_byte_after_parking_does_not_extend_the_header_timeout() {
     let mut s = TcpStream::connect(addr).await.expect("connect");
     s.write_all(GET).await.expect("request");
     assert!(answers(&mut s, 1).await[0].starts_with("HTTP/1.1 200"));
-    let started = std::time::Instant::now();
     let before = ployrix_gateway::debug_parks();
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     assert!(ployrix_gateway::debug_parks() > before, "parked");
+    let started = std::time::Instant::now();
     s.write_all(b"G").await.expect("one byte");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.write_all(b"E").await.expect("another");
     assert!(closed(&mut s, Duration::from_secs(3)).await, "closed");
     let took = started.elapsed();
     assert!(

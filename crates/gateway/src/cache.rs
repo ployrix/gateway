@@ -5,7 +5,8 @@
 //! its query, so one tenant's entries are never another's, and a
 //! header-gated route (a deployment's verify route) never shares entries
 //! with the public one. A response's `Vary` picks among up to four
-//! variants per key. Entries are evicted least recently used by size.
+//! variants per key. When there is no room, what was asked for only once
+//! goes first, then what was used longest ago ([`Place`]).
 //!
 //! What is stored follows RFC 9111 for a shared cache, conservatively:
 //! only `GET` answers with an explicit or configured freshness, without
@@ -23,7 +24,7 @@ use ployrix_gateway_config::{CachePolicy, CacheSettings};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -219,6 +220,10 @@ fn is_mobile(h: &HeaderMap) -> bool {
 }
 /// How long a request waits for another one fetching the same key.
 const COALESCE_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a request that waits for another one's fetch looks whether
+/// that one's client holds the answer up; it does when it is seen twice.
+const CLIENT_LOOK: Duration = Duration::from_millis(100);
 
 /// A route's cache rules, compiled.
 #[derive(Debug)]
@@ -731,6 +736,21 @@ impl Entry {
         ))
     }
 
+    /// Whether the application forbids using the entry once it is no longer
+    /// fresh.
+    fn must_revalidate(&self) -> bool {
+        self.headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .any(|d| {
+                d.eq_ignore_ascii_case("must-revalidate")
+                    || d.eq_ignore_ascii_case("proxy-revalidate")
+            })
+    }
+
     /// Whether a soft purge marked the entry: its validators then no
     /// longer say it is current.
     pub fn is_soft(&self) -> bool {
@@ -911,12 +931,32 @@ pub enum Found {
     Miss,
 }
 
+/// Where a group stands when room is needed: the first in order goes first.
+///
+/// `(false, tick)` for one that was asked for once, `(true, tick)` from its
+/// second request on; `tick` grows with every use. A crawler that asks for
+/// every page once thereby pushes out only what other such requests brought,
+/// and not the pages everybody asks for.
+type Place = (bool, u64);
+
+/// What was asked for once keeps this part of a full cache (one in ten): it
+/// needs some time to be asked for again.
+const NEWCOMERS_PART: u64 = 10;
+
 #[derive(Default)]
 struct Shard {
     groups: HashMap<Arc<str>, Group>,
-    /// Use order: tick → key.
-    lru: BTreeMap<u64, Arc<str>>,
+    /// The order in which groups go.
+    order: BTreeMap<Place, Arc<str>>,
     bytes: u64,
+    /// Of `bytes`, what groups asked for once hold.
+    newcomers: u64,
+    /// Newcomers that had to go, by the hash of their key: one that is asked
+    /// for again soon is no newcomer any more. Without it nothing new could
+    /// displace what was popular once. At most as many as there are groups.
+    gone: HashMap<u64, u64>,
+    /// The same in the order they went: hash and tick.
+    gone_order: VecDeque<(u64, u64)>,
     /// Of `bytes`, what private entries hold.
     private_bytes: u64,
     /// Private groups held, by identity.
@@ -924,15 +964,22 @@ struct Shard {
 }
 
 impl Shard {
-    fn add(&mut self, key: &str, w: u64) {
+    /// Counts `w` more bytes for `key`, whose group is `kept` or not.
+    fn add(&mut self, key: &str, kept: bool, w: u64) {
         self.bytes += w;
+        if !kept {
+            self.newcomers += w;
+        }
         if is_private(key) {
             self.private_bytes += w;
         }
     }
 
-    fn sub(&mut self, key: &str, w: u64) {
+    fn sub(&mut self, key: &str, kept: bool, w: u64) {
         self.bytes = self.bytes.saturating_sub(w);
+        if !kept {
+            self.newcomers = self.newcomers.saturating_sub(w);
+        }
         if is_private(key) {
             self.private_bytes = self.private_bytes.saturating_sub(w);
         }
@@ -941,8 +988,8 @@ impl Shard {
     /// Removes a group with everything accounted for it.
     fn take(&mut self, key: &str) -> Option<Group> {
         let g = self.groups.remove(key)?;
-        self.lru.remove(&g.tick);
-        self.sub(key, g.variants.iter().map(|e| e.weight()).sum());
+        self.order.remove(&g.place);
+        self.sub(key, g.place.0, g.weight());
         if let Some(id) = ident_of(key)
             && let Some(n) = self.idents.get_mut(id)
         {
@@ -954,10 +1001,50 @@ impl Shard {
         Some(g)
     }
 
-    /// Removes the least recently used group of `ident`.
+    /// The group was asked for again.
+    fn used(&mut self, key: &Arc<str>, tick: u64) {
+        let Some(g) = self.groups.get_mut(key) else {
+            return;
+        };
+        self.order.remove(&g.place);
+        if !g.place.0 {
+            self.newcomers = self.newcomers.saturating_sub(g.weight());
+        }
+        g.place = (true, tick);
+        self.order.insert(g.place, key.clone());
+    }
+
+    /// Remembers a newcomer that had to go.
+    fn remember(&mut self, hash: u64, tick: u64) {
+        self.gone.insert(hash, tick);
+        self.gone_order.push_back((hash, tick));
+        while self.gone_order.len() > self.groups.len().max(1) {
+            let Some((hash, tick)) = self.gone_order.pop_front() else {
+                break;
+            };
+            // Unless it went once more since.
+            if self.gone.get(&hash) == Some(&tick) {
+                self.gone.remove(&hash);
+            }
+        }
+    }
+
+    /// The group that goes next. Newcomers while they hold more than their
+    /// part, or when there is nothing else.
+    fn first_to_go(&self, cap: u64) -> Option<Arc<str>> {
+        let kept = || self.order.range((true, 0)..).next();
+        let first = if self.newcomers > cap / NEWCOMERS_PART {
+            self.order.first_key_value()
+        } else {
+            kept().or_else(|| self.order.first_key_value())
+        };
+        first.map(|(_, key)| key.clone())
+    }
+
+    /// Removes the first group to go of `ident`.
     fn take_oldest_of(&mut self, ident: &str) -> bool {
         let Some(key) = self
-            .lru
+            .order
             .values()
             .find(|k| ident_of(k) == Some(ident))
             .cloned()
@@ -967,10 +1054,10 @@ impl Shard {
         self.take(&key).is_some()
     }
 
-    /// Removes every group of the visitor whose page was used longest ago.
+    /// Removes every group of the visitor whose page is the first to go.
     fn take_oldest_identity(&mut self) -> bool {
         let Some(id) = self
-            .lru
+            .order
             .values()
             .find_map(|k| ident_of(k).map(str::to_owned))
         else {
@@ -980,11 +1067,11 @@ impl Shard {
         true
     }
 
-    /// Removes least recently used private groups until they hold `cap`
+    /// Removes private groups, the first to go first, until they hold `cap`
     /// bytes or less.
     fn trim_private(&mut self, cap: u64) {
         while self.private_bytes > cap {
-            let Some(key) = self.lru.values().find(|k| is_private(k)).cloned() else {
+            let Some(key) = self.order.values().find(|k| is_private(k)).cloned() else {
                 break;
             };
             if self.take(&key).is_none() {
@@ -996,8 +1083,14 @@ impl Shard {
 
 struct Group {
     variants: Vec<Arc<Entry>>,
-    tick: u64,
+    place: Place,
     tenant: Arc<str>,
+}
+
+impl Group {
+    fn weight(&self) -> u64 {
+        self.variants.iter().map(|e| e.weight()).sum()
+    }
 }
 
 /// The cache shared by every snapshot (it survives reloads).
@@ -1006,7 +1099,7 @@ pub struct Cache {
     capacity: AtomicU64,
     max_object: AtomicU64,
     tick: AtomicU64,
-    inflight: Mutex<HashMap<Arc<str>, Arc<Notify>>>,
+    inflight: Mutex<HashMap<Arc<str>, Arc<Fetch>>>,
     refreshing: Mutex<std::collections::HashSet<Arc<str>>>,
     disk: arc_swap::ArcSwapOption<disk::Disk>,
     /// Bumped by purges, per (tenant, route) slot (a purge without a route
@@ -1038,7 +1131,7 @@ pub struct Cache {
     warm_jitter_ms: AtomicU64,
     soft_window_ms: AtomicU64,
     /// Memory shedding: nothing new is stored while set.
-    paused: std::sync::atomic::AtomicBool,
+    paused: AtomicBool,
 }
 
 /// A page the gateway refreshes itself after a soft purge.
@@ -1338,7 +1431,7 @@ impl Default for Cache {
             refresh_timeout_ms: AtomicU64::new(60_000),
             warm_jitter_ms: AtomicU64::new(5_000),
             soft_window_ms: AtomicU64::new(SOFT_MIN_WINDOW.as_millis() as u64),
-            paused: std::sync::atomic::AtomicBool::new(false),
+            paused: AtomicBool::new(false),
         }
     }
 }
@@ -1604,13 +1697,7 @@ impl Cache {
     }
 
     fn shard_of(&self, basis: &str) -> &Mutex<Shard> {
-        // FNV-1a: stable and cheap; the key is not secret.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in basis.bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        &self.shards[(h as usize) % SHARDS]
+        &self.shards[(hash_of(basis) as usize) % SHARDS]
     }
 
     fn per_shard(&self) -> u64 {
@@ -1625,6 +1712,12 @@ impl Cache {
     }
 
     pub fn lookup(&self, key: &Arc<str>, req: &HeaderMap) -> Found {
+        self.lookup_as(key, req, true)
+    }
+
+    /// `again`: this is a request for a page that is there, which then is
+    /// no newcomer any more.
+    fn lookup_as(&self, key: &Arc<str>, req: &HeaderMap, again: bool) -> Found {
         let Ok(mut shard) = self.shard(key).lock() else {
             return Found::Miss;
         };
@@ -1644,9 +1737,9 @@ impl Cache {
             shard.take(key);
             return Found::Miss;
         }
-        shard.lru.remove(&group.tick);
-        group.tick = tick;
-        shard.lru.insert(tick, key.clone());
+        if again {
+            shard.used(key, tick);
+        }
         if age < f.ttl {
             // Marked by a soft purge while fresh: served as stale for a
             // while (the refresh runs), then revalidated on the way.
@@ -1699,13 +1792,11 @@ impl Cache {
             r.headers.insert(TAGS_HEADER, v);
         }
         let age = r.age();
-        if self.insert_at(
+        self.insert_at(
             key, req, r.status, r.headers, r.body, r.fresh, &r.tenant, age, false, false,
-        ) {
-            self.lookup(key, req)
-        } else {
-            found
-        }
+        );
+        // Asked for once: it stays among the newcomers.
+        self.lookup_as(key, req, false)
     }
 
     /// Stores a response body; returns whether it was kept.
@@ -1737,7 +1828,8 @@ impl Cache {
 
     /// Like [`Cache::insert`], but only if no purge reached the key's route
     /// since `generation` was read (checked under the shard's lock, so a
-    /// purge cannot slip in between the check and the store).
+    /// purge cannot slip in between the check and the store). Returns what
+    /// was stored.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_checked(
         &self,
@@ -1750,7 +1842,8 @@ impl Cache {
         tenant: &Arc<str>,
         identity: bool,
         generation: u64,
-    ) -> bool {
+        age: Duration,
+    ) -> Option<Arc<Entry>> {
         self.insert_gen(
             key,
             req,
@@ -1759,7 +1852,7 @@ impl Cache {
             body,
             fresh,
             tenant,
-            Duration::ZERO,
+            age,
             true,
             identity,
             Some(generation),
@@ -1785,6 +1878,7 @@ impl Cache {
         self.insert_gen(
             key, req, status, headers, body, fresh, tenant, age, persist, identity, None,
         )
+        .is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1801,21 +1895,17 @@ impl Cache {
         persist: bool,
         identity: bool,
         generation: Option<u64>,
-    ) -> bool {
+    ) -> Option<Arc<Entry>> {
         // Under memory pressure entries already stored are still served,
         // but nothing new takes memory.
         if self.paused.load(Ordering::Relaxed) {
-            return false;
+            return None;
         }
-        let Some(stored) = Instant::now().checked_sub(age) else {
-            return false;
-        };
+        let stored = Instant::now().checked_sub(age)?;
         if identity {
             drop_vary_encoding(&mut headers);
         }
-        let Some(names) = vary_names(&headers) else {
-            return false;
-        };
+        let names = vary_names(&headers)?;
         let tags: Box<[Box<str>]> = [TAGS_HEADER, TAGS_HEADER_ALT]
             .into_iter()
             .flat_map(|n| headers.get_all(n).iter())
@@ -1860,7 +1950,7 @@ impl Cache {
             || size > self.per_shard()
             || (is_private(key) && size > self.per_shard() / 4)
         {
-            return false;
+            return None;
         }
         let path = path_of(key).into();
         let private = is_private(key);
@@ -1909,12 +1999,21 @@ impl Cache {
         // this point makes the write drop itself.
         let mark = record.as_ref().map(|(d, _)| d.purge_mark());
         let Ok(mut shard) = self.shard(key).lock() else {
-            return false;
+            return None;
         };
         if let Some(g) = generation
             && self.generation(tenant, route_of(key)) != g
         {
-            return false;
+            return None;
+        }
+        // Read slowly, or from the disk, while a newer one was stored.
+        if let Some(group) = shard.groups.get(&**key)
+            && group
+                .variants
+                .iter()
+                .any(|e| e.vary == entry.vary && e.stored > stored)
+        {
+            return None;
         }
         let tick = self.tick.fetch_add(1, Ordering::Relaxed);
         let shard = &mut *shard;
@@ -1929,14 +2028,16 @@ impl Cache {
                 && shard.take_oldest_identity()
             {}
         }
+        let again = new_group && shard.gone.remove(&hash_of(key)).is_some();
         let group = shard.groups.entry(key.clone()).or_insert_with(|| Group {
             variants: Vec::new(),
-            tick,
+            place: (again, tick),
             tenant: tenant.clone(),
         });
-        shard.lru.remove(&group.tick);
-        group.tick = tick;
-        shard.lru.insert(tick, key.clone());
+        shard.order.remove(&group.place);
+        group.place.1 = tick;
+        let kept = group.place.0;
+        shard.order.insert(group.place, key.clone());
         let mut freed = 0;
         group.variants.retain(|e| {
             let same = e.vary == entry.vary;
@@ -1948,12 +2049,12 @@ impl Cache {
         if group.variants.len() >= MAX_VARIANTS {
             freed += group.variants.remove(0).weight();
         }
-        group.variants.push(entry);
+        group.variants.push(entry.clone());
         if new_group && let Some(id) = ident_of(key) {
             *shard.idents.entry(id.into()).or_default() += 1;
         }
-        shard.sub(key, freed);
-        shard.add(key, size);
+        shard.sub(key, kept, freed);
+        shard.add(key, kept, size);
         let cap = self.per_shard();
         // At most a quarter of the cache is visitors' pages.
         shard.trim_private(cap / 4);
@@ -1962,7 +2063,7 @@ impl Cache {
         if let (Some((d, r)), Some(mark)) = (record, mark) {
             d.write_marked(r, mark);
         }
-        true
+        Some(entry)
     }
 
     /// Renews an entry after the upstream answered `304 Not Modified`:
@@ -2018,7 +2119,7 @@ impl Cache {
             self.remove(key);
             return None;
         };
-        if !self.insert_checked(
+        let stored = self.insert_checked(
             key,
             req,
             old.status,
@@ -2028,9 +2129,9 @@ impl Cache {
             tenant,
             policy.identity,
             generation,
-        ) {
-            return None;
-        }
+            Duration::ZERO,
+        );
+        stored?;
         match self.lookup(key, req) {
             Found::Fresh(e) => Some(e),
             _ => None,
@@ -2155,11 +2256,11 @@ impl Cache {
                     !hit
                 });
                 if freed > 0 || g.variants.is_empty() {
-                    changed.push((k.clone(), freed, g.variants.is_empty()));
+                    changed.push((k.clone(), g.place.0, freed, g.variants.is_empty()));
                 }
             }
-            for (k, freed, empty) in changed {
-                s.sub(&k, freed);
+            for (k, kept, freed, empty) in changed {
+                s.sub(&k, kept, freed);
                 if empty {
                     s.take(&k);
                 }
@@ -2655,11 +2756,11 @@ impl Cache {
     /// at a time; call it off an async thread.
     pub fn paths(&self, tenant: &str, host: &str, prefix: &str, limit: usize) -> Vec<String> {
         let host = normalize_host(host);
-        let mut owned: Vec<(u64, String)> = Vec::new();
+        let mut owned: Vec<(Place, String)> = Vec::new();
         for s in &*self.shards {
             let Ok(s) = s.lock() else { continue };
-            // Newest first: the scan bound then drops the oldest pages.
-            for (tick, key) in s.lru.iter().rev().take(MAX_PATH_SCAN) {
+            // The last to go first: the scan bound then drops the others.
+            for ((kept, tick), key) in s.order.iter().rev().take(MAX_PATH_SCAN) {
                 if is_private(key) || host_of(key) != host {
                     continue;
                 }
@@ -2670,11 +2771,11 @@ impl Cache {
                 let path = path_of(key);
                 let path = path.split_once('?').map_or(path, |(p, _)| p);
                 if path.starts_with(prefix) {
-                    owned.push((*tick, path.to_owned()));
+                    owned.push(((*kept, *tick), path.to_owned()));
                 }
             }
         }
-        owned.sort_by_key(|(tick, _)| std::cmp::Reverse(*tick));
+        owned.sort_by_key(|(place, _)| std::cmp::Reverse(*place));
         let mut seen = std::collections::HashSet::new();
         owned
             .into_iter()
@@ -2692,55 +2793,125 @@ impl Cache {
             return;
         };
         let shard = &mut *shard;
-        let held = shard
+        let Some(kept) = shard
             .groups
             .get(key)
-            .is_some_and(|g| g.variants.iter().any(|e| Arc::ptr_eq(e, entry)));
-        if !held {
+            .filter(|g| g.variants.iter().any(|e| Arc::ptr_eq(e, entry)))
+            .map(|g| g.place.0)
+        else {
             return;
-        }
+        };
         entry.extra.fetch_add(bytes, Ordering::Relaxed);
-        shard.add(key, bytes);
+        shard.add(key, kept, bytes);
         shard.trim_private(self.per_shard() / 4);
         evict(shard, self.per_shard());
     }
 
     /// Starts the fetch of `key` (`Ok`: this request fetches, and waiters
     /// wake when the guard drops), or returns the one already under way.
-    pub fn begin(self: &Arc<Self>, key: &Arc<str>) -> Result<FetchGuard, Arc<Notify>> {
+    pub fn begin(self: &Arc<Self>, key: &Arc<str>) -> Result<FetchGuard, Arc<Fetch>> {
+        let fetch = Arc::new(Fetch::new());
         let Ok(mut map) = self.inflight.lock() else {
             return Ok(FetchGuard {
                 cache: None,
                 key: key.clone(),
-                notify: Arc::new(Notify::new()),
+                fetch,
             });
         };
-        if let Some(n) = map.get(key) {
-            return Err(n.clone());
+        if let Some(running) = map.get(key) {
+            return Err(running.clone());
         }
-        let n = Arc::new(Notify::new());
-        map.insert(key.clone(), n.clone());
+        map.insert(key.clone(), fetch.clone());
         Ok(FetchGuard {
             cache: Some(self.clone()),
             key: key.clone(),
-            notify: n,
+            fetch,
         })
     }
 
     /// Waits for another request's fetch of `key`, at most a few seconds.
-    pub async fn wait(&self, key: &str, n: Arc<Notify>) {
-        let notified = n.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        // The fetch may have ended between joining it and enabling the
-        // wake-up: then there is nothing to wait for.
-        let running = self
-            .inflight
-            .lock()
-            .is_ok_and(|m| m.get(key).is_some_and(|x| Arc::ptr_eq(x, &n)));
-        if running {
-            let _ = tokio::time::timeout(COALESCE_WAIT, notified).await;
+    ///
+    /// The answer passes through that request's client. When it is the
+    /// client that holds it up, one of those who wait fetches in its place
+    /// ([`Waited::Ours`]), and the others wait for that one: nobody is as slow as the
+    /// slowest reader, and the upstream gets one request more and not one
+    /// for everybody.
+    ///
+    /// One who could not store the answer (`fills` is false: a HEAD) goes
+    /// its own way then, and leaves the place to the others.
+    pub async fn wait(
+        self: &Arc<Self>,
+        key: &Arc<str>,
+        mut fetch: Arc<Fetch>,
+        fills: bool,
+    ) -> Waited {
+        let until = tokio::time::Instant::now() + COALESCE_WAIT;
+        loop {
+            let mut held_up = false;
+            loop {
+                let ended = fetch.ended.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                // It may have ended between joining it and enabling the
+                // wake-up: then there is nothing to wait for.
+                if !self.is_running(key, &fetch) {
+                    break;
+                }
+                let look = tokio::time::Instant::now() + CLIENT_LOOK;
+                if tokio::time::timeout_at(look.min(until), ended)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                if look >= until {
+                    return Waited::Alone;
+                }
+                let holds = fetch.with_client.load(Ordering::Acquire);
+                if holds && held_up {
+                    if !fills {
+                        return Waited::Alone;
+                    }
+                    if let Some(guard) = self.take_over(key, &fetch) {
+                        return Waited::Ours(guard);
+                    }
+                    break;
+                }
+                held_up = holds;
+            }
+            if !fetch.replaced.load(Ordering::Acquire) {
+                return Waited::Over(fetch);
+            }
+            let next = self.inflight.lock().ok().and_then(|m| m.get(key).cloned());
+            match next {
+                Some(next) => fetch = next,
+                None => return Waited::Over(fetch),
+            }
         }
+    }
+
+    fn is_running(&self, key: &str, fetch: &Arc<Fetch>) -> bool {
+        self.inflight
+            .lock()
+            .is_ok_and(|m| m.get(key).is_some_and(|x| Arc::ptr_eq(x, fetch)))
+    }
+
+    /// Puts a new fetch of `key` in the place of `old`, whose waiters wait
+    /// for it from here. `None` when `old` is not the one under way.
+    fn take_over(self: &Arc<Self>, key: &Arc<str>, old: &Arc<Fetch>) -> Option<FetchGuard> {
+        let fetch = Arc::new(Fetch::new());
+        {
+            let mut map = self.inflight.lock().ok()?;
+            let slot = map.get_mut(key).filter(|x| Arc::ptr_eq(x, old))?;
+            *slot = fetch.clone();
+            old.replaced.store(true, Ordering::Release);
+        }
+        old.ended.notify_waiters();
+        Some(FetchGuard {
+            cache: Some(self.clone()),
+            key: key.clone(),
+            fetch,
+        })
     }
 
     /// Marks a background refresh of `key`; `false` if one is running.
@@ -2757,13 +2928,89 @@ impl Cache {
     }
 }
 
+/// FNV-1a: stable and cheap; the key is not secret.
+fn hash_of(key: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 fn evict(shard: &mut Shard, cap: u64) {
     while shard.bytes > cap {
-        let Some((_, key)) = shard.lru.pop_first() else {
+        let Some(key) = shard.first_to_go(cap) else {
             break;
         };
-        shard.take(&key);
+        let Some(group) = shard.take(&key) else {
+            break;
+        };
+        if let (false, tick) = group.place {
+            shard.remember(hash_of(&key), tick);
+        }
     }
+}
+
+/// A fetch that other requests for the same key wait for.
+#[derive(Debug)]
+pub struct Fetch {
+    began: Instant,
+    ended: Notify,
+    /// What it put into the cache.
+    stored: std::sync::OnceLock<Arc<Entry>>,
+    /// A piece of the answer is with the client of the request that
+    /// fetches, which has not asked for the next one.
+    with_client: AtomicBool,
+    /// Another fetch took its place ([`Cache::take_over`]).
+    replaced: AtomicBool,
+}
+
+impl Fetch {
+    fn new() -> Self {
+        Self {
+            began: Instant::now(),
+            ended: Notify::new(),
+            stored: std::sync::OnceLock::new(),
+            with_client: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether `entry` is this fetch's answer, and good for a request that
+    /// waited for it since `since` although it is no longer fresh.
+    ///
+    /// It was on its way when the request came. An answer that must be
+    /// revalidated has to be younger than the request.
+    pub fn answers(&self, entry: &Arc<Entry>, since: Instant) -> Answers {
+        if entry.is_soft() || !self.stored.get().is_some_and(|e| Arc::ptr_eq(e, entry)) {
+            Answers::No
+        } else if entry.must_revalidate() && self.began < since {
+            Answers::TheNext
+        } else {
+            Answers::Yes
+        }
+    }
+}
+
+/// Whether what another request fetched is for one that waited for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answers {
+    Yes,
+    /// The answer to a request that begins now would be.
+    TheNext,
+    No,
+}
+
+/// How waiting for another request's fetch ended.
+#[derive(Debug)]
+pub enum Waited {
+    /// This request fetches in its place.
+    Ours(FetchGuard),
+    /// It is over, with or without something stored.
+    Over(Arc<Fetch>),
+    /// It is not worth the wait: this request goes its own way.
+    Alone,
 }
 
 /// Held by the request that fetches a key; waiters wake when it drops.
@@ -2771,17 +3018,20 @@ fn evict(shard: &mut Shard, cap: u64) {
 pub struct FetchGuard {
     cache: Option<Arc<Cache>>,
     key: Arc<str>,
-    notify: Arc<Notify>,
+    fetch: Arc<Fetch>,
 }
 
 impl Drop for FetchGuard {
     fn drop(&mut self) {
         if let Some(c) = &self.cache
             && let Ok(mut map) = c.inflight.lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|x| Arc::ptr_eq(x, &self.fetch))
         {
             map.remove(&self.key);
         }
-        self.notify.notify_waiters();
+        self.fetch.ended.notify_waiters();
     }
 }
 
@@ -2816,6 +3066,7 @@ pub fn fill(resp: Response<Body>, pending: Option<Pending>, label: &'static str)
     let max = p.cache.max_object();
     let body = Body::wrap(Tee {
         inner: body,
+        began: Instant::now(),
         buf: Some(BytesMut::new()),
         max,
         status: parts.status,
@@ -2827,6 +3078,8 @@ pub fn fill(resp: Response<Body>, pending: Option<Pending>, label: &'static str)
 
 struct Tee {
     inner: Body,
+    /// When the answer began: what is stored is as old as that.
+    began: Instant,
     buf: Option<BytesMut>,
     max: u64,
     status: StatusCode,
@@ -2835,11 +3088,18 @@ struct Tee {
 }
 
 impl Tee {
+    /// Tells those who wait for this answer whose turn it is.
+    fn with_client(&self, on: bool) {
+        if let Some(guard) = self.pending.as_ref().and_then(|p| p.guard.as_ref()) {
+            guard.fetch.with_client.store(on, Ordering::Release);
+        }
+    }
+
     fn store(&mut self) {
         if let (Some(buf), Some(p), Some(h)) =
             (self.buf.take(), self.pending.take(), self.headers.take())
         {
-            p.cache.insert_checked(
+            let stored = p.cache.insert_checked(
                 &p.key,
                 &p.req,
                 self.status,
@@ -2849,7 +3109,12 @@ impl Tee {
                 &p.tenant,
                 p.identity,
                 p.generation,
+                self.began.elapsed(),
             );
+            // Before the guard goes, which wakes those who wait.
+            if let (Some(guard), Some(entry)) = (&p.guard, stored) {
+                let _ = guard.fetch.stored.set(entry);
+            }
         }
     }
 }
@@ -2863,11 +3128,15 @@ impl http_body::Body for Tee {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
+        this.with_client(false);
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
+                this.with_client(true);
                 if let (Some(buf), Some(d)) = (this.buf.as_mut(), frame.data_ref()) {
                     if (buf.len() + d.len()) as u64 > this.max {
+                        // Nothing will be stored: nobody waits for it.
                         this.buf = None;
+                        this.pending = None;
                     } else {
                         buf.extend_from_slice(d);
                     }
@@ -3238,6 +3507,76 @@ mod tests {
             c.lookup(&key("t1", "r", "h", false, "/399", None), &hm(&[])),
             Found::Fresh(_)
         ));
+    }
+
+    /// Pages everybody asks for, and a crawler that asks for every page
+    /// there is once: the popular ones stay.
+    #[test]
+    fn a_crawler_does_not_push_out_the_popular_pages() {
+        let c = Cache::default();
+        c.configure(&CacheSettings {
+            memory_bytes: 16 * 1024 * 1024,
+            max_object_bytes: 1024 * 1024,
+            ..CacheSettings::default()
+        });
+        let tenant: Arc<str> = "t".into();
+        let body = Bytes::from(vec![b'x'; 16 * 1024]);
+        // As a request does: from the cache, or fetched and stored.
+        let ask = |page: &str| {
+            let k: Arc<str> = key("t", "r", "h.test", false, page, None);
+            let req = HeaderMap::new();
+            if matches!(c.lookup(&k, &req), Found::Fresh(_)) {
+                return true;
+            }
+            let h = HeaderMap::new();
+            c.insert(
+                &k,
+                &req,
+                StatusCode::OK,
+                h,
+                body.clone(),
+                fresh60(),
+                &tenant,
+                false,
+            );
+            false
+        };
+        let popular = |i: usize| format!("/popular/{i}");
+        // About half of what fits.
+        for i in (0..500).chain(0..500) {
+            ask(&popular(i));
+        }
+        let mut hits = 0;
+        for i in 0..20_000 {
+            ask(&format!("/crawled/{i}"));
+            hits += usize::from(ask(&popular(i % 500)));
+        }
+        assert!(hits >= 19_800, "{hits} of 20000 popular requests");
+        assert!(c.bytes() <= 16 * 1024 * 1024, "{}", c.bytes());
+
+        // What was popular once goes when other pages are.
+        for _ in 0..3 {
+            for i in 0..700 {
+                ask(&format!("/new/{i}"));
+            }
+        }
+        let new = (0..700).filter(|i| ask(&format!("/new/{i}"))).count();
+        assert!(new > 650, "{new} of the 700 pages popular now");
+
+        // Every byte is accounted for: nothing is left when all is gone.
+        for s in &*c.shards {
+            let mut s = s.lock().expect("shard");
+            let sum = |s: &Shard, all: bool| -> u64 {
+                let of = |g: &&Group| all || !g.place.0;
+                s.groups.values().filter(of).map(Group::weight).sum()
+            };
+            assert_eq!((s.bytes, s.newcomers), (sum(&s, true), sum(&s, false)));
+            assert_eq!(s.order.len(), s.groups.len());
+            assert!(s.gone.len() <= s.gone_order.len());
+            assert!(s.gone_order.len() <= s.groups.len() + 1);
+            evict(&mut s, 0);
+            assert_eq!((s.bytes, s.newcomers, s.order.len()), (0, 0, 0));
+        }
     }
 
     #[test]
@@ -4287,14 +4626,15 @@ mod tests {
                 &t,
                 false,
                 epoch,
+                Duration::ZERO,
             )
         };
         let g = c.generation("t", "r");
         c.purge("t", &PurgeFilter::default().in_route("other"));
-        assert!(put(g), "another route's purge does not matter");
+        assert!(put(g).is_some(), "another route's purge does not matter");
         let g = c.generation("t", "r");
         c.purge("t", &PurgeFilter::default().in_route("r"));
-        assert!(!put(g));
+        assert!(put(g).is_none());
         assert!(matches!(c.lookup(&k, &hm(&[])), Found::Miss));
     }
 
@@ -4588,7 +4928,89 @@ mod tests {
         assert!(matches!(c.find(&k, &hm(&[])).await, Found::Miss));
         drop(held);
         assert!(matches!(c.find(&k, &hm(&[])).await, Found::Fresh(_)));
+        let wanted_again = || {
+            let shard = c.shard(&k).lock().expect("shard");
+            shard.groups.get(&k).expect("in memory").place.0
+        };
+        assert!(!wanted_again(), "one request, one read from the disk");
+        assert!(matches!(c.find(&k, &hm(&[])).await, Found::Fresh(_)));
+        assert!(wanted_again());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A slow reader's page is as old as its answer, and never takes the
+    /// place of a newer one.
+    #[tokio::test]
+    async fn an_answer_read_slowly_is_stored_with_its_age_or_not_at_all() {
+        use http_body_util::BodyExt;
+        let c = Arc::new(Cache::default());
+        c.configure(&CacheSettings::default());
+        let t: Arc<str> = "t".into();
+        let k = key("t", "r", "h", false, "/p", None);
+        let begun = |guard, text: &'static str| {
+            let pending = Pending {
+                cache: c.clone(),
+                key: k.clone(),
+                tenant: t.clone(),
+                req: hm(&[]),
+                fresh: fresh60(),
+                guard,
+                generation: c.generation(&t, "r"),
+                identity: false,
+            };
+            let body = crate::client::full(text);
+            fill(Response::new(body), Some(pending), "MISS").into_body()
+        };
+        let stored = || match c.lookup(&k, &hm(&[])) {
+            Found::Fresh(e) => Some((e.body.clone(), e.age())),
+            _ => None,
+        };
+        let pause = Duration::from_millis(60);
+
+        // Another one took over. What the first got is there as soon as it
+        // has it: were it thrown away, a page that is asked for all the
+        // time would never be stored.
+        let guard = c.begin(&k).expect("the first");
+        let first = guard.fetch.clone();
+        let slow = begun(Some(guard), "first");
+        let second = c.take_over(&k, &first).expect("in its place");
+        tokio::time::sleep(pause).await;
+        let quick = begun(Some(second), "second");
+        slow.collect().await.expect("body");
+        assert_eq!(stored().expect("stored").0, "first");
+        tokio::time::sleep(pause).await;
+        let third = begun(None, "third");
+        third.collect().await.expect("body");
+        assert_eq!(stored().expect("stored").0, "third");
+        // The second began before the third: too late.
+        quick.collect().await.expect("body");
+        assert_eq!(stored().expect("stored").0, "third");
+
+        c.remove(&k);
+        let slow = begun(None, "alone");
+        tokio::time::sleep(pause).await;
+        slow.collect().await.expect("body");
+        let (body, age) = stored().expect("stored");
+        assert!(body == "alone" && age >= pause, "{age:?}");
+    }
+
+    /// Who cannot store the answer does not take the place of the one who
+    /// fetches it.
+    #[tokio::test]
+    async fn a_head_request_never_takes_a_fetch_over() {
+        let c = Arc::new(Cache::default());
+        let k = key("t", "r", "h", false, "/p", None);
+        let guard = c.begin(&k).expect("the first");
+        let fetch = guard.fetch.clone();
+        fetch.with_client.store(true, Ordering::Release);
+        let head = c.wait(&k, fetch.clone(), false);
+        let head = tokio::time::timeout(CLIENT_LOOK * 20, head).await;
+        assert!(matches!(
+            head.expect("does not wait for a slow reader"),
+            Waited::Alone
+        ));
+        assert!(c.is_running(&k, &fetch), "the place is untouched");
+        assert!(matches!(c.wait(&k, fetch, true).await, Waited::Ours(_)));
     }
 
     fn small_cache() -> Cache {

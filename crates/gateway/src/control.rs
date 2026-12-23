@@ -12,6 +12,7 @@ use crate::resolve::{self, Lookup, Resolved};
 use crate::server::{BoundListener, ConnTracker, DataPlane, RunningListener, start};
 use crate::snapshot::Snapshot;
 use crate::tls::{self, CertError, CertStore};
+use crate::upstream_tls::certificate_files;
 use arc_swap::ArcSwap;
 use ployrix_gateway_config::modules::ModuleUse;
 use ployrix_gateway_config::{GatewayConfig, Listener, ModuleId, ValidationErrors};
@@ -278,6 +279,17 @@ pub struct TargetStatus {
     /// Answers for this target since it joined the configuration, by
     /// status class.
     pub responses: ResponseCounts,
+    /// Why the last active health check failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_error: Option<String>,
+    /// How long it recently took to answer; absent when nothing was
+    /// measured in the last half minute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers_in_ms: Option<u32>,
+    /// It has just joined or come back and gets a growing part of its
+    /// share.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
 }
 
 /// Answers by status class.
@@ -311,8 +323,11 @@ impl From<[u64; 5]> for ResponseCounts {
 struct ControlState {
     health: HealthRegistry,
     listeners: HashMap<String, RunningListener>,
-    /// By connect timeout and whether the client speaks h2c.
-    clients: HashMap<(Duration, bool), ProxyClient>,
+    /// By connect timeout, whether the client speaks HTTP/2 and the
+    /// address of its TLS side, which each client holds.
+    clients: HashMap<(Duration, bool, Option<usize>), ProxyClient>,
+    /// The TLS sides of the live document's `https://` upstreams.
+    upstream_tls: crate::upstream_tls::Registry,
     generation: u64,
     applied_at: Option<u64>,
     last_rejected: Option<Rejection>,
@@ -704,6 +719,7 @@ impl Gateway {
                 health: HealthRegistry::new(metrics),
                 listeners: HashMap::new(),
                 clients: HashMap::new(),
+                upstream_tls: crate::upstream_tls::Registry::default(),
                 generation: 0,
                 applied_at: None,
                 last_rejected: None,
@@ -954,9 +970,9 @@ impl Gateway {
             return Ok(crate::cert_store::Pruned::default());
         };
         let mut keep: std::collections::HashSet<PathBuf> = keep.into_iter().collect();
-        for c in &self.plane.snapshot.load().config.certificates {
-            keep.insert(c.cert_path.clone());
-            keep.insert(c.key_path.clone());
+        for c in certificate_files(&self.plane.snapshot.load().config) {
+            keep.insert(c.cert_path);
+            keep.insert(c.key_path);
         }
         let cutoff = SystemTime::now()
             .checked_sub(older_than)
@@ -1461,11 +1477,12 @@ impl Gateway {
             .await;
         }
         crate::client_cert::check_document(cfg)
+            .and_then(|()| crate::upstream_tls::check_document(cfg))
             .map_err(|e| ApplyError::Invalid(ValidationErrors(vec![e])))?;
         // Stamped through the files as read, so a change after the read
         // is seen by the file watch.
         let (explicit, keys, stamps) =
-            CertStore::load_stamped(&cfg.certificates, &self.plane.tls_provider)?;
+            CertStore::load_stamped(&certificate_files(cfg), &self.plane.tls_provider)?;
         let (certs, acme_problems) = self.with_acme_certs(&explicit, cfg);
         // Name lookups never reject a document: DNS is outside the
         // document's control, and a failure keeps the previous addresses.
@@ -1672,12 +1689,20 @@ impl Gateway {
                 self.plane.client_certs.store(None);
             }
         }
+        let keys: Vec<_> = st.watched.iter().map(|w| w.key.clone()).collect();
+        let tls = st
+            .upstream_tls
+            .refresh(&cfg, &keys, &self.plane.tls_provider);
         let targets = resolve::expand(&compiled, &st.resolved);
         let mut wanted = HashMap::new();
         for u in &compiled.upstreams {
             let id: Arc<str> = u.id.as_str().into();
+            let checked = crate::health::Checked {
+                check: u.health_check.clone(),
+                tls: tls.get(&id).cloned(),
+            };
             for t in targets.get(&id).into_iter().flatten() {
-                wanted.insert((id.clone(), t.address.clone()), u.health_check.clone());
+                wanted.insert((id.clone(), t.address.clone()), checked.clone());
             }
         }
         let health = st.health.apply(wanted).await;
@@ -1688,10 +1713,13 @@ impl Gateway {
             certs,
             &targets,
             &health,
-            |t, h2c| {
+            |u| {
+                let timeout = Duration::from_millis(u.timeouts.connect_ms);
+                let h2 = u.protocol.is_h2();
+                let tls = tls.get(u.id.as_str()).cloned();
                 clients
-                    .entry((t, h2c))
-                    .or_insert_with(|| proxy_client(t, h2c))
+                    .entry((timeout, h2, tls.as_ref().map(tls_key)))
+                    .or_insert_with(|| proxy_client(timeout, h2, tls))
                     .clone()
             },
             &self.plane.metrics,
@@ -1709,6 +1737,9 @@ impl Gateway {
             #[cfg(not(feature = "ai-gateway"))]
             None,
         );
+        // Clients of TLS settings that are gone go with their connections.
+        let live: std::collections::HashSet<usize> = tls.values().map(tls_key).collect();
+        clients.retain(|(_, _, tls), _| tls.is_none_or(|t| live.contains(&t)));
         let mut snapshot = snapshot;
         // Readback, status and the modules report show the document as
         // written, not the hop's additions.
@@ -2169,7 +2200,7 @@ impl Gateway {
     }
 
     fn ensure_cert_watch(&self, st: &mut ControlState, cfg: &GatewayConfig) {
-        if cfg.certificates.is_empty() || cfg.certificate_watch_interval_ms == 0 {
+        if certificate_files(cfg).is_empty() || cfg.certificate_watch_interval_ms == 0 {
             if let Some(t) = st.cert_watch_task.take() {
                 t.abort();
             }
@@ -2200,28 +2231,27 @@ impl Gateway {
         }));
     }
 
-    /// Looks at the document certificates' files and serves the changed
-    /// ones that load; a pair that does not load is reported and the
+    /// Looks at the files of the document's certificates and of those shown
+    /// to applications, and uses the changed ones that load; a pair that does not load is reported and the
     /// loaded certificate kept. Returns whether a certificate was
     /// replaced. The generation stays: the document did not change.
     pub async fn check_certificate_files(&self) -> bool {
         // File work runs without the control lock and off the async
         // workers; the result is dropped if a document was applied
         // meanwhile.
-        let (snap, items) = {
+        let (snap, files, items) = {
             let st = self.control.lock().await;
             let snap = self.plane.snapshot.load_full();
-            if st.watched.len() != snap.config.certificates.len() {
+            let files = certificate_files(&snap.config);
+            if st.watched.len() != files.len() {
                 return false;
             }
-            let items: Vec<_> = snap
-                .config
-                .certificates
+            let items: Vec<_> = files
                 .iter()
                 .cloned()
                 .zip(st.watched.iter().map(|w| w.stamp))
                 .collect();
-            (snap, items)
+            (snap, files, items)
         };
         if items.is_empty() {
             return false;
@@ -2237,11 +2267,7 @@ impl Gateway {
             return false;
         }
         let mut reloaded = false;
-        for ((change, w), c) in changes
-            .into_iter()
-            .zip(st.watched.iter_mut())
-            .zip(&snap.config.certificates)
-        {
+        for ((change, w), c) in changes.into_iter().zip(st.watched.iter_mut()).zip(&files) {
             match change {
                 crate::cert_watch::Change::Unchanged => {}
                 crate::cert_watch::Change::Reloaded(stamp, key) => {
@@ -2265,14 +2291,14 @@ impl Gateway {
         let failing: Vec<&str> = st
             .watched
             .iter()
-            .zip(&snap.config.certificates)
+            .zip(&files)
             .filter(|(w, _)| w.problem.is_some())
             .map(|(_, c)| c.name.as_str())
             .collect();
         self.plane.metrics.set_cert_file_failing(&failing);
         if reloaded {
             let keys: Vec<_> = st.watched.iter().map(|w| w.key.clone()).collect();
-            let explicit = CertStore::from_keys(&snap.config.certificates, &keys);
+            let explicit = CertStore::from_keys(&files, &keys);
             let (certs, problems) = self.with_acme_certs(&explicit, &snap.config);
             for p in problems {
                 tracing::warn!("{p}");
@@ -2407,12 +2433,12 @@ impl Gateway {
             certificate_problems: st
                 .watched
                 .iter()
-                .zip(&snap.config.certificates)
+                .zip(certificate_files(&snap.config))
                 .filter_map(|(w, c)| {
                     w.problem
                         .as_ref()
                         .map(|(e, at)| crate::cert_watch::CertFileProblem {
-                            name: c.name.clone(),
+                            name: c.name,
                             error: e.clone(),
                             at_unix: *at,
                         })
@@ -2484,6 +2510,7 @@ impl Gateway {
 }
 
 fn upstream_status(u: &crate::snapshot::UpstreamRt) -> UpstreamStatus {
+    let now = crate::health::now_ms();
     UpstreamStatus {
         id: u.id.to_string(),
         targets: u
@@ -2500,6 +2527,13 @@ fn upstream_status(u: &crate::snapshot::UpstreamRt) -> UpstreamStatus {
                     e.health.is_ejected(),
                 ),
                 responses: e.health.responses().into(),
+                check_error: e.health.check_error(),
+                answers_in_ms: e
+                    .health
+                    .recent(now)
+                    .and_then(crate::health::Recent::ms)
+                    .map(|ms| ms.round() as u32),
+                starting: e.health.share(now) < crate::health::FULL_SHARE,
             })
             .collect(),
     }
@@ -2515,6 +2549,11 @@ fn target_health(checked: bool, healthy: bool, ejected: bool) -> &'static str {
         (true, false, true) => "healthy",
         (true, false, false) => "unchecked",
     }
+}
+
+/// Tells two TLS sides apart while both are held.
+fn tls_key(t: &Arc<crate::upstream_tls::UpstreamTls>) -> usize {
+    Arc::as_ptr(t) as usize
 }
 
 fn now_unix() -> u64 {
@@ -2544,7 +2583,12 @@ fn read_pushed(dir: &Path) -> Pushed {
             tracing::warn!(file = %path.display(), error = %e, "ignoring an unreadable pushed-sequence file");
             Pushed::default()
         }),
-        Err(_) => Pushed::default(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(file = %path.display(), error = %e, "cannot read the pushed-sequence file; a push is not checked against the sequence it holds");
+            }
+            Pushed::default()
+        }
     }
 }
 
@@ -2646,6 +2690,9 @@ mod target_health_tests {
                 healthy: health != "unhealthy",
                 health,
                 responses: ResponseCounts::from(responses),
+                check_error: None,
+                answers_in_ms: None,
+                starting: false,
             };
         let tcp = |port: u16| EndpointAddr::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
         let real = UpstreamReadback {

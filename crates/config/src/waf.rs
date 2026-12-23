@@ -169,6 +169,7 @@ impl GatewayConfig {
                     weight: 1,
                 }],
                 balancing: Default::default(),
+                hash_by: Default::default(),
                 sticky: None,
                 health_check: Some(HealthCheck {
                     path: "/".into(),
@@ -178,11 +179,14 @@ impl GatewayConfig {
                     timeout_ms: check_timeout_ms(hop.check_interval_ms),
                     healthy_threshold: CHECK_HEALTHY,
                     unhealthy_threshold: CHECK_UNHEALTHY,
+                    expect_status: None,
+                    expect_body: None,
                 }),
                 passive_health: None,
                 // The WAF waits for the application's answer.
                 timeouts: app.timeouts.clone(),
                 protocol: UpstreamProtocol::Http1,
+                tls: None,
                 fallback: open.then(|| app.id.clone()),
                 // The application's limit is its own; the hop is shared.
                 limits: None,
@@ -207,30 +211,14 @@ fn site_header_spelling(name: &str, header: &str) -> bool {
     ployrix_gateway_waf::render::is_site_header_spelling(name, header)
 }
 
-/// Header names the document's authentication sets on requests (the
-/// consumer and e-mail headers, a client certificate's, a sign-in service's) or reads credentials from: a site header
+/// [`crate::Middlewares::identity_headers`] of every route: a site header
 /// of the same name would overwrite them.
 fn identity_headers(c: &GatewayConfig) -> Vec<String> {
-    let mut out = Vec::new();
-    for r in &c.routes {
-        let m = &r.middlewares;
-        if let Some(k) = &m.api_key {
-            out.extend(k.consumer_header.iter().chain(&k.header).cloned());
-        }
-        for j in [&m.jwt, &m.introspection].into_iter().flatten() {
-            out.extend(j.consumer_header.iter().cloned());
-        }
-        if let Some(c) = &m.client_certificate {
-            out.extend(c.name_header.iter().chain(&c.fingerprint_header).cloned());
-        }
-        if let Some(f) = &m.forward_auth {
-            out.extend(f.response_headers.iter().cloned());
-        }
-        if let Some(o) = &m.oidc {
-            out.extend(o.consumer_header.iter().chain(&o.email_header).cloned());
-        }
-    }
-    out
+    c.routes
+        .iter()
+        .flat_map(|r| r.middlewares.identity_headers())
+        .map(str::to_owned)
+        .collect()
 }
 
 impl crate::Validator {
@@ -240,6 +228,10 @@ impl crate::Validator {
                 TargetAddress::Unix(_) => self.err(
                     "waf.address",
                     "must be ip:port or name:port: the WAF proxies on to the applications itself",
+                ),
+                TargetAddress::Https(_) => self.err(
+                    "waf.address",
+                    "must be ip:port or name:port: the WAF is asked without TLS",
                 ),
                 a if a.port() == Some(0) => self.err("waf.address", "port must not be 0"),
                 _ => {}
@@ -324,6 +316,14 @@ impl crate::Validator {
                     p.clone(),
                     format!(
                         "upstream '{upstream}' has a Unix socket target, which the WAF cannot reach"
+                    ),
+                );
+            }
+            if u.is_https() {
+                self.err(
+                    p.clone(),
+                    format!(
+                        "upstream '{upstream}' has https:// targets, which the WAF does not proxy"
                     ),
                 );
             }

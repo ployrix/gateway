@@ -126,6 +126,41 @@ async fn a_head_request_gets_no_body_and_the_connection_goes_on() {
     assert!(a[0].ends_with("\r\n\r\none"), "{}", a[0]);
 }
 
+/// A plain `Connection` header does not change who serves a request, and
+/// the answer is what hyper's is.
+#[tokio::test]
+async fn a_plain_connection_header_is_understood() {
+    let one = upstream("one").await;
+    for fast in [true, false] {
+        let (gw, addr) = start(one.addr, json!({})).await;
+        gw.set_http1_fast(fast);
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        let keep = b"GET / HTTP/1.1\r\nHost: h.test\r\nConnection: keep-alive\r\n\r\n";
+        for _ in 0..2 {
+            s.write_all(keep).await.expect("request");
+            let a = answers(&mut s, 1, false).await;
+            assert!(a[0].starts_with("HTTP/1.1 200"), "{fast}: {}", a[0]);
+            let head = a[0].to_ascii_lowercase();
+            assert!(!head.contains("\r\nconnection:"), "{fast}: {}", a[0]);
+        }
+        // What follows a request that ends the connection is not served.
+        let before = one.hits.load(Ordering::SeqCst);
+        let mut last = b"GET /last HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n".to_vec();
+        last.extend_from_slice(GET);
+        s.write_all(&last).await.expect("requests");
+        let a = answers(&mut s, 1, false).await;
+        assert!(a[0].ends_with("\r\n\r\none"), "{fast}: {}", a[0]);
+        let head = a[0].to_ascii_lowercase();
+        assert!(
+            head.contains("\r\nconnection: close\r\n"),
+            "{fast}: {}",
+            a[0]
+        );
+        assert!(closed(&mut s, Duration::from_secs(2)).await, "{fast}");
+        assert_eq!(one.hits.load(Ordering::SeqCst), before + 1, "{fast}");
+    }
+}
+
 #[tokio::test]
 async fn other_requests_are_served_by_hyper_on_the_same_connection() {
     let one = upstream("one").await;
@@ -239,11 +274,11 @@ async fn what_hyper_refuses_is_still_refused() {
 }
 
 #[tokio::test]
-async fn the_header_timeout_ends_an_idle_and_a_stalled_connection() {
+async fn an_idle_and_a_stalled_connection_end_each_by_its_timeout() {
     let one = upstream("one").await;
     let (_gw, addr) = start(
         one.addr,
-        json!({"request_header_timeout_ms": 700, "idle_connection_timeout_ms": 0}),
+        json!({"request_header_timeout_ms": 700, "idle_connection_timeout_ms": 1500}),
     )
     .await;
     // Idle after an answer.
@@ -251,10 +286,10 @@ async fn the_header_timeout_ends_an_idle_and_a_stalled_connection() {
     s.write_all(GET).await.expect("request");
     assert_eq!(answers(&mut s, 1, false).await.len(), 1);
     let started = std::time::Instant::now();
-    assert!(closed(&mut s, Duration::from_secs(3)).await, "idle");
+    assert!(closed(&mut s, Duration::from_secs(4)).await, "idle");
     let took = started.elapsed();
     assert!(
-        took >= Duration::from_millis(650) && took < Duration::from_millis(1300),
+        took >= Duration::from_millis(1450) && took < Duration::from_millis(2500),
         "{took:?}"
     );
     // A head that never ends; a byte before the deadline buys no time.
@@ -500,5 +535,120 @@ async fn a_tls_stream_that_broke_behind_a_request_is_closed_at_once() {
             "padding {pad}: still open after {:?}: closed only by the header timeout",
             started.elapsed()
         );
+    }
+}
+
+/// A client that sends its first request as the gateway begins to stop is
+/// answered.
+#[tokio::test]
+async fn a_first_request_that_meets_a_stop_is_answered() {
+    let one = upstream("one").await;
+    let (gw, addr) = start(one.addr, json!({})).await;
+    let mut all = Vec::new();
+    for _ in 0..8 {
+        all.push(TcpStream::connect(addr).await.expect("connect"));
+    }
+    // Accepted, and waiting for the first byte.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let drain = tokio::spawn(async move { gw.drain(Duration::from_secs(5)).await });
+    for s in &mut all {
+        s.write_all(GET).await.expect("request");
+    }
+    for s in &mut all {
+        let a = answers(s, 1, false).await;
+        assert!(a[0].starts_with("HTTP/1.1 200"), "{}", a[0]);
+        assert!(closed(s, Duration::from_secs(2)).await);
+    }
+    let _ = drain.await;
+}
+
+/// Over TLS, what the gateway has of an answer reaches the client although
+/// the application pauses: a full socket leaves some of it in the TLS
+/// stream, and it must not stay there until the next piece comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_of_an_answer_waits_for_the_application() {
+    // More than the sockets between hold.
+    const HALF: usize = 4 * 1024 * 1024;
+    const PAUSE: Duration = Duration::from_secs(12);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let target = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = vec![0u8; 4096];
+                let n = s.read(&mut head).await.unwrap_or(0);
+                let sized = head[..n].starts_with(b"GET /sized");
+                let half = if sized {
+                    vec![b'x'; HALF]
+                } else {
+                    let mut chunk = b"8000\r\n".to_vec();
+                    chunk.resize(chunk.len() + 0x8000, b'x');
+                    chunk.extend_from_slice(b"\r\n");
+                    chunk.repeat(HALF / 0x8000)
+                };
+                let framing = if sized {
+                    format!("Content-Length: {}", 2 * HALF)
+                } else {
+                    "Transfer-Encoding: chunked".to_owned()
+                };
+                let head = format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\n");
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&half).await;
+                tokio::time::sleep(PAUSE).await;
+                let _ = s.write_all(&half).await;
+                if !sized {
+                    let _ = s.write_all(b"0\r\n\r\n").await;
+                }
+            });
+        }
+    });
+    let dir = TempDir::new("own-loop-flush");
+    let cert = self_signed(dir.path(), "a", &["h.test"]);
+    let gw = Gateway::new(None);
+    gw.set_http1_fast(true);
+    gw.apply(config(json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "https"}],
+        "certificates": [{"name": "c", "hosts": ["h.test"],
+                          "cert_path": cert.cert_path, "key_path": cert.key_path}],
+        "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": target.to_string()}]}],
+        "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+                    "action": {"type": "forward", "upstream": "u"}}]
+    })))
+    .await
+    .expect("valid configuration");
+    let addr = gw.listener_addr("web").await.expect("listener");
+    let mut all = tokio::task::JoinSet::new();
+    for path in ["/sized", "/chunked"].repeat(4) {
+        let connector = tls_connector(&[&cert]);
+        all.spawn(async move {
+            let started = std::time::Instant::now();
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let name = rustls::pki_types::ServerName::try_from("h.test").expect("name");
+            let mut tls = connector.connect(name, tcp).await.expect("handshake");
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: h.test\r\nConnection: keep-alive\r\n\r\n");
+            tls.write_all(request.as_bytes()).await.expect("request");
+            // Slower than the gateway writes: the socket is full to the end.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (mut got, mut buf) = (0, vec![0u8; 64 * 1024]);
+            while got < HALF && started.elapsed() < PAUSE - Duration::from_millis(500) {
+                let left = PAUSE - Duration::from_millis(500) - started.elapsed();
+                if let Ok(n) = tokio::time::timeout(left, tls.read(&mut buf)).await {
+                    got += buf[..n.expect("read")]
+                        .iter()
+                        .filter(|b| **b == b'x')
+                        .count();
+                }
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+            (path, got)
+        });
+    }
+    while let Some(one) = all.join_next().await {
+        let (path, got) = one.expect("client");
+        assert!(got >= HALF, "{path}: {} bytes held back", HALF - got);
     }
 }

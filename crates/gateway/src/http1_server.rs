@@ -1,10 +1,10 @@
 //! The gateway's own HTTP/1.1 exchange loop for the plainest requests
-//! (experimental, off unless `GATEWAY_HTTP1_FAST=1`).
+//! (`GATEWAY_HTTP1_FAST=0` turns it off).
 //!
-//! It serves a request only when its whole head is already in the buffer
-//! and it is of the simplest shape: HTTP/1.1, no body (no `Content-Length`,
-//! no `Transfer-Encoding`), no `Connection`, `Expect` or `Upgrade` header,
-//! not `CONNECT`. The head is parsed with `httparse`, the parser hyper
+//! It serves a request only when all of it is already in the buffer and it
+//! is of the simplest shape: HTTP/1.1, no body or one with a plain
+//! `Content-Length`, no `Transfer-Encoding`, `Expect` or `Upgrade` header,
+//! no `Connection` but a plain `close` or `keep-alive`, not `CONNECT`. The head is parsed with `httparse`, the parser hyper
 //! uses, with hyper's settings. Everything else (a partial head, a parse
 //! error, any other shape) is not judged here: the bytes read so far are
 //! given back and hyper serves the connection from them, so what is
@@ -13,9 +13,9 @@
 //! Between requests the loop holds no buffer: it waits on the socket's
 //! readiness.
 
-use crate::conn_watch::Expiry;
+use crate::conn_watch::{ConnWatch, Ending, Expiry, Parts, written};
 use crate::park::ParkIo;
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::header::{CONNECTION, CONTENT_LENGTH, DATE, EXPECT, TRANSFER_ENCODING, UPGRADE};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body::Body;
@@ -23,7 +23,7 @@ use std::future::{Future, poll_fn};
 use std::io::IoSlice;
 use std::mem::MaybeUninit;
 use std::pin::{Pin, pin};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -59,7 +59,7 @@ const READ_SIZE: usize = 4096;
 /// The least asked of a read. A connection's reads are sized to the heads
 /// it has sent ([`read_size_after`]): most are far smaller than
 /// [`READ_SIZE`], and the buffer is held for as long as a request is.
-const READ_MIN: usize = 1024;
+pub(crate) const READ_MIN: usize = 1024;
 
 /// What to ask of the next read on a connection whose last head (with a
 /// body that came with it) took `used` bytes: twice that, so that a head
@@ -72,6 +72,11 @@ pub(crate) fn read_size_after(used: usize) -> usize {
 /// Up to this size a response piece is copied behind its head where the
 /// stream cannot write several buffers at once (TLS).
 const COPY_MAX: usize = 16 * 1024;
+/// Up to this many bytes of an answer sent in chunks are gathered for one
+/// write, when they are there at once.
+const GATHER_MAX: usize = 16 * 1024;
+/// The most room for an answer's gathered chunks a connection keeps.
+const GATHER_KEEP: usize = 4 * 1024;
 
 thread_local! {
     static RANGES: std::cell::RefCell<Vec<(usize, usize, usize, usize)>> =
@@ -114,8 +119,9 @@ impl Drop for HeaderRanges {
 }
 
 /// Takes one request head off the front of `buf` if it is complete and of
-/// the shape this loop serves; otherwise leaves `buf` untouched.
-pub fn parse_simple(buf: &mut BytesMut, max_headers: usize) -> Option<Request<Bytes>> {
+/// the shape this loop serves, with whether the client asks for the
+/// connection to be closed after it; otherwise leaves `buf` untouched.
+pub fn parse_simple(buf: &mut BytesMut, max_headers: usize) -> Option<(Request<Bytes>, bool)> {
     let mut slots = [const { MaybeUninit::<httparse::Header<'_>>::uninit() }; MAX_HEADERS];
     let slots = &mut slots[..max_headers.min(MAX_HEADERS)];
     let mut ranges = HeaderRanges::take();
@@ -152,17 +158,28 @@ pub fn parse_simple(buf: &mut BytesMut, max_headers: usize) -> Option<Request<By
     // The whole message: the head, and a body when one `Content-Length`
     // gives its size and all of it is already here.
     let mut end = len;
+    let mut close = false;
     {
         // Shapes that are hyper's, seen before anything is taken.
         let bytes: &[u8] = buf.as_ref();
-        let mut sized = false;
+        let (mut sized, mut said) = (false, false);
         for &(n0, n1, v0, v1) in &ranges[..count] {
             let name = &bytes[n0..n1];
-            if [TRANSFER_ENCODING, CONNECTION, EXPECT, UPGRADE]
+            if [TRANSFER_ENCODING, EXPECT, UPGRADE]
                 .iter()
                 .any(|h| name.eq_ignore_ascii_case(h.as_str().as_bytes()))
             {
                 return None;
+            }
+            if name.eq_ignore_ascii_case(CONNECTION.as_str().as_bytes()) {
+                // One header with one of the two plain words. Any other
+                // (`Upgrade`, names of headers) is hyper's to judge.
+                let value = &bytes[v0..v1];
+                close = value.eq_ignore_ascii_case(b"close");
+                if said || !(close || value.eq_ignore_ascii_case(b"keep-alive")) {
+                    return None;
+                }
+                said = true;
             }
             if name.eq_ignore_ascii_case(CONTENT_LENGTH.as_str().as_bytes()) {
                 // One header, digits only: anything else is hyper's to
@@ -207,7 +224,7 @@ pub fn parse_simple(buf: &mut BytesMut, max_headers: usize) -> Option<Request<By
             if all.len() > end {
                 buf.extend_from_slice(&all[end..]);
             }
-            Some(req)
+            Some((req, close))
         }
         None => {
             buf.extend_from_slice(&all);
@@ -341,13 +358,81 @@ pub(crate) enum Outcome {
     Expired(Expiry),
 }
 
-async fn write_all<IO: AsyncWrite + Unpin>(io: &mut IO, parts: &[&[u8]]) -> std::io::Result<()> {
-    if parts.len() == 1 || !io.is_write_vectored() {
-        for p in parts {
-            io.write_all(p).await?;
+/// A write for which no piece of the body is out, so that the body does
+/// not watch how the client takes it: the end of an answer, or pieces after
+/// which the body was asked for the next one. What watches it instead is
+/// made with the first wait for the client.
+struct End<'a> {
+    watch: Option<&'a Arc<ConnWatch>>,
+    /// The answer goes on after it.
+    goes_on: bool,
+    waits: Option<Ending>,
+    parts: Option<Parts>,
+    /// What the socket had taken when this last looked
+    /// ([`ParkIo::sent`]).
+    sent: Option<u64>,
+}
+
+impl<'a> End<'a> {
+    const fn new(watch: Option<&'a Arc<ConnWatch>>, goes_on: bool) -> Self {
+        Self {
+            watch,
+            goes_on,
+            waits: None,
+            parts: None,
+            sent: None,
         }
-        return Ok(());
     }
+
+    /// `polled`, a write or a flush of `io`, unless it has to wait and the
+    /// client has taken nothing for too long.
+    #[inline]
+    fn bound<IO: ParkIo, T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        io: &IO,
+        polled: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        match polled {
+            Poll::Ready(r) => {
+                if let Some(waits) = &mut self.waits {
+                    waits.moved();
+                }
+                Poll::Ready(r)
+            }
+            Poll::Pending => {
+                let Some(watch) = self.watch else {
+                    return Poll::Pending;
+                };
+                if self.goes_on {
+                    // (The connection's own watch fires.)
+                    self.parts.get_or_insert_with(|| Parts::new(watch));
+                    return Poll::Pending;
+                }
+                let waits = self.waits.get_or_insert_with(|| Ending::new(watch));
+                // It waits, but some went out: a TLS stream's flush.
+                if let Some(sent) = io.sent()
+                    && self.sent.replace(sent).is_some_and(|before| before != sent)
+                {
+                    waits.moved();
+                }
+                waits
+                    .poll_late(cx)
+                    .map(|()| Err(std::io::ErrorKind::TimedOut.into()))
+            }
+        }
+    }
+}
+
+/// Writes all of `parts`, with `end` where the body does not watch it.
+/// `watch` is told what went out.
+async fn write_all<IO: AsyncWrite + Unpin + ParkIo>(
+    io: &mut IO,
+    parts: &[&[u8]],
+    watch: Option<&Arc<ConnWatch>>,
+    mut end: Option<&mut End<'_>>,
+) -> std::io::Result<()> {
+    let together = io.is_write_vectored();
     let total: usize = parts.iter().map(|p| p.len()).sum();
     let mut done = 0;
     while done < total {
@@ -364,7 +449,22 @@ async fn write_all<IO: AsyncWrite + Unpin>(io: &mut IO, parts: &[&[u8]]) -> std:
             skip = 0;
             n += 1;
         }
-        let wrote = poll_fn(|cx| Pin::new(&mut *io).poll_write_vectored(cx, &slices[..n])).await?;
+        let wrote = poll_fn(|cx| {
+            let to = Pin::new(&mut *io);
+            let polled = if together && n > 1 {
+                to.poll_write_vectored(cx, &slices[..n])
+            } else {
+                to.poll_write(cx, &slices[0])
+            };
+            if let Some(watch) = watch {
+                watch.took(io, written(&polled));
+            }
+            match &mut end {
+                Some(end) => end.bound(cx, io, polled),
+                None => polled,
+            }
+        })
+        .await?;
         if wrote == 0 {
             return Err(std::io::ErrorKind::WriteZero.into());
         }
@@ -373,8 +473,42 @@ async fn write_all<IO: AsyncWrite + Unpin>(io: &mut IO, parts: &[&[u8]]) -> std:
     Ok(())
 }
 
+/// Flushes, bounded by `end`: what a TLS stream holds goes out.
+async fn flush<IO: AsyncWrite + Unpin + ParkIo>(
+    io: &mut IO,
+    watch: Option<&Arc<ConnWatch>>,
+    end: &mut End<'_>,
+) -> std::io::Result<()> {
+    poll_fn(|cx| {
+        let polled = Pin::new(&mut *io).poll_flush(cx);
+        if let Some(watch) = watch {
+            watch.took(io, 0);
+        }
+        end.bound(cx, io, polled)
+    })
+    .await
+}
+
+/// Sends what is in `out`, and what a TLS stream still holds of the pieces
+/// before, while the rest of the answer is still to come.
+async fn send_ahead<IO: AsyncWrite + Unpin + ParkIo>(
+    io: &mut IO,
+    out: &mut Vec<u8>,
+    watch: Option<&Arc<ConnWatch>>,
+) -> std::io::Result<()> {
+    let mut end = End::new(watch, true);
+    write_all(io, &[out], watch, Some(&mut end)).await?;
+    flush(io, watch, &mut end).await?;
+    out.clear();
+    if out.capacity() > GATHER_KEEP {
+        // The wait may be long: an event stream.
+        *out = Vec::new();
+    }
+    Ok(())
+}
+
 /// Reads once without waiting: `None` when nothing is there yet.
-fn read_now<IO: AsyncRead + Unpin>(
+pub(crate) fn read_now<IO: AsyncRead + Unpin>(
     io: &mut IO,
     buf: &mut BytesMut,
     cx: &mut std::task::Context<'_>,
@@ -387,6 +521,28 @@ fn read_now<IO: AsyncRead + Unpin>(
         Poll::Pending => None,
         Poll::Ready(r) => Some(r),
     }
+}
+
+/// A connection's first bytes, waited for: as much as the loop below reads
+/// for a head. Gives how many there are, 0 at the end of the stream.
+pub(crate) async fn read_first<IO: AsyncRead + Unpin + ParkIo>(
+    io: &mut IO,
+    buf: &mut BytesMut,
+) -> std::io::Result<usize> {
+    // (No room is taken before there is something to read.)
+    poll_fn(|cx| {
+        loop {
+            std::task::ready!(io.poll_park(cx))?;
+            if let Some(read) = read_now(io, buf, cx, READ_MIN) {
+                if matches!(read, Ok(n) if n >= READ_MIN) {
+                    // The head may be longer: the rest of what is there.
+                    let _ = read_now(io, buf, cx, READ_SIZE);
+                }
+                return Poll::Ready(read.map(|_| buf.len()));
+            }
+        }
+    })
+    .await
 }
 
 /// Whether the client went away, looked at while its request is served
@@ -510,25 +666,17 @@ fn give_slot<Fut: 'static>(mut slot: Slot<Fut>) {
     });
 }
 
-/// A write of what is left once a response's body is gone, within `limit`.
-async fn within<T>(
-    limit: Option<Duration>,
-    write: impl Future<Output = std::io::Result<T>>,
-) -> std::io::Result<T> {
-    match limit {
-        Some(limit) => tokio::time::timeout(limit, write)
-            .await
-            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
-        None => write.await,
-    }
-}
-
-/// A small value aligned like a pointer. An `async fn` keeps an argument
-/// of a smaller alignment behind all its other state, and calling it then
-/// copies everything in between.
+/// What of a request matters to how its answer is sent. (Aligned like a
+/// pointer: an `async fn` keeps an argument of a smaller alignment behind
+/// all its other state, and calling it then copies everything in between.)
 #[derive(Clone, Copy)]
 #[repr(align(8))]
-struct Wide<T>(T);
+struct Asked {
+    /// A `HEAD`: no body is sent.
+    head: bool,
+    /// The connection is closed after the answer.
+    close: bool,
+}
 
 /// Where a request's answer comes from: the flat path has it ready, the
 /// handler's future gives it from a slot.
@@ -545,17 +693,17 @@ enum From<B, Fut> {
 /// that piece is written: what the body holds (the request's place in
 /// the limits, its watch on a slow reader) ends there, as it does when
 /// hyper drops a finished body, and the writes that remain are bounded
-/// by `last_write`.
+/// by [`Ending`].
 #[allow(clippy::too_many_arguments)]
 async fn exchange<IO, Fut, B>(
     io: &mut IO,
     buf: &mut BytesMut,
     out: &mut Vec<u8>,
-    head_request: Wide<bool>,
+    asked: Asked,
     ready: Option<Response<B>>,
     answer: Option<Pin<&mut Option<Fut>>>,
     draining: &watch::Receiver<bool>,
-    last_write: Option<Duration>,
+    watch: Option<&Arc<ConnWatch>>,
 ) -> std::io::Result<bool>
 where
     IO: AsyncRead + AsyncWrite + Unpin + ParkIo,
@@ -596,14 +744,15 @@ where
     let (mut framing, mut keep) = encode_head(
         out,
         &parts,
-        head_request.0,
+        asked.head,
         body.size_hint().exact(),
-        *draining.borrow(),
+        asked.close || *draining.borrow(),
     );
     let mut body = pin!(Some(body));
     drop(parts);
-    // The head goes out with the first piece when that is there already.
-    let mut first = true;
+    let mut end = End::new(watch, false);
+    // Whether pieces are in `out`, behind the head.
+    let mut gathered = false;
     loop {
         if matches!(framing, Framing::None | Framing::Length(0)) {
             break;
@@ -611,24 +760,17 @@ where
         let Some(mut piece) = body.as_mut().as_pin_mut() else {
             break;
         };
-        let frame = if first {
-            first = false;
-            match poll_fn(|cx| Poll::Ready(piece.as_mut().poll_frame(cx))).await {
-                Poll::Ready(f) => f,
-                Poll::Pending => {
-                    io.write_all(out).await?;
-                    io.flush().await?;
-                    out.clear();
-                    match next_piece(io, buf, piece.as_mut()).await {
-                        Some(f) => f,
-                        None => return Ok(false),
-                    }
+        // What is not sent yet (the head, chunks) goes out with the next
+        // piece when that is there already, and before a wait for it.
+        let here = poll_fn(|cx| Poll::Ready(piece.as_mut().poll_frame(cx))).await;
+        let frame = match here {
+            Poll::Ready(f) => f,
+            Poll::Pending => {
+                send_ahead(io, out, watch).await?;
+                match next_piece(io, buf, piece.as_mut()).await {
+                    Some(f) => f,
+                    None => return Ok(false),
                 }
-            }
-        } else {
-            match next_piece(io, buf, piece.as_mut()).await {
-                Some(f) => f,
-                None => return Ok(false),
             }
         };
         // Its last piece given, the body goes before the piece is written.
@@ -636,11 +778,16 @@ where
         if last {
             body.set(None);
         }
-        let limit = if last { last_write } else { None };
         let data = match frame {
             None => break,
-            // The body failed: what was promised cannot be sent.
-            Some(Err(_)) => return Ok(false),
+            // The body failed: what was promised cannot be sent. (What
+            // came before is.)
+            Some(Err(_)) => {
+                if gathered && !out.is_empty() {
+                    send_ahead(io, out, watch).await?;
+                }
+                return Ok(false);
+            }
             Some(Ok(f)) => match f.into_data() {
                 Ok(d) if !d.is_empty() => d,
                 // Trailers are not sent; empty pieces say nothing.
@@ -649,13 +796,14 @@ where
         };
         let mut data = &data[..];
         let mut tail: &[u8] = b"";
+        // More than was announced: the announced part, then close.
+        let mut too_long = false;
         match &mut framing {
             Framing::Length(left) => {
                 let len = data.len() as u64;
                 if len > *left {
-                    // More than announced: the announced part, then close.
                     data = &data[..usize::try_from(*left).unwrap_or(usize::MAX)];
-                    keep = false;
+                    too_long = true;
                 }
                 *left -= data.len() as u64;
             }
@@ -680,20 +828,26 @@ where
                 } else {
                     b"\r\n"
                 };
+                if out.len() + data.len() + tail.len() <= GATHER_MAX {
+                    out.extend_from_slice(data);
+                    out.extend_from_slice(tail);
+                    gathered = true;
+                    continue;
+                }
             }
             Framing::None => {}
         }
+        let end = last.then_some(&mut end);
         if !io.is_write_vectored() && data.len() <= COPY_MAX {
             out.extend_from_slice(data);
             out.extend_from_slice(tail);
-            within(limit, io.write_all(out)).await?;
-        } else if out.is_empty() && tail.is_empty() {
-            within(limit, io.write_all(data)).await?;
+            write_all(io, &[out], watch, end).await?;
         } else {
-            within(limit, write_all(io, &[out, data, tail])).await?;
+            write_all(io, &[out, data, tail], watch, end).await?;
         }
         out.clear();
-        if !keep {
+        if too_long {
+            keep = false;
             break;
         }
     }
@@ -706,10 +860,13 @@ where
         _ => {}
     }
     if !out.is_empty() {
-        within(last_write, io.write_all(out)).await?;
+        write_all(io, &[out], watch, Some(&mut end)).await?;
         out.clear();
     }
-    within(last_write, io.flush()).await?;
+    flush(io, watch, &mut end).await?;
+    if gathered && out.capacity() > GATHER_KEEP {
+        *out = Vec::new();
+    }
     Ok(keep)
 }
 
@@ -719,16 +876,32 @@ async fn close<IO: AsyncWrite + Unpin>(io: &mut IO) -> Outcome {
     Outcome::Closed
 }
 
+/// Empty lines passed over before one request head.
+const MAX_BLANK_LINES: u8 = 4;
+
+/// Passes over empty lines before a request (RFC 9112, 2.2), which begin no
+/// head: an old client's stray one after a body does not start the head's
+/// clock, nor does it stop the idle one. A few (`passed` counts them); more
+/// are hyper's to judge.
+pub(crate) fn pass_blank_lines(buf: &mut BytesMut, passed: &mut u8) {
+    while *passed < MAX_BLANK_LINES && buf.starts_with(b"\r\n") {
+        buf.advance(2);
+        *passed += 1;
+    }
+}
+
 /// Serves requests on `io` until the connection ends or something arrives
 /// that is hyper's to serve. `buf` holds bytes already read; `first_due`
-/// is when the first head is due if the wait for it began earlier.
+/// is when the connection's first head is due. Without it the connection
+/// rests between two requests: `expiry` (the idle timeout) bounds the wait,
+/// and a head has `head_timeout` from its first byte.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve<IO, H, Fut, B, E>(
     io: &mut IO,
     mut buf: BytesMut,
     first_due: Option<Instant>,
     head_timeout: Duration,
-    last_write: Option<Duration>,
+    watch: Option<&Arc<ConnWatch>>,
     max_headers: usize,
     handler: H,
     // The flat path's view of the connection, when that path is on.
@@ -753,23 +926,27 @@ where
     let mut drain_wait = draining.clone();
     let drained = drain_wait.changed();
     tokio::pin!(drained);
-    // The head timer is armed once and moved on only when it fires early:
-    // a busy connection costs the timer wheel nothing per request.
+    // Only the wait for a connection's first head has a timer here.
     let mut timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let nudged = park.nudged();
     tokio::pin!(nudged);
     let mut back_off = crate::http1_flat::BackOff::default();
+    let mut blank_lines = 0;
     loop {
-        if *draining.borrow() {
+        if crate::server::stops(draining) {
             // A request that had already arrived is still answered (the
             // exchange closes the connection after it): closing over its
             // unread bytes would reset the connection under the client.
+            // One that is on its way to an idle connection gets a moment.
             let arrived = !buf.is_empty()
-                || (matches!(park_now(io).await, Some(Ok(())))
-                    && matches!(
-                        poll_fn(|cx| Poll::Ready(read_now(io, &mut buf, cx, read_size))).await,
-                        Some(Ok(n)) if n > 0
-                    ));
+                || (matches!(
+                    tokio::time::timeout(crate::server::LAST_LOOK, poll_fn(|cx| io.poll_park(cx)))
+                        .await,
+                    Ok(Ok(()))
+                ) && matches!(
+                    poll_fn(|cx| Poll::Ready(read_now(io, &mut buf, cx, read_size))).await,
+                    Some(Ok(n)) if n > 0
+                ));
             if !arrived {
                 return close(io).await;
             }
@@ -799,15 +976,16 @@ where
                 }
             }
             park.rests();
-            let until = *due.get_or_insert_with(|| Instant::now() + head_timeout);
-            let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(until)));
+            if timer.is_none() {
+                timer = due.map(|due| Box::pin(tokio::time::sleep_until(due)));
+            }
             let woke = loop {
                 tokio::select! {
                     biased;
                     // A broken stream is closed now.
-                    r = poll_fn(|cx| io.poll_park(cx)) => break r.is_ok(),
-                    _ = drained.as_mut() => break false,
-                    _ = expiry.as_mut() => break false,
+                    r = poll_fn(|cx| io.poll_park(cx)) => break r.is_ok().then_some(true),
+                    _ = drained.as_mut() => break Some(false),
+                    _ = expiry.as_mut() => break None,
                     () = nudged.as_mut() => {
                         nudged.set(park.nudged());
                         if park.idle_long() {
@@ -821,27 +999,38 @@ where
                             out = Vec::new();
                         }
                     }
-                    () = timer.as_mut() => {
-                        if Instant::now() >= until {
-                            break false;
+                    () = async {
+                        if let Some(timer) = &mut timer {
+                            timer.as_mut().await;
                         }
-                        timer.as_mut().reset(until);
-                    }
+                    }, if timer.is_some() => break None,
                 }
             };
             park.works();
-            if !woke {
-                return close(io).await;
+            match woke {
+                Some(true) => {}
+                // The gateway stops: see above.
+                Some(false) => break,
+                None => return close(io).await,
             }
         }
+        pass_blank_lines(&mut buf, &mut blank_lines);
+        if buf.is_empty() {
+            continue;
+        }
         let had = buf.len();
-        let Some(req) = parse_simple(&mut buf, max_headers) else {
+        let Some((req, close_after)) = parse_simple(&mut buf, max_headers) else {
             let due = due.unwrap_or_else(|| Instant::now() + head_timeout);
             return Outcome::Handoff { buf, due };
         };
         read_size = read_size_after(had - buf.len());
         due = None;
-        let head_request = req.method() == Method::HEAD;
+        timer = None;
+        blank_lines = 0;
+        let asked = Asked {
+            head: req.method() == Method::HEAD,
+            close: close_after,
+        };
         // A plain forward is answered by the flat path; anything else is
         // the handler's, untouched: asking whose a request is has no
         // effect and sets nothing up.
@@ -890,11 +1079,11 @@ where
                 io,
                 &mut buf,
                 &mut out,
-                Wide(head_request),
+                asked,
                 ready,
                 answer.as_mut().map(|a| a.as_mut()),
                 draining,
-                last_write,
+                watch,
             ) => k,
             e = expiry.as_mut() => return Outcome::Expired(e),
         };
@@ -914,7 +1103,7 @@ mod tests {
     fn parse(s: &str) -> (Option<Request<Bytes>>, usize) {
         let mut buf = BytesMut::from(s.as_bytes());
         let req = parse_simple(&mut buf, 100);
-        (req, buf.len())
+        (req.map(|(req, _)| req), buf.len())
     }
 
     #[test]
@@ -944,7 +1133,12 @@ mod tests {
             "POST / HTTP/1.1\r\nHost: h.test\r\nContent-Length: 99999999999999999999\r\n\r\na",
             "POST / HTTP/1.1\r\nHost: h.test\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\na",
             "POST / HTTP/1.1\r\nHost: h.test\r\nTransfer-Encoding: chunked\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h.test\r\nConnection: close, x-a\r\nX-A: 1\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h.test\r\nConnection: x-a\r\nX-A: 1\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\nConnection: close\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h.test\r\nConnection: keep-alive\r\nConnection: x-a\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h.test\r\nConnection:\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h.test\r\nConnection: Upgrade\r\n\r\n",
             "GET / HTTP/1.1\r\nHost: h.test\r\nUpgrade: websocket\r\n\r\n",
             "GET / HTTP/1.1\r\nHost: h.test\r\nExpect: 100-continue\r\n\r\n",
             "CONNECT h.test:443 HTTP/1.1\r\nHost: h.test\r\n\r\n",
@@ -963,6 +1157,25 @@ mod tests {
             parse_simple(&mut buf, 1).is_none(),
             "more headers than allowed"
         );
+    }
+
+    #[test]
+    fn a_plain_connection_header_is_taken() {
+        for (said, close) in [
+            ("close", true),
+            ("Close ", true),
+            ("keep-alive", false),
+            ("Keep-Alive", false),
+        ] {
+            let mut buf = BytesMut::from(
+                format!("GET / HTTP/1.1\r\nconnection: {said}\r\nHost: h.test\r\n\r\nGET")
+                    .as_bytes(),
+            );
+            let (req, closes) = parse_simple(&mut buf, 100).expect("simple");
+            assert_eq!(closes, close, "{said}");
+            assert_eq!(req.headers()["connection"], said.trim());
+            assert_eq!(&buf[..], b"GET");
+        }
     }
 
     #[test]
@@ -1071,6 +1284,8 @@ mod tests {
         let mut slot = Box::pin(Some(answer));
         let (_tx, draining) = watch::channel(false);
         let (mut buf, mut out) = (BytesMut::new(), Vec::new());
+        let bounds =
+            ConnWatch::new(Duration::ZERO, Duration::from_millis(300), 0).expect("a watch");
         let started = Instant::now();
         let seen = dropped.clone();
         let watch = async {
@@ -1082,11 +1297,14 @@ mod tests {
                 &mut io,
                 &mut buf,
                 &mut out,
-                Wide(false),
+                Asked {
+                    head: false,
+                    close: false,
+                },
                 None,
                 Some(slot.as_mut()),
                 &draining,
-                Some(Duration::from_millis(300)),
+                Some(&bounds),
             ),
             watch
         );
@@ -1099,6 +1317,337 @@ mod tests {
             Some(std::io::ErrorKind::TimedOut)
         );
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// A body of the given steps: a piece, a failure, or a wait.
+    struct Steps(std::collections::VecDeque<Step>);
+    enum Step {
+        Piece(Bytes),
+        Fail,
+        Wait(Duration),
+        Waiting(Pin<Box<tokio::time::Sleep>>),
+    }
+    impl Body for Steps {
+        type Data = Bytes;
+        type Error = &'static str;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            loop {
+                match self.0.front_mut() {
+                    Some(Step::Wait(d)) => {
+                        let sleep = Box::pin(tokio::time::sleep(*d));
+                        self.0[0] = Step::Waiting(sleep);
+                        continue;
+                    }
+                    Some(Step::Waiting(sleep)) => {
+                        std::task::ready!(sleep.as_mut().poll(cx));
+                        self.0.pop_front();
+                        continue;
+                    }
+                    _ => {}
+                }
+                return Poll::Ready(match self.0.pop_front() {
+                    Some(Step::Piece(data)) => Some(Ok(http_body::Frame::data(data))),
+                    Some(Step::Fail) => Some(Err("failed")),
+                    _ => None,
+                });
+            }
+        }
+        fn is_end_stream(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    /// A stream that counts what is written to it, write by write.
+    struct Counted(tokio::net::TcpStream, Vec<usize>);
+    impl AsyncRead for Counted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for Counted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let n = std::task::ready!(Pin::new(&mut self.0).poll_write(cx, data))?;
+            self.1.push(n);
+            Poll::Ready(Ok(n))
+        }
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            data: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let n = std::task::ready!(Pin::new(&mut self.0).poll_write_vectored(cx, data))?;
+            self.1.push(n);
+            Poll::Ready(Ok(n))
+        }
+        fn is_write_vectored(&self) -> bool {
+            self.0.is_write_vectored()
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+    impl ParkIo for Counted {
+        fn poll_park(&mut self, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+            self.0.poll_park(cx)
+        }
+    }
+
+    /// Holds what is written to it as a TLS stream does, and lets go of
+    /// `each` bytes every 50 ms while it is flushed.
+    struct Holding {
+        held: u64,
+        gone: u64,
+        each: u64,
+        timer: Pin<Box<tokio::time::Sleep>>,
+    }
+    impl Holding {
+        fn new(held: u64, each: u64) -> Self {
+            Self {
+                held,
+                gone: 0,
+                each,
+                timer: Box::pin(tokio::time::sleep(Duration::from_millis(50))),
+            }
+        }
+    }
+    impl AsyncWrite for Holding {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.held += data.len() as u64;
+            Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            while self.held > 0 {
+                std::task::ready!(self.timer.as_mut().poll(cx));
+                self.timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_millis(50));
+                let n = self.each.min(self.held);
+                self.held -= n;
+                self.gone += n;
+            }
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl ParkIo for Holding {
+        fn poll_park(&mut self, _: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+        fn sent(&self) -> Option<u64> {
+            Some(self.gone)
+        }
+    }
+
+    /// What a TLS stream holds goes out bit by bit. At the end of an answer
+    /// a client has its time anew whenever it takes some; in the middle, as
+    /// long as for a piece.
+    #[tokio::test]
+    async fn a_flush_that_gets_on_is_no_stopped_client() {
+        // 20 steps of 50 ms, for a client that has 300 ms.
+        for (goes_on, each, done) in [(false, 1024, true), (false, 0, false), (true, 1024, false)] {
+            let watch =
+                ConnWatch::new(Duration::ZERO, Duration::from_millis(300), 0).expect("a watch");
+            let mut io = Holding::new(20 * 1024, each);
+            let mut end = End::new(Some(&watch), goes_on);
+            let flushed = tokio::select! {
+                r = flush(&mut io, Some(&watch), &mut end) => r.is_ok(),
+                _ = watch.expired() => false,
+            };
+            assert_eq!(flushed, done, "goes on: {goes_on}, {each} at a time");
+        }
+    }
+
+    /// The same for the minimum rate: it is measured over what the socket
+    /// takes, also while a flush fills the whole window.
+    #[tokio::test]
+    async fn a_flush_counts_for_the_minimum_rate() {
+        // 20 KB/s, over a window of 10 s and a bit. (A rate that makes 1 MiB
+        // more than what is due by then: a client may be that far behind.)
+        for (rate, late) in [(5_000, false), (200_000, true)] {
+            let watch = ConnWatch::new(Duration::ZERO, Duration::ZERO, rate).expect("a watch");
+            let mut io = Holding::new(1024 * 210, 1024);
+            let mut out = Vec::new();
+            let sent = tokio::select! {
+                r = send_ahead(&mut io, &mut out, Some(&watch)) => r.is_ok(),
+                _ = watch.expired() => false,
+            };
+            assert_eq!(sent, !late, "at least {rate} B/s");
+        }
+    }
+
+    /// Sends an answer of `steps`; gives whether the connection is kept,
+    /// the writes made, and what the client got (without the head).
+    async fn sent(steps: Vec<Step>) -> (bool, Vec<usize>, String) {
+        let (kept, writes, _, body) = answered(Response::new(Steps(steps.into())), false).await;
+        (kept, writes, body)
+    }
+
+    /// Sends `answer`, `close` when the client asked for the connection to
+    /// be closed: as [`sent`], with the head before the body.
+    async fn answered(answer: Response<Steps>, close: bool) -> (bool, Vec<usize>, String, String) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut io = Counted(io, Vec::new());
+        let (_tx, draining) = watch::channel(false);
+        let kept = exchange::<_, std::future::Pending<_>, _>(
+            &mut io,
+            &mut BytesMut::new(),
+            &mut Vec::new(),
+            Asked { head: false, close },
+            Some(answer),
+            None,
+            &draining,
+            None,
+        )
+        .await
+        .expect("written");
+        let writes = std::mem::take(&mut io.1);
+        drop(io);
+        let mut got = String::new();
+        client.read_to_string(&mut got).await.expect("read");
+        let (head, body) = got.split_once("\r\n\r\n").unwrap_or_default();
+        (kept, writes, head.to_owned(), body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn chunks_that_are_there_go_out_in_one_write() {
+        let piece = |s: &'static str| Step::Piece(Bytes::from_static(s.as_bytes()));
+        let wait = || Step::Wait(Duration::from_millis(20));
+
+        let (kept, writes, body) = sent(vec![piece("ab"), piece(""), piece("c"), piece("d")]).await;
+        assert_eq!(body, "2\r\nab\r\n1\r\nc\r\n1\r\nd\r\n0\r\n\r\n");
+        assert_eq!((kept, writes.len()), (true, 1), "{writes:?}");
+
+        // Nothing is held back while the next piece is waited for.
+        let (kept, writes, body) =
+            sent(vec![piece("ab"), piece("c"), wait(), piece("d"), wait()]).await;
+        assert_eq!(body, "2\r\nab\r\n1\r\nc\r\n1\r\nd\r\n0\r\n\r\n");
+        assert_eq!((kept, writes.len()), (true, 3), "{writes:?}");
+
+        // Many: written at the bound, none lost.
+        let many: Vec<_> = (0..100)
+            .map(|_| Step::Piece(Bytes::from(vec![b'x'; 1000])))
+            .collect();
+        let (kept, writes, body) = sent(many).await;
+        assert_eq!(
+            body,
+            format!("3e8\r\n{}\r\n", "x".repeat(1000)).repeat(100) + "0\r\n\r\n"
+        );
+        assert!(kept && writes.len() < 12, "{writes:?}");
+        // (The head, the gathered chunks and the one that no longer fits.)
+        assert!(writes.iter().all(|n| *n <= GATHER_MAX + 1100), "{writes:?}");
+    }
+
+    /// A connection that closes after an answer still carries all of it.
+    #[tokio::test]
+    async fn a_closing_connection_sends_the_whole_answer() {
+        let steps = || {
+            ["ab", "c", "de"]
+                .into_iter()
+                .flat_map(|s| {
+                    [
+                        Step::Piece(Bytes::from_static(s.as_bytes())),
+                        Step::Wait(Duration::from_millis(5)),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut sized = Response::new(Steps(steps().into()));
+        sized
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        let chunked = Response::new(Steps(steps().into()));
+        for (answer, whole) in [
+            (sized, "abcde"),
+            (chunked, "2\r\nab\r\n1\r\nc\r\n2\r\nde\r\n0\r\n\r\n"),
+        ] {
+            let (kept, _, head, body) = answered(answer, true).await;
+            assert_eq!(body, whole);
+            assert!(!kept && head.contains("\r\nconnection: close"), "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_that_fails_ends_after_the_pieces_before() {
+        let (kept, _, body) = sent(vec![
+            Step::Piece(Bytes::from_static(b"ab")),
+            Step::Piece(Bytes::from_static(b"c")),
+            Step::Fail,
+        ])
+        .await;
+        assert_eq!(body, "2\r\nab\r\n1\r\nc\r\n", "no last chunk");
+        assert!(!kept);
+    }
+
+    /// Pieces in one write are watched like one piece: a client that does
+    /// not take them is dropped by the write timeout.
+    #[tokio::test]
+    async fn a_client_that_takes_no_chunks_is_slow() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (mut io, _) = listener.accept().await.expect("accept");
+        // Fill what the socket holds (it may find more room for a while).
+        let mut quiet = 0;
+        while quiet < 5 {
+            match io.try_write(&[b'x'; 4096]) {
+                Ok(_) => quiet = 0,
+                Err(_) => {
+                    quiet += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        let bounds =
+            ConnWatch::new(Duration::from_secs(9), Duration::from_millis(300), 0).expect("a watch");
+        let mut out = b"2\r\nab\r\n".to_vec();
+        let started = Instant::now();
+        let ended = tokio::select! {
+            r = send_ahead(&mut io, &mut out, Some(&bounds)) => panic!("sent: {r:?}"),
+            e = bounds.expired() => e,
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("not noticed"),
+        };
+        assert_eq!(ended, Expiry::SlowReader);
+        assert!(started.elapsed() >= Duration::from_millis(300));
     }
 
     fn head(

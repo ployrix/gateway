@@ -32,6 +32,7 @@ pub fn read(text: &str) -> Result<Import, String> {
             .clone()
     };
     let (routers, services, middlewares) = (obj("routers"), obj("services"), obj("middlewares"));
+    let transports = obj("serversTransports");
     let mut imp = Import::default();
     for k in ["tcp", "udp"] {
         if v.get(k).is_some() {
@@ -64,6 +65,7 @@ pub fn read(text: &str) -> Result<Import, String> {
     let r = Refs {
         services: &services,
         middlewares: &middlewares,
+        transports: &transports,
         tls_options: &v["tls"]["options"],
     };
     if !raw {
@@ -106,6 +108,8 @@ pub fn read(text: &str) -> Result<Import, String> {
 struct Refs<'a> {
     services: &'a Map<String, Value>,
     middlewares: &'a Map<String, Value>,
+    /// The file provider's `serversTransports`.
+    transports: &'a Map<String, Value>,
     /// The file provider's `tls.options`.
     tls_options: &'a Value,
 }
@@ -140,20 +144,16 @@ fn client_certificates(r: &Value, tls: bool, refs: &Refs<'_>) -> Option<&'static
     }
 }
 
-/// `name`, `name@provider`, or the router's provider appended.
-fn lookup<'a>(
-    m: &'a Map<String, Value>,
-    name: &str,
-    router: &str,
-) -> Option<(&'a String, &'a Value)> {
+/// What `by` (a router, a service, a chain) means with `name`: that very
+/// name, or the one of its own provider. Another provider's is never meant:
+/// Traefik would not find it either, and it may be a different thing.
+fn lookup<'a>(m: &'a Map<String, Value>, name: &str, by: &str) -> Option<(&'a String, &'a Value)> {
     if let Some(kv) = m.get_key_value(name) {
         return Some(kv);
     }
     if !name.contains('@') {
-        if let Some((_, provider)) = router.split_once('@')
-            && let Some(kv) = m.get_key_value(&format!("{name}@{provider}"))
-        {
-            return Some(kv);
+        if let Some((_, provider)) = by.split_once('@') {
+            return m.get_key_value(&format!("{name}@{provider}"));
         }
         return m
             .iter()
@@ -243,18 +243,19 @@ fn protected(r: &Value, router: &str, refs: &Refs<'_>, imp: &mut Import) -> bool
     if client_certificates(r, tls, refs).is_some() {
         return true;
     }
-    let mut names: Vec<(String, usize)> = r["middlewares"]
+    // Each with what names it: a chain's own names are of its provider.
+    let mut names: Vec<(String, usize, String)> = r["middlewares"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|s| (s.to_owned(), 0))
+        .map(|s| (s.to_owned(), 0, router.to_owned()))
         .collect();
-    while let Some((m, depth)) = names.pop() {
+    while let Some((m, depth, by)) = names.pop() {
         if !imp.spend() {
             return true;
         }
-        let Some((_, def)) = lookup(refs.middlewares, &m, router) else {
+        let Some((key, def)) = lookup(refs.middlewares, &m, &by) else {
             return true;
         };
         for (kind, cfg) in def.as_object().into_iter().flatten() {
@@ -270,7 +271,7 @@ fn protected(r: &Value, router: &str, refs: &Refs<'_>, imp: &mut Import) -> bool
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
-                        .map(|c| (c.to_owned(), depth + 1)),
+                        .map(|c| (c.to_owned(), depth + 1, key.clone())),
                 ),
                 _ => return true,
             }
@@ -420,19 +421,19 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
     let mut strip: Option<String> = None;
     let mut redirect_https = None;
     let mut redirect_www: Option<(WwwRedirect, u16)> = None;
-    let mut names: Vec<(String, usize)> = r["middlewares"]
+    let mut names: Vec<(String, usize, String)> = r["middlewares"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|s| (s.to_owned(), 0))
+        .map(|s| (s.to_owned(), 0, name.to_owned()))
         .rev()
         .collect();
-    while let Some((m, depth)) = names.pop() {
+    while let Some((m, depth, by)) = names.pop() {
         if !imp.spend() {
             return;
         }
-        let Some((key, def)) = lookup(refs.middlewares, &m, name) else {
+        let Some((key, def)) = lookup(refs.middlewares, &m, &by) else {
             imp.skip(
                 at.clone(),
                 format!("middleware {m}"),
@@ -456,7 +457,7 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
             "chain" if depth < MAX_CHAIN_DEPTH => {
                 for c in cfg["middlewares"].as_array().into_iter().flatten().rev() {
                     if let Some(c) = c.as_str() {
-                        names.push((c.to_owned(), depth + 1));
+                        names.push((c.to_owned(), depth + 1, key.clone()));
                     }
                 }
             }
@@ -1036,21 +1037,22 @@ fn rate_limit(cfg: &Value, router: &str) -> Result<Option<super::RateLimit>, Str
 /// `Err` says why the protection cannot be kept.
 fn forward_auth(cfg: &Value, name: &str, imp: &mut Import) -> Result<ForwardAuth, String> {
     let address = cfg["address"].as_str().unwrap_or_default();
-    let Some(rest) = address.strip_prefix("http://") else {
-        return Err("forwardAuth: only a sign-in service at an http:// address is converted (reach it over a private network, not https)".into());
+    let (rest, scheme) = match (
+        address.strip_prefix("http://"),
+        address.strip_prefix("https://"),
+    ) {
+        (Some(rest), _) => (rest, ""),
+        (_, Some(rest)) => (rest, "https://"),
+        _ => return Err("forwardAuth: its address is not http(s)://host[:port]/path".into()),
     };
     let (host, path) = match rest.find('/') {
         Some(i) => rest.split_at(i),
         None => (rest, "/"),
     };
     if host.is_empty() || host.contains(['@', '?', '#']) {
-        return Err("forwardAuth: its address is not http://host[:port]/path".into());
+        return Err("forwardAuth: its address is not http(s)://host[:port]/path".into());
     }
-    let target = if host.contains(':') && !host.ends_with(']') {
-        host.to_owned()
-    } else {
-        format!("{host}:80")
-    };
+    let target = server(host, scheme);
     if !matches!(&cfg["authResponseHeadersRegex"], Value::Null)
         && cfg["authResponseHeadersRegex"] != ""
     {
@@ -1079,6 +1081,13 @@ fn forward_auth(cfg: &Value, name: &str, imp: &mut Import) -> Result<ForwardAuth
             );
         }
     }
+    if !scheme.is_empty() && cfg["tls"].as_object().is_some_and(|t| !t.is_empty()) {
+        imp.skip(
+            at.clone(),
+            "forwardAuth.tls",
+            "set the upstream's tls block by hand (ca, pins, client_certificate): until its certificate passes, the routes stay closed",
+        );
+    }
     // Not a name a service has: its group would be asked instead.
     let group = format!("forwardAuth {name}");
     let targets = vec![(target, 1)];
@@ -1090,8 +1099,7 @@ fn forward_auth(cfg: &Value, name: &str, imp: &mut Import) -> Result<ForwardAuth
         None => imp.add_group(Group {
             name: group.clone(),
             targets,
-            balancing: None,
-            sticky: None,
+            ..Group::default()
         }),
     }
     Ok(ForwardAuth {
@@ -1122,10 +1130,11 @@ fn service(svc: &str, router: &str, refs: &Refs<'_>, imp: &mut Import) -> Option
         imp.skip(at, svc, "not found in the configuration");
         return None;
     };
-    let name = key.split('@').next().unwrap_or(key).to_owned();
-    if imp.groups.iter().any(|g| g.name == name) {
-        return Some(name);
+    // By its full name: two providers may each have an `app`.
+    if let Some(group) = imp.services.get(key) {
+        return Some(group.clone());
     }
+    let name = key.split('@').next().unwrap_or(key).to_owned();
     let Some(lb) = def.get("loadBalancer") else {
         imp.skip(
             at,
@@ -1135,34 +1144,51 @@ fn service(svc: &str, router: &str, refs: &Refs<'_>, imp: &mut Import) -> Option
         return None;
     };
     let mut targets = Vec::new();
-    for s in lb["servers"].as_array().into_iter().flatten() {
+    let urls = || lb["servers"].as_array().into_iter().flatten();
+    let https = urls().any(|s| s["url"].as_str().is_some_and(|u| u.starts_with("https://")));
+    for s in urls() {
         let url = s["url"].as_str().unwrap_or_default();
-        match url
+        let plain = url
             .strip_prefix("http://")
-            .or_else(|| url.strip_prefix("h2c://"))
-        {
-            Some(rest) => {
-                let host = rest.split('/').next().unwrap_or(rest);
-                let host = if host.contains(':') && !host.ends_with(']') {
-                    host.to_owned()
-                } else {
-                    format!("{host}:80")
-                };
+            .or_else(|| url.strip_prefix("h2c://"));
+        if https && plain.is_some() {
+            imp.skip(
+                at.clone(),
+                url,
+                "other servers of this service are https://: all targets of an upstream must be, so this one is left out",
+            );
+            continue;
+        }
+        let found = plain
+            .map(|rest| (rest, ""))
+            .or_else(|| url.strip_prefix("https://").map(|rest| (rest, "https://")));
+        match found {
+            Some((rest, scheme)) => {
+                let host = server(rest.split('/').next().unwrap_or(rest), scheme);
                 let weight = s["weight"]
                     .as_u64()
                     .map_or(1, |w| u32::try_from(w).unwrap_or(1000));
                 targets.push((host, weight.max(1)));
             }
-            None => imp.skip(at.clone(), url, "only plain HTTP backends are converted"),
+            None => imp.skip(
+                at.clone(),
+                url,
+                "only http:// and https:// backends are converted",
+            ),
         }
     }
-    if lb.get("healthCheck").is_some() {
-        imp.skip(
-            at.clone(),
-            "healthCheck",
-            "set this on the upstream by hand",
-        );
-    }
+    let health_check = lb
+        .get("healthCheck")
+        .and_then(|h| health_check(h, https, &at, imp));
+    let balancing = match lb["strategy"].as_str() {
+        Some("hrw") => Some("consistent_hash"),
+        // Slow targets get less without a setting.
+        Some(s @ ("p2c" | "leasttime")) => {
+            imp.default_applies(at.clone(), format!("strategy {s}"));
+            None
+        }
+        _ => None,
+    };
     let sticky = lb.pointer("/sticky/cookie").map(|c| {
         if c["sameSite"]
             .as_str()
@@ -1176,13 +1202,174 @@ fn service(svc: &str, router: &str, refs: &Refs<'_>, imp: &mut Import) -> Option
         }
         super::sticky(c["name"].as_str(), c["maxAge"].as_u64())
     });
-    imp.add_group(Group {
-        name: name.clone(),
+    let tls = https
+        .then(|| lb["serversTransport"].as_str())
+        .flatten()
+        .and_then(|t| transport(t, key, refs, &at, imp));
+    let name = imp.add_named(Group {
+        name,
         targets,
-        balancing: None,
+        balancing,
         sticky,
+        tls,
+        health_check,
+        ..Group::default()
     });
+    imp.services.insert(key.clone(), name.clone());
     Some(name)
+}
+
+/// A service's `healthCheck`. What cannot be taken over is reported.
+fn health_check(
+    h: &Value,
+    https: bool,
+    at: &str,
+    imp: &mut Import,
+) -> Option<ployrix_gateway_config::HealthCheck> {
+    // Labels have numbers as text.
+    let number = |k: &str| {
+        let v = &h[k];
+        v.as_u64().or_else(|| v.as_str()?.parse().ok())
+    };
+    let other_kind = h["mode"].as_str().is_some_and(|m| m != "http")
+        || h["scheme"]
+            .as_str()
+            .is_some_and(|s| (s == "https") != https)
+        || h["method"].as_str().is_some_and(|m| m != "GET");
+    let check = (!other_kind)
+        .then(|| {
+            super::health_check(
+                h["path"].as_str()?,
+                Some(milliseconds(&h["interval"]).unwrap_or(30_000)),
+                Some(milliseconds(&h["timeout"]).unwrap_or(5_000)),
+            )
+        })
+        .flatten();
+    let Some(mut check) = check else {
+        imp.skip(at, "healthCheck", "set this on the upstream by hand");
+        return None;
+    };
+    check.port = number("port").and_then(|p| u16::try_from(p).ok());
+    if let Some(host) = h["hostname"].as_str().filter(|h| !h.is_empty()) {
+        check.host = super::check_host(host);
+        if check.host.is_none() {
+            imp.skip(at, "healthCheck.hostname", super::NO_CHECK_HOST);
+        }
+    }
+    if let Some(status) = number("status").filter(|s| *s != 0) {
+        check.expect_status = status.to_string().parse().ok();
+        if check.expect_status.is_none() {
+            imp.skip(at, "healthCheck.status", super::NO_SUCH_STATUS);
+        }
+    }
+    if h.get("headers").is_some() {
+        imp.skip(
+            at,
+            "healthCheck.headers",
+            "checks send no headers of their own",
+        );
+    }
+    Some(check)
+}
+
+/// A duration as Go writes it (`1m30s`), or a number of seconds.
+fn milliseconds(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return n.checked_mul(1_000);
+    }
+    let mut rest = v.as_str()?;
+    if let Ok(n) = rest.parse::<u64>() {
+        return n.checked_mul(1_000);
+    }
+    let mut sum = 0u64;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+        let n: u64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let unit = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let of = match &rest[..unit] {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            _ => return None,
+        };
+        sum = sum.checked_add(n.checked_mul(of)?)?;
+        rest = &rest[unit..];
+    }
+    Some(sum)
+}
+
+/// A server's host as a target address, its port added when it has none.
+fn server(host: &str, scheme: &str) -> String {
+    if !scheme.is_empty() || (host.contains(':') && !host.ends_with(']')) {
+        format!("{scheme}{host}")
+    } else {
+        format!("{host}:80")
+    }
+}
+
+/// How the `serversTransport` named `name` recognizes the servers. What
+/// cannot be taken over is reported: their certificates are then checked by
+/// the usual rules.
+fn transport(
+    name: &str,
+    svc: &str,
+    refs: &Refs<'_>,
+    at: &str,
+    imp: &mut Import,
+) -> Option<ployrix_gateway_config::UpstreamTls> {
+    let Some((_, t)) = lookup(refs.transports, name, svc) else {
+        imp.skip(
+            at,
+            format!("serversTransport {name}"),
+            "not found in the configuration: set the upstream's tls block by hand if its certificate is a private one",
+        );
+        return None;
+    };
+    let mut out = ployrix_gateway_config::UpstreamTls {
+        server_name: t["serverName"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned),
+        ..Default::default()
+    };
+    // Each authority is PEM text, or a file on Traefik's machine.
+    let (pem, files): (Vec<_>, Vec<_>) = t["rootCAs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .partition(|c| c.contains("-----BEGIN CERTIFICATE-----"));
+    if !pem.is_empty() {
+        out.ca = Some(pem.join("\n"));
+    }
+    if !files.is_empty() {
+        imp.skip(
+            at,
+            "serversTransport.rootCAs",
+            "files are not read: paste the authority's certificate into the upstream's tls.ca. Until then every authority this system knows is trusted instead of that one, and a certificate that only it signed fails",
+        );
+    }
+    if t["insecureSkipVerify"] == true {
+        imp.skip(
+            at,
+            "serversTransport.insecureSkipVerify",
+            "not converted: the gateway always checks the certificate; for a private or self-signed one set tls.ca or tls.pins on the upstream, or its requests fail",
+        );
+    }
+    for k in t.as_object().into_iter().flatten().map(|(k, _)| k.as_str()) {
+        if !matches!(k, "serverName" | "rootCAs" | "insecureSkipVerify") {
+            imp.skip(
+                at,
+                format!("serversTransport.{k}"),
+                "not converted (the gateway's certificate for its applications is the upstream's tls.client_certificate)",
+            );
+        }
+    }
+    (out != ployrix_gateway_config::UpstreamTls::default()).then_some(out)
 }
 
 /// A parsed rule.
@@ -1443,6 +1630,106 @@ fn dnf(e: &Expr) -> Result<Vec<Term>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn health_checks_and_strategies_are_taken_over_or_reported() {
+        let one = |lb: Value| {
+            let mut lb = lb;
+            if lb.get("servers").is_none() {
+                lb["servers"] = serde_json::json!([{"url": "http://10.0.0.1:80"}]);
+            }
+            let doc = serde_json::json!({"http": {
+                "routers": {"r": {"rule": "Host(`a.test`)", "service": "s"}},
+                "services": {"s": {"loadBalancer": lb}}}});
+            let imp = read(&doc.to_string()).expect("read");
+            let report: Vec<_> = imp
+                .skipped
+                .iter()
+                .map(|s| s.what.clone())
+                // Said of every router without entry points.
+                .filter(|what| what != "middlewares of an entry point")
+                .collect();
+            (imp.groups[0].clone(), report)
+        };
+        let (g, report) = one(serde_json::json!({"strategy": "hrw", "healthCheck": {
+            "path": "/up", "interval": "1m30s", "timeout": "500ms", "port": "9000",
+            "hostname": "app.test", "status": 204, "headers": {"X-A": "b"}}}));
+        assert_eq!(g.balancing, Some("consistent_hash"));
+        let c = serde_json::to_value(g.health_check.expect("converted")).expect("json");
+        for (k, v) in [
+            ("path", serde_json::json!("/up")),
+            ("interval_ms", serde_json::json!(90_000)),
+            ("timeout_ms", serde_json::json!(500)),
+            ("port", serde_json::json!(9000)),
+            ("host", serde_json::json!("app.test")),
+            ("expect_status", serde_json::json!(204)),
+        ] {
+            assert_eq!(c[k], v, "{k}");
+        }
+        assert_eq!(report, ["healthCheck.headers"]);
+        let (g, report) = one(serde_json::json!({"healthCheck": {
+            "path": "/up", "hostname": "App.test:81", "status": 101}}));
+        let c = g.health_check.expect("converted");
+        assert!(c.host.is_none() && c.expect_status.is_none());
+        assert_eq!(report, ["healthCheck.hostname", "healthCheck.status"]);
+        for by_hand in [
+            serde_json::json!({"mode": "grpc", "path": "/"}),
+            serde_json::json!({"scheme": "https", "path": "/"}),
+            serde_json::json!({"interval": "5s"}),
+            serde_json::json!({"path": "/a?b=1"}),
+        ] {
+            let (g, report) = one(serde_json::json!({"healthCheck": by_hand}));
+            assert!(g.health_check.is_none(), "{by_hand}");
+            assert_eq!(report, ["healthCheck"], "{by_hand}");
+        }
+    }
+
+    #[test]
+    fn durations_are_read_as_go_writes_them() {
+        for (text, ms) in [
+            (serde_json::json!("10s"), Some(10_000)),
+            (serde_json::json!("1h2m3s4ms"), Some(3_723_004)),
+            (serde_json::json!("15"), Some(15_000)),
+            (serde_json::json!(15), Some(15_000)),
+            (serde_json::json!("10"), Some(10_000)),
+            (serde_json::json!("s"), None),
+            (serde_json::json!("1.5s"), None),
+            (serde_json::json!("99999999999999999999s"), None),
+            (serde_json::json!("5x"), None),
+            (Value::Null, None),
+        ] {
+            assert_eq!(milliseconds(&text), ms, "{text}");
+        }
+    }
+
+    /// A chain names middlewares of its own provider, whoever uses it: the
+    /// password must not turn into another provider's thing of that name.
+    #[test]
+    fn names_in_a_chain_are_of_its_provider() {
+        let read = |auth: &str| {
+            super::read(
+                &serde_json::json!({"http": {
+                    "routers": {"r@docker": {"rule": "Host(`a.test`)", "service": "app",
+                        "middlewares": ["chain@file"]}},
+                    "services": {"app@docker": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1"}]}}},
+                    "middlewares": {
+                        "chain@file": {"chain": {"middlewares": ["auth"]}},
+                        "auth@docker": {"compress": {}},
+                        auth: {"basicAuth": {"users": ["u:$2y$05$abcdefghijklmnopqrstuuJ1Z1Z1Z1Z1Z1Z1Z1Z1Z1Z1Z1Z1Z1Z1Z"]}}}}})
+                .to_string(),
+            )
+            .expect("read")
+        };
+        let doc = |imp: &super::super::Import| format!("{:?}", imp.sites);
+        assert!(
+            doc(&read("auth@file")).contains("$2y$05$"),
+            "the password is kept"
+        );
+        // Not there at all: the site is closed, not open.
+        let imp = read("auth@other");
+        assert!(!doc(&imp).contains("Proxy {"), "{:?}", imp.sites);
+    }
+
     use super::*;
 
     #[test]
@@ -1503,13 +1790,18 @@ mod tests {
                 "only-lan": {"ipAllowList": {"sourceRange": ["10.0.0.0/8"]}},
                 "gz": {"compress": {}},
                 "auth": {"basicAuth": {"users": ["ops:$2y$05$abcdefghijklmnopqrstuuJ0Nf0j1Yw8w3Hn9Gm7Tq2JmQ1kZq2bK"]}},
-                "sso": {"forwardAuth": {"address": "https://sso:9000"}}
+                "sso": {"forwardAuth": {"address": "https://sso:9000", "authResponseHeadersRegex": "^X-"}}
             }
         }});
         let imp = read(&dynamic.to_string()).expect("read");
         assert_eq!(
             imp.groups[0].targets,
             vec![("10.0.0.1:8080".into(), 1), ("app2:8080".into(), 1)]
+        );
+        let check = imp.groups[0].health_check.as_ref().expect("converted");
+        assert_eq!(
+            (check.path.as_str(), check.interval_ms),
+            ("/health", 30_000)
         );
         let web = imp
             .sites
@@ -1550,13 +1842,7 @@ mod tests {
             .map(|s| format!("{} | {}", s.what, s.reason))
             .collect::<Vec<_>>()
             .join("\n");
-        for part in [
-            "api@internal",
-            "forwardAuth",
-            "stsSeconds",
-            "remove X-Drop",
-            "healthCheck",
-        ] {
+        for part in ["api@internal", "forwardAuth", "stsSeconds", "remove X-Drop"] {
             assert!(report.contains(part), "{part} missing in {report}");
         }
         assert!(!report.contains("$2y$"), "hashes never in the report");
@@ -1786,6 +2072,109 @@ mod tests {
     }
 
     #[test]
+    fn https_servers_are_reached_over_tls_with_what_their_transport_says() {
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let read_one = |lb: Value, transports: Value| {
+            read(
+                &serde_json::json!({"http": {
+                    "routers": {"r": {"rule": "Host(`a.test`)", "service": "s", "tls": {}}},
+                    "services": {"s": {"loadBalancer": lb}}, "serversTransports": transports}})
+                .to_string(),
+            )
+            .expect("read")
+        };
+        let servers =
+            serde_json::json!([{"url": "https://10.0.0.1:8443"}, {"url": "https://app.internal/"}]);
+        let imp = read_one(
+            serde_json::json!({"servers": servers, "serversTransport": "own"}),
+            serde_json::json!({"own": {"serverName": "app.internal", "rootCAs": [pem]}}),
+        );
+        let g = &imp.groups[0];
+        assert_eq!(
+            g.targets,
+            [
+                ("https://10.0.0.1:8443".to_owned(), 1),
+                ("https://app.internal".to_owned(), 1)
+            ]
+        );
+        let tls = g.tls.clone().expect("tls");
+        assert_eq!(tls.server_name.as_deref(), Some("app.internal"));
+        assert_eq!(tls.ca.as_deref(), Some(pem));
+
+        // Two providers may each have a service of one name: each router
+        // keeps its own.
+        let imp = read(
+            &serde_json::json!({"http": {
+                "routers": {
+                    "one@docker": {"rule": "Host(`one.test`)", "service": "app"},
+                    "two@file": {"rule": "Host(`two.test`)", "service": "app"},
+                    "three@file": {"rule": "Host(`three.test`)", "service": "app@file"}},
+                "services": {
+                    "app@docker": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1"}]}},
+                    "app@file": {"loadBalancer": {"servers": [{"url": "https://10.0.0.2:8443"}]}}}}})
+            .to_string(),
+        )
+        .expect("read");
+        for (host, target) in [
+            ("one.test", "10.0.0.1:80"),
+            ("two.test", "https://10.0.0.2:8443"),
+            ("three.test", "https://10.0.0.2:8443"),
+        ] {
+            let site = imp.sites.iter().find(|s| s.hosts == [host]).expect(host);
+            let Action::Proxy { group, .. } = &site.locations[0].action else {
+                panic!("{host} is not proxied");
+            };
+            let g = imp.groups.iter().find(|g| &g.name == group).expect("group");
+            assert_eq!(g.targets[0].0, target, "{host}");
+        }
+        assert_eq!(imp.groups.len(), 2);
+
+        // So has a service's serversTransport, and a name its own provider
+        // does not have is not found: another's is a different thing.
+        let imp = read(
+            &serde_json::json!({"http": {
+                "routers": {
+                    "two@file": {"rule": "Host(`two.test`)", "service": "app"},
+                    "lost@docker": {"rule": "Host(`lost.test`)", "service": "app"}},
+                "services": {
+                    "app@file": {"loadBalancer": {"servers": [{"url": "https://10.0.0.2:8443"}],
+                        "serversTransport": "own"}}},
+                "serversTransports": {
+                    "own@docker": {"serverName": "docker.internal"},
+                    "own@file": {"serverName": "file.internal"}}}})
+            .to_string(),
+        )
+        .expect("read");
+        assert_eq!(imp.groups.len(), 1);
+        let tls = imp.groups[0].tls.clone().expect("tls");
+        assert_eq!(tls.server_name.as_deref(), Some("file.internal"));
+        let lost = imp.sites.iter().find(|s| s.hosts == ["lost.test"]);
+        assert!(
+            lost.is_none_or(|s| !matches!(s.locations[0].action, Action::Proxy { .. })),
+            "{lost:?}"
+        );
+
+        // The check cannot be turned off, a file is not read, and servers
+        // without TLS do not stay beside those with it: all reported.
+        let imp = read_one(
+            serde_json::json!({"servers": [{"url": "https://10.0.0.1"}, {"url": "http://10.0.0.2"}],
+                "serversTransport": "odd@file"}),
+            serde_json::json!({"odd@file": {"insecureSkipVerify": true, "rootCAs": ["/ca.pem"],
+                "certificates": [{"certFile": "/c.pem", "keyFile": "/k.pem"}]}}),
+        );
+        assert_eq!(imp.groups[0].targets, [("https://10.0.0.1".to_owned(), 1)]);
+        assert_eq!(imp.groups[0].tls, None);
+        for what in [
+            "serversTransport.insecureSkipVerify",
+            "serversTransport.rootCAs",
+            "serversTransport.certificates",
+            "http://10.0.0.2",
+        ] {
+            assert!(imp.skipped.iter().any(|s| s.what == what), "{what}");
+        }
+    }
+
+    #[test]
     fn a_sticky_service_stays_sticky() {
         for (cookie, want) in [
             (serde_json::json!({}), serde_json::json!({})),
@@ -1903,6 +2292,12 @@ mod tests {
             let imp = read(&dynamic.to_string()).expect("read");
             super::super::build(&doc, imp, Some("t")).expect("plan")
         };
+        let p = plan("https://sso.internal/verify");
+        assert_eq!(
+            p.document["upstreams"][1]["targets"][0]["address"], "https://sso.internal",
+            "{}",
+            p.document
+        );
         let p = plan("http://authelia:9091/api/authz/forward-auth");
         let r = &p.document["routes"][0];
         assert_eq!(
@@ -1919,7 +2314,13 @@ mod tests {
             "{}",
             p.document
         );
-        for closed in ["https://authelia:9091/x", "http://a b/x", "http:///x", ""] {
+        for closed in [
+            "ftp://authelia:9091/x",
+            "http://a b/x",
+            "http:///x",
+            "https:///x",
+            "",
+        ] {
             let p = plan(closed);
             assert_eq!(
                 p.document["routes"][0]["action"],
@@ -1944,7 +2345,7 @@ mod tests {
     #[test]
     fn a_guard_is_never_lost_to_an_open_router() {
         let services = serde_json::json!({"app": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}},
-            "tls": {"loadBalancer": {"servers": [{"url": "https://10.0.0.1:8443"}]}}});
+            "tls": {"weighted": {"services": [{"name": "app", "weight": 1}]}}});
         let sso = serde_json::json!({
             "sso": {"forwardAuth": {"address": "http://10.0.0.2:80/a"}},
             "rx": {"forwardAuth": {"address": "http://10.0.0.2:80/a", "authResponseHeadersRegex": "^X-Auth-"}},

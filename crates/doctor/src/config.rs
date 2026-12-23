@@ -403,20 +403,15 @@ fn upstream_timeouts(cfg: &GatewayConfig) -> Vec<Finding> {
 fn health_checking(cfg: &GatewayConfig) -> Vec<Finding> {
     cfg.upstreams
         .iter()
-        .enumerate()
-        .filter(|(_, u)| u.targets.len() > 1)
-        .map(|(i, u)| {
+        .filter(|u| u.targets.len() > 1)
+        .map(|u| {
             let subject = format!("upstream {}", u.id);
             if u.health_check.is_some() || u.passive_health.is_some() {
                 Finding::new("CFG-009", Severity::Passed, &subject, "targets are health-checked")
             } else {
-                Finding::new("CFG-009", Severity::Recommendation, &subject, "several targets and no health checking")
+                Finding::new("CFG-009", Severity::Passed, &subject, "targets that fail are skipped (built in)")
                     .evidence(format!("{} targets, no health_check and no passive_health", u.targets.len()))
-                    .expected("passive_health (or an active health_check) when an upstream has several targets")
-                    .explain("A target that is down keeps its share of the requests (after one connect-failure retry) instead of being skipped until it recovers.")
-                    .fix("Add passive_health (5 failures in a row eject a target for 30 s) or an active health_check on a cheap path.")
-                    .risk("A target whose requests fail five times in a row is skipped for 30 s, then tried again.")
-                    .change(format!("/upstreams/{i}/passive_health"), json!({"max_failures": 5, "ejection_seconds": 30}))
+                    .explain("A target whose requests fail five times in a row is skipped for 30 s, then tried again; never the last one. A health_check also notices a target that starts but cannot serve yet, before a visitor does.")
             }
         })
         .collect()
@@ -697,11 +692,14 @@ mod tests {
         let mut v = base();
         v["upstreams"][0]["targets"] =
             json!([{"address": "127.0.0.1:8080"}, {"address": "127.0.0.1:8081"}]);
+        // The gateway skips a failing one by itself.
         let f = &by(&run(v.clone()), "CFG-009")[0];
-        assert_eq!(f.severity, Severity::Recommendation);
-        assert!(f.auto_fix);
+        assert_eq!(f.severity, Severity::Passed);
+        assert!(!f.auto_fix && f.title.contains("built in"), "{}", f.title);
         v["upstreams"][0]["passive_health"] = json!({});
-        assert_eq!(worst(&run(v), "CFG-009"), Severity::Passed);
+        let f = &by(&run(v), "CFG-009")[0];
+        assert_eq!(f.severity, Severity::Passed);
+        assert!(f.title.contains("health-checked"), "{}", f.title);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! timed-out lookup keeps its slot until it really ends.
 
 use crate::endpoint::EndpointAddr;
-use ployrix_gateway_config::{GatewayConfig, TargetAddress, bounds};
+use ployrix_gateway_config::{GatewayConfig, HttpsAddress, HttpsHost, TargetAddress, bounds};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -82,6 +82,18 @@ pub fn system_lookup() -> Lookup {
             .map_err(std::io::Error::other)?
         })
     })
+}
+
+/// Connects to `host:port`, looked up now, by the rule for the names of
+/// targets: only `localhost` stands for this machine.
+#[cfg(feature = "hosting")]
+pub(crate) async fn connect(address: &str) -> std::io::Result<tokio::net::TcpStream> {
+    if address.parse::<SocketAddr>().is_ok() {
+        return tokio::net::TcpStream::connect(address).await;
+    }
+    let found = tokio::net::lookup_host(address).await?.collect();
+    let host = address.rsplit_once(':').map_or(address, |(h, _)| h);
+    tokio::net::TcpStream::connect(not_this_machine(host, found)?.as_slice()).await
 }
 
 /// What a system lookup may hand on for `host`: a name other than
@@ -222,12 +234,38 @@ pub fn expand(cfg: &GatewayConfig, resolved: &Resolved) -> HashMap<Arc<str>, Vec
         .map(|u| {
             let mut out: Vec<Expanded> = Vec::with_capacity(u.targets.len());
             let mut push = |e: Expanded| {
-                if !out.iter().any(|x| x.address == e.address) {
+                if !out.iter().any(|x| x.address.same_socket(&e.address)) {
                     out.push(e);
                 }
             };
+            // Validated: a name TLS can ask for, or an IP address.
+            let sni = u.tls.as_ref().and_then(|t| t.server_name.as_deref());
             for t in &u.targets {
                 match &t.address {
+                    TargetAddress::Https(HttpsAddress { host, port }) => {
+                        let (label, addrs, own) = match host {
+                            HttpsHost::Ip(ip) => {
+                                (None, vec![SocketAddr::new(*ip, *port)], ip.to_string())
+                            }
+                            HttpsHost::Name(name) => (
+                                Some(Arc::from(format!("{name}:{port}"))),
+                                resolved
+                                    .get(&(name.clone(), *port))
+                                    .map(|a| a.to_vec())
+                                    .unwrap_or_default(),
+                                name.clone(),
+                            ),
+                        };
+                        for a in addrs {
+                            if let Some(address) = EndpointAddr::tls(a, sni.unwrap_or(&own)) {
+                                push(Expanded {
+                                    address,
+                                    weight: t.weight,
+                                    name: label.clone(),
+                                });
+                            }
+                        }
+                    }
                     TargetAddress::Ip(a) => push(Expanded {
                         address: EndpointAddr::Tcp(*a),
                         weight: t.weight,
@@ -266,6 +304,22 @@ pub fn expand(cfg: &GatewayConfig, resolved: &Resolved) -> HashMap<Arc<str>, Vec
 
 #[cfg(test)]
 mod tests {
+    /// The same for a connection to a PHP pool: `127.1` is a name here, and
+    /// the system reads it as a number.
+    #[cfg(feature = "hosting")]
+    #[tokio::test]
+    async fn a_name_does_not_connect_to_this_machine() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = l.local_addr().expect("address").port();
+        for fine in ["127.0.0.1", "localhost"] {
+            super::connect(&format!("{fine}:{port}")).await.expect(fine);
+        }
+        let refused = super::connect(&format!("127.1:{port}")).await;
+        let why = refused.expect_err("connected").to_string();
+        assert!(why.contains("only to this machine"), "{why}");
+    }
 
     #[test]
     fn a_name_never_stands_for_this_machine_or_a_link_local_address() {

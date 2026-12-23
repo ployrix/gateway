@@ -643,6 +643,274 @@ async fn concurrent_misses_make_one_upstream_request() {
     assert_eq!(o.hits("/slow"), 1);
 }
 
+/// An upstream whose answers are `len` bytes, the second half of each after
+/// `pause`, and may be cached; with the number of requests it got.
+async fn halves(len: usize, pause: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = l.local_addr().expect("address");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: {len}\r\n\r\n"
+                    );
+                    let half = vec![b'x'; len / 2];
+                    if s.write_all(head.as_bytes()).await.is_err()
+                        || s.write_all(&half).await.is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(pause).await;
+                    if s.write_all(&half).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, hits)
+}
+
+/// Those who ask for a page that another request is fetching do not wait
+/// for that one's client: one that reads slowly, or not at all, costs one
+/// more upstream request. A slow upstream is waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_waits_for_the_client_that_asked_first() {
+    use tokio::io::AsyncWriteExt;
+    const LEN: usize = 12 * 1024 * 1024;
+    for own in [true, false] {
+        for (len, pause, most) in [
+            (LEN, Duration::ZERO, 3),
+            (4096, Duration::from_millis(700), 1),
+        ] {
+            let (origin, hits) = halves(len, pause).await;
+            let gw = Gateway::new(None);
+            gw.set_http1_fast(own);
+            gw.apply(config(json!({
+                "version": 1,
+                "cache": {"memory_bytes": 512 * 1024 * 1024, "max_object_bytes": 64 * 1024 * 1024},
+                "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+                "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": origin.to_string()}]}],
+                "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+                            "action": {"type": "forward", "upstream": "u"},
+                            "middlewares": {"cache": {}}}]
+            })))
+            .await
+            .expect("valid configuration");
+            let addr = gw.listener_addr("web").await.expect("listener");
+            // Asks, and reads nothing.
+            let mut first = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            first
+                .write_all(b"GET /page HTTP/1.1\r\nHost: h.test\r\n\r\n")
+                .await
+                .expect("request");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let started = std::time::Instant::now();
+            let mut all = tokio::task::JoinSet::new();
+            for _ in 0..12 {
+                all.spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                    let ask = b"GET /page HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n";
+                    s.write_all(ask).await.expect("request");
+                    let mut got = Vec::new();
+                    s.read_to_end(&mut got).await.expect("answer");
+                    got.len()
+                });
+            }
+            while let Some(got) = all.join_next().await {
+                assert!(
+                    got.expect("task") > len,
+                    "own loop {own}, {len} bytes: whole"
+                );
+            }
+            let (took, hits) = (started.elapsed(), hits.load(Ordering::SeqCst));
+            assert!(
+                took < Duration::from_secs(5),
+                "own loop {own}, {len}: {took:?}"
+            );
+            assert!(
+                hits <= most,
+                "own loop {own}, {len} bytes: {hits} upstream requests"
+            );
+        }
+    }
+}
+
+/// A page that is asked for all the time and takes its visitors long to
+/// load is stored like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_page_with_slow_readers_is_stored() {
+    let body = 12 << 20;
+    let (origin, asked) = halves(body, Duration::ZERO).await;
+    let gw = Gateway::new(None);
+    gw.apply(config(json!({
+        "version": 1,
+        "cache": {"memory_bytes": 512 * 1024 * 1024, "max_object_bytes": 64 * 1024 * 1024},
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": origin.to_string()}]}],
+        "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+                    "action": {"type": "forward", "upstream": "u"},
+                    "middlewares": {"cache": {}}}]
+    })))
+    .await
+    .expect("valid configuration");
+    let addr = gw.listener_addr("web").await.expect("listener");
+    let mut all = tokio::task::JoinSet::new();
+    // One more every 300 ms; each takes about 1.5 s.
+    for _ in 0..14 {
+        all.spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+            socket.set_recv_buffer_size(64 * 1024).expect("buffer");
+            let mut s = socket.connect(addr).await.expect("connect");
+            let ask = b"GET /page HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n";
+            s.write_all(ask).await.expect("request");
+            let (mut got, mut buf) = (Vec::new(), vec![0u8; 64 * 1024]);
+            loop {
+                let n = s.read(&mut buf).await.expect("answer");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                tokio::time::sleep(Duration::from_micros(n as u64 / 8)).await;
+            }
+            let head = String::from_utf8_lossy(&got[..got.len().min(1_000)]).to_lowercase();
+            (got.len() >= body, head.contains("x-cache: hit"))
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let mut hits = 0;
+    while let Some(one) = all.join_next().await {
+        let (whole, hit) = one.expect("client");
+        assert!(whole);
+        hits += usize::from(hit);
+    }
+    let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(hits >= 4, "{hits} hits, {asked} requests upstream");
+}
+
+/// An upstream whose answers say `head` (a status line and headers), take
+/// `took` to arrive and are numbered; with the number of requests it got.
+async fn slow_pages(
+    head: Arc<std::sync::Mutex<&'static str>>,
+    took: Duration,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = l.local_addr().expect("address");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let (count, head) = (count.clone(), head.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while s.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let head = *head.lock().expect("head");
+                    let start = format!("HTTP/1.1 {head}\r\nContent-Length: 4\r\n\r\nno");
+                    let _ = s.write_all(start.as_bytes()).await;
+                    tokio::time::sleep(took).await;
+                    let _ = s.write_all(format!("{n:02}").as_bytes()).await;
+                }
+            });
+        }
+    });
+    (addr, asked)
+}
+
+/// A page that takes longer to arrive than it is fresh is still one request
+/// for all who came meanwhile; one that has to be revalidated is one more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waited_for_a_page_gets_it_even_if_it_is_stale_by_then() {
+    for (head, page) in [
+        ("200 OK\r\nCache-Control: s-maxage=1", "no01"),
+        (
+            "200 OK\r\nCache-Control: s-maxage=1, Must-Revalidate",
+            "no02",
+        ),
+    ] {
+        let said = Arc::new(std::sync::Mutex::new(head));
+        let (origin, asked) = slow_pages(said, Duration::from_millis(1_500)).await;
+        let (_gw, c) = start(origin, json!({"stale_while_revalidate_seconds": 0})).await;
+        let first = tokio::spawn({
+            let c = c.clone();
+            async move { get(&c, "/page", &[]).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let c = c.clone();
+            all.spawn(async move { get(&c, "/page", &[]).await });
+        }
+        while let Some(one) = all.join_next().await {
+            let (code, body, _) = one.expect("client");
+            assert_eq!((code, body.as_str()), (StatusCode::OK, page), "{head}");
+        }
+        assert_eq!(first.await.expect("first").1, "no01");
+        let asked = asked.load(Ordering::SeqCst);
+        assert_eq!(asked, if page == "no01" { 1 } else { 2 }, "{head}");
+    }
+}
+
+/// Who waited gets the answer it waited for, and not an old page from the
+/// disk that is only kept to be revalidated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waited_does_not_get_an_old_page_from_the_disk() {
+    let said = Arc::new(std::sync::Mutex::new("200 OK\r\nCache-Control: s-maxage=1"));
+    let (origin, _) = slow_pages(said.clone(), Duration::from_millis(300)).await;
+    let dir = std::env::temp_dir().join(format!("ployrix-gw-waited-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut doc = cfg(origin, json!({"stale_while_revalidate_seconds": 0}));
+    doc["cache"]["disk"] = json!({"path": dir, "max_bytes": 16 * 1024 * 1024});
+    let run = async || {
+        let gw = Gateway::new(None);
+        gw.apply(config(doc.clone())).await.expect("apply");
+        let c = HttpClient::new(gw.listener_addr("web").await.expect("addr"));
+        (gw, c)
+    };
+    let pages: Vec<_> = (0..8).map(|n| format!("/{n}")).collect();
+    let (gw, c) = run().await;
+    for page in &pages {
+        assert_eq!(get(&c, page, &[]).await.2, "MISS");
+    }
+    // The writes are asynchronous.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    gw.drain(Duration::from_secs(1)).await;
+    drop(gw);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+
+    // The application now says something that is not stored.
+    *said.lock().expect("head") = "200 OK\r\nSet-Cookie: a=b\r\nCache-Control: no-store";
+    let (_gw, c) = run().await;
+    let mut all = tokio::task::JoinSet::new();
+    for page in &pages {
+        for _ in 0..12 {
+            let (c, page) = (c.clone(), page.clone());
+            all.spawn(async move { get(&c, &page, &[]).await });
+        }
+    }
+    while let Some(one) = all.join_next().await {
+        let (code, body, x) = one.expect("client");
+        assert_eq!(code, StatusCode::OK);
+        let n: usize = body.trim_start_matches("no").parse().expect("a number");
+        assert!(n > pages.len(), "an old page: {body}, {x}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn purging_by_tag_host_and_tenant() {
     let (addr, o) = origin().await;

@@ -196,7 +196,7 @@ pub fn plan(doc: &Value, r: &Request) -> Result<Plan, String> {
     }
 
     if let Some(t) = r.target.as_deref().filter(|t| !t.trim().is_empty()) {
-        let up = json!({"id": base, "tenant": tenant, "targets": [{"address": t.trim()}], "passive_health": {}});
+        let up = json!({"id": base, "tenant": tenant, "targets": [{"address": t.trim()}]});
         put(&mut doc, "upstreams", &base, Some(up));
     }
 

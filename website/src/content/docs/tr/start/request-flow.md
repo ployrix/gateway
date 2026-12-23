@@ -121,9 +121,9 @@ Yalnızca erişim denetimlerinin sırası (`order` ile) değiştirilebilir. Geri
 `forward` için rota bir [upstream](/tr/start/concepts/) adlandırır. Gateway bir hedef seçer:
 
 - Sağlık kontrolünü geçemeyen hedefleri atlar.
-- Upstream'in `balancing` ayarına göre seçer: `round_robin` (varsayılan), `least_connections` veya `consistent_hash`.
+- Upstream'in `balancing` ayarına göre seçer: `round_robin` (varsayılan), `least_connections`, `consistent_hash` veya `strict_round_robin`.
 - Bağlanır (en çok `connect_ms`, varsayılan 5 saniye bekler), isteği gönderir ve cevap başlıklarını bekler (en çok `response_header_ms`, varsayılan 60 saniye).
-- Hedefe bağlanılamazsa ve isteğin gövdesi yoksa gateway bir hedef daha dener. Rotadaki `retry` politikası daha fazlasına izin verir.
+- Hedefe bağlanılamazsa istek sıradaki hedefe gider, çünkü henüz hiçbir şey gönderilmemiştir. Rotadaki `retry` politikası başka hataları da kapsar.
 
 Bu adımda bir şey ters giderse ziyaretçi şunu görür:
 

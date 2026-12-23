@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { HEALTH_BADGE, targetHealth } from '../../lib/health';
+  import { HEALTH_BADGE, liveTarget, targetHealth } from '../../lib/health';
   import { StatusPoll } from '../../lib/statuspoll.svelte';
   import { otherRows } from '../../lib/rows';
   import ConfirmDelete from '../../components/ConfirmDelete.svelte';
@@ -7,10 +7,10 @@
   import Field from '../../components/Field.svelte';
   import Modal from '../../components/Modal.svelte';
   import type { ConfigDraft } from '../../lib/draft.svelte';
-  import { BALANCING, formToUpstream, upstreamToForm } from '../../lib/forms';
+  import { BALANCING, HASH_BY, formToUpstream, upstreamToForm } from '../../lib/forms';
   import { commonTenant, list, removeAt, str, upsert, usedBy, type Item } from '../../lib/gwconfig';
   import type { Column } from '../../lib/table';
-  import { hasErrors, validateUpstream, type UpstreamForm } from '../../lib/validation';
+  import { HASH_NAMED, hasErrors, isHttpsTarget, validateUpstream, type UpstreamForm } from '../../lib/validation';
   import Blocked from './Blocked.svelte';
   import RolloutModal from './RolloutModal.svelte';
 
@@ -40,6 +40,7 @@
 
   const errors = $derived(validateUpstream(f, { otherIds: otherRows(rows, editing).map((r) => str(r.item, 'id')) }));
   const shown = $derived(tried ? errors : {});
+  const https = $derived(f.targets.some((t) => isHttpsTarget(t.address)));
 
   function openForm(row: Row | null) {
     editing = row;
@@ -60,9 +61,6 @@
   // Live state of each target (from the running gateway), beside its address.
   const poll = new StatusPoll();
   $effect(() => poll.start());
-  function liveTarget(upstream: string, address: string) {
-    return poll.current?.upstreams.find((u) => u.id === upstream)?.targets.find((t) => t.address === address) ?? null;
-  }
   const dot = { ok: 'bg-ok', warn: 'bg-warn', bad: 'bg-bad', neutral: 'bg-faint' } as const;
 
   const cols: Column<Row>[] = [
@@ -89,12 +87,13 @@
         {#if targetsOf(r.item).length === 0}<span class="text-bad">No targets: requests get 502</span>{/if}
         <ul class="flex min-w-[9rem] flex-col gap-0.5">
           {#each targetsOf(r.item) as t (str(t, 'address'))}
-            {const live = $derived(liveTarget(str(r.item, 'id'), str(t, 'address')))}
+            {const live = $derived(liveTarget(poll.current, str(r.item, 'id'), str(t, 'address')))}
             {const b = $derived(live ? HEALTH_BADGE[targetHealth(live)] : null)}
-            <li class="flex items-center gap-2">
+            <li class="flex flex-wrap items-center gap-x-2">
               <span class="size-1.5 shrink-0 rounded-full {b ? dot[b.tone] : 'bg-line-strong'}" aria-hidden="true"></span>
               <span class="mono [overflow-wrap:anywhere]">{str(t, 'address')}</span>
-              <span class="text-[12px] text-muted">{b ? b.text : 'not running yet'}{t.weight !== undefined && Number(t.weight) !== 1 ? ` · weight ${String(t.weight)}` : ''}</span>
+              <span class="text-[12px] text-muted">{b ? b.text : 'not running yet'}{t.weight !== undefined && Number(t.weight) !== 1 ? ` · weight ${String(t.weight)}` : ''}{live?.answers_in_ms !== undefined ? ` · ${live.answers_in_ms} ms` : ''}{live?.starting ? ' · starting slowly' : ''}</span>
+              {#if live?.check_error}<span class="text-[12px] text-bad [overflow-wrap:anywhere]">{live.check_error}</span>{/if}
             </li>
           {/each}
         </ul>
@@ -125,7 +124,7 @@
         {#each f.targets as t, i (i)}
           <div class="grid grid-cols-[1fr_5.5rem_auto] items-start gap-2">
             <div>
-              <input class="input mono" aria-label="Target {i + 1} address" placeholder="10.0.0.5:8080" bind:value={t.address} autocomplete="off" aria-invalid={!!shown.target?.[i]} />
+              <input class="input mono" aria-label="Target {i + 1} address" placeholder="10.0.0.5:8080" bind:value={t.address} spellcheck="false" autocomplete="off" aria-invalid={!!shown.target?.[i]} />
               {#if shown.target?.[i]}<p class="field-error">{shown.target[i]}</p>{/if}
             </div>
             <input class="input mono" aria-label="Target {i + 1} weight" placeholder="weight" inputmode="numeric" bind:value={t.weight} autocomplete="off" />
@@ -135,14 +134,39 @@
       </div>
       {#if shown.targets}<p class="field-error" role="alert">{shown.targets}</p>{/if}
       <button type="button" class="btn btn-sm mt-2" onclick={() => (f.targets = [...f.targets, { address: '', weight: '' }])}>Add target</button>
-      <p class="field-hint">host:port, ip:port or [ipv6]:port. Weight is optional (default 1).</p>
+      <p class="field-hint">host:port, or https://host:port to reach the application over TLS. Weight is optional (default 1).</p>
     </fieldset>
+    {#if https}
+      <fieldset class="m-0 flex min-w-0 flex-col gap-3.5 border-0 p-0">
+        <legend class="label">Application certificate</legend>
+        <p class="field-hint">Always checked. With nothing set, it must come from a public authority and be for the host in the address.</p>
+        <Field id="up-tls-name" label="Name in the certificate" error={shown.tls_name} hint="Only when it is not the host in the address."><input id="up-tls-name" class="input mono" bind:value={f.tls_name} autocomplete="off" spellcheck="false" aria-invalid={!!shown.tls_name} /></Field>
+        <Field id="up-tls-ca" label="Private authority (PEM)" error={shown.tls_ca} hint="Trusted in place of the public ones."><textarea id="up-tls-ca" class="input mono h-20 text-xs" bind:value={f.tls_ca} spellcheck="false" autocapitalize="off" autocomplete="off" aria-invalid={!!shown.tls_ca}></textarea></Field>
+        <Field id="up-tls-pins" label="Only these certificates" error={shown.tls_pins} hint="For a self-signed one: sha256: and its fingerprint, one per line."><textarea id="up-tls-pins" class="input mono h-14 text-xs" bind:value={f.tls_pins} spellcheck="false" autocapitalize="off" autocomplete="off" aria-invalid={!!shown.tls_pins}></textarea></Field>
+        <div class="grid gap-3.5 sm:grid-cols-2">
+          <Field id="up-tls-cert" label="Gateway's certificate file" error={shown.tls_cert} hint="Only when the application asks for one."><input id="up-tls-cert" class="input mono" bind:value={f.tls_cert} autocomplete="off" spellcheck="false" aria-invalid={!!shown.tls_cert} /></Field>
+          <Field id="up-tls-key" label="Its key file" error={shown.tls_key}><input id="up-tls-key" class="input mono" bind:value={f.tls_key} autocomplete="off" spellcheck="false" aria-invalid={!!shown.tls_key} /></Field>
+        </div>
+      </fieldset>
+    {/if}
     <Field id="up-bal" label="Balancing">
       <select id="up-bal" class="input" bind:value={f.balancing}>
         {#each BALANCING as b (b.value)}<option value={b.value}>{b.label}</option>{/each}
         {#if !BALANCING.some((b) => b.value === f.balancing)}<option value={f.balancing}>{f.balancing}</option>{/if}
       </select>
     </Field>
+    {#if f.balancing === 'consistent_hash'}
+      <div class="grid gap-3.5 sm:grid-cols-2">
+        <Field id="up-hash" label="Kept together by" hint="Requests without it go by their client's address.">
+          <select id="up-hash" class="input" bind:value={f.hash_by}>
+            {#each HASH_BY as h (h.value)}<option value={h.value}>{h.label}</option>{/each}
+          </select>
+        </Field>
+        {#if HASH_NAMED.has(f.hash_by)}
+          <Field id="up-hash-name" label="Its name" error={shown.hash_name}><input id="up-hash-name" class="input mono" bind:value={f.hash_name} autocomplete="off" spellcheck="false" aria-invalid={!!shown.hash_name} /></Field>
+        {/if}
+      </div>
+    {/if}
     <div class="flex flex-col gap-2">
       <label class="flex items-center gap-2"><input type="checkbox" bind:checked={f.sticky_on} /> Keep each visitor on one target (sticky cookie)</label>
       {#if f.sticky_on}
@@ -158,6 +182,8 @@
         <div class="grid gap-3.5 sm:grid-cols-2">
           <Field id="up-hc-path" label="Check path" error={shown.hc_path}><input id="up-hc-path" class="input mono" bind:value={f.hc_path} autocomplete="off" aria-invalid={!!shown.hc_path} /></Field>
           <Field id="up-hc-int" label="Interval (ms)" error={shown.hc_interval_ms} hint="Empty: 5000."><input id="up-hc-int" class="input mono" inputmode="numeric" bind:value={f.hc_interval_ms} autocomplete="off" aria-invalid={!!shown.hc_interval_ms} /></Field>
+          <Field id="up-hc-status" label="Healthy statuses" error={shown.hc_status} hint="Such as 200 or 2xx, 401. Empty: 200 to 399."><input id="up-hc-status" class="input mono" bind:value={f.hc_status} autocomplete="off" spellcheck="false" aria-invalid={!!shown.hc_status} /></Field>
+          <Field id="up-hc-body" label="Text in the answer" error={shown.hc_body} hint="An error page sent with 200 does not have it. Empty: any answer."><input id="up-hc-body" class="input mono" bind:value={f.hc_body} autocomplete="off" spellcheck="false" aria-invalid={!!shown.hc_body} /></Field>
         </div>
       {/if}
     </div>

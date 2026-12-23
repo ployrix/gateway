@@ -281,6 +281,12 @@ fn is_host_key(k: &str) -> bool {
         )
 }
 
+/// Whether `path` under `at` is what a request asks for and no path on this
+/// machine: a health check's or a sign-in service's.
+fn request_path(at: &str, k: &str) -> bool {
+    k == "path" && (at.ends_with("/health_check") || at.ends_with("/forward_auth"))
+}
+
 /// Every (pointer, value) the gateway would use as a host path, socket or
 /// endpoint, plus `unix:` targets.
 fn host_values(v: &Value, at: &str, out: &mut BTreeSet<(String, String)>) {
@@ -289,7 +295,9 @@ fn host_values(v: &Value, at: &str, out: &mut BTreeSet<(String, String)>) {
             for (k, x) in m {
                 let here = format!("{at}/{k}");
                 match x {
-                    Value::String(s) if is_host_key(k) || s.starts_with("unix:") => {
+                    Value::String(s)
+                        if (is_host_key(k) && !request_path(at, k)) || s.starts_with("unix:") =>
+                    {
                         out.insert((here, s.clone()));
                     }
                     _ => host_values(x, &here, out),
@@ -632,6 +640,11 @@ pub fn check(old: Option<&Value>, new: &Value, who: Who, prot: &Protected) -> Re
             "only an owner may change `cluster` (the peers this gateway asks and believes)".into(),
         ));
     }
+    if shown_to(old) != shown_to(new) {
+        return Err(Refused(
+            "only an owner may change the targets, `tls` or `health_check.port` of an upstream with a `tls.client_certificate` (which application the gateway's own certificate is shown to)".into(),
+        ));
+    }
     check_targets(old, new)?;
     // Whom a listener believes about the client's address decides what the
     // panel's own sign-in throttle and allow-list see (the gateway hands
@@ -687,6 +700,23 @@ fn check_targets(old: &Value, new: &Value) -> Result<(), Refused> {
         }
     }
     Ok(())
+}
+
+/// The upstreams that show a certificate of the gateway's own, by id, each
+/// with all that decides which application gets to see it and to be told
+/// what only its holder may ask for.
+fn shown_to(doc: &Value) -> Vec<(&str, [&Value; 3])> {
+    let mut out: Vec<_> = items(doc, "upstreams")
+        .filter(|u| !u["tls"]["client_certificate"].is_null())
+        .map(|u| {
+            (
+                u["id"].as_str().unwrap_or_default(),
+                [&u["targets"], &u["tls"], &u["health_check"]["port"]],
+            )
+        })
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
 }
 
 /// Where the gateway connects for an item of the document, and what for:
@@ -802,15 +832,26 @@ fn added_targets(old: &Value, new: &Value) -> BTreeSet<String> {
 /// The host of a target address (`host:port`, `[v6]:port`), lower case,
 /// without brackets, a trailing dot or the zone of a scoped IPv6 literal
 /// (`::1%1` is `::1` on some interface), and its port (0 when none is
-/// given).
+/// given; 443 for `https://host`).
+///
+/// Read by the gateway's own parser: an address must not be one thing
+/// here and another there. What that refuses the gateway does not take
+/// either; it is read as well as it can be.
 fn host_port(addr: &str) -> (String, u16) {
-    let (host, port) = match addr.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            (h, p.parse().unwrap_or(0))
-        }
-        _ => (addr, 0),
+    if let Ok(a) = addr.parse::<ployrix_gateway_config::TargetAddress>()
+        && let Some((host, port)) = a.host_and_port()
+    {
+        return (host.trim_end_matches('.').to_owned(), port);
+    }
+    let (addr, default) = match addr.strip_prefix("https://") {
+        Some(a) => (a.split(['/', '?', '#']).next().unwrap_or(a), 443),
+        None => (addr, 0),
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let (host, port) = match addr.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h, p.parse().unwrap_or(0)),
+        _ => (addr, default),
+    };
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     let host = match host.split_once('%') {
         Some((ip, _)) if ip.parse::<std::net::Ipv6Addr>().is_ok() => ip,
         _ => host,
@@ -893,7 +934,8 @@ fn numeric_host(host: &str) -> bool {
     hex || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether an upstream address (`host:port`, `[v6]:port`, `unix:…`) names
+/// Whether an upstream address (`host:port`, `[v6]:port`, either after
+/// `https://`, `unix:…`) names
 /// this machine or a link-local, metadata or unspecified address.
 fn local_target(addr: &str) -> bool {
     if addr.starts_with("unix:") {
@@ -1026,6 +1068,11 @@ impl Resolver {
     /// this machine, a link-local or metadata address, and when the name
     /// gave no answer in time.
     pub async fn check_address(&self, addr: &str) -> Result<(), Refused> {
+        // As the connection will read it: `::1:9901` is port 9901 of `::1`.
+        let read = crate::gateway::split_host_port(addr)
+            .ok()
+            .and_then(|(h, p)| Some(std::net::SocketAddr::new(h.parse().ok()?, p).to_string()));
+        let addr = read.as_deref().unwrap_or(addr);
         if local_target(addr) {
             return Err(Refused(format!(
                 "{addr}: only an owner may make the panel connect to this machine, link-local or cloud metadata addresses"
@@ -1640,6 +1687,52 @@ mod tests {
         d["cache"] = json!({"disk": {"path": "/run/ployrix-gateway"}});
         assert!(check(Some(&base()), &d, OP, &prot()).is_err());
 
+        // So are the files of the gateway's own certificate for an
+        // application: an operator could have any key on the machine used.
+        // How the application is recognized is theirs to say.
+        let mut d = base();
+        d["upstreams"][1]["targets"] = json!([{"address": "https://app.internal"}]);
+        d["upstreams"][1]["tls"] = json!({"server_name": "app.internal"});
+        assert_eq!(check(Some(&base()), &d, OP, &prot()), Ok(()));
+        d["upstreams"][1]["tls"]["client_certificate"] =
+            json!({"cert_path": "/etc/ssl/a.pem", "key_path": "/etc/ssl/a.key"});
+        assert!(check(Some(&base()), &d, OP, &prot()).is_err());
+        assert_eq!(check(Some(&base()), &d, OWNER, &prot()), Ok(()));
+        // Nor may they have it shown to another application, or have the
+        // one it is for recognized in another way.
+        let shown = d;
+        for (at, v) in [
+            ("/targets", json!([{"address": "https://vault.internal"}])),
+            (
+                "/targets",
+                json!([{"address": "https://app.internal"}, {"address": "https://10.0.0.7"}]),
+            ),
+            ("/tls/server_name", json!("vault.internal")),
+            ("/health_check", json!({"path": "/", "port": 8200})),
+        ] {
+            let mut d = shown.clone();
+            match at.rsplit_once('/') {
+                Some(("/tls", k)) => d["upstreams"][1]["tls"][k] = v.clone(),
+                _ => d["upstreams"][1][&at[1..]] = v.clone(),
+            }
+            let e = check(Some(&shown), &d, OP, &prot()).unwrap_err();
+            assert!(e.0.contains("client_certificate"), "{at} {v}: {}", e.0);
+            assert_eq!(check(Some(&shown), &d, OWNER, &prot()), Ok(()));
+        }
+        let mut d = shown.clone();
+        d["upstreams"][1]["health_check"] = json!({"path": "/ready"});
+        d["upstreams"][1]["balancing"] = json!("least_connections");
+        assert_eq!(check(Some(&shown), &d, OP, &prot()), Ok(()));
+
+        // What a request asks for is no path on this machine.
+        let mut d = base();
+        d["upstreams"][1]["health_check"] = json!({"path": "/ready"});
+        d["routes"][1]["middlewares"]["forward_auth"] =
+            json!({"upstream": "app", "path": "/api/verify"});
+        assert_eq!(check(Some(&base()), &d, OP, &prot()), Ok(()));
+        d["cache"] = json!({"disk": {"path": "/srv/cache"}});
+        assert!(check(Some(&base()), &d, OP, &prot()).is_err());
+
         // Ordinary routes and unchanged documents pass.
         let mut d = base();
         d["routes"][1]["hosts"] = json!(["app.example.com", "www.example.com"]);
@@ -1848,6 +1941,32 @@ mod tests {
             "LOCALHOST:80",
             "[::ffff:169.254.169.254]:80",
             "[::]:80",
+            // The same places over TLS.
+            "https://localhost",
+            "https://127.0.0.1",
+            "https://127.0.0.1:9901",
+            "https://[::1]",
+            "https://[::1]:8443",
+            "https://[::ffff:127.0.0.1]:443",
+            "https://2130706433",
+            "https://0x7f.1:443",
+            "https://169.254.169.254",
+            "https://metadata.google.internal",
+            "https://LOCALHOST.:443",
+            "https://localhost/x",
+            // Written so that one reader sees an address and another a name.
+            "https://127.0.0.1:+9901",
+            "https://169.254.169.254:+443",
+            "https://localhost:+9901",
+            "https:// localhost:9901",
+            "127.0.0.1:+9901",
+            "[::1]:+9901",
+            "localhost:+9901",
+            "localhost:",
+            " localhost:9901",
+            "localhost :9901",
+            "\u{a0}localhost:9901",
+            " 127.0.0.1:9901",
         ] {
             let e = check(Some(&old), &doc(bad), OP, &prot()).unwrap_err();
             assert!(e.0.contains("only an owner"), "{bad}: {}", e.0);
@@ -1865,6 +1984,9 @@ mod tests {
             "0x7f.example.com:80",
             "127.0.0.1.example.com:80",
             "1.internal:80",
+            "https://app.internal",
+            "https://10.0.0.6:8443",
+            "https://[2001:db8::1]",
         ] {
             assert!(check(Some(&old), &doc(ok), OP, &prot()).is_ok(), "{ok}");
         }
@@ -1956,6 +2078,25 @@ mod tests {
 
     /// Names that never answer do not hide one that resolves to this
     /// machine.
+    /// The panel connects to an address as `split_host_port` reads it, so
+    /// that is what is judged: `::1:9901` is this machine without brackets.
+    #[tokio::test]
+    async fn an_address_is_judged_as_it_will_be_read() {
+        let r = Resolver::custom(|_, _| async { Ok(Vec::new()) });
+        for bad in [
+            "::1:9901",
+            "[::1]:9901",
+            "::ffff:127.0.0.1:9901",
+            "fd00:ec2::254:80",
+            "127.0.0.1:9",
+        ] {
+            assert!(r.check_address(bad).await.is_err(), "{bad}");
+        }
+        for fine in ["2001:db8::5:9901", "[2001:db8::5]:9901", "10.0.0.5:9901"] {
+            assert!(r.check_address(fine).await.is_ok(), "{fine}");
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_name_is_found_among_names_that_never_answer() {
         let resolver = Resolver::custom(|host, _| async move {

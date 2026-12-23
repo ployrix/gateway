@@ -19,7 +19,7 @@ Three habits solve most problems:
 | `400` for a path with `%3B`, `%2F`, `%5C`, `%61`-style spellings, `.` or `..` segments | The gateway refuses paths it could read two ways. | Request the plain spelling. See [Routing](/configure/routing/#how-the-gateway-reads-paths). |
 | `400` for an ambiguous host | The address and the `Host` header disagree, or the host is not a valid name. | Fix the client. |
 | `405` for `CONNECT` or `TRACE` | The gateway never proxies these methods. | Use another method. |
-| `408` | The client was too slow to send its request. | See `request_header_timeout_ms` in [Limits](/configure/limits/). |
+| `408` | The client was too slow to send its request body. | See `request_body_idle_timeout_ms`, `min_request_body_rate` and `request_body_timeout_ms` in [Limits](/configure/limits/). |
 | `414` | The address (URI) is too long. The limit is fixed. | Shorten the URL. |
 | `421` | On TLS, the host does not belong to the certificate of the connection's SNI. | Use the right host name for the connection. |
 | `429` | A rate limit or the login guard refused the request. | Check `rate_limit`, `login_guard` and the client address ([Rate-limit a route](/guides/rate-limit/)). |

@@ -485,6 +485,40 @@ Same host and limits as above (load average 4 to 9), 64 connections, five rounds
 - p99 was higher in run 2. The host's other load was not controlled, so the two runs do not show whether the fix has a part in it; it only runs on a reload.
 - Raw: `bench/results/2026-12-22-gwasoak-1797955764.jsonl` (run 1), `bench/results/2026-12-22-gwasoak-1797966598.jsonl` (run 2).
 
+## 0.1.0-beta.2 in work vs NGINX, Traefik and Caddy (2026-12-23)
+Host: an Apple Silicon Mac with a Docker VM (12 CPUs) that did other work as well (load average 4 to 11). `scripts/bench-matrix.sh`, three rounds of 5 s with the order of the proxies rotating, 64 connections unless the row says otherwise; each proxy has the script's CPU limit and settings. NGINX 1.30.8, Traefik v3.5, Caddy 2.11.9. Medians. No request failed.
+
+Requests per second / CPU per request (us):
+
+| Load | Gateway | NGINX | Traefik | Caddy |
+|---|---:|---:|---:|---:|
+| Small answer | 144,864 / 7.8 | 129,533 / 9.8 | 56,005 / 36.8 | 31,241 / 48.8 |
+| Small answer, 512 connections | 175,190 / 9.8 | 92,433 / 19.6 | 36,997 / 61.7 | 4,476 / 201.3 |
+| New connection per request | 57,779 / 19.4 | 66,074 / 18.0 | 29,817 / 63.9 | 16,961 / 62.7 |
+| 4 KiB answer | 121,896 / 9.0 | 67,555 / 18.1 | 49,087 / 42.1 | 30,080 / 54.6 |
+| 256 KiB answer | 22,757 / 64.6 | 15,440 / 112.6 | 18,991 / 108.0 | 15,683 / 103.8 |
+| Streamed answer, 8 chunks of 1 KiB | 107,951 / 10.5 | 90,757 / 14.4 | 40,209 / 53.5 | 17,725 / 80.5 |
+| Access log, headers, two backends (`prod`) | 170,220 / 10.8 | 148,005 / 11.0 | 28,547 / 69.8 | 26,982 / 65.1 |
+| Rate limit, headers, body limit (`security`) | 130,597 / 8.3 | 81,093 / 13.6 | 34,553 / 53.7 | no rate limiter built in |
+| Answer from the cache | 249,619 / 5.0 | 218,383 / 7.9 | no cache built in | no cache built in |
+| HTTPS, HTTP/1.1 | 114,666 / 10.5 | 125,606 / 9.7 | 40,217 / 48.9 | 28,791 / 61.9 |
+| HTTPS, HTTP/2 | 76,302 / 16.5 | 77,743 / 17.4 | 23,749 / 85.5 | 21,779 / 72.0 |
+| HTTPS, new connection per request | 4,661 / 392 | 2,121 / 821 | 2,517 / 774 | 4,676 / 359 |
+| WebSocket messages | 210,160 / 4.8 | 212,645 / 4.5 | 205,214 / 10.3 | 155,804 / 6.7 |
+
+Highest memory over all rows: gateway 2.5 to 10.6 MiB, NGINX 8.9 to 13.2, Traefik 24 to 179, Caddy 18 to 86.
+
+What the numbers say, and what they do not:
+- Ahead of NGINX in every round: small answers, 256 KiB answers, streamed answers, `prod`, new HTTPS connections. A streamed answer cost 25 us on this host before chunks were sent together (`bench/PERFORMANCE_PROGRESS.md`, exp-38).
+- Ahead in the median, but with single rounds that overlap: 512 connections (NGINX 72,000 to 184,000), 4 KiB, `security` (gateway 93,000 to 148,000, NGINX 34,000 to 122,000) and the cache. Take the direction from these, not the size.
+- Level with NGINX: kept HTTPS connections and WebSocket. The differences are smaller than the spread.
+- Behind NGINX: a new plain connection for each request, 13 % fewer requests and 8 % more CPU.
+- New HTTPS connections depend on what the client offers; this one has no post-quantum groups, and each proxy chooses its own curve. Level with Caddy there.
+- Against Traefik and Caddy the gateway needs a fraction of the CPU everywhere but in the 256 KiB, HTTPS handshake and WebSocket rows, where they come closer.
+- It is one shared machine. The comparison on a Linux server above is the steadier one, and it is of beta.1.
+
+`security` and the cache were measured with a build of a few hours later; nothing on the path of these requests changed in between. Raw: `bench/results/2026-12-23-gwmat-*` with the numbers 1798013377 to 1798015259, `-security-64c-1798016616` and `-cache-hit-64c-1798016525`.
+
 ## Noise and limits
 - The direct baseline moved between 216 k and 311 k req/s across rounds, and the gateway between 67 k and 99 k: the VM, the load generator and the proxies share one machine. Compare medians, not single rounds; differences under about 30 % are not meaningful on this setup.
 - The early runs above were HTTP only; TLS, HTTP/2, WebSocket, cache and reload are measured in the release-candidate section.

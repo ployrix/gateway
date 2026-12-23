@@ -110,7 +110,7 @@ For **Authentik**, create a proxy provider in the mode "Forward auth (single app
 - set `path` to `/outpost.goauthentik.io/auth/traefik` and list headers such as `X-authentik-username` and `X-authentik-groups`,
 - add a second route on the protected host with `"path_prefix": "/outpost.goauthentik.io"`, to the Authentik upstream and without `forward_auth`. The sign-in returns there.
 
-The gateway talks to the service over plain HTTP, so keep it on the same host or a private network. If the service is down, visitors get `503`, never the application.
+Keep the service on the same host or a private network, or give its upstream an [`https://` address](/configure/upstreams/#https-to-the-application). If the service is down, visitors get `503`, never the application.
 
 ## Make sure the gateway sees real addresses
 

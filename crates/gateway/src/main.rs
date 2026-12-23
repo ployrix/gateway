@@ -491,6 +491,7 @@ fn init_logs(json: bool, access_log_file: bool) {
             std::io::stdout().is_terminal(),
             std::env::var_os("NO_COLOR"),
         ))
+        .with_writer(|| ployrix_gateway_config::log_line::OneLine(std::io::stdout()))
         .with_target(true);
     if json {
         b.json().flatten_event(true).init();

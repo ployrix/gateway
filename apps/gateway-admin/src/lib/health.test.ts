@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { countHealth, HEALTH_BADGE, healthSummary, healthTone, targetHealth } from './health';
+import { countHealth, HEALTH_BADGE, healthSummary, healthTone, liveTarget, targetHealth } from './health';
 
 describe('target health', () => {
   it('reads the state the gateway names', () => {
@@ -36,5 +36,19 @@ describe('target health', () => {
     expect(healthTone(countHealth(['healthy', 'unhealthy']))).toBe('warn');
     expect(healthTone(countHealth(['failing', 'unchecked']))).toBe('warn');
     expect(healthTone(countHealth(['failing', 'unhealthy']))).toBe('bad');
+  });
+});
+
+describe('the live state of a configured target', () => {
+  const t = (address: string, health: 'healthy' | 'unhealthy', name?: string) => ({ address, name, healthy: health === 'healthy', health, responses: {} });
+  const status = { upstreams: [{ id: 'u', targets: [t('10.0.0.1:80', 'healthy'), t('10.0.0.2:80', 'healthy', 'web:80'), t('10.0.0.3:80', 'unhealthy', 'web:80'), t('https://10.0.0.4:443', 'healthy'), t('https://[fd00::1]:8443', 'healthy'), t('https://10.0.0.5:443', 'healthy', 'app.internal:443')] }] };
+  it('is found by address, by name and over https', () => {
+    for (const [asked, found] of [['10.0.0.1:80', '10.0.0.1:80'], ['Web:80', '10.0.0.3:80'], ['https://10.0.0.4', 'https://10.0.0.4:443'], ['https://10.0.0.4/', 'https://10.0.0.4:443'], ['https://[fd00::1]:8443', 'https://[fd00::1]:8443'], ['https://App.internal', 'https://10.0.0.5:443']] as const)
+      expect(liveTarget(status, 'u', asked)?.address, asked).toBe(found);
+  });
+  it('is unknown for others', () => {
+    expect(liveTarget(status, 'u', '10.0.0.9:80')).toBeNull();
+    expect(liveTarget(status, 'v', '10.0.0.1:80')).toBeNull();
+    expect(liveTarget(null, 'u', '10.0.0.1:80')).toBeNull();
   });
 });

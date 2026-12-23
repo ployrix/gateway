@@ -156,6 +156,10 @@ pub struct Malformed<IO> {
     prefix: bytes::Bytes,
     /// Flush tracking for parking (HTTP/1.1 connections only).
     park: Option<std::sync::Arc<crate::park::ParkState>>,
+    /// Told what the socket takes.
+    watch: Option<std::sync::Arc<crate::conn_watch::ConnWatch>>,
+    /// What the socket had taken when a write or flush last had to wait.
+    sent: Option<u64>,
 }
 
 impl<IO> Malformed<IO> {
@@ -169,7 +173,17 @@ impl<IO> Malformed<IO> {
             pos: 0,
             prefix: bytes::Bytes::new(),
             park: None,
+            watch: None,
+            sent: None,
         }
+    }
+
+    pub(crate) fn watched(
+        mut self,
+        watch: Option<std::sync::Arc<crate::conn_watch::ConnWatch>>,
+    ) -> Self {
+        self.watch = watch;
+        self
     }
 
     pub(crate) fn parkable(mut self, park: std::sync::Arc<crate::park::ParkState>) -> Self {
@@ -255,11 +269,50 @@ impl<IO: AsyncRead + Unpin> AsyncRead for Malformed<IO> {
             }
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Some(p) = &this.park {
+            p.read(&buf.filled()[before..]);
+        }
+        polled
     }
 }
 
-impl<IO: AsyncWrite + Unpin> AsyncWrite for Malformed<IO> {
+impl<IO> Malformed<IO> {
+    /// Tells the connection's state what the socket took.
+    #[inline]
+    fn noted(&mut self, r: Poll<io::Result<usize>>) -> Poll<io::Result<usize>>
+    where
+        IO: crate::park::ParkIo,
+    {
+        if let Some(p) = &self.park {
+            p.wrote_some(&r);
+            if let Some(watch) = &self.watch {
+                watch.took(&self.inner, crate::conn_watch::written(&r));
+            }
+            if r.is_pending() {
+                self.waits();
+            }
+        } else if let (Some(watch), Poll::Ready(Ok(n))) = (&self.watch, &r) {
+            watch.socket_took(*n);
+        }
+        r
+    }
+
+    /// A write or flush has to wait, but some of what a TLS stream holds may
+    /// have gone out since the last time: the client goes on.
+    fn waits(&mut self)
+    where
+        IO: crate::park::ParkIo,
+    {
+        if let (Some(p), Some(sent)) = (&self.park, self.inner.sent()) {
+            let before = self.sent.replace(sent).unwrap_or(sent);
+            p.went_on(sent.wrapping_sub(before));
+        }
+    }
+}
+
+impl<IO: AsyncWrite + Unpin + crate::park::ParkIo> AsyncWrite for Malformed<IO> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -282,9 +335,10 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Malformed<IO> {
             if matches!(r, Poll::Ready(Ok(_))) {
                 this.consumed += 1;
             }
-            return r;
+            return this.noted(r);
         }
-        Pin::new(&mut this.inner).poll_write(cx, buf)
+        let r = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.noted(r)
     }
 
     fn poll_write_vectored(
@@ -328,10 +382,11 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Malformed<IO> {
                 if matches!(r, Poll::Ready(Ok(_))) {
                     this.consumed += 1;
                 }
-                return r;
+                return this.noted(r);
             }
         }
-        Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+        let r = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.noted(r)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -344,11 +399,18 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Malformed<IO> {
             p.wrote();
         }
         ready!(this.poll_drain(cx))?;
-        ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        let flushed = Pin::new(&mut this.inner).poll_flush(cx);
         if let Some(p) = &this.park {
-            p.flushed();
+            if let Some(watch) = &this.watch {
+                watch.took(&this.inner, 0);
+            }
+            match &flushed {
+                Poll::Ready(Ok(())) => p.flushed(),
+                Poll::Ready(Err(_)) => {}
+                Poll::Pending => this.waits(),
+            }
         }
-        Poll::Ready(Ok(()))
+        flushed
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -368,6 +430,60 @@ mod tests {
 
     const ANSWER: &[u8] =
         b"HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: Sat, 12 Dec 2026 10:00:00 GMT\r\n\r\n";
+
+    /// A full TLS stream: a write has to wait, while `step` of what the
+    /// stream holds goes out.
+    struct Full {
+        gone: u64,
+        step: u64,
+    }
+    impl AsyncWrite for Full {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.gone += self.step;
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl crate::park::ParkIo for Full {
+        fn poll_park(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn sent(&self) -> Option<u64> {
+            Some(self.gone)
+        }
+    }
+
+    /// A client is slow only if nothing goes out, not because a write still
+    /// waits after some did.
+    #[test]
+    fn a_waiting_write_that_gets_on_is_progress() {
+        for (step, progress) in [(700, true), (0, false)] {
+            let park = crate::park::ParkState::new(Arc::default());
+            let ctx = ReplyContext {
+                listener: "web".into(),
+                peer: "127.0.0.1:1".parse().expect("address"),
+                snapshot: Arc::new(ArcSwap::from_pointee(Snapshot::empty())),
+                metrics: Arc::new(Metrics::new()),
+            };
+            let mut io = Malformed::new(Full { gone: 0, step }, Lookalikes::default(), ctx)
+                .parkable(park.clone());
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut write = || Pin::new(&mut io).poll_write(&mut cx, b"more").is_pending();
+            assert!(write());
+            let before = park.taken();
+            assert!(write());
+            assert_eq!(park.taken() != before, progress, "{step} at a time");
+        }
+    }
 
     #[test]
     fn hyper_answers_match() {

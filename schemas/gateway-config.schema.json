@@ -835,9 +835,14 @@
     "Balancing": {
       "oneOf": [
         {
-          "description": "Smooth weighted round robin (plain round robin when weights are equal).",
+          "description": "The targets take turns (smooth weighted round robin). With equal\nweights a target that is clearly slower than another one, fails, or\nhas more requests waiting is passed over until it is well again.",
           "type": "string",
           "const": "round_robin"
+        },
+        {
+          "description": "The targets take turns whatever their state, as long as they are\navailable.",
+          "type": "string",
+          "const": "strict_round_robin"
         },
         {
           "description": "The target with the fewest requests in flight relative to its\nweight; ties rotate.",
@@ -845,7 +850,7 @@
           "const": "least_connections"
         },
         {
-          "description": "Rendezvous (highest random weight) hashing of the client address:\na client stays on one target while it is available, and adding or\nremoving a target moves only the clients that must move. Weights\nscale each target's share.",
+          "description": "Rendezvous (highest random weight) hashing of the client address or\nof what `hash_by` names: a client stays on one target while it is\navailable, and adding or removing a target moves only the clients\nthat must move. Weights scale each target's share.",
           "type": "string",
           "const": "consistent_hash"
         }
@@ -1792,6 +1797,65 @@
         "database"
       ]
     },
+    "HashBy": {
+      "description": "What `consistent_hash` keeps on one target. A request without it goes by\nits client's address.",
+      "oneOf": [
+        {
+          "description": "The client's address (IPv6 by its /64).",
+          "type": "string",
+          "const": "client"
+        },
+        {
+          "description": "The path, without the query.",
+          "type": "string",
+          "const": "path"
+        },
+        {
+          "description": "The path and the query.",
+          "type": "string",
+          "const": "uri"
+        },
+        {
+          "description": "The value of this request header.",
+          "type": "object",
+          "properties": {
+            "header": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "header"
+          ]
+        },
+        {
+          "description": "The value of this cookie.",
+          "type": "object",
+          "properties": {
+            "cookie": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "cookie"
+          ]
+        },
+        {
+          "description": "The value of this query parameter.",
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "query"
+          ]
+        }
+      ]
+    },
     "HeaderMatch": {
       "description": "A request header condition: the name (case-insensitive) must carry\nexactly `value` (case-sensitive).",
       "type": "object",
@@ -1813,6 +1877,24 @@
       "description": "Active HTTP health check. While an upstream has one, a target receives\ntraffic only after it passed `healthy_threshold` consecutive checks.",
       "type": "object",
       "properties": {
+        "expect_body": {
+          "description": "Text a healthy answer has in its first 64 KiB, letter by letter.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expect_status": {
+          "description": "Statuses of a healthy answer, such as `200` or `\"2xx, 401\"`.\nDefault: 200 to 399.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Statuses"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "healthy_threshold": {
           "type": "integer",
           "format": "uint32",
@@ -2285,6 +2367,7 @@
           "minimum": 0
         },
         "request_header_timeout_ms": {
+          "description": "Time for a whole request head: from the connection's start for its\nfirst request, from the first byte of the head for later ones. The\nwait between two requests is `idle_connection_timeout_ms`.",
           "type": "integer",
           "format": "uint64",
           "default": 10000,
@@ -4030,6 +4113,22 @@
         }
       ]
     },
+    "Statuses": {
+      "description": "Response statuses, as `200`, `\"2xx\"` or `\"200-299, 401\"`.",
+      "anyOf": [
+        {
+          "description": "One status.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        {
+          "description": "Statuses, classes (`2xx`) and ranges (`200-299`), comma-separated.",
+          "type": "string"
+        }
+      ]
+    },
     "Sticky": {
       "description": "Keeps a visitor on the target that answered first, while that target may\nget requests. The first one is chosen by `balancing`.",
       "type": "object",
@@ -4057,7 +4156,7 @@
       "type": "object",
       "properties": {
         "address": {
-          "description": "`ip:port`, `[ipv6]:port`, `name:port` or `unix:/absolute/path`.\nNames are resolved by the control path, never per request.",
+          "description": "`ip:port`, `[ipv6]:port`, `name:port`, `unix:/absolute/path`, or\n`https://host:port` for an application reached over TLS (port 443\nwhen left out).\nNames are resolved by the control path, never per request.",
           "allOf": [
             {
               "$ref": "#/definitions/TargetAddress"
@@ -4077,10 +4176,11 @@
       ]
     },
     "TargetAddress": {
-      "description": "ip:port, host:port or unix:/absolute/path",
+      "description": "ip:port, host:port, unix:/absolute/path or https://host:port",
       "type": "string",
       "examples": [
-        "127.0.0.1:8080"
+        "127.0.0.1:8080",
+        "https://app.internal:8443"
       ]
     },
     "TcpRoute": {
@@ -4164,6 +4264,14 @@
             "null"
           ]
         },
+        "hash_by": {
+          "description": "What `consistent_hash` keeps on one target.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HashBy"
+            }
+          ]
+        },
         "health_check": {
           "anyOf": [
             {
@@ -4239,6 +4347,17 @@
             "response_body_idle_ms": 300000,
             "response_header_ms": 60000
           }
+        },
+        "tls": {
+          "description": "How to recognize `https://` targets whose certificate the system\ndoes not trust by itself, and what to show them.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UpstreamTls"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -4246,6 +4365,25 @@
         "id",
         "tenant",
         "targets"
+      ]
+    },
+    "UpstreamClientCertificate": {
+      "description": "The gateway's own certificate for its applications. Changed files are\npicked up like those of `certificates`.",
+      "type": "object",
+      "properties": {
+        "cert_path": {
+          "description": "PEM certificate chain, leaf first.",
+          "type": "string"
+        },
+        "key_path": {
+          "description": "PEM private key.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cert_path",
+        "key_path"
       ]
     },
     "UpstreamLimits": {
@@ -4304,6 +4442,11 @@
           "description": "HTTP/2 without TLS, prior knowledge (gRPC backends). No upgrades.",
           "type": "string",
           "const": "h2c"
+        },
+        {
+          "description": "HTTP/2 over TLS, for `https://` targets (gRPC backends). No\nupgrades.",
+          "type": "string",
+          "const": "h2"
         }
       ]
     },
@@ -4335,6 +4478,45 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "UpstreamTls": {
+      "description": "How the gateway recognizes the applications behind `https://` targets\nand what it shows them. The certificate is always checked; there is no\nsetting that turns that off. Without this block it has to come from an\nauthority the system trusts and be for the host in the address.",
+      "type": "object",
+      "properties": {
+        "ca": {
+          "description": "The authorities that sign the applications' certificates (PEM, one\nor more; no private key), trusted in place of the system's.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_certificate": {
+          "description": "What the gateway shows to an application that asks who it is.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UpstreamClientCertificate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pins": {
+          "description": "SHA-256 fingerprints (`sha256:<64 hex digits>`) of the only\ncertificates accepted, whatever their names and dates: for a\nself-signed one, which no authority vouches for. Not together with\n`ca`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "server_name": {
+          "description": "The name to ask for and to find in the certificate, when it is not\nthe host in the address.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false

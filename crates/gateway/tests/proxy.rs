@@ -283,7 +283,7 @@ async fn answers_are_counted_per_target_across_weight_changes() {
             "version": 1,
             "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
             "upstreams": [
-                {"id": "u", "tenant": "t", "targets": [
+                {"id": "u", "tenant": "t", "balancing": "strict_round_robin", "targets": [
                     {"address": one.addr.to_string(), "weight": w1},
                     {"address": two.addr.to_string(), "weight": w2}]},
                 {"id": "down", "tenant": "t", "targets": [{"address": closed.to_string()}]}],
@@ -371,10 +371,12 @@ async fn unhealthy_targets_get_no_traffic_and_return_when_healthy() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(back, "target never became healthy");
-    for _ in 0..10 {
+    // It is back, with a small part of the traffic at first.
+    for _ in 0..200 {
         c.get("h.test", "/").await;
     }
-    assert!(two.hits.load(Ordering::SeqCst) >= 4);
+    let hits = two.hits.load(Ordering::SeqCst);
+    assert!((3..60).contains(&hits), "{hits} of 200");
 
     one.healthy.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -402,7 +404,7 @@ async fn all_targets_unhealthy_returns_503() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn connect_failure_fails_over_for_bodyless_requests() {
+async fn connect_failure_fails_over_whatever_the_request() {
     let one = upstream("one").await;
     // A port with nothing listening.
     let dead = free_port();
@@ -419,26 +421,78 @@ async fn connect_failure_fails_over_for_bodyless_requests() {
         let (code, body, _) = c.get("h.test", "/").await;
         assert_eq!((code, body.as_str()), (StatusCode::OK, "one"));
     }
-    // A request with a body is not replayed: it may fail, but never twice.
-    let mut failed = 0;
-    for _ in 0..4 {
-        let (code, _, _) = c
-            .send(
-                "h.test",
-                Method::POST,
-                "/",
-                Bytes::from_static(b"data"),
-                &[],
-            )
+
+    // So does one with a body, whole: nothing of it had been sent. Asked of
+    // the dead target first every time.
+    let (gw, c) = start(json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [{"id": "u", "tenant": "t", "balancing": "strict_round_robin",
+            "targets": [{"address": dead.to_string()}, {"address": one.addr.to_string()}]}],
+        "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+                    "action": {"type": "forward", "upstream": "u"}}]
+    }))
+    .await;
+    let hits = one.hits.load(Ordering::SeqCst);
+    let big = Bytes::from(vec![b'x'; 300_000]);
+    for _ in 0..6 {
+        let (code, body, _) = c
+            .send("h.test", Method::POST, "/size", big.clone(), &[])
             .await;
-        if code == StatusCode::BAD_GATEWAY {
-            failed += 1;
-        }
+        assert_eq!((code, body.as_str()), (StatusCode::OK, "300000"));
     }
-    assert!(
-        failed >= 1,
-        "round robin must have hit the dead target at least once"
+    assert_eq!(
+        one.hits.load(Ordering::SeqCst) - hits,
+        6,
+        "each arrived once"
     );
+    drop(gw);
+
+    // With no other target there is nobody to give it to.
+    let (_gw, c) = start(json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": dead.to_string()}]}],
+        "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+                    "action": {"type": "forward", "upstream": "u"}}]
+    }))
+    .await;
+    let (code, _, _) = c.send("h.test", Method::POST, "/", big, &[]).await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY);
+}
+
+/// An upstream that is only a list of targets: one that answers with errors
+/// gets few requests, and its state says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_answers_with_errors_gets_little() {
+    let (one, two) = (upstream("one").await, upstream("two").await);
+    let (gw, c) = start(json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [{"id": "u", "tenant": "t",
+            "targets": [{"address": one.addr.to_string()}, {"address": two.addr.to_string()}]}],
+        "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+                    "action": {"type": "forward", "upstream": "u"}}]
+    }))
+    .await;
+    let ask = async |ms: u64| {
+        let until = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            c.get("h.test", "/app").await;
+        }
+        (
+            one.hits.swap(0, Ordering::SeqCst),
+            two.hits.swap(0, Ordering::SeqCst),
+        )
+    };
+    let (a, b) = ask(300).await;
+    assert!(a.abs_diff(b) <= a / 5, "both are fine: {a} and {b}");
+    two.healthy.store(false, Ordering::SeqCst);
+    ask(700).await;
+    let (a, b) = ask(1_000).await;
+    let up = gw.upstream_status("u").expect("status").upstream;
+    assert!(b < a / 20, "{a} and {b}: {up:?}");
+    assert!(up.targets[0].answers_in_ms.is_some_and(|ms| ms < 100));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1842,5 +1896,178 @@ async fn a_query_parameter_picks_the_route() {
             let (code, body, _) = c.get("h.test", path).await;
             assert_eq!((code, body.as_str()), (StatusCode::OK, want), "{path}");
         }
+    }
+}
+
+/// `hash_by`: requests that belong together reach one target, from any
+/// client and over either HTTP/1.1 loop; the rest are spread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_with_the_same_key_reach_the_same_target() {
+    let all = [
+        upstream("one").await,
+        upstream("two").await,
+        upstream("three").await,
+        upstream("four").await,
+    ];
+    let targets: Vec<_> = all
+        .iter()
+        .map(|u| json!({"address": u.addr.to_string()}))
+        .collect();
+    let gw = Gateway::new(None);
+    for own in [true, false] {
+        gw.set_http1_fast(own);
+        for by in [
+            json!({"header": "x-user"}),
+            json!({"cookie": "sid"}),
+            json!({"query": "id"}),
+            json!("path"),
+        ] {
+            gw.apply(config(json!({
+                "version": 1,
+                "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+                "upstreams": [{"id": "u", "tenant": "t", "targets": targets,
+                               "balancing": "consistent_hash", "hash_by": by}],
+                "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+                            "action": {"type": "forward", "upstream": "u"}}]
+            })))
+            .await
+            .expect("valid configuration");
+            let addr = gw.listener_addr("web").await.expect("listener");
+            let c = HttpClient::new(addr);
+            let mut seen = std::collections::HashSet::new();
+            for key in 0..64 {
+                let mut of_key = std::collections::HashSet::new();
+                for n in 0..3 {
+                    let (path, headers) = match &by {
+                        b if b == &json!("path") => (format!("/k{key}?n={n}"), vec![]),
+                        b if b.get("query").is_some() => (format!("/{n}?id=k{key}"), vec![]),
+                        b if b.get("cookie").is_some() => (
+                            format!("/{n}"),
+                            vec![("cookie", format!("n={n}; sid=k{key}"))],
+                        ),
+                        _ => (format!("/{n}"), vec![("x-user", format!("k{key}"))]),
+                    };
+                    let headers: Vec<_> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+                    let (code, body, _) = c
+                        .send("h.test", Method::GET, &path, Bytes::new(), &headers)
+                        .await;
+                    assert_eq!(code, StatusCode::OK);
+                    of_key.insert(body);
+                }
+                assert_eq!(
+                    of_key.len(),
+                    1,
+                    "own loop {own}, {by}, key {key}: {of_key:?}"
+                );
+                seen.extend(of_key);
+            }
+            assert_eq!(seen.len(), 4, "own loop {own}, {by}: {seen:?}");
+        }
+    }
+}
+
+/// An error page sent with 200, an empty answer or an unexpected status is
+/// not a healthy target's, when the check says what is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_can_say_what_a_healthy_answer_is() {
+    async fn answering(head: &'static str, body: Vec<u8>) -> std::net::SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("address");
+        let body = Arc::new(body);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n").as_bytes(),
+                        )
+                        .await;
+                    // In two pieces, the text on both sides of the seam.
+                    let (a, b) = body.split_at(body.len() / 2);
+                    let _ = s.write_all(a).await;
+                    let _ = s.flush().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = s.write_all(b).await;
+                });
+            }
+        });
+        addr
+    }
+    let far = [vec![b'.'; 70 * 1024], b"ready".to_vec()].concat();
+    for (head, body, expect, why) in [
+        ("200 OK", b"ready".to_vec(), json!({}), None),
+        ("302 Found", vec![], json!({}), None),
+        (
+            "302 Found",
+            vec![],
+            json!({"expect_status": 200}),
+            Some("answered 302"),
+        ),
+        (
+            "401 Unauthorized",
+            vec![],
+            json!({"expect_status": "2xx, 401"}),
+            None,
+        ),
+        (
+            "503 Service Unavailable",
+            vec![],
+            json!({}),
+            Some("answered 503"),
+        ),
+        (
+            "200 OK",
+            b"{\"db\": \"ready\"}".to_vec(),
+            json!({"expect_body": "ready"}),
+            None,
+        ),
+        (
+            "200 OK",
+            b"<h1>Database error</h1>".to_vec(),
+            json!({"expect_body": "ready"}),
+            Some("answered 200 without the text in expect_body"),
+        ),
+        (
+            "200 OK",
+            vec![],
+            json!({"expect_status": 200, "expect_body": "ready"}),
+            Some("answered 200 without the text in expect_body"),
+        ),
+        // Only so much of it is read.
+        (
+            "200 OK",
+            far,
+            json!({"expect_body": "ready"}),
+            Some("answered 200 without the text in expect_body"),
+        ),
+    ] {
+        let addr = answering(head, body).await;
+        let mut check = json!({"path": "/health", "interval_ms": 60_000, "timeout_ms": 2_000});
+        for (k, v) in expect.as_object().expect("an object") {
+            check[k] = v.clone();
+        }
+        let (gw, _c) = start(json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+            "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": addr.to_string()}],
+                           "health_check": check}],
+            "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+                        "action": {"type": "forward", "upstream": "u"}}]
+        }))
+        .await;
+        let status = gw.status().await;
+        let t = &status.upstreams[0].targets[0];
+        assert_eq!(
+            t.healthy,
+            why.is_none(),
+            "{head} {expect}: {:?}",
+            t.check_error
+        );
+        assert_eq!(t.check_error.as_deref(), why, "{head} {expect}");
     }
 }

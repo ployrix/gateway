@@ -1,0 +1,15 @@
+http:
+  middlewares:
+    sec:
+      headers:
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: "strict-origin-when-cross-origin"
+  routers:
+    r: {rule: "Host(`bench.test`)", entryPoints: [web], middlewares: [sec], service: s}
+  services:
+    s:
+      loadBalancer:
+        servers:
+          - {url: "http://192.168.237.2:8080"}
+          - {url: "http://192.168.237.3:8080"}

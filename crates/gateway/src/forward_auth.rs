@@ -14,6 +14,7 @@ use http_body_util::BodyExt;
 use prometheus_client::metrics::counter::Counter;
 use tokio::sync::Semaphore;
 
+use crate::balancer::{Sent, Tried};
 use crate::client::Body;
 use crate::metrics::{Metrics, UpstreamError};
 use crate::proxy::{ConnInfo, Origin, status, up_error};
@@ -314,10 +315,14 @@ impl ForwardAuth {
                     .map_err(|_| Failure::Unavailable)?,
             ),
         };
-        let mut tried = None;
-        // One more target when the first cannot be reached.
-        for _ in 0..2 {
-            let Some(mut attempt) = up.balancer.pick(origin.ip, tried.as_ref()) else {
+        let mut tried = Tried::default();
+        // Another target when one cannot be reached.
+        let began = Instant::now();
+        for tries in 0..Tried::MOST {
+            if !crate::proxy::one_more(tries, began) {
+                break;
+            }
+            let Some(mut attempt) = up.balancer.pick(origin.ip, &tried) else {
                 up_error(up, UpstreamError::NoHealthyTarget);
                 return Err(Failure::Unavailable);
             };
@@ -351,11 +356,11 @@ impl ForwardAuth {
                     if !connect {
                         return Err(Failure::Broken);
                     }
-                    tried = Some(addr);
+                    tried.push(&attempt);
                 }
                 Ok(Ok(resp)) => {
+                    attempt.answered(resp.status(), Sent::NoBody);
                     attempt.report(true);
-                    attempt.count(resp.status());
                     let code = resp.status();
                     let decides = code.is_success()
                         || code.is_client_error()
@@ -396,7 +401,7 @@ impl ForwardAuth {
     ) -> Option<Request<Body>> {
         let mut req = Request::new(crate::client::empty());
         *req.method_mut() = Method::GET;
-        if up.h2c {
+        if up.h2 {
             let mut parts = http::uri::Parts::default();
             parts.scheme = Some(http::uri::Scheme::HTTP);
             parts.authority = Some(authority?);

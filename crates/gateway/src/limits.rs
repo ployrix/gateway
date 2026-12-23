@@ -157,7 +157,8 @@ impl BodyState {
         })
     }
 
-    fn progressed(&self) {
+    /// The time without progress counts from here.
+    pub(crate) fn progressed(&self) {
         self.progress_ms.store(self.elapsed_ms(), Ordering::Release);
     }
 
@@ -222,6 +223,9 @@ pub struct GuardedBody {
     seen: u64,
     started: tokio::time::Instant,
     last: tokio::time::Instant,
+    /// Somebody reads it. Until then a queue or a target that is not
+    /// reached takes the time, not the client.
+    begun: bool,
     sleep: Pin<Box<Sleep>>,
     state: Arc<BodyState>,
     finished: bool,
@@ -236,6 +240,7 @@ impl GuardedBody {
             seen: 0,
             started: now,
             last: now,
+            begun: false,
             sleep: Box::pin(tokio::time::sleep_until(now)),
             state,
             finished: false,
@@ -273,6 +278,14 @@ impl http_body::Body for GuardedBody {
         if self.finished {
             return Poll::Ready(None);
         }
+        if !self.begun {
+            self.begun = true;
+            let now = tokio::time::Instant::now();
+            (self.started, self.last) = (now, now);
+            self.state.progressed();
+            let d = self.deadline();
+            self.sleep.as_mut().reset(d);
+        }
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(d) = frame.data_ref() {
@@ -285,6 +298,12 @@ impl http_body::Body for GuardedBody {
                 self.state.progressed();
                 let d = self.deadline();
                 self.sleep.as_mut().reset(d);
+                // Who reads it stops here, without asking for the end.
+                if (self.inner.is_end_stream() || self.inner.size_hint().exact() == Some(0))
+                    && self.state.get() == BodyEnd::Sending
+                {
+                    self.state.set(BodyEnd::Done);
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => {
@@ -294,7 +313,9 @@ impl http_body::Body for GuardedBody {
             }
             Poll::Ready(None) => {
                 self.finished = true;
-                self.state.set(BodyEnd::Done);
+                if self.state.get() == BodyEnd::Sending {
+                    self.state.set(BodyEnd::Done);
+                }
                 Poll::Ready(None)
             }
             Poll::Pending => match self.sleep.as_mut().poll(cx) {

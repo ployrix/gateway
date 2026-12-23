@@ -21,10 +21,10 @@ mod picker;
 mod table;
 use ployrix_gateway_admin::topology;
 
+use crate::terminal_input;
 use build::{MwKind, Scope, rf};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use http::Method;
 use ployrix_gateway_admin::cli::{Change, diff};
@@ -8717,6 +8717,16 @@ fn watch_signals() -> Result<(), String> {
                     seen += 1;
                     STOP_CODE.store(code, Ordering::SeqCst);
                     STOP.store(true, Ordering::SeqCst);
+                    if code == 129 {
+                        // The terminal is gone. Should the program be inside
+                        // a read of it just then, which never returns, it
+                        // ends here.
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_secs(3));
+                            editor::remove_open_dirs();
+                            std::process::exit(129);
+                        });
+                    }
                     if seen > 1 {
                         // `exit` runs no destructors: the editor's private
                         // folder (the document being edited) goes first.
@@ -8860,11 +8870,11 @@ fn run(client: Client, label: String) -> Result<(), String> {
             // idle: an answer is drawn within 20 ms, and an idle screen
             // wakes four times a second.
             let wait = if app.outstanding > 0 { 20 } else { 250 };
-            if event::poll(Duration::from_millis(wait)).map_err(|e| e.to_string())? {
+            if terminal_input::poll(Duration::from_millis(wait)).map_err(|e| e.to_string())? {
                 // Everything already queued is handled before the next
                 // frame (a paste, a burst of wheel turns, a drag).
                 loop {
-                    let quit = match event::read().map_err(|e| e.to_string())? {
+                    let quit = match terminal_input::read().map_err(|e| e.to_string())? {
                         Event::Key(k) => app.key(k),
                         // Mouse moves without a button change nothing.
                         Event::Mouse(m) if m.kind == MouseEventKind::Moved => false,
@@ -8879,7 +8889,7 @@ fn run(client: Client, label: String) -> Result<(), String> {
                     if quit {
                         return Ok(());
                     }
-                    if !event::poll(Duration::ZERO).map_err(|e| e.to_string())? {
+                    if !terminal_input::poll(Duration::ZERO).map_err(|e| e.to_string())? {
                         break;
                     }
                 }

@@ -542,7 +542,7 @@ fn parameter(pair: &str, out: &mut Vec<u8>) {
 
 /// The bytes of a form-encoded name or value. A `%` without two hex digits
 /// stands for itself.
-fn decoded(s: &str) -> impl Iterator<Item = u8> + '_ {
+pub(crate) fn decoded(s: &str) -> impl Iterator<Item = u8> + '_ {
     let mut rest = s.as_bytes();
     std::iter::from_fn(move || {
         let (&first, after) = rest.split_first()?;

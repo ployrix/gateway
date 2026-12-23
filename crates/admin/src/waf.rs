@@ -169,7 +169,8 @@ fn dial(a: &TargetAddress) -> Option<String> {
     match a {
         TargetAddress::Ip(s) => Some(s.to_string()),
         TargetAddress::Name { host, port } => Some(format!("{host}:{port}")),
-        TargetAddress::Unix(_) => None,
+        // Refused for a route with a WAF.
+        TargetAddress::Unix(_) | TargetAddress::Https(_) => None,
     }
 }
 
@@ -655,7 +656,7 @@ async fn health_answers(e: &ployrix_gateway_config::WafEndpoint) -> bool {
                 .await
                 .ok()?
                 .collect(),
-            TargetAddress::Unix(_) => return None,
+            TargetAddress::Unix(_) | TargetAddress::Https(_) => return None,
         };
         let addr = *addrs.first()?;
         let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;

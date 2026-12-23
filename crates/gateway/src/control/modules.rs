@@ -259,7 +259,6 @@ impl Gateway {
             }
             ModuleId::LoadBalancing => {
                 f.tasks = st.health.checker_tasks();
-                f.clients = usize::from(st.health.has_client());
             }
             ModuleId::HttpCache => {
                 #[cfg(feature = "cache")]

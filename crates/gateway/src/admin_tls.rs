@@ -137,9 +137,13 @@ pub async fn serve(
     gateway: Arc<crate::control::Gateway>,
     token: Option<crate::admin::AdminToken>,
 ) {
+    let places = crate::admin::Places::new();
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let Some(place) = places.take(Some(peer.ip())) else {
             continue;
         };
         let acceptor = tokio_rustls::TlsAcceptor::from(tls.config());
@@ -147,7 +151,8 @@ pub async fn serve(
         tokio::spawn(async move {
             match tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(stream)).await {
                 Ok(Ok(s)) => {
-                    crate::admin::connection(s, gw, token, crate::admin::Channel::MutualTls).await
+                    crate::admin::connection(s, gw, token, crate::admin::Channel::MutualTls, place)
+                        .await
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(peer = %peer, error = %e, "admin API: TLS handshake refused");

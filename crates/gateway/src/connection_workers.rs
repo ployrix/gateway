@@ -82,33 +82,33 @@ impl Workers {
     }
 
     /// Serves an accepted connection: on the next worker in turn, or, with
-    /// no workers, on the current runtime. The socket moves to the worker's
-    /// own event loop.
-    pub(crate) fn serve<F, Fut>(&self, stream: TcpStream, serve: F)
+    /// no workers, on the current runtime. The socket joins the event loop
+    /// of the one that serves it.
+    pub(crate) fn serve<F, Fut>(&self, stream: std::net::TcpStream, serve: F)
     where
         F: FnOnce(TcpStream) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let Some(handles) = self.handles.get() else {
-            tokio::spawn(serve(stream));
-            return;
-        };
-        let stream = match stream.into_std() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!(error = %e, "connection could not leave the accepting event loop, closed");
-                return;
-            }
-        };
-        let at = self.next.fetch_add(1, Ordering::Relaxed) % handles.len();
-        handles[at].spawn(async move {
-            match TcpStream::from_std(stream) {
+        let serving = async move {
+            match stream
+                .set_nonblocking(true)
+                .and_then(|()| TcpStream::from_std(stream))
+            {
                 Ok(stream) => serve(stream).await,
                 Err(e) => {
-                    tracing::debug!(error = %e, "connection could not join a worker's event loop, closed");
+                    tracing::debug!(error = %e, "connection could not join an event loop, closed");
                 }
             }
-        });
+        };
+        match self.handles.get() {
+            Some(handles) => {
+                let at = self.next.fetch_add(1, Ordering::Relaxed) % handles.len();
+                handles[at].spawn(serving);
+            }
+            None => {
+                tokio::spawn(serving);
+            }
+        }
     }
 }
 
@@ -125,6 +125,7 @@ mod tests {
         let mut client = TcpStream::connect(addr).await.expect("connect");
         let (stream, _) = listener.accept().await.expect("accept");
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = stream.into_std().expect("a plain socket");
         workers.serve(stream, move |mut s| async move {
             let name = std::thread::current().name().unwrap_or("").to_owned();
             let mut buf = [0u8; 4];

@@ -19,7 +19,7 @@ Bir şey çalışmadığında bu sayfayı kullanın. Belirtiyi uyan bölümde bu
 | `%3B`, `%2F`, `%5C`, `%61` gibi yazımlar, `.` veya `..` segmentleri olan path için `400` | Gateway iki şekilde okunabilecek path'leri reddeder. | Düz yazımı isteyin. Bkz. [Yönlendirme](/tr/configure/routing/#gateway-pathleri-nasıl-okur). |
 | Belirsiz host için `400` | Adres ile `Host` başlığı uyuşmuyor ya da host geçerli bir ad değil. | İstemciyi düzeltin. |
 | `CONNECT` veya `TRACE` için `405` | Gateway bu method'ları asla iletmez. | Başka method kullanın. |
-| `408` | İstemci isteğini göndermekte çok yavaştı. | [Sınırlar](/tr/configure/limits/) sayfasında `request_header_timeout_ms`'e bakın. |
+| `408` | İstemci istek gövdesini göndermekte çok yavaştı. | [Sınırlar](/tr/configure/limits/) sayfasında `request_body_idle_timeout_ms`, `min_request_body_rate` ve `request_body_timeout_ms`'e bakın. |
 | `414` | Adres (URI) çok uzun. Sınır sabittir. | URL'yi kısaltın. |
 | `421` | TLS'te host, bağlantının SNI'sine ait sertifikaya uymuyor. | Bağlantı için doğru host adını kullanın. |
 | `429` | Bir hız sınırı ya da giriş koruması isteği reddetti. | `rate_limit`, `login_guard` ve istemci adresini kontrol edin ([Rotayı hız sınırına alma](/tr/guides/rate-limit/)). |

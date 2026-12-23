@@ -71,6 +71,20 @@ export function addressProblem(a: string): string | null {
   return isDnsName(host) && host === host.toLowerCase() ? null : `'${host}' is not a valid lower-case host name or IP address.`;
 }
 
+/** Whether a target is reached over TLS. */
+export const isHttpsTarget = (a: string): boolean => a.trim().toLowerCase().startsWith('https://');
+
+/** An upstream target: `host:port`, `https://host[:port]` (443 when left out) or `unix:/path`. */
+export function targetProblem(a: string): string | null {
+  if (a.startsWith('unix:')) return a.startsWith('unix:/') ? null : 'Use unix: and an absolute path, for example unix:/run/app.sock.';
+  if (a.startsWith('http://')) return 'Leave out http://: write host:port.';
+  if (!a.startsWith('https://')) return addressProblem(a);
+  const rest = a.slice('https://'.length).replace(/\/$/, '');
+  if (!rest) return 'Use https://host or https://host:port.';
+  if (/[/?#@]/.test(rest)) return 'Only a host and a port after https://, without a path or a user name.';
+  return addressProblem(/:\d+$/.test(rest) && !/^\[[^\]]*$/.test(rest) ? rest : `${rest}:443`);
+}
+
 /** Listener address: an IP socket address (no names). */
 export function socketProblem(a: string): string | null {
   const p = addressProblem(a);
@@ -197,21 +211,60 @@ export function validateRoute(f: RouteForm, ctx: { otherIds: string[]; listeners
   return e;
 }
 
+/** The filled-in lines of a text field. */
+export const lines = (text: string): string[] =>
+  text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l !== '');
+
+/** The keys of consistent hash that need a name. */
+export const HASH_NAMED: ReadonlySet<string> = new Set(['header', 'cookie', 'query']);
+
 export interface UpstreamForm {
   id: string;
   tenant: string;
   targets: { address: string; weight: string }[];
   balancing: string;
+  /** What consistent hash goes by, and the name of the header, cookie or parameter. */
+  hash_by: string;
+  hash_name: string;
   /** Visitors stay on a target by cookie (`sticky`). */
   sticky_on: boolean;
   sticky_cookie: string;
   /** Seconds; empty: until the browser is closed. */
   sticky_age: string;
+  /** How `https://` targets are recognized (`tls`); used only when there are some. */
+  tls_name: string;
+  tls_ca: string;
+  /** `sha256:` fingerprints, one per line. */
+  tls_pins: string;
+  tls_cert: string;
+  tls_key: string;
   hc_enabled: boolean;
   hc_path: string;
   hc_interval_ms: string;
+  /** Statuses of a healthy answer (`200`, `2xx, 401`); empty: 200 to 399. */
+  hc_status: string;
+  /** Text a healthy answer contains; empty: any. */
+  hc_body: string;
 }
-export type UpstreamErrors = Errors<'id' | 'tenant' | 'targets' | 'sticky_cookie' | 'sticky_age' | 'hc_path' | 'hc_interval_ms'> & { target?: Record<number, string> };
+export type UpstreamErrors = Errors<'id' | 'tenant' | 'targets' | 'tls_name' | 'tls_ca' | 'tls_pins' | 'tls_cert' | 'tls_key' | 'sticky_cookie' | 'sticky_age' | 'hash_name' | 'hc_path' | 'hc_interval_ms' | 'hc_status' | 'hc_body'> & { target?: Record<number, string> };
+
+/** A list of statuses, classes and ranges as the gateway reads it. */
+function statusesProblem(text: string): string | null {
+  const parts = text.split(',').map((p) => p.trim());
+  if (parts.length > 16) return 'At most 16.';
+  const ok = (p: string): boolean => {
+    if (/^[2-5]xx$/.test(p)) return true;
+    const m = /^(\d{3})(?:\s*-\s*(\d{3}))?$/.exec(p);
+    if (!m) return false;
+    const lo = Number(m[1]);
+    const hi = Number(m[2] ?? m[1]);
+    return lo >= 200 && lo <= hi && hi <= 599;
+  };
+  return parts.every(ok) ? null : 'Statuses such as 200, 2xx or 200-299, separated by commas.';
+}
 
 export function validateUpstream(f: UpstreamForm, ctx: { otherIds: string[] }): UpstreamErrors {
   const e: UpstreamErrors = {};
@@ -219,14 +272,36 @@ export function validateUpstream(f: UpstreamForm, ctx: { otherIds: string[] }): 
   set(e, 'tenant', f.tenant.trim() ? null : 'Required.');
   if (f.targets.length === 0) e.targets = 'Add at least one target.';
   const per: Record<number, string> = {};
+  const https = f.targets.some((t) => isHttpsTarget(t.address));
   f.targets.forEach((t, i) => {
-    const p = addressProblem(t.address.trim());
+    const p = targetProblem(t.address.trim()) ?? (https && !isHttpsTarget(t.address) ? 'Other targets are https://: all of them must be, or none.' : null);
     const w = t.weight.trim() === '' ? null : Number.isInteger(Number(t.weight)) && Number(t.weight) >= 1 && Number(t.weight) <= 1000 ? null : 'Weight is a whole number from 1 to 1000.';
     const dup = f.targets.findIndex((o) => o.address.trim() === t.address.trim()) !== i ? 'Listed twice.' : null;
     const msg = p ?? w ?? dup;
     if (msg) per[i] = msg;
   });
   if (Object.keys(per).length) e.target = per;
+  if (https) {
+    const name = f.tls_name.trim();
+    if (name !== '' && !isDnsName(name) && !IPV4.test(name) && !isIpv6(name)) e.tls_name = 'A host name or an IP address, without a port.';
+    const ca = f.tls_ca;
+    if (ca.includes('PRIVATE KEY-----')) e.tls_ca = "This holds a private key. Paste only the authority's certificate.";
+    else if (ca.trim() !== '' && !ca.includes('-----BEGIN CERTIFICATE-----')) e.tls_ca = 'Paste a PEM certificate (-----BEGIN CERTIFICATE-----).';
+    const pins = lines(f.tls_pins);
+    if (pins.length > 16) e.tls_pins = 'At most 16.';
+    else if (pins.some((p) => !/^sha256:[0-9a-fA-F]{64}$/.test(p))) e.tls_pins = 'Each line is sha256: and 64 hex digits, without colons between them.';
+    else if (pins.length && ca.trim() !== '') e.tls_pins = 'Fingerprints decide alone: clear these or the authority.';
+    const cert = f.tls_cert.trim();
+    const key = f.tls_key.trim();
+    if (cert || key) {
+      set(e, 'tls_cert', absolutePathProblem(cert));
+      set(e, 'tls_key', absolutePathProblem(key));
+    }
+  }
+  if (f.balancing === 'consistent_hash' && HASH_NAMED.has(f.hash_by)) {
+    const n = f.hash_name.trim();
+    if (f.hash_by === 'query' ? n === '' || n.length > 64 : !/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$/.test(n)) e.hash_name = "1 to 64 letters, digits, '-', '_' or '.'.";
+  }
   if (f.sticky_on) {
     const c = f.sticky_cookie.trim();
     if (c !== '' && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$/.test(c)) e.sticky_cookie = "1 to 64 letters, digits, '-', '_' or '.'.";
@@ -237,6 +312,8 @@ export function validateUpstream(f: UpstreamForm, ctx: { otherIds: string[] }): 
     set(e, 'hc_path', pathPrefixProblem(f.hc_path));
     const n = Number(f.hc_interval_ms);
     if (f.hc_interval_ms.trim() !== '' && !(Number.isInteger(n) && n >= 100)) e.hc_interval_ms = 'Milliseconds, at least 100.';
+    if (f.hc_status.trim() !== '') set(e, 'hc_status', statusesProblem(f.hc_status));
+    if (new TextEncoder().encode(f.hc_body).length > 256) e.hc_body = 'At most 256 bytes.';
   }
   return e;
 }
@@ -299,7 +376,7 @@ export function validateSite(f: SiteForm, ctx: { listeners: string[]; usedHosts:
   if (f.targets.length === 0) e.targets = 'Add at least one target address.';
   else {
     for (const t of f.targets) {
-      const p = addressProblem(t);
+      const p = targetProblem(t);
       if (p) {
         e.targets = `${t}: ${p}`;
         break;

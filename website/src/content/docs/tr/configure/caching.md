@@ -40,7 +40,7 @@ Bu ne yapar:
 
 | Alan | Varsayılan | Anlamı | Yanlış ayarlanırsa |
 |---|---|---|---|
-| `memory_bytes` | 67108864 (64 MiB) | Saklanan cevaplar için bellek. | Çok büyükse sunucu takas alanına (swap) düşer. Çok küçükse az şey tutulur. |
+| `memory_bytes` | 67108864 (64 MiB) | Saklanan cevaplar için bellek. Dolduğunda önce yalnızca bir kez istenmiş sayfalar silinir; bir tarayıcı bot, çok istenen sayfaları dışarı atamaz. | Çok büyükse sunucu takas alanına (swap) düşer. Çok küçükse az şey tutulur. |
 | `max_object_bytes` | 8388608 (8 MiB) | Daha büyük bir cevap saklanmadan geçer. | |
 | `disk` | kapalı | `path` ve `max_bytes` içeren bir nesne: diskte, yeniden başlatmalardan sağ çıkan ikinci bir katman. | Dolu ya da yazılamayan bir disk. |
 

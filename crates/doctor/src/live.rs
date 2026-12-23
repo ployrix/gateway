@@ -3,7 +3,7 @@
 //! fetches them; this module only reads the JSON).
 
 use crate::finding::{Finding, Severity};
-use ployrix_gateway_config::{GatewayConfig, TargetAddress};
+use ployrix_gateway_config::GatewayConfig;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -128,10 +128,8 @@ fn unresolved(status: &Value, cfg: &GatewayConfig) -> Vec<Finding> {
         let names: BTreeSet<String> = u
             .targets
             .iter()
-            .filter_map(|t| match &t.address {
-                TargetAddress::Name { host, port } => Some(format!("{host}:{port}")),
-                _ => None,
-            })
+            .filter_map(|t| t.address.dns_name())
+            .map(|(host, port)| format!("{host}:{port}"))
             .collect();
         if names.is_empty() {
             continue;

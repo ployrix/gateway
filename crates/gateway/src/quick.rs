@@ -177,16 +177,11 @@ pub fn parse_site(spec: &str) -> Result<Site, String> {
 }
 
 fn parse_target(spec: &str, t: &str) -> Result<String, String> {
-    if t.starts_with("unix:") {
+    if t.starts_with("unix:") || t.starts_with("https://") {
         return t
             .parse::<ployrix_gateway_config::TargetAddress>()
             .map(|a| a.to_string())
             .map_err(|why| format!("--proxy {spec:?}: {why}"));
-    }
-    if t.starts_with("https://") {
-        return Err(format!(
-            "--proxy {spec:?}: {t}: the gateway speaks plain HTTP to backends; give http://host:port or host:port"
-        ));
     }
     let t = t.strip_prefix("http://").unwrap_or(t);
     let t = t.strip_suffix('/').unwrap_or(t);
@@ -503,6 +498,15 @@ mod tests {
     }
 
     #[test]
+    fn an_application_behind_tls_is_a_target() {
+        let doc = document(&opts(&["example.com=https://app.internal:8443"])).unwrap();
+        assert_eq!(
+            doc["upstreams"][0]["targets"][0]["address"],
+            "https://app.internal:8443"
+        );
+    }
+
+    #[test]
     fn localhost_targets_use_the_ipv4_loopback() {
         let site = parse_site("example.com=localhost:8080").unwrap();
         assert_eq!(site.targets, ["127.0.0.1:8080"]);
@@ -514,7 +518,7 @@ mod tests {
             ("example.com", "expected <from>=<to>"),
             ("example.com=", "nothing after '='"),
             ("example.com=10.0.0.5", "has no port"),
-            ("example.com=https://10.0.0.5:443", "plain HTTP to backends"),
+            ("example.com=https://10.0.0.5/app", "without a path"),
             ("example.com/api=8080", "a path in <from>"),
             ("*.example.com=8080", "wildcard names"),
             ("10.0.0.1=8080", "is an address"),

@@ -82,9 +82,12 @@ Set these under the top-level `limits` object. They apply to the whole gateway.
 | `max_connections_per_client` | `256` | Open connections of one client (IPv4 address or IPv6 /64). `0` turns it off. | The connection is closed at once. |
 | `max_requests_per_client` | off | Requests in flight per client. | `429` |
 | `max_request_body_bytes` | 104857600 (100 MiB) | Largest request body. | `413` |
-| `request_header_timeout_ms` | `10000` | Time allowed to send request headers. | `408` |
+| `request_body_idle_timeout_ms` | `30000` | Longest wait for the next piece of a request body. | `408` |
+| `min_request_body_rate` | `1024` | Slowest average body rate in bytes per second, after the first 10 s. `0` turns it off. | `408` |
+| `request_body_timeout_ms` | `600000` | Longest a whole request body may take. | `408` |
+| `request_header_timeout_ms` | `10000` | Time for a whole request head. | The connection closes. |
 | `max_request_headers` | `100` | Header count (8 to 1,000). | The request is refused. |
-| `idle_connection_timeout_ms` | `75000` | An idle client connection is closed after this. | The connection closes. |
+| `idle_connection_timeout_ms` | `75000` | An idle client connection is closed after this. Keep it longer than the idle timeout of a load balancer in front (often 60 s). | The connection closes. |
 | `max_request_head_bytes` | none: about 417,000 bytes for HTTP/1 | Largest request line plus headers (8,192 to 1,048,576). | `431` |
 
 If you raise `max_request_body_bytes` for uploads, every route accepts bigger bodies, not only the upload route. Prefer to raise it only as much as your biggest upload needs.

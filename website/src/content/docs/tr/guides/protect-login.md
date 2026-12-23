@@ -110,7 +110,7 @@ Giriş yapmamış ziyaretçi `auth.example.com` adresine gönderilir ve giriş y
 - `path` değerini `/outpost.goauthentik.io/auth/traefik` yapın, `X-authentik-username` ve `X-authentik-groups` gibi başlıkları listeleyin,
 - korunan host'a, Authentik upstream'ine giden ve `forward_auth` içermeyen, `"path_prefix": "/outpost.goauthentik.io"` olan ikinci bir route ekleyin. Giriş işlemi bu adrese döner.
 
-Gateway servisle düz HTTP üzerinden konuşur, bu yüzden servisi aynı makinede ya da özel bir ağda tutun. Servis çalışmıyorsa ziyaretçiler `503` alır, uygulamaya asla ulaşamaz.
+Servisi aynı makinede ya da özel bir ağda tutun veya upstream'ine [`https://` adresi](/tr/configure/upstreams/#uygulamaya-https-ile-bağlanma) verin. Servis çalışmıyorsa ziyaretçiler `503` alır, uygulamaya asla ulaşamaz.
 
 ## Gateway'in gerçek adresleri gördüğünden emin olun
 

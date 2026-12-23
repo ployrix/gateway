@@ -13,7 +13,7 @@ pub fn prepare(doc: &Value, id: &str, subject: &str) -> Result<(fix::Plan, Value
     let bytes = serde_json::to_vec(doc).map_err(|_| "Cannot read the gateway document")?;
     let cfg = GatewayConfig::from_json(&bytes).map_err(|_| "Invalid gateway document")?;
     let findings = match id {
-        "CFG-003" | "CFG-004" | "CFG-007" | "CFG-008" | "CFG-009" => {
+        "CFG-003" | "CFG-004" | "CFG-007" | "CFG-008" => {
             config::check(&cfg, "live document", &HostFacts::default())
         }
         "CFG-011" | "CFG-012" | "CFG-013" => check(&cfg),

@@ -13,6 +13,7 @@
 #                              X-Forwarded-*, security headers, explicit timeouts)
 #   tls-h1          Profile C: HTTPS TLS 1.3/1.2 -> HTTP/1.1 upstream (HTTP/1.1 client)
 #   tls-h2          Profile C: HTTPS TLS 1.3/1.2 -> HTTP/1.1 upstream (HTTP/2 client)
+#   tls-h2-256k     Profile C: the same with large answers (262,144 B)
 #   tls-short       Profile C: Short-lived HTTPS handshakes (`Connection: close`)
 #   security        Profile D: Security-enabled (per-IP rate limiter + security headers
 #                              + body size limit + strict path/host validation)
@@ -61,6 +62,14 @@ if [ ${#proxies[@]} -eq 0 ]; then
     *) proxies=(ployrix-gateway nginx traefik) ;;
   esac
 fi
+
+# What a proxy cannot do without a plugin is not measured.
+for p in "${proxies[@]}"; do
+  case "$profile/$p" in
+    security/caddy) echo "caddy has no rate limiter built in: not part of the security profile" >&2; exit 2 ;;
+    cache-hit/caddy | cache-hit/traefik) echo "$p has no response cache built in: not part of the cache-hit profile" >&2; exit 2 ;;
+  esac
+done
 
 TRAEFIK_IMAGE="${TRAEFIK_IMAGE:-traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2}"
 NGINX_IMAGE="${NGINX_IMAGE:-nginx:stable-alpine}"
@@ -116,7 +125,7 @@ fi
 # Generate ECDSA P-256 CA + leaf certificate when running TLS profiles.
 use_tls=0
 case "$profile" in
-  tls-h1|tls-h2|tls-short)
+  tls-h1|tls-h2|tls-h2-256k|tls-short)
     use_tls=1
     # As the invoking user: on a Linux host the folder is not writable by the
     # image's unprivileged account (Docker Desktop hides this).
@@ -154,6 +163,7 @@ case "$profile" in
   prod) req_path="/"; expect_bytes="13"; gw_access_flag="--access-log-file /tmp/access.log" ;;
   tls-h1) req_path="/"; expect_bytes="13"; proxy_port="8443"; lg_proto="h1" ;;
   tls-h2) req_path="/"; expect_bytes="13"; proxy_port="8443"; lg_proto="h2" ;;
+  tls-h2-256k) req_path="/256k"; expect_bytes="262144"; proxy_port="8443"; lg_proto="h2" ;;
   tls-short) req_path="/"; expect_bytes="13"; proxy_port="8443"; lg_proto="h1"; lg_close="1" ;;
   security) req_path="/"; expect_bytes="13" ;;
   cache-hit) req_path="/cached"; expect_bytes="64" ;;
@@ -359,7 +369,7 @@ http://bench.test:8000 {
 }
 CAD
       ;;
-    tls-h1|tls-h2|tls-short)
+    tls-h1|tls-h2|tls-h2-256k|tls-short)
       cat >"$work/gateway.json" <<JSON
 {"version":1,
  "limits":{"max_connections_per_client":0},

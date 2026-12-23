@@ -88,7 +88,10 @@ pub fn plan(doc: &Value, r: &Request) -> Result<Plan, String> {
         if !canary.iter().any(|t| t["address"] == *a) {
             canary.push(json!({"address": a, "weight": 1}));
             if r.percent > 0 {
-                notes.push(format!("target {a} added to upstream {}", r.upstream));
+                notes.push(format!(
+                    "target {a} added to upstream {}: it reaches its share within 30 seconds",
+                    r.upstream
+                ));
             }
         }
     }
@@ -154,11 +157,21 @@ pub fn plan(doc: &Value, r: &Request) -> Result<Plan, String> {
                 "least connections: the share is approximate (requests in flight are weighed)"
                     .into(),
             ),
+            Some("strict_round_robin") => {}
+            _ if up["targets"]
+                .as_array()
+                .is_some_and(|t| t.iter().all(|t| t["weight"] == up["targets"][0]["weight"])) =>
+            {
+                notes.push(
+                    "equal weights: a target that is clearly slower than the others, or answers with errors, gets less than its share (strict_round_robin gives every one the same)"
+                        .into(),
+                );
+            }
             _ => {}
         }
-        if up["health_check"].is_null() && up["passive_health"].is_null() {
+        if up["health_check"].is_null() {
             notes.push(
-                "no health check on this upstream: a failing canary keeps its share; add one before moving on".into(),
+                "no health check on this upstream: a canary that cannot be reached is skipped, one that answers with errors keeps its share; add one before moving on".into(),
             );
         }
     }

@@ -455,6 +455,7 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 UMask=0077
 ";
@@ -524,6 +525,8 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 LimitNOFILE=1048576
 ReadWritePaths={STATE_DIR}
+ProtectProc=invisible
+ProcSubset=pid
 {HARDENING}
 [Install]
 WantedBy=multi-user.target
@@ -1094,6 +1097,43 @@ mod tests {
         unit.lines()
             .filter_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
             .collect()
+    }
+
+    /// What the unit in `deploy/systemd` shuts off, the installer's does too.
+    #[test]
+    fn the_gateways_unit_is_as_confined_as_the_shipped_one() {
+        let shipped = include_str!("../../../deploy/systemd/ployrix-gateway.service");
+        let ours = gateway_unit(&Answers::default());
+        let keys = [
+            "NoNewPrivileges",
+            "ProtectSystem",
+            "ProtectHome",
+            "PrivateTmp",
+            "PrivateDevices",
+            "ProtectKernelTunables",
+            "ProtectKernelModules",
+            "ProtectKernelLogs",
+            "ProtectControlGroups",
+            "ProtectClock",
+            "ProtectHostname",
+            "ProtectProc",
+            "ProcSubset",
+            "RestrictNamespaces",
+            "RestrictRealtime",
+            "RestrictSUIDSGID",
+            "LockPersonality",
+            "MemoryDenyWriteExecute",
+            "SystemCallArchitectures",
+            "SystemCallFilter",
+            "SystemCallErrorNumber",
+            "CapabilityBoundingSet",
+            "UMask",
+        ];
+        for key in keys {
+            let want = directive(shipped, key);
+            assert!(!want.is_empty(), "{key} is gone from the shipped unit");
+            assert_eq!(directive(&ours, key), want, "{key}");
+        }
     }
 
     #[test]

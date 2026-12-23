@@ -1231,3 +1231,91 @@ async fn a_client_cannot_have_the_consumer_header_removed_as_hop_by_hop() {
     .await;
     assert!(out.contains("x-consumer-id: acme\n"), "{out}");
 }
+
+/// A copy of a request says neither who the client is nor how it proved it:
+/// not the consumer header the gateway sets, not the key, under a name of
+/// the route's own or in the query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mirror_gets_neither_the_key_nor_the_consumer() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let one = upstream("one").await;
+    let shadow = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let shadow_addr = shadow.local_addr().expect("address");
+    let copies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = copies.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = shadow.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match s.read_u8().await {
+                        Ok(b) => head.push(b),
+                        Err(_) => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                seen.lock().expect("lock").push(head);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    let mut copied = route(
+        "copied",
+        "copied.test",
+        json!({"api_key": {"header": "X-Key", "query_parameter": "api_key",
+                           "consumer_header": "X-Consumer-Id"}}),
+    );
+    copied["mirror"] = json!({"upstream": "shadow", "percent": 100, "include_query": true});
+    let mut d = doc(one.addr, Vec::new(), default_keys(), vec![copied]);
+    d["upstreams"].as_array_mut().expect("list").push(
+        json!({"id": "shadow", "tenant": "t", "targets": [{"address": shadow_addr.to_string()}]}),
+    );
+    let gw = Gateway::new(None);
+    gw.apply(config(d)).await.expect("valid configuration");
+    let c = HttpClient::new(gw.listener_addr("web").await.expect("listener"));
+    let by_query = format!("/headers?a=1&api_key={KEY_A}");
+    let page = format!("https://copied.test{by_query}");
+    for (path, headers) in [
+        ("/headers?a=1", vec![("x-key", KEY_A), ("referer", &page)]),
+        (by_query.as_str(), vec![("x-consumer-id", "forged")]),
+    ] {
+        let (code, body, _) = c
+            .send(
+                "copied.test",
+                http::Method::GET,
+                path,
+                Bytes::new(),
+                &headers,
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(body.contains("x-consumer-id: acme\n"), "{body}");
+    }
+    assert!(
+        eventually(Duration::from_secs(3), || copies
+            .lock()
+            .expect("lock")
+            .len()
+            == 2)
+        .await,
+        "both were copied"
+    );
+    for copy in copies.lock().expect("lock").iter() {
+        assert!(copy.starts_with("get /headers?a=1 http/1.1\r\n"), "{copy}");
+        for secret in [
+            "pgk_",
+            "x-key",
+            "x-consumer-id",
+            "acme",
+            "forged",
+            "referer",
+        ] {
+            assert!(!copy.contains(secret), "{secret} in {copy}");
+        }
+    }
+}

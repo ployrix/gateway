@@ -155,7 +155,7 @@ async fn the_module_list_needs_the_token_and_describes_every_module() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn disabling_load_balancing_stops_health_checks_and_their_client() {
+async fn disabling_load_balancing_stops_health_checks() {
     let (a1, a2) = (upstream("a1").await, upstream("a2").await);
     let (gw, a) = gateway_with_admin(None).await;
     let mut d = doc(a1.addr);
@@ -167,7 +167,6 @@ async fn disabling_load_balancing_stops_health_checks_and_their_client() {
     apply(&gw, d.clone()).await.expect("apply");
     let lb = module(&a, "load_balancing").await;
     assert_eq!(lb["runtime"]["tasks"], 2, "one checker per target: {lb}");
-    assert_eq!(lb["runtime"]["clients"], 1, "{lb}");
     assert_eq!(lb["health"]["status"], "ok", "{lb}");
     assert_eq!(lb["used_by_total"], 2, "{lb}");
 
@@ -196,7 +195,7 @@ async fn disabling_load_balancing_stops_health_checks_and_their_client() {
     assert_eq!(
         lb["runtime"],
         json!({"tasks": 0, "clients": 0, "storage": []}),
-        "no checker task and no check client: {lb}"
+        "no checker task: {lb}"
     );
     // Traffic still flows to the single target.
     let addr = gw.listener_addr("web").await.expect("addr");

@@ -52,6 +52,9 @@ Only containers with `ployrix.gateway.enable=true` are read. Every other `ployri
 | `tls` | `auto`: HTTPS with ACME when every host is a public name, else plain HTTP; `acme`; `file` (a certificate of `--config`); `off` | `auto` |
 | `priority` | -10000 to 10000 | 0 |
 | `network` | the Docker network to reach the container on | `--docker-network`, else its only network |
+| `scheme` | `https`: the container itself speaks TLS. Its certificate is checked, so it needs `server_name` or `pins` | `http` |
+| `server_name` | with `scheme=https`: the name its certificate is for, signed by an authority the system trusts | none |
+| `pins` | with `scheme=https`: comma-separated `sha256:<64 hex digits>` fingerprints of the only certificates accepted, for a self-signed one | none |
 | `health_path` | active health check path, e.g. `/healthz` | passive checks only |
 | `compress` | `true` | `false` |
 | `allow` | comma-separated IPs or CIDRs allowed in | everyone |

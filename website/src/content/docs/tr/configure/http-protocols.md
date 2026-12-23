@@ -27,7 +27,7 @@ HTTP/2 200
 
 ## Arka uçların konuştukları
 
-Bir upstream varsayılan olarak HTTP/1.1 konuşur ve orada WebSocket yükseltmeleri çalışır. gRPC sunucuları gibi TLS'siz HTTP/2 konuşan arka uçlar için `"protocol": "h2c"` ayarlayın. `h2c` upstream'leri yükseltmeleri desteklemez.
+Bir upstream varsayılan olarak HTTP/1.1 konuşur ve orada WebSocket yükseltmeleri çalışır. gRPC sunucuları gibi TLS'siz HTTP/2 konuşan arka uçlar için `"protocol": "h2c"`, bunu TLS üzerinden konuşanlar için `"protocol": "h2"` ayarlayın (`https://` target'lar). İkisi de yükseltmeleri desteklemez. Bkz. [Uygulamaya HTTPS ile bağlanma](/tr/configure/upstreams/#uygulamaya-https-ile-bağlanma).
 
 Tam bir örnek: tarayıcılara HTTP/2 ile HTTPS, normal bir arka uç ve bir gRPC arka ucu (sertifika dosyaları mevcut olmalıdır):
 
@@ -119,6 +119,6 @@ Böyle bir listener'daki bağlantılar bir TLS ClientHello ile başlamalıdır. 
 
 | Belirti | Olası neden |
 |---|---|
-| gRPC çağrıları başarısız oluyor | Upstream'de `"protocol": "h2c"` yok ya da arka uç TLS konuşuyor (`h2c` bunu desteklemez). |
+| gRPC çağrıları başarısız oluyor | Upstream'de `"protocol": "h2c"` yok ya da arka uç TLS konuşuyor: o zaman `"protocol": "h2"` ve `https://` target kullanın. |
 | HTTP/3 hiç kullanılmıyor | Derlemede özellik yok, `443/udp` kapalı ya da istemci henüz `Alt-Svc` görmedi. |
 | Bir TCP route'u reddediliyor | Listener'ının protokolü `tcp` değil ya da iki route aynı SNI adını istiyor. |

@@ -1288,18 +1288,18 @@ impl<'a> Translator<'a> {
                 })
                 .collect(),
             balancing: gc::Balancing::default(),
+            hash_by: gc::HashBy::default(),
             sticky: None,
             health_check: None,
-            passive_health: Some(gc::PassiveHealth {
-                max_failures: 5,
-                ejection_seconds: 30,
-            }),
+            // Built in where there is more than one endpoint.
+            passive_health: None,
             timeouts: gc::UpstreamTimeouts::default(),
             protocol: if h2c {
                 gc::UpstreamProtocol::H2c
             } else {
                 gc::UpstreamProtocol::Http1
             },
+            tls: None,
             fallback: None,
             limits: None,
         }))

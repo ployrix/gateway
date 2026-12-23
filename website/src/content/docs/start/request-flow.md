@@ -121,9 +121,9 @@ Only the access checks can be reordered (with `order`). The rest keep their plac
 For `forward`, the route names an [upstream](/start/concepts/#upstream-and-target). The gateway picks one target:
 
 - It skips targets that failed their health check.
-- It picks by the upstream's `balancing`: `round_robin` (default), `least_connections` or `consistent_hash`.
+- It picks by the upstream's `balancing`: `round_robin` (default), `least_connections`, `consistent_hash` or `strict_round_robin`.
 - It connects (waiting at most `connect_ms`, default 5 seconds), sends the request and waits for the response headers (at most `response_header_ms`, default 60 seconds).
-- If the target cannot be connected to, and the request has no body, the gateway tries one more target. A `retry` policy on the route allows more.
+- If the target cannot be connected to, the request goes to the next one: nothing of it was sent. A `retry` policy on the route covers other failures too.
 
 When something goes wrong at this step, the visitor sees:
 

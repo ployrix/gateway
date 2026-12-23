@@ -5,7 +5,8 @@
 use base64::Engine as _;
 use serde_json::Value;
 
-use super::{Action, Import, Location, Mw, Site, prefix_of};
+use super::{Action, Group, Import, Location, Mw, Site, prefix_of};
+use ployrix_gateway_config::HashBy;
 
 const MAX_DEPTH: usize = 16;
 
@@ -828,15 +829,61 @@ fn headers(h: &Value, ctx: &mut Ctx, imp: &mut Import) {
     }
 }
 
-fn proxy(h: &Value, ctx: &mut Ctx, imp: &mut Import) -> Option<Action> {
-    if h.pointer("/transport/tls").is_some() {
-        imp.skip(
-            ctx.at.clone(),
-            "reverse_proxy over TLS",
-            "the gateway does not speak TLS to backends",
-        );
-        return None;
+/// How `transport.tls` recognizes the backends. What cannot be taken over
+/// is reported: their certificates are then checked by the usual rules.
+fn backend_tls(t: &Value, at: &str, imp: &mut Import) -> ployrix_gateway_config::UpstreamTls {
+    let mut out = ployrix_gateway_config::UpstreamTls::default();
+    match t["server_name"].as_str() {
+        Some(n) if n.contains('{') => imp.skip(
+            at,
+            "tls server_name",
+            "names built from placeholders are not converted",
+        ),
+        Some(n) if !n.is_empty() => out.server_name = Some(n.to_owned()),
+        _ => {}
     }
+    // Authorities written into the configuration: DER in base64.
+    let inline = t["root_ca_pool"]
+        .as_array()
+        .or_else(|| t.pointer("/ca/trusted_ca_certs").and_then(Value::as_array));
+    if let Some(certs) = inline {
+        let pem: String = certs
+            .iter()
+            .filter_map(Value::as_str)
+            .map(super::pem_certificate)
+            .collect();
+        out.ca = (!pem.is_empty()).then_some(pem);
+    }
+    if t["insecure_skip_verify"] == true {
+        imp.skip(
+            at,
+            "tls_insecure_skip_verify",
+            "not converted: the gateway always checks the certificate; for a private or self-signed one set tls.ca or tls.pins on the upstream, or its requests fail",
+        );
+    }
+    for k in t.as_object().into_iter().flatten().map(|(k, _)| k.as_str()) {
+        let known = matches!(k, "server_name" | "root_ca_pool" | "insecure_skip_verify")
+            || (k == "ca" && out.ca.is_some());
+        if !known {
+            let trusts = k == "ca" || k.starts_with("root_ca");
+            imp.skip(
+                at,
+                format!("transport tls {k}"),
+                if trusts {
+                    "not converted: paste the authority's certificate into the upstream's tls.ca. Until then every authority this system knows is trusted instead of that one, and a certificate that only it signed fails"
+                } else {
+                    "set the upstream's tls block by hand (client_certificate)"
+                },
+            );
+        }
+    }
+    out
+}
+
+fn proxy(h: &Value, ctx: &mut Ctx, imp: &mut Import) -> Option<Action> {
+    let tls = h
+        .pointer("/transport/tls")
+        .map(|t| backend_tls(t, &ctx.at, imp));
     if h.get("dynamic_upstreams").is_some() {
         imp.skip(
             ctx.at.clone(),
@@ -856,53 +903,106 @@ fn proxy(h: &Value, ctx: &mut Ctx, imp: &mut Import) -> Option<Action> {
             );
             return None;
         }
-        let dial = dial
-            .strip_prefix("unix/")
-            .map_or_else(|| dial.to_owned(), |p| format!("unix:{p}"));
+        let dial = match dial.strip_prefix("unix/") {
+            Some(_) if tls.is_some() => {
+                imp.skip(
+                    ctx.at.clone(),
+                    dial,
+                    "TLS over a Unix socket is not converted",
+                );
+                return None;
+            }
+            Some(p) => format!("unix:{p}"),
+            None if tls.is_some() => format!("https://{dial}"),
+            None => dial.to_owned(),
+        };
         targets.push((dial, 1));
     }
-    for k in ["health_checks", "load_balancing"] {
-        if let Some(cfg) = h.get(k) {
-            if k == "load_balancing" {
-                if let Some(p) = cfg
-                    .pointer("/selection_policy/policy")
-                    .and_then(Value::as_str)
-                    && !matches!(
-                        p,
-                        "round_robin"
-                            | "random"
-                            | "least_conn"
-                            | "ip_hash"
-                            | "client_ip_hash"
-                            | "cookie"
-                    )
-                {
-                    imp.skip(
-                        ctx.at.clone(),
-                        format!("lb_policy {p}"),
-                        "round robin is used",
-                    );
-                }
-                continue;
-            }
-            imp.skip(ctx.at.clone(), k, "set this on the upstream by hand");
-        }
+    let health_check = h
+        .pointer("/health_checks/active")
+        .and_then(|c| health_check(c, ctx, imp));
+    if h.pointer("/health_checks/passive").is_some() {
+        imp.default_applies(ctx.at.clone(), "health_checks.passive");
     }
-    let balancing = match h
-        .pointer("/load_balancing/selection_policy/policy")
-        .and_then(Value::as_str)
-    {
+    let mut hash_by = HashBy::Client;
+    let selection = h.pointer("/load_balancing/selection_policy");
+    let named = |k: &str| {
+        let n = selection.and_then(|p| p[k].as_str()).unwrap_or_default();
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+        ((1..=64).contains(&n.len()) && n.bytes().all(plain)).then(|| n.to_owned())
+    };
+    let policy = selection.and_then(|p| p["policy"].as_str());
+    let balancing = match policy {
         Some("least_conn") => Some("least_connections"),
         Some("ip_hash" | "client_ip_hash") => Some("consistent_hash"),
-        _ => None,
+        Some(p @ ("uri_hash" | "header" | "query")) => {
+            let by = match p {
+                "uri_hash" => Some(HashBy::Uri),
+                "header" => named("field").map(HashBy::Header),
+                _ => named("key").map(HashBy::Query),
+            };
+            match by {
+                Some(by) => hash_by = by,
+                None => imp.skip(
+                    ctx.at.clone(),
+                    format!("lb_policy {p}"),
+                    "hashing uses the client address, not this key",
+                ),
+            }
+            Some("consistent_hash")
+        }
+        Some("weighted_round_robin") => {
+            let weights = selection.and_then(|p| p["weights"].as_array());
+            for (t, w) in targets.iter_mut().zip(weights.into_iter().flatten()) {
+                match w.as_u64().and_then(|w| u32::try_from(w).ok()) {
+                    Some(w) => t.1 = w,
+                    None => imp.skip(
+                        ctx.at.clone(),
+                        "lb_policy weighted_round_robin",
+                        "a weight that is no number is 1",
+                    ),
+                }
+            }
+            // Caddy sends nothing to a target of weight 0.
+            if targets.iter().any(|t| t.1 > 0) {
+                targets.retain(|t| t.1 > 0);
+            } else {
+                for t in &mut targets {
+                    t.1 = 1;
+                }
+                imp.skip(
+                    ctx.at.clone(),
+                    "lb_policy weighted_round_robin",
+                    "every target has weight 0: they get weight 1",
+                );
+            }
+            None
+        }
+        Some("round_robin" | "random" | "cookie") | None => None,
+        Some(p) => {
+            imp.skip(
+                ctx.at.clone(),
+                format!("lb_policy {p}"),
+                "round robin is used",
+            );
+            None
+        }
     };
     // The cookie policy's `max_age` is in nanoseconds.
-    let policy = h.pointer("/load_balancing/selection_policy");
-    let sticky = policy.filter(|p| p["policy"] == "cookie").map(|p| {
+    let sticky = selection.filter(|p| p["policy"] == "cookie").map(|p| {
         let age = p["max_age"].as_u64().map(|n| n / 1_000_000_000);
         super::sticky(p["name"].as_str(), age)
     });
-    let group = imp.group_with(targets, balancing, sticky);
+    let tls = tls.filter(|t| *t != ployrix_gateway_config::UpstreamTls::default());
+    let group = imp.group_with(Group {
+        targets,
+        balancing,
+        sticky,
+        tls,
+        hash_by,
+        health_check,
+        ..Group::default()
+    });
     for (k, vals) in h
         .pointer("/headers/request/set")
         .and_then(Value::as_object)
@@ -926,6 +1026,78 @@ fn proxy(h: &Value, ctx: &mut Ctx, imp: &mut Import) -> Option<Action> {
     }
     let rewrite = (ctx.strip && ctx.prefix != "/").then(|| "/".to_owned());
     Some(Action::Proxy { group, rewrite })
+}
+
+/// An active health check. What cannot be taken over is reported.
+fn health_check(
+    c: &Value,
+    ctx: &Ctx,
+    imp: &mut Import,
+) -> Option<ployrix_gateway_config::HealthCheck> {
+    // Durations are in nanoseconds.
+    let ms = |k: &str| c[k].as_u64().map(|n| n / 1_000_000);
+    let path = c["uri"].as_str().or_else(|| c["path"].as_str());
+    let own_way = c.get("upstream").is_some() || c["method"].as_str().is_some_and(|m| m != "GET");
+    let check = path.filter(|_| !own_way).and_then(|p| {
+        let (interval, timeout) = (ms("interval"), ms("timeout"));
+        super::health_check(
+            p,
+            Some(interval.unwrap_or(30_000)),
+            Some(timeout.unwrap_or(5_000)),
+        )
+    });
+    let Some(mut check) = check else {
+        imp.skip(
+            ctx.at.clone(),
+            "health_checks",
+            "set this on the upstream by hand",
+        );
+        return None;
+    };
+    check.port = c["port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0);
+    let count = |k: &str| c[k].as_u64().filter(|n| *n > 0).map(|n| n.min(100) as u32);
+    check.healthy_threshold = count("passes").unwrap_or(check.healthy_threshold);
+    check.unhealthy_threshold = count("fails").unwrap_or(check.unhealthy_threshold);
+    // One digit is a class: 2 is every 2xx.
+    check.expect_status = match c["expect_status"].as_u64() {
+        None | Some(0) => None,
+        Some(n @ 1..=5) => format!("{n}xx").parse().ok(),
+        Some(n) => n.to_string().parse().ok(),
+    };
+    if check.expect_status.is_none() && c["expect_status"].as_u64().is_some_and(|n| n > 0) {
+        imp.skip(ctx.at.clone(), "health_status", super::NO_SUCH_STATUS);
+    }
+    if let Some(text) = c["expect_body"].as_str().filter(|t| !t.is_empty()) {
+        let plain = !text.contains(|x| "\\.+*?()|[]{}^$".contains(x));
+        if plain && text.len() <= ployrix_gateway_config::MAX_EXPECT_BODY {
+            check.expect_body = Some(text.to_owned());
+        } else {
+            imp.skip(
+                ctx.at.clone(),
+                "health_body",
+                "a pattern: set a text the page has as expect_body by hand",
+            );
+        }
+    }
+    for (k, v) in c["headers"].as_object().into_iter().flatten() {
+        match v.as_array().and_then(|a| a.first()).and_then(Value::as_str) {
+            Some(host) if k.eq_ignore_ascii_case("host") => {
+                check.host = super::check_host(host);
+                if check.host.is_none() {
+                    imp.skip(ctx.at.clone(), "health_headers Host", super::NO_CHECK_HOST);
+                }
+            }
+            _ => imp.skip(
+                ctx.at.clone(),
+                format!("health_headers {k}"),
+                "checks send no headers of their own",
+            ),
+        }
+    }
+    Some(check)
 }
 
 #[cfg(test)]
@@ -959,6 +1131,53 @@ mod tests {
         {"match":[{"remote_ip":{"ranges":["10.0.0.0/8"]}}],"handle":[{"handler":"static_response","status_code":403}]}
       ]}],"terminal":true}
     ]}}}}}"#;
+
+    #[test]
+    fn backends_over_tls_keep_their_name_and_authority() {
+        let proxy = |tls: Value| {
+            let mut imp = Import::default();
+            let mut ctx = Ctx {
+                at: "route 1".into(),
+                hosts: Vec::new(),
+                prefix: "/".into(),
+                exact: false,
+                mw: Mw::default(),
+                strip: false,
+                root: None,
+                closed: None,
+                scopes: Vec::new(),
+            };
+            let h = serde_json::json!({"upstreams": [{"dial": "10.0.0.1:8443"}],
+                "transport": {"protocol": "http", "tls": tls}});
+            let done = super::proxy(&h, &mut ctx, &mut imp);
+            assert!(matches!(done, Some(Action::Proxy { .. })));
+            imp
+        };
+        let imp = proxy(serde_json::json!({}));
+        assert_eq!(imp.groups[0].targets[0].0, "https://10.0.0.1:8443");
+        assert_eq!(imp.groups[0].tls, None);
+        assert!(imp.skipped.is_empty(), "{:?}", imp.skipped);
+
+        let der = "QUJD".repeat(20);
+        for tls in [
+            serde_json::json!({"server_name": "app.internal", "root_ca_pool": [der]}),
+            serde_json::json!({"server_name": "app.internal",
+                "ca": {"provider": "inline", "trusted_ca_certs": [der]}}),
+        ] {
+            let imp = proxy(tls);
+            let tls = imp.groups[0].tls.clone().expect("tls");
+            assert_eq!(tls.server_name.as_deref(), Some("app.internal"));
+            let ca = tls.ca.expect("authority");
+            assert!(ca.starts_with("-----BEGIN CERTIFICATE-----\nQUJD"));
+            assert!(ca.lines().all(|l| l.len() <= 64), "{ca}");
+            assert!(imp.skipped.is_empty(), "{:?}", imp.skipped);
+        }
+
+        let imp = proxy(serde_json::json!({"insecure_skip_verify": true,
+            "server_name": "{http.request.host}", "root_ca_pem_files": ["/ca.pem"]}));
+        assert_eq!(imp.groups[0].tls, None);
+        assert_eq!(imp.skipped.len(), 3, "{:?}", imp.skipped);
+    }
 
     #[test]
     fn reads_adapted_caddyfile() {
@@ -1299,6 +1518,89 @@ mod tests {
         assert!(host_overlaps("*.example.com", "a.example.com"));
         assert!(!host_overlaps("a.b.example.com", "*.example.com"));
         assert!(!host_overlaps("example.com", "*.example.com"));
+    }
+
+    #[test]
+    fn keys_weights_and_health_checks_are_taken_over_or_reported() {
+        use serde_json::json;
+        let one = |extra: Value| {
+            let mut proxy = json!({"handler": "reverse_proxy",
+                "upstreams": [{"dial": "a:80"}, {"dial": "b:80"}]});
+            for (k, v) in extra.as_object().expect("an object") {
+                proxy[k] = v.clone();
+            }
+            let doc = json!({"apps": {"http": {"servers": {"s": {
+                "listen": [":80"], "routes": [{"match": [{"host": ["a.test"]}], "handle": [proxy]}]
+            }}}}});
+            let imp = read(&doc.to_string()).expect("read");
+            let report: Vec<_> = imp.skipped.iter().map(|s| s.what.clone()).collect();
+            (imp.groups[0].clone(), report)
+        };
+        let policy = |p: Value| one(json!({"load_balancing": {"selection_policy": p}}));
+        for (p, by) in [
+            (json!({"policy": "ip_hash"}), HashBy::Client),
+            (json!({"policy": "uri_hash"}), HashBy::Uri),
+            (
+                json!({"policy": "header", "field": "X-User"}),
+                HashBy::Header("X-User".into()),
+            ),
+            (
+                json!({"policy": "query", "key": "id"}),
+                HashBy::Query("id".into()),
+            ),
+        ] {
+            let (g, report) = policy(p);
+            assert_eq!((g.balancing, g.hash_by), (Some("consistent_hash"), by));
+            assert!(report.is_empty(), "{report:?}");
+        }
+        let (g, _) = policy(json!({"policy": "weighted_round_robin", "weights": [3, 1]}));
+        assert_eq!(g.targets, [("a:80".to_owned(), 3), ("b:80".to_owned(), 1)]);
+        // A target of weight 0 gets nothing there, so nothing here.
+        let (g, report) = policy(json!({"policy": "weighted_round_robin", "weights": [0, 2]}));
+        assert_eq!(g.targets, [("b:80".to_owned(), 2)]);
+        assert!(report.is_empty(), "{report:?}");
+        let (g, report) = policy(json!({"policy": "weighted_round_robin", "weights": [0, 0]}));
+        assert_eq!(g.targets, [("a:80".to_owned(), 1), ("b:80".to_owned(), 1)]);
+        assert_eq!(report, ["lb_policy weighted_round_robin"]);
+        assert_eq!(policy(json!({"policy": "first"})).1, ["lb_policy first"]);
+
+        let check = |c: Value| one(json!({"health_checks": {"active": c}}));
+        let (g, report) = check(
+            json!({"uri": "/up", "port": 9000, "interval": 10_000_000_000u64,
+            "timeout": 500_000_000, "passes": 2, "fails": 3, "expect_status": 2,
+            "expect_body": "all well", "headers": {"Host": ["app.test"]}}),
+        );
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(
+            serde_json::to_value(g.health_check.expect("converted")).expect("json"),
+            json!({"path": "/up", "host": "app.test", "port": 9000, "interval_ms": 10_000,
+                   "timeout_ms": 500, "healthy_threshold": 2, "unhealthy_threshold": 3,
+                   "expect_status": "2xx", "expect_body": "all well"})
+        );
+        let (g, report) = check(
+            json!({"uri": "/up", "expect_status": 200, "expect_body": "^ok$",
+            "headers": {"X-A": ["b"]}}),
+        );
+        let c = g.health_check.expect("converted");
+        assert!(c.expect_body.is_none() && c.expect_status.is_some());
+        assert_eq!(report, ["health_body", "health_headers X-A"]);
+        let (g, report) = check(json!({"uri": "/up", "expect_status": 101,
+            "headers": {"Host": ["App.test:8080"]}}));
+        let c = g.health_check.expect("converted");
+        assert!(c.host.is_none() && c.expect_status.is_none());
+        assert_eq!(report, ["health_status", "health_headers Host"]);
+        let (g, _) = check(json!({"uri": "/up", "headers": {"Host": ["App.Test"]}}));
+        let host = g.health_check.expect("converted").host;
+        assert_eq!(host.as_deref(), Some("app.test"));
+        for by_hand in [
+            json!({"port": 1}),
+            json!({"uri": "/a?b"}),
+            json!({"uri": "/", "method": "HEAD"}),
+        ] {
+            let (g, report) = check(by_hand);
+            assert!(g.health_check.is_none());
+            assert_eq!(report, ["health_checks"]);
+        }
     }
 
     #[test]

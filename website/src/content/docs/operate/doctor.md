@@ -118,7 +118,7 @@ Doctor never asks anything. A CI job can run `ployrix-gateway-admin doctor --con
 | `CFG-001` | The document does not parse or validate. | Correct the fields named in the evidence. |
 | `CFG-003` | Overload protection is off on a public listener. | Set `"limits": {"protection": "standard"}` ([Limits](/configure/limits/)). |
 | `CFG-004` | HTTPS routes with no security header policy. | Add `"security_headers": {"profile": "standard"}` ([Security settings](/configure/security/)). |
-| `CFG-009` | An upstream with several targets and no health check. | Add `health_check` or `passive_health` ([Upstreams](/configure/upstreams/)). |
+| `CFG-009` | How failing targets of an upstream are skipped. | Nothing: it is built in. A `health_check` also notices a target that cannot serve yet ([Upstreams](/configure/upstreams/)). |
 | `TLS-001` | A certificate file is missing or holds no certificate (critical). When the file only cannot be read by the account Doctor runs as (the gateway's own `0600` files, for certificates imported through the panel), it is `unknown`, not a certificate problem. | Correct the path or the contents. For an `unknown` result run Doctor as the gateway's user or root; do not make the files readable by others. |
 | `TLS-002` | A certificate expired or expires soon. | Renew it. For ACME see `ACME-001`. |
 | `ACME-001` | An ACME certificate is failing. | Check DNS and port 80 ([HTTPS guide](/guides/https-lets-encrypt/)). |

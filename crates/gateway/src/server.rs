@@ -7,7 +7,6 @@ use crate::tls;
 use arc_swap::ArcSwap;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto;
 use ployrix_gateway_config::{Listener, ListenerProtocol};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -16,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, Interest};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio_rustls::TlsAcceptor;
@@ -110,6 +109,11 @@ pub struct BoundListener {
 /// backlog and trigger 1-second TCP SYN retransmission stalls.
 const TCP_LISTEN_BACKLOG: u32 = 4096;
 
+/// A quiet client connection is probed after this long, then every 15
+/// seconds; the system gives up after its own number of unanswered probes
+/// (Linux: 9, so a vanished client is gone after about three minutes).
+const CLIENT_KEEPALIVE: Duration = Duration::from_secs(60);
+
 impl BoundListener {
     pub async fn bind(spec: &Listener) -> std::io::Result<Self> {
         let sock = match spec.address {
@@ -118,6 +122,17 @@ impl BoundListener {
         };
         sock.set_reuseaddr(true)?;
         sock.bind(spec.address)?;
+        // A client that vanished (no FIN: power, NAT, network) is found and
+        // its places are freed, also where no idle timeout would do it: a
+        // tunnel, or `idle_connection_timeout_ms` at 0. Accepted sockets
+        // inherit it, so it costs nothing per connection.
+        socket2::SockRef::from(&sock).set_tcp_keepalive(
+            &socket2::TcpKeepalive::new()
+                .with_time(CLIENT_KEEPALIVE)
+                .with_interval(Duration::from_secs(15)),
+        )?;
+        // Linux hands this on to accepted sockets too.
+        sock.set_nodelay(true)?;
         let socket = sock.listen(TCP_LISTEN_BACKLOG)?;
         #[cfg(feature = "http3")]
         let udp = match spec.http3 {
@@ -226,8 +241,11 @@ pub fn start(
     tracing::info!(listener = %name, address = %local_addr, protocol = ?bound.spec.protocol, "listening");
     let h3_port = Arc::new(AtomicU16::new(0));
     let slots = crate::overload::Gate::new(max_connections as usize, 0, Duration::ZERO);
+    let socket = Accepting::new(bound.socket).map_err(|e| {
+        rustls::Error::General(format!("the listening socket cannot be waited on: {e}"))
+    })?;
     tokio::spawn(accept_loop(
-        bound.socket,
+        socket,
         name,
         acceptor,
         plane.clone(),
@@ -254,8 +272,38 @@ pub fn start(
     Ok(running)
 }
 
+/// A listening socket whose connections are not tied to the event loop
+/// that accepts them. `TcpListener` registers each one with its own loop,
+/// which the worker that is to serve it has to undo first: with a new
+/// connection for every request that was a seventh of all the work.
+///
+/// A `TcpStream` in name only: tokio is asked when the socket is ready, and
+/// nothing is read from it or written to it.
+struct Accepting(TcpStream);
+
+impl Accepting {
+    fn new(socket: TcpListener) -> std::io::Result<Self> {
+        let socket = std::os::fd::OwnedFd::from(socket.into_std()?);
+        TcpStream::from_std(socket.into()).map(Self)
+    }
+
+    /// The next connection. Its socket blocks until it is told not to.
+    async fn accept(&self) -> std::io::Result<(std::net::TcpStream, SocketAddr)> {
+        let (stream, peer) = self
+            .0
+            .async_io(Interest::READABLE, || {
+                socket2::SockRef::from(&self.0).accept()
+            })
+            .await?;
+        let peer = peer
+            .as_socket()
+            .ok_or_else(|| std::io::Error::other("a connection without an address"))?;
+        Ok((stream.into(), peer))
+    }
+}
+
 async fn accept_loop(
-    socket: TcpListener,
+    socket: Accepting,
     name: Arc<str>,
     acceptor: Option<TlsAcceptor>,
     plane: DataPlane,
@@ -285,16 +333,21 @@ async fn accept_loop(
         // connection is there: taken before, they would hold a place
         // another listener's waiting client needs, and a lowered limit
         // would still let one more in on a place taken under the old one.
+        // (A free place before a stop: this connection's request may be
+        // here already.)
         let permit = tokio::select! {
+            biased;
             p = slots.wait() => p,
             _ = stop.changed() => break,
             _ = draining.changed() => break,
         };
         let global = tokio::select! {
+            biased;
             p = plane.connections.wait() => p,
             _ = stop.changed() => break,
             _ = draining.changed() => break,
         };
+        #[cfg(not(target_os = "linux"))]
         let _ = stream.set_nodelay(true);
         let plane = plane.clone();
         let name = name.clone();
@@ -431,25 +484,97 @@ async fn serve_plain(
         peer_header: std::sync::OnceLock::new(),
         timers: std::sync::Mutex::new(Vec::new()),
     };
-    // Peek up to 4 bytes without consuming them from the socket buffer so
-    // HTTP/1.1 connections bypass `auto::Builder`'s `Rewind` + `Http2` enum
-    // overhead while fragmented or full `PRI ` (h2c prior knowledge) prefaces
-    // fall back seamlessly to `serve_http_auto`.
-    let mut magic = [0u8; 4];
+    // What the first bytes cannot be the HTTP/2 preface of (h2c with prior
+    // knowledge) is HTTP/1.1. One deadline from here to the end of the first
+    // head, whatever comes in between.
     let mut draining = plane.draining.clone();
-    let peek_timeout = Duration::from_millis(limits.request_header_timeout_ms);
-    let peeked = tokio::select! {
-        r = tokio::time::timeout(peek_timeout, stream.peek(&mut magic)) => r,
-        _ = draining.changed() => return,
+    let head_due =
+        tokio::time::Instant::now() + Duration::from_millis(limits.request_header_timeout_ms);
+    let mut first = bytes::BytesMut::new();
+    let read = tokio::select! {
+        // What has already arrived is served, also while draining.
+        biased;
+        r = tokio::time::timeout_at(head_due, crate::http1_server::read_first(&mut stream, &mut first)) => r,
+        () = stopped(&mut draining) => return,
     };
-    match peeked {
+    match read {
         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {}
-        Ok(Ok(n)) if magic[..n] != b"PRI "[..n] => {
-            serve_http_h1(stream, info, plane, &limits, None).await;
+        Ok(Ok(_)) if !PREFACE.starts_with(&first[..first.len().min(4)]) => {
+            serve_http_h1(stream, info, plane, &limits, None, first, head_due).await;
         }
         Ok(Ok(_)) => {
-            Box::pin(serve_http_auto(stream, info, plane, &limits, None)).await;
+            Box::pin(serve_by_first_bytes(
+                stream,
+                info,
+                plane,
+                &limits,
+                None,
+                first,
+                head_due,
+                AlpnProto::Auto,
+            ))
+            .await;
         }
+    }
+}
+
+/// What an HTTP/2 connection starts with.
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// A connection whose protocol its first bytes tell: cleartext that may
+/// start with the HTTP/2 preface, TLS without ALPN (what many load
+/// balancers and health checks send), and `h2`, whose preface is waited for
+/// here so that it, too, is due by `head_due`. They are read, not guessed
+/// at, so HTTP/1.1 is served the same way however it is recognized. `first`
+/// holds those already read.
+#[allow(clippy::too_many_arguments)]
+async fn serve_by_first_bytes<IO>(
+    mut io: IO,
+    info: ConnInfo,
+    plane: DataPlane,
+    limits: &ployrix_gateway_config::Limits,
+    alt_svc: Option<http::HeaderValue>,
+    mut first: bytes::BytesMut,
+    head_due: tokio::time::Instant,
+    alpn: AlpnProto,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
+{
+    let mut draining = plane.draining.clone();
+    first.reserve(4096);
+    let http2 = loop {
+        let n = first.len().min(PREFACE.len());
+        if first[..n] != PREFACE[..n] {
+            break false;
+        }
+        if n == PREFACE.len() {
+            break true;
+        }
+        let read = tokio::select! {
+            // What has already arrived is served, also while draining.
+            biased;
+            r = tokio::time::timeout_at(
+                head_due,
+                tokio::io::AsyncReadExt::read_buf(&mut io, &mut first),
+            ) => matches!(r, Ok(Ok(n)) if n > 0),
+            () = stopped(&mut draining) => false,
+        };
+        if !read {
+            // An orderly close (TLS close_notify, FIN), bounded.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::io::AsyncWriteExt::shutdown(&mut io),
+            )
+            .await;
+            return;
+        }
+    };
+    // (Anything else on a connection that agreed on `h2` is hyper's to
+    // refuse.)
+    if http2 || alpn == AlpnProto::H2 {
+        serve_http_h2(io, info, plane, limits, alt_svc, first.freeze()).await;
+    } else {
+        serve_http_h1(io, info, plane, limits, alt_svc, first, head_due).await;
     }
 }
 
@@ -489,6 +614,7 @@ async fn serve_tls(
     else {
         return;
     };
+    let stream = crate::tls_socket::TlsSocket::new(stream);
     let handshake = tokio::time::timeout(
         Duration::from_millis(limits.tls_handshake_timeout_ms),
         async {
@@ -532,11 +658,20 @@ async fn serve_tls(
                 peer_header: std::sync::OnceLock::new(),
                 timers: std::sync::Mutex::new(Vec::new()),
             };
+            // From the end of the handshake, which has a timeout of its own.
+            let head_due = tokio::time::Instant::now()
+                + Duration::from_millis(limits.request_header_timeout_ms);
             match alpn {
-                AlpnProto::H1 => serve_http_h1(tls, info, plane, &limits, alt_svc).await,
-                AlpnProto::H2 => Box::pin(serve_http_h2(tls, info, plane, &limits, alt_svc)).await,
-                AlpnProto::Auto => {
-                    Box::pin(serve_http_auto(tls, info, plane, &limits, alt_svc)).await
+                AlpnProto::H1 => {
+                    let first = bytes::BytesMut::new();
+                    serve_http_h1(tls, info, plane, &limits, alt_svc, first, head_due).await;
+                }
+                AlpnProto::H2 | AlpnProto::Auto => {
+                    let first = bytes::BytesMut::new();
+                    Box::pin(serve_by_first_bytes(
+                        tls, info, plane, &limits, alt_svc, first, head_due, alpn,
+                    ))
+                    .await;
                 }
             }
         }
@@ -568,53 +703,42 @@ enum AlpnProto {
     H2,
 }
 
-macro_rules! drive_conn {
-    ($conn:expr, $draining:expr, $watch:expr, $plane:expr, $listener:expr, $peer:expr) => {{
-        let conn = $conn;
-        tokio::pin!(conn);
-        if *$draining.borrow() {
-            conn.as_mut().graceful_shutdown();
+/// Counts and logs why a connection is dropped for its client's reading.
+fn note_slow(
+    plane: &DataPlane,
+    listener: &str,
+    peer: SocketAddr,
+    expiry: crate::conn_watch::Expiry,
+) {
+    match expiry {
+        crate::conn_watch::Expiry::Idle => {
+            tracing::debug!(listener = %listener, "idle connection closed");
         }
-        tokio::select! {
-            res = conn.as_mut() => {
-                if let Err(e) = res {
-                    tracing::debug!(error = %e, "connection closed with error");
-                }
-            }
-            _ = $draining.changed() => {
-                // Finish in-flight requests, refuse new ones on this connection.
-                conn.as_mut().graceful_shutdown();
-                let _ = conn.await;
-            }
-            expiry = expired($watch.as_deref()) => match expiry {
-                crate::conn_watch::Expiry::Idle => {
-                    // HTTP/1.1: closed at once; HTTP/2: GOAWAY, then closed. A
-                    // request that raced the decision still finishes, within
-                    // the slow-reader timeout when that is on.
-                    tracing::debug!(listener = %$listener, "idle connection closed");
-                    conn.as_mut().graceful_shutdown();
-                    match $watch.as_deref().and_then(crate::conn_watch::ConnWatch::grace) {
-                        Some(grace) => {
-                            let _ = tokio::time::timeout(grace, conn).await;
-                        }
-                        None => {
-                            let _ = conn.await;
-                        }
-                    }
-                }
-                crate::conn_watch::Expiry::SlowReader => {
-                    // Dropping the connection drops its requests' bodies, and
-                    // with them the upstream connections they were reading.
-                    $plane.metrics.client_limited("slow_reader");
-                    tracing::debug!(listener = %$listener, peer = %$peer, "client stopped reading, connection dropped");
-                }
-                crate::conn_watch::Expiry::SlowRate => {
-                    $plane.metrics.client_limited("slow_response_rate");
-                    tracing::debug!(listener = %$listener, peer = %$peer, "client read under the minimum response rate, connection dropped");
-                }
-            },
+        crate::conn_watch::Expiry::SlowReader => {
+            plane.metrics.client_limited("slow_reader");
+            tracing::debug!(listener = %listener, peer = %peer, "client stopped reading, connection dropped");
         }
-    }};
+        crate::conn_watch::Expiry::SlowRate => {
+            plane.metrics.client_limited("slow_response_rate");
+            tracing::debug!(listener = %listener, peer = %peer, "client read under the minimum response rate, connection dropped");
+        }
+    }
+}
+
+/// How long a gateway that stops looks at a connection between two requests
+/// for one that is on its way, before it closes it.
+pub(crate) const LAST_LOOK: Duration = Duration::from_millis(50);
+
+/// Resolves once the gateway stops, or is gone, and what was on its way
+/// then has had its moment to arrive.
+async fn stopped(draining: &mut watch::Receiver<bool>) {
+    let _ = draining.wait_for(|stop| *stop).await;
+    tokio::time::sleep(LAST_LOOK).await;
+}
+
+/// Whether the gateway stops, or is gone.
+pub(crate) fn stops(draining: &watch::Receiver<bool>) -> bool {
+    *draining.borrow() || draining.has_changed().is_err()
 }
 
 struct PreparedHttpConn<IO> {
@@ -634,7 +758,7 @@ fn prepare_http_conn<IO>(
     park: Option<Arc<crate::park::ParkState>>,
 ) -> PreparedHttpConn<IO>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
 {
     let listener = info.listener.clone();
     let peer = info.peer;
@@ -658,7 +782,10 @@ where
         alt_svc,
         park: park.clone(),
     });
-    let mut wrapped = crate::malformed::Malformed::new(io, lookalikes, ctx);
+    if let Some(watch) = watch.as_ref().filter(|_| park.is_some()) {
+        watch.counts_from(&io);
+    }
+    let mut wrapped = crate::malformed::Malformed::new(io, lookalikes, ctx).watched(watch.clone());
     if let Some(park) = park {
         wrapped = wrapped.parkable(park);
     }
@@ -686,7 +813,11 @@ async fn handle_http_request(
     if let Some(guard) = &mut out_guard {
         guard.response(&resp);
     }
-    let mut resp = resp.map(|inner| crate::conn_watch::ConnBody::new(inner, busy, out_guard));
+    let http2 = state.park.is_none();
+    let mut resp = resp.map(|inner| {
+        let body = crate::conn_watch::ConnBody::new(inner, busy, out_guard);
+        if http2 { body.over_http2() } else { body }
+    });
     // An answer that would look like hyper's own for an
     // unparseable request is the service's, not to be replaced.
     if crate::malformed::is_lookalike(&resp) {
@@ -758,15 +889,7 @@ where
         buf,
         first_due,
         Duration::from_millis(limits.request_header_timeout_ms),
-        // What bounds a finished response's last write under hyper: the
-        // write timeout, or the idle timeout where that is off.
-        [
-            limits.client_write_timeout_ms,
-            limits.idle_connection_timeout_ms,
-        ]
-        .into_iter()
-        .find(|ms| *ms > 0)
-        .map(Duration::from_millis),
+        state.tracked.as_ref(),
         limits.max_request_headers as usize,
         |req| handle_plain_request(req, state.clone()),
         plane
@@ -786,33 +909,34 @@ where
     )
     .await;
     match outcome {
-        crate::http1_server::Outcome::Handoff { buf, due } => Some((buf.freeze(), due)),
+        crate::http1_server::Outcome::Handoff { buf, due } => {
+            if let Some(watch) = &state.tracked {
+                watch.head_begun();
+            }
+            Some((buf.freeze(), due))
+        }
         crate::http1_server::Outcome::Closed => None,
         crate::http1_server::Outcome::Expired(e) => {
-            match e {
-                crate::conn_watch::Expiry::Idle => {
-                    tracing::debug!(listener = %listener, "idle connection closed");
-                }
-                crate::conn_watch::Expiry::SlowReader => {
-                    plane.metrics.client_limited("slow_reader");
-                    tracing::debug!(listener = %listener, peer = %peer, "client stopped reading, connection dropped");
-                }
-                crate::conn_watch::Expiry::SlowRate => {
-                    plane.metrics.client_limited("slow_response_rate");
-                    tracing::debug!(listener = %listener, peer = %peer, "client read under the minimum response rate, connection dropped");
-                }
-            }
+            note_slow(plane, listener, peer, e);
             None
         }
     }
 }
 
+/// Serves HTTP/1.1 on `io`; `first` holds what was already read from it,
+/// and the whole first head is due by `first_due`.
+///
+/// Two deadlines, never both for one wait: a head that has begun (and a
+/// connection's first one, begun or not) has `request_header_timeout_ms`;
+/// a connection between two requests has `idle_connection_timeout_ms`.
 async fn serve_http_h1<IO>(
     io: IO,
     info: ConnInfo,
     plane: DataPlane,
     limits: &ployrix_gateway_config::Limits,
     alt_svc: Option<http::HeaderValue>,
+    first: bytes::BytesMut,
+    first_due: tokio::time::Instant,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
 {
@@ -831,33 +955,33 @@ async fn serve_http_h1<IO>(
     let svc = service_fn(move |req| handle_http_request(req, state.clone()));
     let mut draining = plane.draining.clone();
     let mut h1 = hyper::server::conn::http1::Builder::new();
+    // hyper's own header timer runs from the end of an exchange, idle or
+    // not: heads are timed below instead.
     h1.timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_millis(limits.request_header_timeout_ms))
+        .header_read_timeout(None)
         .max_headers(limits.max_request_headers as usize)
         .keep_alive(true);
     if let Some(b) = limits.max_request_head_bytes {
         h1.max_buf_size(b as usize);
     }
-    // A connection is parked after one to two sweeps of idling: the rest of
-    // the header timeout is waited for while parked.
-    let head_wait = Duration::from_millis(limits.request_header_timeout_ms)
-        .saturating_sub(crate::park::PARK_TICK);
+    let head_timeout = Duration::from_millis(limits.request_header_timeout_ms);
     // One deadline future for the connection's whole life, serving or parked.
-    let expiry = expired(watch.as_deref());
+    let expiry = expired(watch.as_deref(), Duration::ZERO);
     tokio::pin!(expiry);
     let nudged = park.nudged();
     tokio::pin!(nudged);
-    // After a resume: when the head awaited since the park is due, and the
-    // count of heads at the resume.
-    let mut head_due: Option<(tokio::time::Instant, u32)> = None;
+    // When the head hyper is receiving is due, and the count of heads
+    // before it: the connection's first, one that began while hyper held
+    // the resting connection, or one that ended a park.
+    let mut head_due = Some((first_due, park.mark().0));
     let mut conn = if let Some(state) = &own {
         // The gateway's own loop first; hyper from the first request that
         // is not of its shape.
         let mut io = wrapped_io.into_inner();
         let Some((rest, due)) = serve_plain_requests(
             &mut io,
-            bytes::BytesMut::new(),
-            None,
+            first,
+            Some(first_due),
             limits,
             state,
             &park,
@@ -876,12 +1000,35 @@ async fn serve_http_h1<IO>(
         head_due = Some((due, park.mark().0));
         h1.serve_connection(TokioIo::new(io), svc).with_upgrades()
     } else {
-        h1.serve_connection(wrapped_io, svc).with_upgrades()
+        let mut io = wrapped_io.into_inner();
+        io.replay(first.freeze());
+        h1.serve_connection(TokioIo::new(io), svc).with_upgrades()
     };
-    if *draining.borrow() {
-        Pin::new(&mut conn).graceful_shutdown();
-    }
+    // Stopping, the connection closes after what is under way; and it does
+    // for having been idle, with the time a slow reader has.
+    let (mut stopping, mut closing) = (false, false);
+    // Until when a gateway that stops looks for a last request.
+    let mut last_look: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    // There while hyper holds the end of an answer that waits for the
+    // client, with the count of what the socket took by then.
+    let mut ending: Option<(crate::conn_watch::Ending, u64)> = None;
     loop {
+        if !stopping && last_look.is_none() && stops(&draining) {
+            // A request that has already been read is taken up first: hyper,
+            // told to stop before it has seen a byte, closes at once.
+            let ended = std::future::poll_fn(|cx| {
+                Poll::Ready(park.hyper_turn(|| Pin::new(&mut conn).poll(cx).is_ready()))
+            });
+            if ended.await {
+                return;
+            }
+            if park.ready() {
+                last_look = Some(Box::pin(tokio::time::sleep(LAST_LOOK)));
+            } else {
+                stopping = true;
+                Pin::new(&mut conn).graceful_shutdown();
+            }
+        }
         // Serve until the connection ends or has sat idle between two
         // requests for long enough (the sweeper's nudge).
         let idle = tokio::select! {
@@ -890,11 +1037,45 @@ async fn serve_http_h1<IO>(
             // the nudge is looked at. Looked at first, the nudge would find
             // the connection idle and close it after that request.
             biased;
-            res = Pin::new(&mut conn) => {
+            res = std::future::poll_fn(|cx| {
+                park.hyper_turn(|| Pin::new(&mut conn).poll(cx))
+            }) => {
                 if let Err(e) = res {
                     tracing::debug!(error = %e, "connection closed with error");
                 }
                 false
+            }
+            // Looked at after hyper, which read the bytes in this same turn.
+            () = std::future::poll_fn(|_| {
+                if head_awaited(head_due, &park).is_none() && park.take_begun() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }) => {
+                if let Some(watch) = &watch {
+                    watch.head_begun();
+                }
+                head_due = Some((tokio::time::Instant::now() + head_timeout, park.mark().0));
+                continue;
+            }
+            () = std::future::poll_fn(|cx| {
+                let Some(watch) = watch.as_ref().filter(|_| park.sending_the_end()) else {
+                    ending = None;
+                    return Poll::Pending;
+                };
+                let taken = park.taken();
+                let (end, seen) = ending
+                    .get_or_insert_with(|| (crate::conn_watch::Ending::new(watch), taken));
+                if *seen != taken {
+                    end.moved();
+                    *seen = taken;
+                }
+                end.poll_late(cx)
+            }) => {
+                plane.metrics.client_limited("slow_reader");
+                tracing::debug!(listener = %listener, peer = %peer, "client stopped reading, connection dropped");
+                return;
             }
             () = async {
                 if let Some((due, _)) = head_due {
@@ -910,49 +1091,41 @@ async fn serve_http_h1<IO>(
                 }
                 continue;
             }
-            () = nudged.as_mut() => {
+            () = nudged.as_mut(), if !stopping && !closing && last_look.is_none() => {
                 nudged.set(park.nudged());
-                // A request may have arrived since: then the nudge is void.
-                if !(park.ready() && park.idle_long()) {
+                // A request may have arrived since, or begun to: then the
+                // nudge is void.
+                if !(park.ready() && park.idle_long()) || head_awaited(head_due, &park).is_some() {
                     continue;
                 }
                 true
             }
-            _ = draining.changed() => {
-                // Finish in-flight requests, refuse new ones on this connection.
-                Pin::new(&mut conn).graceful_shutdown();
-                let _ = Pin::new(&mut conn).await;
-                return;
-            }
-            expiry = expiry.as_mut() => {
-                match expiry {
-                    crate::conn_watch::Expiry::Idle => {
-                        // Closed at once. A request that raced the decision
-                        // still finishes, within the slow-reader timeout
-                        // when that is on.
-                        tracing::debug!(listener = %listener, "idle connection closed");
-                        Pin::new(&mut conn).graceful_shutdown();
-                        match watch.as_deref().and_then(crate::conn_watch::ConnWatch::grace) {
-                            Some(grace) => {
-                                let _ = tokio::time::timeout(grace, Pin::new(&mut conn)).await;
-                            }
-                            None => {
-                                let _ = Pin::new(&mut conn).await;
-                            }
-                        }
-                    }
-                    crate::conn_watch::Expiry::SlowReader => {
-                        // Dropping the connection drops its requests' bodies, and
-                        // with them the upstream connections they were reading.
-                        plane.metrics.client_limited("slow_reader");
-                        tracing::debug!(listener = %listener, peer = %peer, "client stopped reading, connection dropped");
-                    }
-                    crate::conn_watch::Expiry::SlowRate => {
-                        plane.metrics.client_limited("slow_response_rate");
-                        tracing::debug!(listener = %listener, peer = %peer, "client read under the minimum response rate, connection dropped");
-                    }
+            // (Acted on above.)
+            _ = draining.changed(), if !stopping && last_look.is_none() => continue,
+            () = async {
+                if let Some(look) = &mut last_look {
+                    look.as_mut().await;
                 }
-                return;
+            }, if last_look.is_some() => {
+                last_look = None;
+                // Finish in-flight requests, refuse new ones on this connection.
+                stopping = true;
+                Pin::new(&mut conn).graceful_shutdown();
+                continue;
+            }
+            reason = expiry.as_mut() => {
+                note_slow(&plane, &listener, peer, reason);
+                if reason != crate::conn_watch::Expiry::Idle || closing {
+                    // Dropping the connection drops its requests' bodies, and
+                    // with them the upstream connections they were reading.
+                    return;
+                }
+                // Closed at once. A request that raced the decision still
+                // finishes, under the limits any other has.
+                closing = true;
+                Pin::new(&mut conn).graceful_shutdown();
+                expiry.set(expired(watch.as_deref(), patience(watch.as_deref())));
+                continue;
             }
         };
         if !idle {
@@ -995,14 +1168,13 @@ async fn serve_http_h1<IO>(
             return;
         }
         crate::park::parked();
-        let waiting_since = tokio::time::Instant::now();
         // (Bytes hyper was given back and has not read stay hyper's.)
         if let Some(state) = own.as_ref().filter(|_| !io.has_replay()) {
             // Idle again: back to the gateway's own loop.
             let Some((rest, due)) = serve_plain_requests(
                 &mut io,
                 bytes::BytesMut::from(parts.read_buf),
-                Some(waiting_since + head_wait),
+                None,
                 limits,
                 state,
                 &park,
@@ -1024,20 +1196,61 @@ async fn serve_http_h1<IO>(
                 .with_upgrades();
             continue;
         }
-        io.replay(parts.read_buf);
+        // Empty lines that hyper read after the last request begin no head.
+        let mut rest = parts.read_buf;
+        while rest.starts_with(b"\r\n") {
+            bytes::Buf::advance(&mut rest, 2);
+        }
+        io.replay(rest);
         if !io.has_replay() {
-            let wake = tokio::select! {
-                r = std::future::poll_fn(|cx| crate::park::ParkIo::poll_park(io.inner_mut(), cx)) => r.is_ok(),
-                _ = draining.changed() => false,
-                _ = expiry.as_mut() => {
-                    tracing::debug!(listener = %listener, "parked connection closed by a connection limit");
-                    false
+            // Until a byte of a head is there. A connection woken for less
+            // (an empty line, a TLS record without data) would be a new one
+            // to hyper, which waits for its first request: neither idle nor
+            // done when the gateway stops.
+            let mut passed = 0;
+            let mut head = bytes::BytesMut::new();
+            let mut last_look: Option<Pin<Box<tokio::time::Sleep>>> = None;
+            let woke = loop {
+                let ready = tokio::select! {
+                    biased;
+                    r = std::future::poll_fn(|cx| crate::park::ParkIo::poll_park(io.inner_mut(), cx)) => r.is_ok(),
+                    _ = draining.changed(), if last_look.is_none() => {
+                        last_look = Some(Box::pin(tokio::time::sleep(LAST_LOOK)));
+                        continue;
+                    }
+                    () = async {
+                        if let Some(look) = &mut last_look {
+                            look.as_mut().await;
+                        }
+                    }, if last_look.is_some() => false,
+                    _ = expiry.as_mut() => {
+                        tracing::debug!(listener = %listener, "parked connection closed by a connection limit");
+                        false
+                    }
+                };
+                if !ready {
+                    break false;
                 }
-                // What hyper's header-read timer does to a connection it
-                // holds: it starts when the wait for the next head starts.
-                () = tokio::time::sleep(head_wait) => false,
+                let read = std::future::poll_fn(|cx| {
+                    Poll::Ready(crate::http1_server::read_now(
+                        io.inner_mut(),
+                        &mut head,
+                        cx,
+                        crate::http1_server::READ_MIN,
+                    ))
+                });
+                if matches!(read.await, Some(Ok(0) | Err(_))) {
+                    break false;
+                }
+                crate::http1_server::pass_blank_lines(&mut head, &mut passed);
+                if !head.is_empty() {
+                    break true;
+                }
+                // (No buffer is held while it rests.)
+                head = bytes::BytesMut::new();
             };
-            if !wake {
+            io.replay(head.freeze());
+            if !woke {
                 // An orderly close (TLS close_notify, FIN), bounded.
                 let _ = tokio::time::timeout(
                     Duration::from_secs(1),
@@ -1048,13 +1261,26 @@ async fn serve_http_h1<IO>(
             }
         }
         park.resumed();
-        // The wait for this head began when the connection was parked: a
-        // byte that ends the parked wait does not buy a second timeout.
-        head_due = Some((waiting_since + head_wait, park.mark().0));
+        // The head whose first bytes are there is due from here.
+        if let Some(watch) = &watch {
+            watch.head_begun();
+        }
+        head_due = Some((tokio::time::Instant::now() + head_timeout, park.mark().0));
         conn = h1
             .serve_connection(TokioIo::new(io), parts.service)
             .with_upgrades();
     }
+}
+
+/// When the head that hyper still waits for is due: `head_due` unless that
+/// head has come.
+fn head_awaited(
+    head_due: Option<(tokio::time::Instant, u32)>,
+    park: &crate::park::ParkState,
+) -> Option<tokio::time::Instant> {
+    head_due
+        .filter(|(_, heads)| *heads == park.mark().0)
+        .map(|(due, _)| due)
 }
 
 async fn serve_http_h2<IO>(
@@ -1063,8 +1289,9 @@ async fn serve_http_h2<IO>(
     plane: DataPlane,
     limits: &ployrix_gateway_config::Limits,
     alt_svc: Option<http::HeaderValue>,
+    first: bytes::Bytes,
 ) where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
 {
     let PreparedHttpConn {
         listener,
@@ -1073,67 +1300,80 @@ async fn serve_http_h2<IO>(
         io: wrapped_io,
         state,
     } = prepare_http_conn(io, info, &plane, limits, alt_svc, None);
-    let svc = service_fn(move |req| handle_http_request(req, state.clone()));
+    let mut wrapped_io = wrapped_io.into_inner();
+    wrapped_io.replay(first);
+    let wrapped_io = TokioIo::new(wrapped_io);
+    let resets = Arc::new(crate::resets::Resets::default());
+    let svc = {
+        let resets = resets.clone();
+        service_fn(move |req| {
+            // Dropped with the request when the client takes it back.
+            let unanswered = resets.asked();
+            let answer = handle_http_request(req, state.clone());
+            async move {
+                let answer = answer.await;
+                unanswered.answered();
+                answer
+            }
+        })
+    };
     let mut draining = plane.draining.clone();
     let mut h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     h2.timer(TokioTimer::new())
         .max_concurrent_streams(H2_MAX_STREAMS)
         .max_header_list_size(h2_header_list_limit(limits))
+        // h2's own bounds, written down: streams reset before they were
+        // handed on, and streams reset for the client's protocol errors.
+        .max_pending_accept_reset_streams(20)
+        .max_local_error_reset_streams(1024)
+        .max_send_buf_size(H2_SEND_BUFFER)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
-    drive_conn!(
-        h2.serve_connection(wrapped_io, svc),
-        draining,
-        watch,
-        plane,
-        listener,
-        peer
-    );
-}
-
-async fn serve_http_auto<IO>(
-    io: IO,
-    info: ConnInfo,
-    plane: DataPlane,
-    limits: &ployrix_gateway_config::Limits,
-    alt_svc: Option<http::HeaderValue>,
-) where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let PreparedHttpConn {
-        listener,
-        peer,
-        watch,
-        io: wrapped_io,
-        state,
-    } = prepare_http_conn(io, info, &plane, limits, alt_svc, None);
-    let svc = service_fn(move |req| handle_http_request(req, state.clone()));
-    let mut draining = plane.draining.clone();
-    let mut auto_builder = auto::Builder::new(TokioExecutor::new());
-    auto_builder
-        .http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_millis(limits.request_header_timeout_ms))
-        .max_headers(limits.max_request_headers as usize)
-        .keep_alive(true);
-    if let Some(b) = limits.max_request_head_bytes {
-        auto_builder.http1().max_buf_size(b as usize);
+    let conn = h2.serve_connection(wrapped_io, svc);
+    tokio::pin!(conn);
+    let expiry = expired(watch.as_deref(), Duration::ZERO);
+    tokio::pin!(expiry);
+    let (mut stopping, mut closing, mut resets_met) = (false, false, false);
+    loop {
+        if !stopping && stops(&draining) {
+            // Finish in-flight requests, refuse new ones on this connection.
+            stopping = true;
+            conn.as_mut().graceful_shutdown();
+        }
+        tokio::select! {
+            res = conn.as_mut() => {
+                if let Err(e) = res {
+                    tracing::debug!(error = %e, "connection closed with error");
+                }
+                return;
+            }
+            // (Acted on above.)
+            _ = draining.changed(), if !stopping => {}
+            () = resets.too_many() => {
+                plane.metrics.client_limited("rapid_resets");
+                tracing::debug!(listener = %listener, peer = %peer, "client takes back its requests, connection closed");
+                // Told once: one that goes on has not listened.
+                if resets_met {
+                    return;
+                }
+                resets_met = true;
+                conn.as_mut().graceful_shutdown();
+            }
+            reason = expiry.as_mut() => {
+                note_slow(&plane, &listener, peer, reason);
+                if reason != crate::conn_watch::Expiry::Idle || closing {
+                    // Dropping the connection drops its requests' bodies, and
+                    // with them the upstream connections they were reading.
+                    return;
+                }
+                // GOAWAY, then closed. A request that raced the decision
+                // still finishes, under the limits any other has.
+                closing = true;
+                conn.as_mut().graceful_shutdown();
+                expiry.set(expired(watch.as_deref(), patience(watch.as_deref())));
+            }
+        }
     }
-    auto_builder
-        .http2()
-        .timer(TokioTimer::new())
-        .max_concurrent_streams(H2_MAX_STREAMS)
-        .max_header_list_size(h2_header_list_limit(limits))
-        .keep_alive_interval(Some(Duration::from_secs(30)))
-        .keep_alive_timeout(Duration::from_secs(20));
-    drive_conn!(
-        auto_builder.serve_connection_with_upgrades(wrapped_io, svc),
-        draining,
-        watch,
-        plane,
-        listener,
-        peer
-    );
 }
 
 /// Concurrent streams per HTTP/2 connection: nginx's default, and what
@@ -1141,6 +1381,12 @@ async fn serve_http_auto<IO>(
 /// hyper's default so one connection holds fewer requests in the shared
 /// gates and fewer header lists in memory.
 const H2_MAX_STREAMS: u32 = 100;
+
+/// What is kept of an answer for each HTTP/2 stream until the socket takes
+/// it. A client may ask for a hundred large files, open every window and
+/// read nothing: this times [`H2_MAX_STREAMS`] is what it can make a
+/// connection hold (hyper's own default is 400 KiB for each).
+const H2_SEND_BUFFER: usize = 64 * 1024;
 
 /// Most header list bytes per HTTP/2 stream, whatever the HTTP/1 head
 /// limit: with `H2_MAX_STREAMS` streams that bounds a connection's headers
@@ -1156,8 +1402,21 @@ fn h2_header_list_limit(limits: &ployrix_gateway_config::Limits) -> u32 {
         .min(H2_MAX_HEADER_LIST)
 }
 
+/// How long a connection whose watch fired may take to finish.
+fn patience(watch: Option<&crate::conn_watch::ConnWatch>) -> Duration {
+    watch
+        .and_then(crate::conn_watch::ConnWatch::patience)
+        .unwrap_or_default()
+}
+
 /// The connection's watch firing; never when it has none.
-async fn expired(watch: Option<&crate::conn_watch::ConnWatch>) -> crate::conn_watch::Expiry {
+async fn expired(
+    watch: Option<&crate::conn_watch::ConnWatch>,
+    after: Duration,
+) -> crate::conn_watch::Expiry {
+    if !after.is_zero() {
+        tokio::time::sleep(after).await;
+    }
     match watch {
         Some(w) => w.expired().await,
         None => std::future::pending().await,
@@ -1176,5 +1435,31 @@ mod tests {
         assert_eq!(h2_header_list_limit(&l), 16 * 1024);
         l.max_request_head_bytes = Some(ployrix_gateway_config::MAX_REQUEST_HEAD_BYTES);
         assert_eq!(h2_header_list_limit(&l), 256 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::*;
+
+    /// Accepted connections are probed when quiet, without a call for each.
+    #[tokio::test]
+    async fn accepted_connections_inherit_the_keepalive() {
+        let spec: Listener = serde_json::from_value(serde_json::json!({
+            "name": "web", "address": "127.0.0.1:0", "protocol": "http"
+        }))
+        .expect("listener");
+        let bound = BoundListener::bind(&spec).await.expect("bind");
+        let addr = bound.local_addr().expect("address");
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), bound.socket.accept());
+        let _client = client.expect("connect");
+        let (accepted, _) = accepted.expect("accept");
+        let socket = socket2::SockRef::from(&accepted);
+        assert!(socket.keepalive().expect("option"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            socket.tcp_keepalive_time().expect("option"),
+            CLIENT_KEEPALIVE
+        );
     }
 }

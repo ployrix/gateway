@@ -88,7 +88,7 @@
         </select>
       </Field>
       {#if !upstream}
-        <Field id="dom-target" label="Address" hint="host:port, for example 10.0.0.5:8080."><input id="dom-target" class="input mono" bind:value={target} autocomplete="off" spellcheck="false" /></Field>
+        <Field id="dom-target" label="Address" hint="host:port, for example 10.0.0.5:8080, or https://host:port."><input id="dom-target" class="input mono" bind:value={target} autocomplete="off" spellcheck="false" /></Field>
       {/if}
       {#if problem}<p class="text-sm text-bad" role="alert">{problem}</p>{/if}
       {#if plan?.valid}

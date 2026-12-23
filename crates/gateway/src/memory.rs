@@ -132,7 +132,10 @@ impl Source for SystemSource {
         let (limit, source) = match self.limit {
             Some(l) => (l, "configured"),
             None => (
-                mem_total(&std::fs::read_to_string("/proc/meminfo").ok()?)?,
+                std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .and_then(|s| mem_total(&s))
+                    .or_else(host_memory)?,
                 "rss",
             ),
         };
@@ -186,6 +189,19 @@ fn stat_field(stat: &str, name: &str) -> Option<u64> {
         let (k, v) = l.split_once(' ')?;
         (k == name).then(|| v.trim().parse().ok())?
     })
+}
+
+/// The host's memory, in bytes, from the kernel itself: `/proc/meminfo` is
+/// hidden from a service with systemd's `ProcSubset=pid` (our unit has it).
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hosting"))]
+fn host_memory() -> Option<u64> {
+    let info = rustix::system::sysinfo();
+    info.totalram.checked_mul(info.mem_unit.into())
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64", feature = "hosting")))]
+fn host_memory() -> Option<u64> {
+    None
 }
 
 /// `VmRSS` of `/proc/self/status`, in bytes.
@@ -391,6 +407,18 @@ mod tests {
         assert!(!next_state(false, u64::MAX, 0, 90, 80));
         assert!(next_state(false, u64::MAX, 1, 90, 80));
         assert!(!next_state(true, 0, u64::MAX, 90, 80));
+    }
+
+    /// What the kernel says is what `/proc/meminfo` says.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hosting"))]
+    #[test]
+    fn the_hosts_memory_is_known_without_proc() {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").expect("meminfo");
+        let (a, b) = (
+            mem_total(&meminfo).expect("total"),
+            host_memory().expect("total"),
+        );
+        assert!(a.abs_diff(b) < 1 << 20, "{a} and {b}");
     }
 
     #[test]

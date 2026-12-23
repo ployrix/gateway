@@ -16,6 +16,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ployrix_gateway_config::{GatewayConfig, ModuleId};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -69,7 +70,7 @@ pub(crate) enum Channel {
     /// `--admin-socket`.
     UnixSocket,
     /// The plain TCP listener, with the peer's address.
-    Tcp(std::net::IpAddr),
+    Tcp(IpAddr),
 }
 
 impl Channel {
@@ -77,18 +78,109 @@ impl Channel {
     pub(crate) fn may_write_content(self) -> bool {
         match self {
             Self::MutualTls | Self::UnixSocket => true,
-            Self::Tcp(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
-            Self::Tcp(std::net::IpAddr::V6(ip)) => {
+            Self::Tcp(IpAddr::V4(ip)) => ip.is_loopback(),
+            Self::Tcp(IpAddr::V6(ip)) => {
                 ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
             }
         }
     }
 }
 
+/// Connections an admin listener serves at once. Whoever can reach it can
+/// open them without a token, and each holds a file descriptor that the
+/// sites need as well. One over it is closed.
+const MAX_CONNECTIONS: usize = 512;
+/// Of those one other machine (an IPv4 address, an IPv6 /64) has at most
+/// this many, so that it cannot keep the others out.
+const MAX_PER_ADDRESS: u32 = 64;
+
+/// How long an admin connection may go without a request in flight, the
+/// time its client takes for the end of an answer included.
+const IDLE: Duration = Duration::from_secs(60);
+
+/// The places of one admin listener.
+pub(crate) struct Places {
+    all: Arc<crate::overload::Gate>,
+    each: Arc<crate::limits::ClientCounter>,
+    per_address: u32,
+    /// When it was last said that there was none left.
+    told: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// A connection's place, for as long as it is open.
+pub(crate) struct Place {
+    _of_all: crate::overload::Permit,
+    _of_its_own: Option<crate::limits::Slot>,
+}
+
+impl Places {
+    pub(crate) fn new() -> Self {
+        Self::of(MAX_CONNECTIONS, MAX_PER_ADDRESS)
+    }
+
+    fn of(all: usize, per_address: u32) -> Self {
+        Self {
+            all: crate::overload::Gate::new(all, 0, Duration::ZERO),
+            each: Arc::default(),
+            per_address,
+            told: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// A place for `peer` (`None`: over the socket), if there is one.
+    pub(crate) fn take(&self, peer: Option<IpAddr>) -> Option<Place> {
+        // Everything on this machine has the same address.
+        let peer = peer.map(|ip| ip.to_canonical());
+        let limit = match peer {
+            Some(ip) if !ip.is_loopback() => self.per_address,
+            _ => 0,
+        };
+        let own = self
+            .each
+            .acquire(peer.unwrap_or(IpAddr::from([127, 0, 0, 1])), limit);
+        let place = own.ok().and_then(|own| {
+            Some(Place {
+                _of_all: self.all.try_enter()?,
+                _of_its_own: own,
+            })
+        });
+        if place.is_none() {
+            self.tell(peer);
+        }
+        place
+    }
+
+    fn tell(&self, peer: Option<IpAddr>) {
+        let mut told = self
+            .told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+            *told = Some(std::time::Instant::now());
+            tracing::warn!(
+                peer = ?peer,
+                "admin API: too many connections, new ones are closed (said once a minute)"
+            );
+        }
+    }
+}
+
 pub async fn serve(listener: TcpListener, gateway: Arc<Gateway>, token: Option<AdminToken>) {
+    serve_within(Places::new(), listener, gateway, token).await;
+}
+
+async fn serve_within(
+    places: Places,
+    listener: TcpListener,
+    gateway: Arc<Gateway>,
+    token: Option<AdminToken>,
+) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let Some(place) = places.take(Some(peer.ip())) else {
             continue;
         };
         tokio::spawn(connection(
@@ -96,6 +188,7 @@ pub async fn serve(listener: TcpListener, gateway: Arc<Gateway>, token: Option<A
             gateway.clone(),
             token.clone(),
             Channel::Tcp(peer.ip()),
+            place,
         ));
     }
 }
@@ -109,9 +202,13 @@ pub async fn serve_unix(
     gateway: Arc<Gateway>,
     token: Option<AdminToken>,
 ) {
+    let places = Places::new();
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let Some(place) = places.take(None) else {
             continue;
         };
         tokio::spawn(connection(
@@ -119,6 +216,7 @@ pub async fn serve_unix(
             gateway.clone(),
             token.clone(),
             Channel::UnixSocket,
+            place,
         ));
     }
 }
@@ -150,15 +248,32 @@ pub(crate) async fn connection<S>(
     gateway: Arc<Gateway>,
     token: Option<AdminToken>,
     channel: Channel,
+    _place: Place,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let svc = service_fn(move |req| route(req, gateway.clone(), token.clone(), channel));
-    let _ = hyper::server::conn::http1::Builder::new()
+    let Some(watch) = crate::conn_watch::ConnWatch::new(IDLE, IDLE, 0) else {
+        return;
+    };
+    let watched = watch.clone();
+    let svc = service_fn(move |req| {
+        let busy = watched.request();
+        let answer = route(req, gateway.clone(), token.clone(), channel);
+        async move {
+            let answer = answer.await?;
+            Ok::<_, Infallible>(
+                answer.map(|body| crate::conn_watch::ConnBody::new(body, Some(busy), None)),
+            )
+        }
+    });
+    let conn = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10))
-        .serve_connection(TokioIo::new(stream), svc)
-        .await;
+        .serve_connection(TokioIo::new(stream), svc);
+    tokio::select! {
+        _ = conn => {}
+        why = watch.expired() => tracing::debug!(reason = ?why, "admin connection closed"),
+    }
 }
 
 /// The only admin paths answered without the bearer token (probes and
@@ -1076,7 +1191,6 @@ mod tests {
 
     #[test]
     fn content_is_written_only_over_mtls_the_socket_or_loopback() {
-        use std::net::IpAddr;
         assert!(Channel::MutualTls.may_write_content());
         assert!(Channel::UnixSocket.may_write_content());
         for ok in ["127.0.0.1", "127.8.9.1", "::1", "::ffff:127.0.0.1"] {
@@ -1094,6 +1208,55 @@ mod tests {
             let ip: IpAddr = refused.parse().expect("ip");
             assert!(!Channel::Tcp(ip).may_write_content(), "{refused}");
         }
+    }
+
+    /// Whoever holds every place without a request loses them in time; until
+    /// then a connection more is closed at once, not kept waiting.
+    #[tokio::test]
+    async fn admin_connections_are_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = l.local_addr().expect("addr");
+        let two = Places::of(2, 1);
+        tokio::spawn(serve_within(two, l, Gateway::new(None), None));
+        let ask = |mut s: tokio::net::TcpStream| async move {
+            let _ = s
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await;
+            let mut buf = [0u8; 256];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            (buf[..n].starts_with(b"HTTP/1.1 200"), s)
+        };
+        let connect = || async { tokio::net::TcpStream::connect(addr).await.expect("connect") };
+        let (ok, first) = ask(connect().await).await;
+        assert!(ok);
+        let (ok, _second) = ask(connect().await).await;
+        assert!(ok);
+        let (ok, _) = ask(connect().await).await;
+        assert!(!ok, "a third one was served");
+        drop(first);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ask(connect().await).await.0 {
+            assert!(std::time::Instant::now() < deadline, "the place came back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// One machine cannot keep the others out; this one is not counted.
+    #[test]
+    fn one_address_has_a_part_of_the_admin_places() {
+        let places = Places::of(6, 2);
+        let of = |a: &str| places.take(Some(a.parse().expect("address")));
+        let one = [of("192.0.2.1"), of("::ffff:192.0.2.1")];
+        assert!(one.iter().all(Option::is_some));
+        assert!(of("192.0.2.1").is_none());
+        let other = of("192.0.2.2");
+        assert!(other.is_some());
+        let here = [of("127.0.0.1"), of("::1"), places.take(None)];
+        assert!(here.iter().all(Option::is_some));
+        assert!(of("192.0.2.3").is_none(), "six are taken");
+        drop(one);
+        assert!(of("192.0.2.1").is_some());
     }
 
     #[test]

@@ -22,7 +22,27 @@ use tokio::sync::{mpsc, watch};
 /// Most header bytes accepted in a request (same as HTTP/2).
 const MAX_FIELD_SECTION: u64 = 64 * 1024;
 /// Concurrent requests per connection (same as HTTP/2).
-const MAX_STREAMS: u32 = 256;
+const MAX_STREAMS: u32 = 100;
+/// How much waiting for the client a rate is measured over.
+const RATE_WINDOW: Duration = Duration::from_secs(10);
+/// How much of an answer the client has to take at a time.
+const PIECE: usize = 64 * 1024;
+/// A client gives room for more of an answer in steps, often once it has
+/// read half of what it had room for: megabytes in a browser. One that took
+/// a lot may take longer for the next step, up to this many times
+/// `limits.client_write_timeout_ms`.
+const MOST_PATIENCE: u32 = 10;
+/// What a connection holds of its answers until the client has them: room
+/// for 160 Mbit/s at 100 ms. (quinn's own default is 10 MB.)
+const SEND_WINDOW: u64 = 2 * 1024 * 1024;
+/// How long what a connection that ended leaves behind may take to end.
+const LEFT_BEHIND: Duration = Duration::from_secs(1);
+/// The end of an answer is on its way for as long as something is heard of
+/// it this often. Longer than a line that loses packets is silent.
+const LAST_PIECES: Duration = Duration::from_secs(5);
+/// How long a connection that is told to go stays without a request, once
+/// its last answer has arrived; and how often that is looked at.
+const GOING: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Http3Error {
@@ -75,11 +95,14 @@ fn server_config(plane: &DataPlane) -> Result<quinn::ServerConfig, Http3Error> {
         .max_concurrent_bidi_streams(MAX_STREAMS.into())
         // The peer's control and QPACK streams, plus room for extensions.
         .max_concurrent_uni_streams(8u32.into())
+        .send_window(SEND_WINDOW)
         .max_idle_timeout(Some(
             Duration::from_secs(30)
                 .try_into()
                 .map_err(|_| Http3Error::Tls("idle timeout".into()))?,
         ))
+        // For answers that take their time. It keeps an idle connection
+        // open as well: that one is for `idle_connection_timeout_ms`.
         .keep_alive_interval(Some(Duration::from_secs(15)));
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
@@ -218,48 +241,137 @@ async fn connection(incoming: quinn::Incoming, name: Arc<str>, plane: DataPlane)
         peer_header: std::sync::OnceLock::new(),
         timers: std::sync::Mutex::new(Vec::new()),
     });
-    let mut h3 = match h3::server::builder()
-        .max_field_section_size(MAX_FIELD_SECTION)
-        .build::<_, Bytes>(h3_quinn::Connection::new(conn))
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
+    let quic = conn.clone();
+    let header_timeout = Duration::from_millis(limits.request_header_timeout_ms);
+    let setup = async {
+        // Writes the gateway's settings, for which the client has to give
+        // room.
+        h3::server::builder()
+            .max_field_section_size(MAX_FIELD_SECTION)
+            .build::<_, Bytes>(h3_quinn::Connection::new(conn))
+            .await
+    };
+    let mut h3 = match tokio::time::timeout(header_timeout, setup).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
             tracing::debug!(listener = %name, peer = %peer, error = %e, "HTTP/3 setup failed");
             return;
         }
+        Err(_) => {
+            tracing::debug!(listener = %name, peer = %peer, "HTTP/3 setup timed out");
+            quic.close(H3_NO_ERROR.into(), b"");
+            return;
+        }
     };
-    let header_timeout = Duration::from_millis(limits.request_header_timeout_ms);
     let mut draining = plane.draining.clone();
-    let mut going_away = *draining.borrow();
-    if going_away {
-        let _ = h3.shutdown(0).await;
-    }
+    let mut going_away = false;
+    let pace = Pace {
+        patience: limits.client_write_timeout_ms,
+        rate: limits.min_response_rate,
+    };
+    // The first request has as long as its head would; `0`: no limit.
+    let mut idle_ms = limits.request_header_timeout_ms;
+    let mut requests = tokio::task::JoinSet::new();
+    let idle = tokio::time::sleep(Duration::from_millis(idle_ms));
+    tokio::pin!(idle);
+    // Since when nothing runs here, and whether all answers are there.
+    let mut last_end = tokio::time::Instant::now();
+    let mut arrived = true;
+    let mut sent = Sent::of(&quic);
     loop {
+        if !going_away && crate::server::stops(&draining) {
+            going_away = true;
+            // GOAWAY with the first request that is not served: those
+            // before it finish, those from it on may be asked again
+            // elsewhere (RFC 9114 section 5.2).
+            match tokio::time::timeout(GOING, h3.shutdown(1)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                // The client has no room for it. Requests that come are
+                // refused; those that run go on, and so does the end of an
+                // answer that is on its way.
+                Err(_) if requests.is_empty() && arrived => break,
+                Err(_) => {}
+            }
+            idle.as_mut().reset(tokio::time::Instant::now() + GOING);
+        }
         let next = tokio::select! {
             n = h3.accept() => n,
-            _ = draining.changed(), if !going_away => {
-                going_away = true;
-                // GOAWAY: requests already open finish, no new ones.
-                let _ = h3.shutdown(0).await;
+            Some(_) = requests.join_next() => {
+                if requests.is_empty() {
+                    last_end = tokio::time::Instant::now();
+                    if !arrived {
+                        sent = Sent::of(&quic);
+                        idle.as_mut().reset(last_end + GOING);
+                    } else if !going_away {
+                        idle.as_mut().reset(last_end + Duration::from_millis(idle_ms));
+                    }
+                }
                 continue;
             }
+            () = idle.as_mut(), if requests.is_empty()
+                && (idle_ms > 0 || going_away || !arrived) =>
+            {
+                // The end of an answer may still be on its way: closing
+                // would cut it off.
+                if !arrived {
+                    arrived = sent.all_there(&quic);
+                    if !arrived {
+                        idle.as_mut().reset(tokio::time::Instant::now() + GOING);
+                        continue;
+                    }
+                }
+                let end = last_end + Duration::from_millis(idle_ms);
+                if !going_away && (idle_ms == 0 || end > tokio::time::Instant::now()) {
+                    idle.as_mut().reset(end);
+                    continue;
+                }
+                tracing::debug!(listener = %name, "idle HTTP/3 connection closed");
+                quic.close(H3_NO_ERROR.into(), b"");
+                return;
+            }
+            // (Acted on above.)
+            _ = draining.changed(), if !going_away => continue,
         };
         match next {
+            Ok(Some(resolver)) if going_away => {
+                requests.spawn(async move {
+                    let refused = async {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
+                        stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                    };
+                    let _ = tokio::time::timeout(GOING, refused).await;
+                });
+            }
             Ok(Some(resolver)) => {
                 let info = info.clone();
                 let snapshot = plane.snapshot.clone();
-                tokio::spawn(async move {
+                idle_ms = limits.idle_connection_timeout_ms;
+                arrived = false;
+                requests.spawn(async move {
                     let resolved =
                         tokio::time::timeout(header_timeout, resolver.resolve_request()).await;
                     match resolved {
-                        Ok(Ok((req, stream))) => request(req, stream, info, snapshot).await,
+                        Ok(Ok((req, stream))) => request(req, stream, info, snapshot, pace).await,
                         Ok(Err(e)) => tracing::debug!(error = %e, "HTTP/3 request refused"),
                         Err(_) => tracing::debug!("HTTP/3 request headers timed out"),
                     }
                 });
             }
-            Ok(None) => break,
+            Ok(None) => {
+                // The client says it is done; what it asked for still
+                // reaches it.
+                if !arrived {
+                    let mut sent = Sent::of(&quic);
+                    while tokio::time::timeout(GOING, quic.closed()).await.is_err()
+                        && !sent.all_there(&quic)
+                    {}
+                }
+                break;
+            }
             Err(e) => {
                 if !e.is_h3_no_error() {
                     tracing::debug!(listener = %name, peer = %peer, error = %e, "HTTP/3 connection closed with an error");
@@ -267,6 +379,129 @@ async fn connection(incoming: quinn::Incoming, name: Arc<str>, plane: DataPlane)
                 break;
             }
         }
+    }
+    // The client is gone, or has all it asked for. What still runs for it
+    // ends with this function.
+    let _ = tokio::time::timeout(LEFT_BEHIND, async {
+        while requests.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+/// `H3_NO_ERROR` (RFC 9114 section 8.1).
+const H3_NO_ERROR: u32 = 0x100;
+
+/// What a connection has sent of its answers and heard of them, to see
+/// whether they are still on their way.
+struct Sent {
+    pieces: u64,
+    /// Measured anew with every packet the client confirms that carried
+    /// more than confirmations: its own keep-alives do not touch it, and
+    /// the gateway's are further apart than the looks.
+    round_trip: Duration,
+    /// When either last changed, as far as it was looked at.
+    heard: tokio::time::Instant,
+}
+
+impl Sent {
+    fn of(quic: &quinn::Connection) -> Self {
+        let stats = quic.stats();
+        Self {
+            pieces: stats.frame_tx.stream,
+            round_trip: stats.path.rtt,
+            heard: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Whether nothing was heard for [`LAST_PIECES`]; to be asked more
+    /// often than that.
+    fn all_there(&mut self, quic: &quinn::Connection) -> bool {
+        let now = Self::of(quic);
+        if (now.pieces, now.round_trip) != (self.pieces, self.round_trip) {
+            *self = now;
+        }
+        self.heard.elapsed() >= LAST_PIECES
+    }
+}
+
+/// How fast a client has to take an answer.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// `limits.client_write_timeout_ms`: for every [`PIECE`]; `0`: no limit.
+    patience: u64,
+    /// `limits.min_response_rate`: bytes per second, over every ten seconds
+    /// of waiting for the client; `0`: no limit.
+    rate: u64,
+}
+
+/// One answer on its way to the client. Everything that is written, its
+/// headers and its end included, waits for the client's leave: every wait
+/// goes through here.
+struct Delivery {
+    pace: Pace,
+    /// Bytes of the body taken so far.
+    taken: u64,
+    /// The time spent waiting for the client in the current window of the
+    /// rate check, and the bytes it took meanwhile.
+    waited: Duration,
+    window: u64,
+}
+
+impl Delivery {
+    const fn new(pace: Pace) -> Self {
+        Self {
+            pace,
+            taken: 0,
+            waited: Duration::ZERO,
+            window: 0,
+        }
+    }
+
+    /// How long the client may take nothing now.
+    fn patience(&self) -> Duration {
+        let once = Duration::from_millis(match self.pace.patience {
+            // A day: as good as none.
+            0 => return Duration::from_secs(86_400),
+            ms => ms,
+        });
+        let steps = (self.taken / PIECE as u64).saturating_add(1);
+        once.saturating_mul(u32::try_from(steps).map_or(MOST_PATIENCE, |n| n.min(MOST_PATIENCE)))
+    }
+
+    /// Waits until the client took `len` bytes of the body with `write`.
+    async fn write(
+        &mut self,
+        len: usize,
+        write: impl Future<Output = Result<(), h3::error::StreamError>>,
+    ) -> Result<(), Unsent> {
+        let began = std::time::Instant::now();
+        tokio::time::timeout(self.patience(), write)
+            .await
+            .map_err(|_| Unsent::Slow("slow_reader"))??;
+        self.taken = self.taken.saturating_add(len as u64);
+        self.window = self.window.saturating_add(len as u64);
+        self.waited += began.elapsed();
+        if self.pace.rate > 0 && self.waited >= RATE_WINDOW {
+            let wanted = u128::from(self.pace.rate) * self.waited.as_millis();
+            if u128::from(self.window) * 1_000 < wanted {
+                return Err(Unsent::Slow("slow_response_rate"));
+            }
+            (self.waited, self.window) = (Duration::ZERO, 0);
+        }
+        Ok(())
+    }
+}
+
+/// Why an answer did not reach its client.
+enum Unsent {
+    Failed(h3::error::StreamError),
+    /// The client takes it too slowly; which limit it was.
+    Slow(&'static str),
+}
+
+impl From<h3::error::StreamError> for Unsent {
+    fn from(e: h3::error::StreamError) -> Self {
+        Self::Failed(e)
     }
 }
 
@@ -277,6 +512,7 @@ async fn request(
     stream: Stream,
     info: Arc<ConnInfo>,
     snapshot: Arc<arc_swap::ArcSwap<crate::snapshot::Snapshot>>,
+    pace: Pace,
 ) {
     let (mut send, mut recv) = stream.split();
     let declared = req
@@ -298,7 +534,7 @@ async fn request(
                     // section 4.1.2), not a request without a body.
                     tracing::debug!("HTTP/3 request has DATA past its content-length");
                     let refusal = crate::proxy::status(http::StatusCode::BAD_REQUEST);
-                    let _ = respond(&mut send, refusal).await;
+                    let _ = respond(&mut send, refusal, pace).await;
                     recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
                     return;
                 }
@@ -312,30 +548,58 @@ async fn request(
         }
     }
     if !ended {
-        tokio::spawn(read_body(recv, tx));
+        tokio::spawn(read_body(recv, tx, declared));
     }
     let body = RequestBody {
         rx,
         ended,
         remaining: declared,
     };
+    let metrics = info.metrics.clone();
     let Ok(resp) = crate::proxy::handle(req.map(|()| body), info, snapshot).await;
-    if let Err(e) = respond(&mut send, resp).await {
-        if !e.is_h3_no_error() {
-            tracing::debug!(error = %e, "HTTP/3 response failed");
+    match respond(&mut send, resp, pace).await {
+        Ok(()) => return,
+        Err(Unsent::Slow(kind)) => {
+            metrics.client_limited(kind);
+            tracing::debug!(
+                limit = kind,
+                "client takes its HTTP/3 answer too slowly, stream reset"
+            );
         }
-        send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+        Err(Unsent::Failed(e)) => {
+            if !e.is_h3_no_error() {
+                tracing::debug!(error = %e, "HTTP/3 response failed");
+            }
+        }
     }
+    send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
 }
 
+/// `left`: what of a declared length has not arrived.
 async fn read_body(
     mut recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
     tx: mpsc::Sender<Result<Frame<Bytes>, BoxError>>,
+    mut left: Option<u64>,
 ) {
     loop {
-        match recv.recv_data().await {
+        let next = tokio::select! {
+            next = recv.recv_data() => next,
+            // Nobody reads the rest: the answer is given, or this was all.
+            // Then only the end of the stream is missing, and a client
+            // that is told to stop there may take its upload for failed.
+            () = tx.closed() => {
+                if left == Some(0) {
+                    let _ = tokio::time::timeout(GOING, recv.recv_data()).await;
+                    return;
+                }
+                recv.stop_sending(h3::error::Code::H3_NO_ERROR);
+                return;
+            }
+        };
+        match next {
             Ok(Some(mut b)) => {
                 let chunk = b.copy_to_bytes(b.remaining());
+                left = left.map(|l| l.saturating_sub(chunk.len() as u64));
                 if tx.send(Ok(Frame::data(chunk))).await.is_err() {
                     recv.stop_sending(h3::error::Code::H3_NO_ERROR);
                     return;
@@ -375,10 +639,13 @@ fn strip_connection_headers(h: &mut HeaderMap) {
 async fn respond(
     send: &mut h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     resp: Response<Body>,
-) -> Result<(), h3::error::StreamError> {
+    pace: Pace,
+) -> Result<(), Unsent> {
+    let mut delivery = Delivery::new(pace);
     let (mut parts, mut body) = resp.into_parts();
     strip_connection_headers(&mut parts.headers);
-    send.send_response(Response::from_parts(parts, ())).await?;
+    let head = Response::from_parts(parts, ());
+    delivery.write(0, send.send_response(head)).await?;
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
             // The upstream broke off: reset the stream rather than end it
@@ -387,21 +654,21 @@ async fn respond(
             return Ok(());
         };
         match frame.into_data() {
-            Ok(data) => {
-                if !data.is_empty() {
-                    send.send_data(data).await?;
+            Ok(mut data) => {
+                while !data.is_empty() {
+                    let piece = data.split_to(data.len().min(PIECE));
+                    delivery.write(piece.len(), send.send_data(piece)).await?;
                 }
             }
             Err(frame) => {
                 if let Ok(mut t) = frame.into_trailers() {
                     strip_connection_headers(&mut t);
-                    send.send_trailers(t).await?;
-                    return Ok(());
+                    return delivery.write(0, send.send_trailers(t)).await;
                 }
             }
         }
     }
-    send.finish().await
+    delivery.write(0, send.finish()).await
 }
 
 /// The request body handed to the proxy, fed by [`read_body`].

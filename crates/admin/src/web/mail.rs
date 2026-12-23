@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// What an owner sets; `password` is write-only (sealed at rest, never
 /// returned).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub host: String,
     pub port: u16,
@@ -20,6 +20,20 @@ pub struct Settings {
     #[serde(default, skip_serializing)]
     pub password: Option<String>,
     pub from: String,
+}
+
+/// Without the password.
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("security", &self.security)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("from", &self.from)
+            .finish()
+    }
 }
 
 const KEY: &str = "smtp";
@@ -150,5 +164,24 @@ pub async fn notify(st: &Shared, user: &User, subject: &str, body: &str) {
         }
         Ok(false) => {}
         Err(e) => tracing::warn!(error = %e, "mail settings"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_password_is_neither_shown_nor_written() {
+        let s = Settings {
+            host: "mail.example.com".into(),
+            port: 587,
+            security: "starttls".into(),
+            username: "u".into(),
+            password: Some("hunter2-in-clear".into()),
+            from: "gw@example.com".into(),
+        };
+        let shown = format!("{s:?} {}", serde_json::to_string(&s).expect("json"));
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 }

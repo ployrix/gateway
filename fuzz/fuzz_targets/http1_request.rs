@@ -65,7 +65,7 @@ async fn hyper_reads(data: &[u8]) -> Option<Seen> {
 
 fuzz_target!(|data: &[u8]| {
     let mut buf = BytesMut::from(data);
-    let Some(own) = ployrix_gateway::http1_server::parse_simple(&mut buf, 100) else {
+    let Some((own, close)) = ployrix_gateway::http1_server::parse_simple(&mut buf, 100) else {
         assert_eq!(&buf[..], data, "a declined request leaves the bytes as they were");
         return;
     };
@@ -74,6 +74,11 @@ fuzz_target!(|data: &[u8]| {
     let theirs = runtime()
         .block_on(hyper_reads(data))
         .expect("hyper reads what the own parser took");
+    assert_eq!(
+        close,
+        theirs.2.get("connection").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"close")),
+        "closed when, and only when, the client asks for it"
+    );
     assert_eq!(own.method(), theirs.0);
     assert_eq!(own.uri().to_string(), theirs.1);
     assert_eq!(own.headers(), &theirs.2);

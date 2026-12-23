@@ -8,6 +8,9 @@
 //! | `enable` | `true` (required) or `false` |
 //! | `hosts` | comma-separated names, at most 16 (`*.example.com` only with `tls=off` or `tls=file`) |
 //! | `port` | the container's port; optional when it exposes exactly one TCP port |
+//! | `scheme` | `http` (default) or `https`: the container itself speaks TLS; its certificate is checked |
+//! | `server_name` | with `scheme=https`: the name its certificate is for (needed unless `pins` is set: a container is reached by its address) |
+//! | `pins` | with `scheme=https`: comma-separated `sha256:<64 hex digits>` fingerprints of the only certificates accepted, for a self-signed one |
 //! | `path` | path prefix (default `/`) |
 //! | `strip_path` | `true`: the prefix is removed before the request goes upstream |
 //! | `tls` | `auto` (default: HTTPS with an ACME certificate for public names, plain HTTP otherwise), `acme`, `file` (HTTPS with a certificate of the configuration file), `off` |
@@ -97,6 +100,11 @@ pub struct Site {
     pub path: String,
     pub strip_path: bool,
     pub port: Option<u16>,
+    /// `scheme=https`: the container is reached over TLS, recognized by
+    /// `server_name` or `pins`.
+    pub https: bool,
+    pub server_name: Option<String>,
+    pub pins: Vec<String>,
     pub tls: Tls,
     pub priority: i32,
     pub network: Option<String>,
@@ -205,6 +213,9 @@ fn parse(ours: &[(&str, &str)]) -> Result<Site, String> {
         path: "/".into(),
         strip_path: false,
         port: None,
+        https: false,
+        server_name: None,
+        pins: Vec::new(),
         tls: Tls::Auto,
         priority: 0,
         network: None,
@@ -255,6 +266,23 @@ fn parse(ours: &[(&str, &str)]) -> Result<Site, String> {
                         .filter(|p| *p != 0)
                         .ok_or_else(|| format!("{PREFIX}port={v:?}: 1 to 65535"))?,
                 );
+            }
+            "scheme" => {
+                s.https = match v {
+                    "http" => false,
+                    "https" => true,
+                    _ => return Err(format!("{PREFIX}scheme={v:?}: http or https")),
+                }
+            }
+            "server_name" => {
+                let name = v.to_ascii_lowercase();
+                if !crate::quick::valid_name(&name) {
+                    return Err(format!("{PREFIX}server_name={v:?}: a host name"));
+                }
+                s.server_name = Some(name);
+            }
+            "pins" => {
+                s.pins = list(key, v, ployrix_gateway_config::MAX_UPSTREAM_PINS)?;
             }
             "path" => {
                 if !v.starts_with('/')
@@ -395,6 +423,22 @@ fn parse(ours: &[(&str, &str)]) -> Result<Site, String> {
         return Err(format!(
             "{PREFIX}hosts is required with {PREFIX}enable=true"
         ));
+    }
+    let recognized = s.server_name.is_some() || !s.pins.is_empty();
+    match (s.https, recognized) {
+        // Its certificate is not for the address it is reached by: every
+        // request would answer 502.
+        (true, false) => {
+            return Err(format!(
+                "{PREFIX}scheme=https needs {PREFIX}server_name (the name its certificate is for) or {PREFIX}pins"
+            ));
+        }
+        (false, true) => {
+            return Err(format!(
+                "{PREFIX}server_name and {PREFIX}pins need {PREFIX}scheme=https"
+            ));
+        }
+        _ => {}
     }
     s.browser_cache = match (optimize, cache) {
         (true, _) => Some((BrowserCachePreset::Wordpress, ttl)),

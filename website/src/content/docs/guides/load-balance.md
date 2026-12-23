@@ -41,7 +41,7 @@ Both must answer with a success status (`200`). The gateway counts `2xx` and `3x
 
 What this does:
 
-- Two targets share the traffic. With `least_connections`, a new request goes to the copy that has the fewest requests in progress. (`round_robin`, the default, takes turns instead.)
+- Two targets share the traffic. With `least_connections`, a new request goes to the copy that has the fewest requests in progress. (`round_robin`, the default, takes turns instead and avoids a copy that is slow or fails.)
 - Every 5 seconds the gateway asks each copy `GET /health` and waits at most 2 seconds. After 2 failures in a row the copy is out. After 1 success it is back.
 - Besides this, if a copy fails 5 real requests in a row (for example connection refused), it is left out for 30 seconds, whatever the health check says.
 - If you give one copy more power, add `"weight": 2` to its target. It then gets about twice the requests.

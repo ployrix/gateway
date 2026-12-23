@@ -186,6 +186,8 @@ fn health_check_timeout_must_fit_the_interval() {
         timeout_ms: 5_000,
         healthy_threshold: 1,
         unhealthy_threshold: 2,
+        expect_status: None,
+        expect_body: None,
     });
     assert!(messages(&c).iter().any(|m| m.contains("timeout_ms")));
 }

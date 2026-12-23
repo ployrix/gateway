@@ -57,9 +57,22 @@ Adlar (`backend:80`) bir belge uygulandığında ve sonra her `resolver.refresh_
 
 | Değer | Davranış | Ne zaman kullanılır |
 |---|---|---|
-| `round_robin` (varsayılan) | Yumuşak ağırlıklı sıralı dağıtım: her target sırayla, ağırlığıyla orantılı olarak. | İsteklerin maliyeti aşağı yukarı aynı. |
+| `round_robin` (varsayılan) | Her target sırayla, ağırlığıyla orantılı olarak. Ağırlıklar eşitse, diğerlerinden belirgin biçimde yavaş olan, hata veren ya da çok isteği bekleten bir target düzelene kadar daha az istek alır. | Neredeyse her zaman. |
 | `least_connections` | Ağırlığına göre en az isteği işlemekte olan target. | İsteklerin süreleri çok farklı. |
-| `consistent_hash` | Bir istemci adresi, kullanılabilir olduğu sürece tek bir target'ta kalır. | Bir istemcinin aynı kopyada kalmasını istiyorsunuz ve çerez yok, örneğin bir TCP route'unda. |
+| `consistent_hash` | Bir istemci adresi ya da `hash_by` ile seçtiğiniz şey, kullanılabilir olduğu sürece tek bir target'ta kalır. | Bir istemcinin aynı kopyada kalmasını istiyorsunuz ve çerez yok, örneğin bir TCP route'unda; ya da her target içeriğinizin bir bölümünü önbelleğinde tutuyor. |
+| `strict_round_robin` | Ne kadar yavaş olursa olsun her target sırayla. | Payların tam olarak eşit olmasını istiyorsunuz. |
+
+`consistent_hash` ile `hash_by`, neyin bir arada kalacağını söyler: `"client"` (varsayılan), `"path"`, `"uri"` (yol ve sorgu), `{"header": "X-User"}`, `{"cookie": "sid"}` ya da `{"query": "id"}`. Bu örnek her sayfayı, onu kendi önbelleğinde zaten tutan target'a gönderir:
+
+```json
+"balancing": "consistent_hash", "hash_by": "path"
+```
+
+Şunlar için bir ayar yapmanız gerekmez:
+
+- Yeni eklenen ya da geri gelen bir target payının onda biriyle başlar, 30 saniye sonra tamamını alır. Böylece yeni açılan uygulama isteklere boğulmaz.
+- Bir target'a ulaşılamazsa istek sıradakine gider. Ziyaretçi, form ya da dosya gönderirken bile bunu fark etmez.
+- Art arda birkaç kez başarısız olan bir target bir süre dışarıda bırakılır. Bkz. [Pasif sağlık](#pasif-sağlık).
 
 ### Ziyaretçiyi tek bir target'ta tutmak
 
@@ -77,7 +90,36 @@ Gateway, ilk cevap veren target'ı belirten bir çerez koyar. O target kullanıl
 
 Bütün ayrıntılar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#sticky).
 
-`protocol`, `http1` (varsayılan) ya da `h2c` olur (TLS'siz HTTP/2, gRPC arka uçları için). `h2c` WebSocket yükseltmelerini desteklemez.
+`protocol`, `http1` (varsayılan), `h2c` (TLS'siz HTTP/2, gRPC arka uçları için) ya da `h2` (TLS üzerinden HTTP/2, `https://` target'larla) olur. WebSocket yükseltmeleri `http1` ister.
+
+## Uygulamaya HTTPS ile bağlanma
+
+Uygulama başka bir makinedeyse ya da yalnızca HTTPS konuşuyorsa adresini `https://` ile yazın:
+
+```json
+{"id": "app", "tenant": "default", "targets": [{"address": "https://app.example.com"}]}
+```
+
+Gateway uygulamanın sertifikasını her zaman denetler. Bu örnek, sertifika herkese açık bir kurumdan alınmışsa ve `app.example.com` içinse çalışır. Diğer sertifikalar için `tls` ekleyin:
+
+| Sertifikanız | `tls` içinde |
+|---|---|
+| Kendi sertifika kurumunuz imzaladıysa | `"ca": "-----BEGIN CERTIFICATE-----\n..."` |
+| Adresteki addan başka bir ad içinse | `"server_name": "app.internal"` |
+| Kendi kendini imzalamışsa | `"pins": ["sha256:..."]` |
+| Uygulama gateway'den sertifika istiyorsa | `"client_certificate": {"cert_path": "/…/gw.pem", "key_path": "/…/gw.key"}` |
+
+`pins` için parmak izini almak üzere, uygulamanın makinesinde sertifikasının yolunu vererek şunu çalıştırın:
+
+```bash
+openssl x509 -in app.pem -outform der | sha256sum
+```
+
+Sonucun başına `sha256:` yazın. Uygulama yeni sertifika alacaksa önce onun parmak izini ekleyin; ikisi aynı anda listede durabilir.
+
+`client_certificate` panelde yalnızca owner tarafından ayarlanabilir. Ayarlandıktan sonra o upstream'in nereye gittiğini de yalnızca owner değiştirebilir; böylece başka biri gateway'in sertifikasını başka bir uygulamaya yönlendiremez.
+
+Denetim başarısız olursa ziyaretçiler gateway'in hata sayfasını görür (`502` ya da `503`). Upstream'in sağlık kontrolü varsa panel nedenini target'ın yanında gösterir. Bütün ayrıntılar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#https-targets).
 
 ## Etkin sağlık kontrolleri
 
@@ -95,8 +137,10 @@ Bütün ayrıntılar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob
 | `unhealthy_threshold` | `2` | Dışarıda bırakılması için art arda gereken başarısızlık sayısı. |
 | `host` | target adresi | Kontrolle gönderilen `Host` başlığı. |
 | `port` | target'ın portu | Ayrı bir sağlık listener'ı için farklı bir portu denetler. |
+| `expect_status` | `200` ile `399` arası | Sağlıklı bir target'ın cevabı: `200`, `"2xx"` ya da `"200-299, 401"`. |
+| `expect_body` | her cevap | Cevabın ilk 64 KiB'ında bulunması gereken metin. |
 
-Target başarılı (`2xx`) ya da yönlendirme (`3xx`) durum koduyla cevap verirse kontrol geçer. Kontroller her zaman HTTP/1.1 kullanır.
+Target başarılı (`2xx`) ya da yönlendirme (`3xx`) durum koduyla cevap verirse kontrol geçer. Bazı uygulamalar hata sayfasını `200` ile gönderir: `expect_body` alanına yalnızca çalışan sayfada bulunan bir metin yazın. Kontroller her zaman HTTP/1.1 kullanır.
 
 Sağlık kontrolü yoksa hiçbir şey target'ları yoklamaz: `GET /status`, `ployrix-gateway upstream list`, panel ve terminal yöneticisi onları `unchecked` (sağlıklı değil) olarak gösterir; ta ki birine giden bir istek başarısız olana kadar. O zaman pasif sağlık onu dışarıda tuttuğu sürece `failing` olur. Eski istemciler için `GET /status` içindeki `healthy`, denetlenmemiş target'lar için `true` kalır; `health` alanını okuyun.
 
@@ -109,6 +153,8 @@ Bir upstream'in sağlık kontrolü varsa, bir target ancak art arda `healthy_thr
 ```
 
 Art arda `max_failures` isteği (varsayılan 5; bağlantı reddedildi ya da sıfırlandı, zamanında yanıt başlığı gelmedi) karşılayamayan bir target `ejection_seconds` süre (varsayılan 30) trafik almaz. Sonra tek bir deneme isteği geçer. Çalışırsa target geri döner. Başarısız olursa iki kat daha uzun süre dışarıda kalır. HTTP durum kodları asla sayılmaz: uygulamanızdan gelen bir `503` onun cevabıdır, bozuk bir target değil.
+
+Birden çok target varsa bu, ayar yazmasanız da varsayılan değerlerle açıktır. Yerleşik biçimi son kalan target'ı asla dışarıda bırakmaz. Başka sayılar istiyorsanız ya da bütün target'lar dışarıdayken hemen `503` dönmesini istiyorsanız `passive_health` yazın.
 
 ## Zaman aşımları
 
@@ -156,7 +202,7 @@ Yeni bir sürümü gerçek trafikle denemek için isteklerin bir payını ikinci
 "mirror": {"upstream": "canary", "percent": 10}
 ```
 
-Ziyaretçi yalnızca birincil cevabı görür. Varsayılan olarak yalnızca `GET` ve `HEAD` istekleri, gövdesiz ve sorgu dizesiz kopyalanır. Kopyalar asla `Authorization`, `Cookie` ya da benzeri kimlik bilgileri taşımaz. WAF arkasındaki bir rotada yansıtma olamaz.
+Ziyaretçi yalnızca birincil cevabı görür. Varsayılan olarak yalnızca `GET` ve `HEAD` istekleri, gövdesiz ve sorgu dizesiz kopyalanır. Kopyalar asla `Authorization`, `Cookie` ya da benzeri kimlik bilgilerini, ziyaretçinin kim olduğunu uygulamaya bildiren başlıkları da taşımaz. WAF arkasındaki bir rotada yansıtma olamaz.
 
 ## Duruma bakın
 

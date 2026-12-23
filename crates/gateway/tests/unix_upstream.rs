@@ -224,8 +224,9 @@ async fn a_health_check_marks_a_removed_socket_down_and_back_up() {
     // It comes back.
     let two = serve("two", &two_path, false);
     assert!(all_healthy(true).await, "healthy again");
+    // (With a small part of the traffic at first.)
     let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..20 {
+    for _ in 0..200 {
         seen.insert(c.get("h.test", "/").await.1);
     }
     assert!(seen.contains("two"), "{seen:?}");

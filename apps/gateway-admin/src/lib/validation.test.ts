@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   addressProblem,
+  targetProblem,
   hasErrors,
   hostProblem,
   hostsProblem,
@@ -148,9 +149,17 @@ describe('route form', () => {
 });
 
 describe('upstream form', () => {
-  const base = { id: 'u', tenant: 't', targets: [{ address: '10.0.0.1:80', weight: '' }], balancing: 'round_robin', sticky_on: false, sticky_cookie: '', sticky_age: '', hc_enabled: false, hc_path: '/', hc_interval_ms: '' };
+  const base = { id: 'u', tenant: 't', targets: [{ address: '10.0.0.1:80', weight: '' }], balancing: 'round_robin', hash_by: 'client', hash_name: '', sticky_on: false, sticky_cookie: '', sticky_age: '', tls_name: '', tls_ca: '', tls_pins: '', tls_cert: '', tls_key: '', hc_enabled: false, hc_path: '/', hc_interval_ms: '', hc_status: '', hc_body: '' };
   it('is clean when valid', () => {
     expect(hasErrors(validateUpstream(base, { otherIds: [] }))).toBe(false);
+  });
+  it('asks for the name a hash key needs', () => {
+    const name = (over: object) => validateUpstream({ ...base, balancing: 'consistent_hash', ...over }, { otherIds: [] }).hash_name;
+    expect(name({ hash_by: 'path' })).toBeUndefined();
+    expect(name({ hash_by: 'header', hash_name: 'X-User' })).toBeUndefined();
+    expect(name({ hash_by: 'header' })).toBeDefined();
+    expect(name({ hash_by: 'cookie', hash_name: 'a=b' })).toBeDefined();
+    expect(name({ hash_by: 'header', balancing: 'round_robin' })).toBeUndefined();
   });
   it('needs targets and checks each one', () => {
     expect(validateUpstream({ ...base, targets: [] }, { otherIds: [] }).targets).toBeDefined();
@@ -159,10 +168,35 @@ describe('upstream form', () => {
     expect(e.target?.[1]).toMatch(/Weight/);
     expect(e.target?.[2]).toMatch(/twice/);
   });
+  it('takes https targets, all or none', () => {
+    for (const a of ['https://app.internal', 'https://app.internal:8443', 'https://10.0.0.1', 'https://[fd00::1]', 'https://[fd00::1]:8443', 'https://app/', 'unix:/run/app.sock', '10.0.0.1:80'])
+      expect(targetProblem(a), a).toBeNull();
+    for (const a of ['https://', 'https://app/path', 'https://u@app', 'https://app:0', 'https://fd00::1', 'https://a b', 'http://app:80', 'unix:app.sock', ''])
+      expect(targetProblem(a), a).not.toBeNull();
+    const mixed = validateUpstream({ ...base, targets: [{ address: 'https://10.0.0.1', weight: '' }, { address: '10.0.0.2:80', weight: '' }] }, { otherIds: [] });
+    expect(mixed.target).toEqual({ 1: expect.stringMatching(/all of them/) });
+  });
+  it('checks how the application is recognized, only with https targets', () => {
+    const ca = '-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n';
+    const pin = `sha256:${'aB'.repeat(32)}`;
+    const errors = (f: Partial<typeof base>, address = 'https://10.0.0.1') => Object.keys(validateUpstream({ ...base, targets: [{ address, weight: '' }], ...f }, { otherIds: [] }));
+    for (const ok of [{}, { tls_name: 'app.internal' }, { tls_name: 'fd00::1' }, { tls_ca: ca }, { tls_pins: `${pin}\n\n${pin}` }, { tls_cert: '/c.pem', tls_key: '/k.pem' }]) expect(errors(ok)).toEqual([]);
+    expect(errors({ tls_name: 'app:443' })).toEqual(['tls_name']);
+    expect(errors({ tls_ca: 'x' })).toEqual(['tls_ca']);
+    expect(errors({ tls_ca: `${ca}-----BEGIN PRIVATE KEY-----` })).toEqual(['tls_ca']);
+    expect(errors({ tls_pins: 'sha256:00' })).toEqual(['tls_pins']);
+    expect(errors({ tls_pins: pin, tls_ca: ca })).toEqual(['tls_pins']);
+    expect(errors({ tls_cert: '/c.pem' })).toEqual(['tls_key']);
+    expect(errors({ tls_name: 'app:443', tls_ca: 'x', tls_pins: 'x' }, '10.0.0.1:80')).toEqual([]);
+  });
   it('checks the health check only when enabled', () => {
     expect(validateUpstream({ ...base, hc_path: 'x', hc_interval_ms: '5' }, { otherIds: [] }).hc_path).toBeUndefined();
     const e = validateUpstream({ ...base, hc_enabled: true, hc_path: 'x', hc_interval_ms: '5' }, { otherIds: [] });
     expect(e.hc_path).toBeDefined();
+    const statuses = (hc_status: string) => validateUpstream({ ...base, hc_enabled: true, hc_status }, { otherIds: [] }).hc_status;
+    for (const ok of ['', '200', '2xx', '200-399', ' 2xx, 401 ']) expect(statuses(ok)).toBeUndefined();
+    for (const bad of ['2x', '1xx', '600', '299-200', '200,', 'ok']) expect(statuses(bad)).toBeDefined();
+    expect(validateUpstream({ ...base, hc_enabled: true, hc_body: 'ş'.repeat(129) }, { otherIds: [] }).hc_body).toBeDefined();
     expect(e.hc_interval_ms).toBeDefined();
   });
   it('checks id uniqueness', () => {

@@ -116,6 +116,9 @@ Tüm etiketler `ployrix.gateway.` ile başlar. Adlar küçük harflidir ve alt �
 | `path` | Bir path öneki. Varsayılan: host'un tamamı. |
 | `strip_path` | `true`, iletmeden önce öneki kaldırır. |
 | `tls` | `auto` (varsayılan), `acme`, `file` veya `off`. |
+| `scheme` | Konteyner kendisi TLS konuşuyorsa `https`. Ayrıca `server_name` ya da `pins` gerekir. Varsayılan: `http`. |
+| `server_name` | `scheme=https` ile: konteynerin herkese açık bir kurumdan aldığı sertifikadaki ad. |
+| `pins` | `scheme=https` ile: konteynerin kendi imzaladığı sertifikanın parmak izi, başında `sha256:`. |
 | `health_path` | Etkin sağlık kontrolü için path, örneğin `/healthz`. Varsayılan: yalnızca pasif denetimler. |
 | `priority` | -10000 ile 10000 arası. Varsayılan 0. Rotalar çakıştığında yüksek olan kazanır. |
 | `network` | Kapsayıcıya ulaşılacak Docker ağı. Varsayılan: `--docker-network`, yoksa kapsayıcının tek ağı. |

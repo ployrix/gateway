@@ -5,7 +5,7 @@
 
 use crate::finding::{Finding, Severity};
 use crate::net::{Class, classify};
-use ployrix_gateway_config::{GatewayConfig, TargetAddress};
+use ployrix_gateway_config::{GatewayConfig, HttpsAddress, HttpsHost, TargetAddress};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +25,15 @@ async fn probe(addr: &TargetAddress, timeout: Duration) -> (Severity, String) {
             Err(e) => (Severity::Warning, e.to_string()),
         },
         TargetAddress::Ip(a) => connect(*a, timeout).await,
-        TargetAddress::Name { host, port } => {
+        TargetAddress::Https(HttpsAddress {
+            host: HttpsHost::Ip(ip),
+            port,
+        }) => connect(SocketAddr::new(*ip, *port), timeout).await,
+        TargetAddress::Name { host, port }
+        | TargetAddress::Https(HttpsAddress {
+            host: HttpsHost::Name(host),
+            port,
+        }) => {
             let addrs =
                 tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), *port)))
                     .await;

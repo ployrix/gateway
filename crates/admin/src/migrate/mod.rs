@@ -54,6 +54,9 @@ pub struct Import {
     /// so naming a group never scans the list.
     names: std::collections::HashSet<String>,
     suffixes: std::collections::HashMap<String, usize>,
+    /// The group of each service already converted, by its full name in
+    /// the source.
+    services: std::collections::HashMap<String, String>,
 }
 
 /// Most chain or subroute steps one import may take: a source whose
@@ -63,13 +66,40 @@ pub const MAX_WORK: usize = 100_000;
 
 /// A backend group (an NGINX `upstream`, a Traefik service, a Caddy
 /// `reverse_proxy`'s upstreams).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Group {
     pub name: String,
-    /// `host:port` or `unix:/path`, with a weight.
+    /// `host:port`, `https://host[:port]` or `unix:/path`, with a weight.
     pub targets: Vec<(String, u32)>,
     pub balancing: Option<&'static str>,
     pub sticky: Option<ployrix_gateway_config::Sticky>,
+    /// How `https://` targets are recognized, when the source says so.
+    pub tls: Option<ployrix_gateway_config::UpstreamTls>,
+    /// What `consistent_hash` goes by, when not the client.
+    pub hash_by: ployrix_gateway_config::HashBy,
+    pub health_check: Option<ployrix_gateway_config::HealthCheck>,
+}
+
+impl Group {
+    /// Whether they differ in nothing but their names.
+    fn same_as(&self, other: &Self) -> bool {
+        // Named one by one: a new field does not compile until it is here.
+        let Self {
+            name: _,
+            targets,
+            balancing,
+            sticky,
+            tls,
+            hash_by,
+            health_check,
+        } = self;
+        *targets == other.targets
+            && *balancing == other.balancing
+            && *sticky == other.sticky
+            && *tls == other.tls
+            && *hash_by == other.hash_by
+            && *health_check == other.health_check
+    }
 }
 
 /// Host names served together, with their paths.
@@ -184,6 +214,41 @@ pub(super) fn sticky(name: Option<&str>, age: Option<u64>) -> ployrix_gateway_co
     }
 }
 
+/// A health check of the source with its times, in milliseconds, and counts
+/// made to fit the gateway's bounds. `None` when its path is not one here.
+pub(super) fn health_check(
+    path: &str,
+    interval_ms: Option<u64>,
+    timeout_ms: Option<u64>,
+) -> Option<ployrix_gateway_config::HealthCheck> {
+    let interval = interval_ms.map(|i| i.clamp(100, 3_600_000));
+    let mut check = json!({"path": path});
+    if let Some(i) = interval {
+        check["interval_ms"] = json!(i);
+    }
+    let longest = interval.unwrap_or(5_000);
+    match timeout_ms {
+        Some(t) => check["timeout_ms"] = json!(t.clamp(50, longest)),
+        None if longest < 2_000 => check["timeout_ms"] = json!(longest),
+        None => {}
+    }
+    ployrix_gateway_config::check_path_prefix(path).ok()?;
+    serde_json::from_value(check).ok()
+}
+
+pub(super) const NO_SUCH_STATUS: &str =
+    "checks expect a status from 200 to 599: any of 200 to 399 passes until you set one";
+pub(super) const NO_CHECK_HOST: &str = "checks send a plain host name, without a port";
+
+/// A host for the checks as the gateway writes it; `None` when it has a
+/// port or is no name.
+pub(super) fn check_host(host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ployrix_gateway_config::check_host_pattern(&host)
+        .is_ok()
+        .then_some(host)
+}
+
 impl Import {
     /// Counts one step; `false` once [`MAX_WORK`] is used up.
     pub fn spend(&mut self) -> bool {
@@ -222,42 +287,44 @@ impl Import {
     /// The group with these targets, added if new; inline backends get a
     /// name from their first address.
     pub fn group_for(&mut self, targets: Vec<(String, u32)>) -> String {
-        self.group_with(targets, None, None)
+        self.group_with(Group {
+            targets,
+            ..Group::default()
+        })
     }
 
-    /// [`Import::group_for`] with a way to choose among the targets.
-    pub fn group_with(
-        &mut self,
-        targets: Vec<(String, u32)>,
-        balancing: Option<&'static str>,
-        sticky: Option<ployrix_gateway_config::Sticky>,
-    ) -> String {
+    /// [`Import::group_for`] with more to say than its targets. Its name is
+    /// not read.
+    pub fn group_with(&mut self, mut group: Group) -> String {
         // Each lookup scans the groups: counted, so a source with many
         // backends and many `proxy_pass` lines is refused, not ground through.
         self.work = self.work.saturating_add(self.groups.len() / 64 + 1);
-        if let Some(g) = self
-            .groups
-            .iter()
-            .find(|g| g.targets == targets && g.balancing == balancing && g.sticky == sticky)
-        {
+        if let Some(g) = self.groups.iter().find(|g| g.same_as(&group)) {
             return g.name.clone();
         }
-        let base = targets
+        // With its `https://`: without, a later `http://` of the same host
+        // would find this group by its name and be taken for it.
+        group.name = group
+            .targets
             .first()
             .map_or("backend", |t| t.0.as_str())
             .to_owned();
-        let mut name = base.clone();
-        let n = self.suffixes.entry(base.clone()).or_insert(2);
-        while self.names.contains(&name) {
-            name = format!("{base}-{n}");
-            *n += 1;
+        self.add_named(group)
+    }
+
+    /// Adds a group under its name, or under the next free one when another
+    /// has that already; the name it got.
+    pub fn add_named(&mut self, mut g: Group) -> String {
+        if self.names.contains(&g.name) {
+            let n = self.suffixes.entry(g.name.clone()).or_insert(2);
+            let base = std::mem::take(&mut g.name);
+            while g.name.is_empty() || self.names.contains(&g.name) {
+                g.name = format!("{base}-{n}");
+                *n += 1;
+            }
         }
-        self.add_group(Group {
-            name: name.clone(),
-            targets,
-            balancing,
-            sticky,
-        });
+        let name = g.name.clone();
+        self.add_group(g);
         name
     }
 
@@ -280,6 +347,18 @@ pub fn too_much_work() -> String {
     format!(
         "the configuration expands into more than {MAX_WORK} conversion steps; import it in parts"
     )
+}
+
+/// A certificate's base64 text as PEM.
+pub(super) fn pem_certificate(base64: &str) -> String {
+    let text: Vec<char> = base64.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in text.chunks(64) {
+        out.extend(line);
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
 }
 
 /// Report text is bounded, so a hostile file cannot make the answer huge.
@@ -341,8 +420,22 @@ pub fn valid_host(h: &str) -> bool {
         })
 }
 
-/// `host:port`, `[v6]:port` or `unix:/path`: a target the gateway takes.
+/// `host:port`, `[v6]:port`, `https://host[:port]` or `unix:/path`: a
+/// target the gateway takes.
 pub fn valid_target(t: &str) -> bool {
+    if t.starts_with("https://") {
+        use ployrix_gateway_config::{HttpsHost, TargetAddress};
+        return match t.parse() {
+            Ok(TargetAddress::Https(a)) => {
+                a.port > 0
+                    && match &a.host {
+                        HttpsHost::Ip(_) => true,
+                        HttpsHost::Name(n) => valid_host(&n.to_ascii_lowercase()),
+                    }
+            }
+            _ => false,
+        };
+    }
     if let Some(p) = t.strip_prefix("unix:") {
         return p.starts_with('/') && p.len() < 108 && !p.contains('\0');
     }
@@ -463,7 +556,7 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             imp.skip(
                 format!("backend {}", g.name),
                 bad.clone(),
-                "not an address the gateway can reach (host:port or unix:/path)",
+                "not an address the gateway can reach (host:port, https://host:port or unix:/path)",
             );
             continue;
         }
@@ -486,12 +579,21 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                 }
             })
             .collect();
-        let mut up = json!({"id": id, "tenant": tenant, "targets": targets, "passive_health": {}});
+        let mut up = json!({"id": id, "tenant": tenant, "targets": targets});
         if let Some(b) = g.balancing {
             up["balancing"] = json!(b);
         }
+        if g.hash_by != ployrix_gateway_config::HashBy::Client {
+            up["hash_by"] = json!(g.hash_by);
+        }
+        if let Some(h) = &g.health_check {
+            up["health_check"] = json!(h);
+        }
         if let Some(s) = &g.sticky {
             up["sticky"] = json!(s);
+        }
+        if let Some(t) = &g.tls {
+            up["tls"] = json!(t);
         }
         let note = format!(
             "upstream {id}: {}",
@@ -965,6 +1067,12 @@ mod tests {
             valid_target("10.0.0.1:80") && valid_target("app:8080") && valid_target("[::1]:80")
         );
         assert!(valid_target("unix:/run/app.sock"));
+        assert!(valid_target("https://app") && valid_target("https://[::1]:8443"));
+        assert!(
+            !valid_target("https://")
+                && !valid_target("https://a b")
+                && !valid_target("https://app:0")
+        );
         assert!(!valid_target("app") && !valid_target("app:0") && !valid_target("unix:rel"));
         assert_eq!(prefix_of("/api/"), "/api");
         assert_eq!(prefix_of("/"), "/");

@@ -342,12 +342,19 @@ fn add(doc: &Value, svc: &Service<'_>, s: &Settings) -> Result<Value, String> {
         http_listeners.clone()
     };
 
+    let scheme = if site.https { "https://" } else { "" };
     let mut upstream = json!({
         "id": id,
         "tenant": id,
-        "targets": svc.members.iter().map(|(_, t)| json!({"address": t})).collect::<Vec<_>>(),
-        "passive_health": {},
+        "targets": svc.members.iter().map(|(_, t)| json!({"address": format!("{scheme}{t}")})).collect::<Vec<_>>(),
     });
+    if site.https {
+        upstream["tls"] = json!(ployrix_gateway_config::UpstreamTls {
+            server_name: site.server_name.clone(),
+            pins: site.pins.clone(),
+            ..Default::default()
+        });
+    }
     if let Some(p) = &site.health_path {
         upstream["health_check"] = json!({"path": p});
     }
@@ -898,6 +905,49 @@ mod tests {
             "DENY"
         );
         assert_eq!(doc["upstreams"][0]["health_check"]["path"], "/health");
+    }
+
+    #[test]
+    fn a_container_that_speaks_tls_is_reached_over_it() {
+        let pin = format!("sha256:{}", "ab".repeat(32));
+        let run = |extra: &[(&str, &str)]| {
+            let mut nas = with("nas", 1, [172, 20, 0, 5], &enabled("nas.lan"));
+            for (k, v) in extra {
+                nas.labels
+                    .insert(format!("{}{k}", labels::PREFIX), (*v).to_owned());
+            }
+            build(&json!({}), &[nas], &settings())
+        };
+        for (labels, tls) in [
+            (
+                [("scheme", "https"), ("server_name", "NAS.internal")],
+                json!({"server_name": "nas.internal"}),
+            ),
+            (
+                [("scheme", "https"), ("pins", pin.as_str())],
+                json!({"pins": [pin]}),
+            ),
+        ] {
+            let (doc, r) = run(&labels);
+            valid(&doc);
+            assert_eq!(r[0].state, State::Routed, "{r:?}");
+            let up = &doc["upstreams"][0];
+            assert_eq!(up["targets"][0]["address"], "https://172.20.0.5:80");
+            assert_eq!(up["tls"], tls);
+        }
+        // Refused with the reason, not left to answer 502 or to go out
+        // unencrypted.
+        for (labels, why) in [
+            (&[("scheme", "https")][..], "server_name"),
+            (&[("server_name", "nas.internal")], "scheme=https"),
+            (&[("scheme", "tls")], "http or https"),
+            (&[("scheme", "https"), ("pins", "sha256:00")], "64 hex"),
+        ] {
+            let (_, r) = run(labels);
+            assert_eq!(r[0].state, State::Refused, "{labels:?}");
+            let told = r[0].reason.clone().unwrap_or_default();
+            assert!(told.contains(why), "{labels:?}: {told}");
+        }
     }
 
     #[test]

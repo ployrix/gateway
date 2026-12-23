@@ -781,25 +781,33 @@ pub fn apply_route_policies(route: &mut Value, fields: &Fields) -> Result<(), St
 // Upstreams.
 
 /// Fields of the upstream form.
-pub const UPSTREAM_FIELDS: [&str; 9] = [
+pub const UPSTREAM_FIELDS: [&str; 12] = [
     "ID",
     "Tenant",
     "Targets: address [weight], … (e.g. 10.0.0.5:8080 3, 10.0.0.6:8080)",
-    "Load balancing: round_robin, least_connections or consistent_hash",
+    "Load balancing: round_robin, least_connections, consistent_hash or strict_round_robin",
     "Health check path (empty: no active check)",
     "Health check interval ms (empty: 5000)",
     "Health check timeout ms (empty: 2000)",
     "Healthy / unhealthy thresholds (e.g. 1/2)",
-    "Passive health: max failures / ejection s (e.g. 5/30; empty: off)",
+    "Passive health: max failures / ejection s (e.g. 5/30; empty: built in)",
+    "consistent_hash by: client, path, uri, header NAME, cookie NAME or query NAME",
+    "Healthy statuses (e.g. 200 or 2xx, 401; empty: 200 to 399)",
+    "Text a healthy answer contains (empty: any)",
 ];
 
 /// Balancing choices, as the schema names them.
-pub const BALANCING: [&str; 3] = ["round_robin", "least_connections", "consistent_hash"];
+pub const BALANCING: [&str; 4] = [
+    "round_robin",
+    "least_connections",
+    "consistent_hash",
+    "strict_round_robin",
+];
 
 /// Form values for upstream `id` of `doc`, or for a new one (tenant taken
 /// from the first upstream or route).
 pub fn upstream_form(doc: &Value, id: Option<&str>) -> Option<Vec<(&'static str, String)>> {
-    let values: [String; 9] = match id {
+    let values: [String; 12] = match id {
         Some(id) => {
             let u = arr(&doc["upstreams"]).find(|u| u["id"] == id)?;
             let hc = &u["health_check"];
@@ -840,6 +848,18 @@ pub fn upstream_form(doc: &Value, id: Option<&str>) -> Option<Vec<(&'static str,
                 } else {
                     String::new()
                 },
+                match &u["hash_by"] {
+                    Value::Object(by) => by
+                        .iter()
+                        .map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or_default()))
+                        .collect(),
+                    by => by.as_str().unwrap_or_default().to_owned(),
+                },
+                match &hc["expect_status"] {
+                    Value::Number(n) => n.to_string(),
+                    s => s.as_str().unwrap_or_default().to_owned(),
+                },
+                hc["expect_body"].as_str().unwrap_or_default().to_owned(),
             ]
         }
         None => {
@@ -853,6 +873,9 @@ pub fn upstream_form(doc: &Value, id: Option<&str>) -> Option<Vec<(&'static str,
                 tenant,
                 String::new(),
                 "round_robin".into(),
+                String::new(),
+                String::new(),
+                String::new(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1007,8 +1030,23 @@ pub fn with_upstream(
         "" => remove_key(&mut u, "balancing"),
         other => {
             return Err(format!(
-                "load balancing {}: round_robin, least_connections or consistent_hash",
-                sanitize(other)
+                "load balancing {}: {}",
+                sanitize(other),
+                BALANCING.join(", ")
+            ));
+        }
+    }
+    let by = get(fields, 9);
+    match by.split_once(char::is_whitespace) {
+        _ if matches!(by, "" | "client") => remove_key(&mut u, "hash_by"),
+        None if matches!(by, "path" | "uri") => u["hash_by"] = json!(by),
+        Some((kind @ ("header" | "cookie" | "query"), name)) => {
+            u["hash_by"] = json!({kind: name.trim()});
+        }
+        _ => {
+            return Err(format!(
+                "consistent_hash by {}: client, path, uri, header NAME, cookie NAME or query NAME",
+                sanitize(by)
             ));
         }
     }
@@ -1037,6 +1075,14 @@ pub fn with_upstream(
                 hc["healthy_threshold"] = json!(h);
                 hc["unhealthy_threshold"] = json!(un);
             }
+        }
+        match get(fields, 10) {
+            "" => remove_key(hc, "expect_status"),
+            s => hc["expect_status"] = s.parse::<u16>().map_or_else(|_| json!(s), |n| json!(n)),
+        }
+        match get(fields, 11) {
+            "" => remove_key(hc, "expect_body"),
+            text => hc["expect_body"] = json!(text),
         }
     }
     match get(fields, 8).to_ascii_lowercase().as_str() {
@@ -2511,6 +2557,32 @@ mod tests {
             json!({"max_failures": 4, "ejection_seconds": 60})
         );
         assert_eq!(u["timeouts"]["connect_ms"], 100, "timeouts kept");
+        // What the form shows of these is what it was given.
+        f[3].1 = "consistent_hash".into();
+        for (by, kept) in [
+            ("header X-User", json!({"header": "X-User"})),
+            ("path", json!("path")),
+            ("client", Value::Null),
+        ] {
+            f[9].1 = by.into();
+            f[10].1 = "2xx, 401".into();
+            f[11].1 = "db ok".into();
+            let new = with_upstream(&doc, Some("app"), &f).unwrap();
+            let u = &new["upstreams"][0];
+            assert_eq!(u["hash_by"], kept);
+            assert_eq!(u["health_check"]["expect_status"], "2xx, 401");
+            assert_eq!(u["health_check"]["expect_body"], "db ok");
+            let again = upstream_form(&new, Some("app")).unwrap();
+            assert_eq!(again[9].1, if by == "client" { "" } else { by });
+            assert_eq!((&*again[10].1, &*again[11].1), ("2xx, 401", "db ok"));
+            f[10].1 = "204".into();
+            let new = with_upstream(&doc, Some("app"), &f).unwrap();
+            assert_eq!(new["upstreams"][0]["health_check"]["expect_status"], 204);
+        }
+        f[9].1 = "header".into();
+        assert!(with_upstream(&doc, Some("app"), &f).is_err());
+        f[9].1.clear();
+        f[3].1 = "least_connections".into();
         // A rename of an upstream in use is refused; a free one renames.
         f[0].1 = "app2".into();
         assert!(

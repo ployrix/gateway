@@ -27,7 +27,7 @@ HTTP/2 200
 
 ## What backends speak
 
-An upstream speaks HTTP/1.1 by default, and WebSocket upgrades work there. Set `"protocol": "h2c"` for backends that speak HTTP/2 without TLS, such as gRPC servers. `h2c` upstreams do not support upgrades.
+An upstream speaks HTTP/1.1 by default, and WebSocket upgrades work there. Set `"protocol": "h2c"` for backends that speak HTTP/2 without TLS, such as gRPC servers, or `"protocol": "h2"` for those that speak it over TLS (`https://` targets). Neither supports upgrades. See [HTTPS to the application](/configure/upstreams/#https-to-the-application).
 
 A complete example: HTTPS with HTTP/2 to browsers, a normal backend, and a gRPC backend (the certificate files must exist):
 
@@ -119,6 +119,6 @@ Connections on such a listener must start with a TLS ClientHello. Raw TCP is not
 
 | Symptom | Likely cause |
 |---|---|
-| gRPC calls fail | The upstream lacks `"protocol": "h2c"`, or the backend speaks TLS (not supported by `h2c`). |
+| gRPC calls fail | The upstream lacks `"protocol": "h2c"`, or the backend speaks TLS: then use `"protocol": "h2"` and an `https://` target. |
 | HTTP/3 never used | The build lacks the feature, `443/udp` is closed, or the client has not yet seen `Alt-Svc`. |
 | A TCP route is refused | Its listener is not of protocol `tcp`, or two routes claim the same SNI name. |

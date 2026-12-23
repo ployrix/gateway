@@ -91,7 +91,10 @@ impl Store {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&d) else {
                 continue;
             };
-            for c in v["certificates"].as_array().into_iter().flatten() {
+            let served = v["certificates"].as_array().into_iter().flatten();
+            // The ones shown to applications.
+            let shown = v["upstreams"].as_array().into_iter().flatten();
+            for c in served.chain(shown.map(|u| &u["tls"]["client_certificate"])) {
                 for k in ["cert_path", "key_path"] {
                     if let Some(p) = c[k].as_str() {
                         out.insert(p.to_owned());

@@ -80,8 +80,8 @@ pub struct UpstreamRt {
     /// For TCP routes, which connect without the HTTP client.
     pub connect_timeout: Duration,
     pub client: ProxyClient,
-    /// Requests go out as HTTP/2 without TLS.
-    pub h2c: bool,
+    /// Requests go out as HTTP/2.
+    pub h2: bool,
     pub metrics: Arc<Metrics>,
     /// Takes the traffic while no target is available.
     pub fallback: Option<Arc<str>>,
@@ -119,7 +119,7 @@ impl Snapshot {
 
     /// Builds the tables. `cfg` must have passed validation; `targets` holds
     /// the concrete targets of every upstream, `health` a handle for each of
-    /// them and `client_for` a client for every connect timeout in use.
+    /// them and `client_for` a client for every upstream.
     #[allow(clippy::too_many_arguments)]
     pub fn compile(
         generation: u64,
@@ -127,7 +127,7 @@ impl Snapshot {
         certs: CertStore,
         targets: &HashMap<Arc<str>, Vec<Expanded>>,
         health: &HashMap<(Arc<str>, EndpointAddr), Arc<TargetHealth>>,
-        mut client_for: impl FnMut(Duration, bool) -> ProxyClient,
+        mut client_for: impl FnMut(&ployrix_gateway_config::Upstream) -> ProxyClient,
         metrics: &Arc<Metrics>,
         guards: &crate::login_guard::Registry,
         rates: &crate::middleware::RateStates,
@@ -172,18 +172,16 @@ impl Snapshot {
                         &weights,
                         u.balancing,
                         u.passive_health.clone(),
-                    ),
+                    )
+                    .hashing_by(&u.hash_by),
                     response_header_timeout: Duration::from_millis(u.timeouts.response_header_ms),
                     total: (u.timeouts.total_ms > 0)
                         .then(|| Duration::from_millis(u.timeouts.total_ms)),
                     response_body_idle: (u.timeouts.response_body_idle_ms != 0)
                         .then(|| Duration::from_millis(u.timeouts.response_body_idle_ms)),
                     connect_timeout: Duration::from_millis(u.timeouts.connect_ms),
-                    client: client_for(
-                        Duration::from_millis(u.timeouts.connect_ms),
-                        u.protocol == ployrix_gateway_config::UpstreamProtocol::H2c,
-                    ),
-                    h2c: u.protocol == ployrix_gateway_config::UpstreamProtocol::H2c,
+                    client: client_for(u),
+                    h2: u.protocol.is_h2(),
                     metrics: metrics.clone(),
                     fallback: u.fallback.as_deref().map(Arc::from),
                     gate: ployrix_gateway_config::UpstreamLimits::resolve(
@@ -254,10 +252,9 @@ impl Snapshot {
                             Box::new((
                                 crate::mirror::MirrorRt::new(
                                     p,
-                                    r.middlewares
-                                        .forward_auth
-                                        .as_ref()
-                                        .map_or(&[], |f| &f.response_headers),
+                                    &r.middlewares.identity_headers(),
+                                    (r.middlewares.api_key.as_ref())
+                                        .is_some_and(|k| k.query_parameter.is_some()),
                                     &r.id,
                                     metrics,
                                 ),
@@ -624,7 +621,7 @@ mod tests {
             CertStore::default(),
             &HashMap::new(),
             &HashMap::new(),
-            |_, _| -> ProxyClient { unreachable!("no upstreams") },
+            |_| -> ProxyClient { unreachable!("no upstreams") },
             &Arc::new(Metrics::new()),
             &crate::login_guard::Registry::default(),
             &crate::middleware::RateStates::default(),
@@ -666,7 +663,7 @@ mod placement_tests {
             CertStore::default(),
             &HashMap::new(),
             &HashMap::new(),
-            |_, _| -> ProxyClient { unreachable!("no upstreams") },
+            |_| -> ProxyClient { unreachable!("no upstreams") },
             &Arc::new(Metrics::new()),
             &crate::login_guard::Registry::default(),
             &crate::middleware::RateStates::default(),

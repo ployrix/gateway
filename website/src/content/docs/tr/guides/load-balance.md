@@ -41,7 +41,7 @@ curl -i http://10.0.0.6:8080/health
 
 Bu ne yapar:
 
-- İki target trafiği paylaşır. `least_connections` ile yeni bir istek, o anda en az isteği işleyen kopyaya gider. (Varsayılan `round_robin` ise sırayla dağıtır.)
+- İki target trafiği paylaşır. `least_connections` ile yeni bir istek, o anda en az isteği işleyen kopyaya gider. (Varsayılan `round_robin` ise sırayla dağıtır ve yavaş ya da hata veren kopyadan kaçınır.)
 - Gateway her 5 saniyede her kopyaya `GET /health` sorar ve en fazla 2 saniye bekler. Art arda 2 başarısızlıktan sonra kopya devreden çıkar. 1 başarıdan sonra geri döner.
 - Bunun yanında bir kopya art arda 5 gerçek isteği karşılayamazsa (örneğin bağlantı reddedilirse), sağlık kontrolü ne derse desin 30 saniye dışarıda bırakılır.
 - Bir kopya daha güçlüyse target'ına `"weight": 2` ekleyin. O zaman yaklaşık iki kat istek alır.

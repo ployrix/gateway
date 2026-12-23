@@ -10,8 +10,7 @@ use crate::checks::{self, Check, Level};
 use crate::plan::{self, Answers, Mode, Tls};
 use crate::sys::Host;
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ployrix_gateway_admin::web::mail;
 use ratatui::Frame;
@@ -24,6 +23,7 @@ use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 use crate::manage::input;
+use crate::terminal_input;
 
 pub const STEPS: [&str; 19] = [
     "System requirements",
@@ -2343,17 +2343,23 @@ fn install_live(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Resul
             while let Ok(line) = rx.try_recv() {
                 app.log.push(line);
             }
-            terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
-            if worker.is_finished() {
+            // Without its terminal the installation still runs to its end
+            // (`join` below); there is only nobody to show it to.
+            if terminal.draw(|f| app.draw(f)).is_err() || worker.is_finished() {
                 break;
             }
-            if event::poll(std::time::Duration::from_millis(100)).map_err(|e| e.to_string())? {
-                // `app` is shared with the worker: a key only gets the note.
-                if let Event::Key(k) = event::read().map_err(|e| e.to_string())?
-                    && k.kind == KeyEventKind::Press
-                {
-                    app.note = Some(RUNNING.into());
+            match terminal_input::poll(std::time::Duration::from_millis(100)) {
+                Ok(false) => {}
+                Ok(true) => {
+                    // `app` is shared with the worker: a key only gets the
+                    // note.
+                    if let Ok(Event::Key(k)) = terminal_input::read()
+                        && k.kind == KeyEventKind::Press
+                    {
+                        app.note = Some(RUNNING.into());
+                    }
                 }
+                Err(_) => break,
             }
         }
         worker
@@ -2383,7 +2389,7 @@ pub fn run(host: Host, bundle: PathBuf, trust: apply::Trust) -> Result<(), Strin
                 crate::manage::mouse_capture(mouse);
             }
             terminal.draw(|f| app.draw(f)).map_err(|e| e.to_string())?;
-            let action = match event::read().map_err(|e| e.to_string())? {
+            let action = match terminal_input::read().map_err(|e| e.to_string())? {
                 Event::Mouse(m) if m.kind != MouseEventKind::Moved => app.mouse(m),
                 Event::Key(k) => app.key(k),
                 Event::Paste(t) => {

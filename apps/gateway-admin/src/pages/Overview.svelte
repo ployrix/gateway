@@ -266,7 +266,7 @@
         {#snippet cell(r, c)}
           {#if c.id === 'upstream'}<a class="font-medium underline-offset-2 hover:underline" href="#/config/upstreams">{r.id}</a>
           {:else if c.id === 'target'}{#if r.t}<span class="mono [overflow-wrap:anywhere]">{r.t.name ? `${r.t.name} → ` : ''}{r.t.address}</span>{:else}<span class="text-muted">No targets</span>{/if}
-          {:else if c.id === 'state'}{#if r.t}{const b = $derived(HEALTH_BADGE[targetHealth(r.t)])}<span title={STATE_TEXT[targetHealth(r.t)]}><StatusBadge tone={b.tone} text={b.text} /></span>{/if}
+          {:else if c.id === 'state'}{#if r.t}{const b = $derived(HEALTH_BADGE[targetHealth(r.t)])}<span title={r.t.check_error ?? STATE_TEXT[targetHealth(r.t)]}><StatusBadge tone={b.tone} text={b.text} /></span>{/if}
           {:else if r.t}<span class="mono tabular-nums">{r.t.responses['2xx'] ?? 0} / {r.t.responses['4xx'] ?? 0} / {r.t.responses['5xx'] ?? 0}</span>{/if}
         {/snippet}
       </DataTable>

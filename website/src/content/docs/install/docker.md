@@ -116,6 +116,9 @@ All labels start with `ployrix.gateway.`. Names are lower case with underscores.
 | `path` | A path prefix. Default: the whole host. |
 | `strip_path` | `true` removes the prefix before forwarding. |
 | `tls` | `auto` (default), `acme`, `file` or `off`. |
+| `scheme` | `https` if the container itself speaks TLS. It also needs `server_name` or `pins`. Default: `http`. |
+| `server_name` | With `scheme=https`: the name in the container's certificate, from a public authority. |
+| `pins` | With `scheme=https`: `sha256:` and the fingerprint of the container's self-signed certificate. |
 | `health_path` | Path for an active health check, for example `/healthz`. Default: passive checks only. |
 | `priority` | -10000 to 10000. Default 0. Higher wins when routes overlap. |
 | `network` | The Docker network to reach the container on. Default: `--docker-network`, else its only network. |

@@ -55,7 +55,7 @@ Son ikisi, bir sorundan şüphelenirseniz önceki motora dönmenin yollarıdır.
 
 | Ayar | Varsayılan | İzin verilen | Anlamı | Yanlış ayarlanırsa |
 |---|---|---|---|---|
-| `limits.idle_connection_timeout_ms` | `75000` | `0` (kapalı) veya 100 ile 86.400.000 arası | Boştaki bağlantıların tuttuğu yerleri boşaltır. | Kapalıyken boştaki istemciler yerleri sonsuza dek tutar. |
+| `limits.idle_connection_timeout_ms` | `75000` | `0` (kapalı) veya 100 ile 86.400.000 arası | Boştaki bağlantıların tuttuğu yerleri boşaltır. | Kapalıyken boştaki istemciler yerleri sonsuza dek tutar. Öndeki yük dengeleyicininkinden (çoğunlukla 60 sn) kısaysa dengeleyici ara sıra `502` döner. |
 | `limits.client_write_timeout_ms` | `60000` | `0` (kapalı) veya 100 ile 86.400.000 arası | Okumayı bırakan istemcileri düşürür. | Kapalıyken yavaş okuyanlar belleği işgal eder. |
 | `limits.max_connections_per_client` | `256` | 0 (kapalı) ile 1.000.000 arası | Tek bir istemcinin tutabileceği açık bağlantı sayısı. | Bir vekil sunucu ya da NAT arkasında birçok kullanıcı tek adresi paylaşır ve sınıra takılır. |
 | `limits.request_header_timeout_ms` | `10000` | 100 ile 600.000 arası | İstek başlığını gönderme süresi. | Çok düşükse yavaş mobil istemciler düşer. |

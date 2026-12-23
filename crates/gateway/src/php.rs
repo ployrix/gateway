@@ -264,16 +264,14 @@ impl PhpSite {
                     .await
                     .map(|r| r.map(Conn::Unix))
             }
-            Fpm::Tcp(a) => {
-                tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(a.as_str()))
-                    .await
-                    .map(|r| {
-                        r.map(|s| {
-                            let _ = s.set_nodelay(true);
-                            Conn::Tcp(s)
-                        })
+            Fpm::Tcp(a) => tokio::time::timeout(CONNECT_TIMEOUT, crate::resolve::connect(a))
+                .await
+                .map(|r| {
+                    r.map(|s| {
+                        let _ = s.set_nodelay(true);
+                        Conn::Tcp(s)
                     })
-            }
+                }),
         };
         match r {
             Ok(Ok(c)) => Ok(c),

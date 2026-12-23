@@ -11,4 +11,5 @@ pub mod own;
 pub mod plan;
 pub mod requests;
 pub mod sys;
+mod terminal_input;
 pub mod tui;

@@ -24,7 +24,8 @@ Status: **implemented** (code and tests), **planned**.
 | Health checks | service `healthCheck` | implemented (active and passive) |
 | WebSocket | yes | implemented (HTTP/1.1 Upgrade) |
 | HTTP/2 to clients | yes | implemented (ALPN h2) |
-| gRPC to upstreams (HTTP/2 upstream) | `h2c` scheme | implemented (upstream `protocol: h2c`) |
+| gRPC to upstreams (HTTP/2 upstream) | `h2c` and `https` schemes | implemented (upstream `protocol: h2c`, or `h2` with `https://` targets) |
+| HTTPS to upstreams | `https` scheme, `serversTransport` | implemented (`https://` targets, `upstreams[].tls`: authority, name, pins, client certificate); no counterpart of `insecureSkipVerify`: use `pins` or `ca` |
 | HTTP/3 | yes | implemented (feature `http3`, off by default) |
 | Kubernetes Gateway API | yes | implemented (feature `kubernetes`; see below) |
 | Several nodes with ACME | Traefik's ACME store is single-node (Enterprise adds a distributed store) | challenge forwarding between nodes (`cluster.challenge_peers`) and certificate export (`GET /acme/certificates/{name}`); one node orders, the control plane copies |

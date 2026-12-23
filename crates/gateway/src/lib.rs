@@ -74,6 +74,7 @@ pub mod php;
 pub mod proxy;
 pub mod proxy_protocol;
 pub mod quick;
+mod resets;
 pub mod resolve;
 pub mod retry;
 pub mod router;
@@ -86,7 +87,9 @@ pub mod sticky;
 pub mod subcommand;
 pub mod tcp;
 pub mod tls;
+mod tls_socket;
 mod tunnel;
+mod upstream_tls;
 #[cfg(feature = "cache")]
 pub mod warm;
 

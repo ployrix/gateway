@@ -95,7 +95,7 @@ Before routing, a request must have one unambiguous host (URI authority and Host
 
 - Smooth weighted round robin unrolled into a schedule at compile time; picking is one atomic increment.
 - Active health checks per (upstream id, target address): state survives reloads; a new target with a check starts unhealthy and is probed during apply, so a blue-green switch is ready the moment it is live.
-- One connect-failure retry on another target, only for requests without a body (nothing was sent, so even non-idempotent methods are safe).
+- When no connection can be made the request goes to other targets, three or more, with its untouched body (nothing was sent, so every method is safe). ADR-G0019.
 - Connect timeout per upstream (clients are shared per timeout value), response-header timeout per upstream.
 - WebSocket and other HTTP/1.1 upgrades are tunnelled after both sides switched.
 

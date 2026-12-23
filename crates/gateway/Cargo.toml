@@ -18,7 +18,7 @@ path = "src/main.rs"
 default = ["acme", "post-quantum", "hosting", "compression", "cache", "geoip", "api-gateway", "mimalloc"]
 # Certificates from an ACME CA (HTTP-01): about 0.8 MiB of the release
 # binary. Without it, documents with ACME certificates are refused.
-acme = ["dep:instant-acme", "dep:hyper-rustls", "dep:base64", "dep:rustls-platform-verifier"]
+acme = ["dep:instant-acme", "dep:hyper-rustls", "dep:base64"]
 # Hybrid post-quantum key exchange (X25519MLKEM768, preferred) and ARMv8/x86-64
 # assembly-accelerated TLS crypto via aws-lc-rs instead of ring. Enabled by
 # default; `--no-default-features` keeps pure-Rust ring available (ADR-G0004).
@@ -43,7 +43,7 @@ geoip = ["dep:maxminddb"]
 # API Gateway module (`api_gateway`, `middlewares.api_key`, `middlewares.jwt`):
 # consumers and API keys, JWT verification with JWKS. No new crate: ring
 # verifies signatures, base64 and the system roots are those ACME links.
-api-gateway = ["dep:base64", "dep:rustls-platform-verifier", "ring/alloc"]
+api-gateway = ["dep:base64", "ring/alloc"]
 # AI Gateway module (`ai_gateway`, the `ai` route action): one OpenAI-compatible
 # endpoint over OpenAI, Anthropic, Gemini, Ollama and compatible servers, with
 # routing, fallback, token accounting and budgets (ADR G0012). No new crate:
@@ -99,7 +99,7 @@ instant-acme = { workspace = true, optional = true }
 x509-parser.workspace = true
 # Already in the tree through hyper-rustls: imported certificates are
 # checked against the same roots the ACME client trusts.
-rustls-platform-verifier = { version = "0.7", default-features = false, optional = true }
+rustls-platform-verifier = { version = "0.7", default-features = false }
 hyper-rustls = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 maxminddb = { workspace = true, optional = true }
@@ -127,10 +127,11 @@ opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry-http = { workspace = true, optional = true }
 
 # Static files: one `openat2` that refuses a link anywhere in the path
-# (Linux), and the limit on open files raised at start (`process`). Already
-# in the tree through cap-std, on every Unix.
+# (Linux), the limit on open files raised at start (`process`), and the
+# host's memory where `/proc/meminfo` is hidden (`system`). Already in the
+# tree through cap-std, on every Unix.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"], optional = true }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "system"], optional = true }
 
 [dev-dependencies]
 ployrix-mmdb-test.workspace = true

@@ -29,11 +29,11 @@ The report has two parts: items to review (with where they are and why), and set
 
 | Source | What becomes what |
 |---|---|
-| NGINX | `upstream` blocks (weights, `least_conn`, `ip_hash`), `server_name`, `listen ... ssl`, `location` prefixes and `=` locations, `proxy_pass` (with a path: a prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin), `root` and `index`, `try_files ... /index.html`, fixed `proxy_set_header` and `add_header`, `allow ...; deny all`, `gzip on`, `limit_req` per client address |
-| Traefik | `Host`, `PathPrefix`, `Path` and `Method` rules, load-balancer services, `redirectScheme`, a `redirectRegex` from www to the bare name, `stripPrefix`, custom `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address, `forwardAuth` at an `http://` address, `chain` |
-| Caddy | host and path matchers, `reverse_proxy` (with `lb_policy`), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt), and the HTTP to HTTPS redirect for servers on 443 |
+| NGINX | `upstream` blocks (weights, `least_conn`, `ip_hash`, `hash` by one variable), `server_name`, `listen ... ssl`, `location` prefixes and `=` locations, `proxy_pass` (with a path: a prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin), `root` and `index`, `try_files ... /index.html`, fixed `proxy_set_header` and `add_header`, `allow ...; deny all`, `gzip on`, `limit_req` per client address |
+| Traefik | `Host`, `PathPrefix`, `Path` and `Method` rules, load-balancer services with their `healthCheck`, `redirectScheme`, a `redirectRegex` from www to the bare name, `stripPrefix`, custom `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address, `forwardAuth`, `chain` |
+| Caddy | host and path matchers, `reverse_proxy` (with `lb_policy` and active health checks), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt), and the HTTP to HTTPS redirect for servers on 443 |
 
-Always reported, never converted: regular expressions, conditions (`if`), named locations, TLS to backends, variables and placeholders in addresses or headers, password files, forward authentication in NGINX and Caddy, and TCP and UDP.
+Always reported, never converted: regular expressions, conditions (`if`), named locations, variables and placeholders in addresses or headers, password files, forward authentication in NGINX and Caddy, and TCP and UDP.
 
 ## 3. Nothing opens by accident
 
@@ -60,6 +60,7 @@ None of these opens something the source refused:
 
 | Difference | Details |
 |---|---|
+| HTTPS backends | The gateway always checks the backend's certificate. NGINX does so only with `proxy_ssl_verify on`, and Traefik and Caddy can skip it. For a private or self-signed certificate, set `tls` on the upstream ([HTTPS to the application](/configure/upstreams/#https-to-the-application)); the report names the places. |
 | `Host` header | The gateway sends the client's `Host` to the backend. NGINX sends the upstream's name unless `proxy_set_header Host` is set. |
 | Over the rate limit | The gateway answers `429`. NGINX's default for `limit_req` is `503`. |
 | Unknown host | The gateway answers `404` to a host no route names. NGINX's default server or Caddy's HTTP to HTTPS redirect would answer differently. |

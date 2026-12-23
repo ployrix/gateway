@@ -310,8 +310,8 @@ fn key_match(subject: &str, key_path: &Path, certs: Vec<CertificateDer<'static>>
     }
 }
 
-/// Checks every certificate of the document and every certificate ACME
-/// has stored under `acme.storage_dir`. `now` is the current Unix time.
+/// Checks every certificate of the document, those it shows to
+/// applications included, and every certificate ACME has stored under `acme.storage_dir`. `now` is the current Unix time.
 pub fn check(cfg: &GatewayConfig, now: i64) -> Vec<Finding> {
     let mut out = Vec::new();
     for c in &cfg.certificates {
@@ -322,6 +322,17 @@ pub fn check(cfg: &GatewayConfig, now: i64) -> Vec<Finding> {
             now,
             &mut out,
         );
+    }
+    for u in &cfg.upstreams {
+        if let Some(c) = u.tls.as_ref().and_then(|t| t.client_certificate.as_ref()) {
+            check_one(
+                &format!("client certificate of upstream {}", u.id),
+                &c.cert_path,
+                &c.key_path,
+                now,
+                &mut out,
+            );
+        }
     }
     if let Some(acme) = &cfg.acme {
         for c in &acme.certificates {

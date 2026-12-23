@@ -1,6 +1,6 @@
 //! The request path: route, pick a target, forward, stream back.
 
-use crate::balancer::Attempt;
+use crate::balancer::{Attempt, Sent, Tried};
 use crate::client::{Body, BoxError, InBody, empty, full};
 use crate::endpoint::EndpointAddr;
 use crate::host::{HostError, path_is_safe, request_host_parts};
@@ -1440,7 +1440,10 @@ pub(crate) async fn cached(
     };
     let mut stale = None;
     let mut guard = None;
-    for round in 0..2 {
+    // The other request's fetch this one waited for, and since when.
+    let mut waited: Option<(Arc<crate::cache::Fetch>, std::time::Instant)> = None;
+    for round in 0..3 {
+        let mut once_more = round == 0;
         match cache.find(&key, &req_headers).await {
             Found::Fresh(e) => {
                 let (o, label) = if private {
@@ -1478,13 +1481,27 @@ pub(crate) async fn cached(
                 return (r, None, None);
             }
             Found::Stale(e) => {
+                // The answer this request waited for may have taken longer
+                // to arrive than it is fresh. All who waited would ask for
+                // it again at once.
+                use crate::cache::Answers;
+                match waited.as_ref().map(|(f, since)| f.answers(&e, *since)) {
+                    Some(Answers::Yes) => {
+                        record(Outcome::Stale, "STALE");
+                        let r = serve(&e, cache, &key, &req_headers, head, "STALE", policy, shape)
+                            .await;
+                        return (r, None, None);
+                    }
+                    Some(Answers::TheNext) => once_more = round == 1,
+                    Some(Answers::No) | None => {}
+                }
                 if fill_ok {
                     stale = Some(e);
                 }
             }
             Found::Miss => {}
         }
-        if round == 1 || !fill_ok {
+        if !once_more || !fill_ok {
             break;
         }
         match cache.begin(&key) {
@@ -1492,7 +1509,19 @@ pub(crate) async fn cached(
                 guard = Some(g);
                 break;
             }
-            Err(n) => cache.wait(&key, n).await,
+            Err(fetch) => {
+                let since = waited
+                    .take()
+                    .map_or_else(std::time::Instant::now, |(_, since)| since);
+                match cache.wait(&key, fetch, !head).await {
+                    crate::cache::Waited::Ours(g) => {
+                        guard = Some(g);
+                        break;
+                    }
+                    crate::cache::Waited::Over(fetch) => waited = Some((fetch, since)),
+                    crate::cache::Waited::Alone => {}
+                }
+            }
         }
     }
     let mut req = req;
@@ -1788,8 +1817,9 @@ pub(crate) fn refresh(r: Refresh) -> tokio::task::JoinHandle<bool> {
             return false;
         };
         let (parts, body) = resp.into_parts();
+        let began = std::time::Instant::now();
         if let Some(body) = crate::cache::collect(body, r.cache.max_object()).await {
-            return r.cache.insert_checked(
+            let stored = r.cache.insert_checked(
                 &r.key,
                 &r.headers,
                 parts.status,
@@ -1799,7 +1829,9 @@ pub(crate) fn refresh(r: Refresh) -> tokio::task::JoinHandle<bool> {
                 &r.tenant,
                 identity,
                 r.generation,
+                began.elapsed(),
             );
+            return stored.is_some();
         }
         false
     })
@@ -1963,6 +1995,15 @@ pub(crate) fn attempt_timed_out(
     StatusCode::GATEWAY_TIMEOUT
 }
 
+/// Whether a request goes to yet another target after `tries` of them could
+/// not be connected to, so that nothing of it was sent. Three in any case;
+/// more while they refuse at once, so that nobody waits for all the
+/// timeouts of an upstream whose network is gone.
+pub(crate) fn one_more(tries: usize, began: std::time::Instant) -> bool {
+    const AT_ONCE: std::time::Duration = std::time::Duration::from_secs(1);
+    tries < 3 || (tries < Tried::MOST && began.elapsed() < AT_ONCE)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward(
     mut req: Request<InBody>,
@@ -2000,6 +2041,7 @@ pub(crate) async fn forward(
         let https = forwarded_https(origin.trusted, &in_headers, conn.tls);
         (s, s.ask(&in_headers, https))
     });
+    let key = up.balancer.key(client, &in_headers, &parts.uri);
     upstream_request_headers(
         &mut in_headers,
         parts.uri.authority(),
@@ -2022,11 +2064,14 @@ pub(crate) async fn forward(
 
     let mut body = Some(body);
     let mut tried: Option<EndpointAddr> = None;
+    let mut been = Tried::default();
     let forward_start = std::time::Instant::now();
+    // When the first target is asked: later, if the request queues.
+    let mut first_start = forward_start;
     // The route's retry policy, for a request it may retry (bodyless, with
     // an allowed method).
     let policy = retry.filter(|r| r.admit(&parts.method, bodyless));
-    let rounds = policy.map_or(2, |p| p.attempts);
+    let rounds = policy.map_or(Tried::MOST as u32, |p| p.attempts);
     let (header_timeout, total) = deadlines(up, policy, forward_start);
     // What the caller already took for the first attempt.
     let (resumed, mut first) = match resume.take() {
@@ -2050,6 +2095,7 @@ pub(crate) async fn forward(
                     .await
                     .unwrap_or(Err(crate::overload::Refused::Timeout)),
             };
+            first_start = std::time::Instant::now();
             match waited {
                 Ok(p) => Some(p),
                 Err(why) => {
@@ -2065,10 +2111,10 @@ pub(crate) async fn forward(
             }
         }
     };
-    // Without a policy, at most two attempts: a second one only when the
-    // first could not connect and the request has no body, so nothing was
-    // sent and the request can be replayed safely whatever its method. A
-    // route's retry policy allows more, for more reasons, within its budget.
+    // Without a policy another target is tried only when no connection
+    // could be made: nothing was sent, so the request, and its body, can
+    // go elsewhere whatever its method. A route's retry policy allows more
+    // reasons, within its budget.
     for round in 0..rounds {
         if total.is_some_and(|t| std::time::Instant::now() >= t) {
             up_error(up, UpstreamError::TotalTimeout);
@@ -2076,24 +2122,38 @@ pub(crate) async fn forward(
         }
         let picked = match first.take() {
             Some(attempt) => Some(attempt),
-            None => match kept
-                .and_then(|(_, asked)| up.balancer.pick_kept(asked.target?, tried.as_ref()))
-                .or_else(|| up.balancer.pick(client, tried.as_ref()))
-            {
-                // A policy retries the same target when it is the only one left.
-                None if policy.is_some() && tried.is_some() => up.balancer.pick(client, None),
-                p => p,
-            },
+            None => kept
+                .and_then(|(_, asked)| up.balancer.pick_kept(asked.target?, &been))
+                .or_else(|| up.balancer.pick(key, &been))
+                .or_else(|| {
+                    // Every target has been tried: a policy begins again,
+                    // with another one than the last if there is one.
+                    if policy.is_none() || been.is_empty() {
+                        return None;
+                    }
+                    been.only_last();
+                    up.balancer
+                        .pick(key, &been)
+                        .or_else(|| up.balancer.pick(key, &Tried::default()))
+                }),
         };
         let Some(mut attempt) = picked else {
+            // None of them could be reached. (For the only target there is
+            // a request without a body has always been answered 503.)
+            if been.several() || (tried.is_some() && !bodyless) {
+                break;
+            }
             up_error(up, UpstreamError::NoHealthyTarget);
             return (status(StatusCode::SERVICE_UNAVAILABLE), tried);
         };
+        if !bodyless {
+            attempt.sends_body();
+        }
         let addr = attempt.address.clone();
         if !attempt.has_authority() {
             return (status(StatusCode::BAD_REQUEST), None);
         }
-        let uri = if !up.h2c && parts.method != Method::CONNECT {
+        let uri = if !up.h2 && parts.method != Method::CONNECT {
             origin_form(&pq)
         } else {
             let Some(u) = upstream_uri(attempt.authority(&up.balancer), &pq) else {
@@ -2122,15 +2182,19 @@ pub(crate) async fn forward(
                     && p.take(reason)
             })
         };
-        let attempt_start = if policy.is_some() {
+        // The time the targets before it took is not this one's.
+        let attempt_start = if round > 0 || policy.is_some() {
             std::time::Instant::now()
         } else {
-            forward_start
+            first_start
         };
+        if !bodyless {
+            sent.progressed();
+        }
         let mut out = Request::new(req_body);
         *out.method_mut() = parts.method.clone();
         *out.uri_mut() = uri;
-        *out.version_mut() = if up.h2c {
+        *out.version_mut() = if up.h2 {
             Version::HTTP_2
         } else {
             Version::HTTP_11
@@ -2138,7 +2202,7 @@ pub(crate) async fn forward(
         *out.headers_mut() = req_headers;
 
         let result = {
-            let response = std::pin::pin!(up.client.request_upstream_at(&addr, out, forward_start));
+            let response = std::pin::pin!(up.client.request_upstream_at(&addr, out, attempt_start));
             await_response(
                 response,
                 conn,
@@ -2153,7 +2217,12 @@ pub(crate) async fn forward(
         };
         match result {
             Ok(Ok(resp)) => {
-                attempt.count(resp.status());
+                let body_sent = match (bodyless, sent.done_at()) {
+                    (true, _) => Sent::NoBody,
+                    (false, Some(at)) => Sent::At(at),
+                    (false, None) => Sent::NotYet,
+                };
+                attempt.answered(resp.status(), body_sent);
                 let new_cookie =
                     kept.and_then(|(s, asked)| s.cookie(asked, attempt.index(), resp.status()));
                 if policy.is_some_and(|p| p.on_status(resp.status()))
@@ -2161,6 +2230,7 @@ pub(crate) async fn forward(
                 {
                     tracing::debug!(upstream = %up.id, target = %addr, status = resp.status().as_u16(), round, "retrying a response status");
                     drop(resp);
+                    been.push(&attempt);
                     drop(attempt);
                     tried = Some(addr);
                     headers = spare;
@@ -2193,12 +2263,14 @@ pub(crate) async fn forward(
                 attempt.count(StatusCode::BAD_GATEWAY);
                 up_error(up, UpstreamError::Connect);
                 tracing::debug!(upstream = %up.id, target = %addr, round, error = %e, "connect failed");
+                been.push(&attempt);
                 tried = Some(addr);
-                if !bodyless {
-                    break;
-                }
                 if let Some(unsent) = e.take_unsent() {
-                    headers = Some(unsent.into_parts().0.headers);
+                    let (p, b) = unsent.into_parts();
+                    headers = Some(p.headers);
+                    if !bodyless {
+                        body = Some(b);
+                    }
                 } else if spare.is_some() {
                     headers = spare;
                 } else {
@@ -2209,6 +2281,8 @@ pub(crate) async fn forward(
                         break;
                     }
                     backoff(policy, round, total).await;
+                } else if !one_more(round as usize + 1, forward_start) {
+                    break;
                 }
             }
             Ok(Err(e))
@@ -2223,6 +2297,7 @@ pub(crate) async fn forward(
                 attempt.count(StatusCode::BAD_GATEWAY);
                 up_error(up, UpstreamError::Protocol);
                 tracing::debug!(upstream = %up.id, target = %addr, round, error = %e, "retrying after an upstream error");
+                been.push(&attempt);
                 drop(attempt);
                 tried = Some(addr);
                 headers = spare;
@@ -2246,6 +2321,7 @@ pub(crate) async fn forward(
             Err(_) => {
                 let code = attempt_timed_out(up, &mut attempt, UpstreamError::Timeout);
                 if retry_now(crate::retry::Reason::Timeout) {
+                    been.push(&attempt);
                     drop(attempt);
                     tried = Some(addr);
                     headers = spare;

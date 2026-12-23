@@ -13,7 +13,7 @@
 //! Cargo features stay the compile-time switch (binary size); this is the
 //! runtime layer on top.
 
-use crate::{GatewayConfig, TargetAddress};
+use crate::GatewayConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -186,7 +186,7 @@ impl ModuleId {
                 Optional,
                 &[],
                 None,
-                "One task per target with an active health check and one HTTP client for the checks; passive health is a counter per target.",
+                "One task per target with an active health check, each check on a connection of its own; passive health is a counter per target.",
                 &[NavHint {
                     path: "/config/upstreams",
                     fields: &["balancing", "health_check", "passive_health", "fallback"],
@@ -560,7 +560,7 @@ impl GatewayConfig {
             }
             ModuleId::ServiceDiscovery => {
                 if let Some(w) = &self.waf
-                    && let TargetAddress::Name { host, port } = &w.address
+                    && let Some((host, port)) = w.address.dns_name()
                 {
                     push(
                         "waf.address".into(),
@@ -569,7 +569,7 @@ impl GatewayConfig {
                 }
                 for (i, u) in self.upstreams.iter().enumerate() {
                     for (j, t) in u.targets.iter().enumerate() {
-                        if let TargetAddress::Name { host, port } = &t.address {
+                        if let Some((host, port)) = t.address.dns_name() {
                             push(
                                 format!("upstreams[{i}].targets[{j}].address"),
                                 format!("upstream '{}': name {host}:{port}", u.id),

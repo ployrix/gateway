@@ -64,6 +64,12 @@ export interface TargetStatus {
   healthy: boolean;
   /** Absent on older gateways. */
   health?: TargetHealth;
+  /** Why the last health check failed. */
+  check_error?: string;
+  /** How long it recently took to answer. */
+  answers_in_ms?: number;
+  /** It has just joined or come back and gets a growing part of its share. */
+  starting?: boolean;
   responses: Record<string, number>;
 }
 export interface UpstreamStatus {

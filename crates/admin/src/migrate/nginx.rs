@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::{Action, Group, Import, Location, Mw, Site, prefix_of};
+use ployrix_gateway_config::HashBy;
 
 const MAX_DEPTH: usize = 16;
 const MAX_DIRECTIVES: usize = 50_000;
@@ -342,6 +343,7 @@ fn upstream(d: &Directive, body: &[Directive], imp: &mut Import) {
     let mut targets = Vec::new();
     let mut balancing = None;
     let mut sticky = None;
+    let mut hash_by = HashBy::Client;
     for s in body {
         match s.name.as_str() {
             "server" => {
@@ -374,11 +376,14 @@ fn upstream(d: &Directive, body: &[Directive], imp: &mut Import) {
             "ip_hash" => balancing = Some("consistent_hash"),
             "hash" => {
                 balancing = Some("consistent_hash");
-                imp.skip(
-                    at(s),
-                    text(s),
-                    "hashing uses the client address, not this key",
-                );
+                match s.args.first().and_then(|key| hash_key(key)) {
+                    Some(by) => hash_by = by,
+                    None => imp.skip(
+                        at(s),
+                        text(s),
+                        "hashing uses the client address, not this key",
+                    ),
+                }
             }
             "sticky" if s.args.first().is_some_and(|a| a == "cookie") => {
                 let age = s
@@ -399,7 +404,28 @@ fn upstream(d: &Directive, body: &[Directive], imp: &mut Import) {
         targets,
         balancing,
         sticky,
+        hash_by,
+        ..Group::default()
     });
+}
+
+/// The key of a `hash` directive, when it is one variable known here.
+fn hash_key(key: &str) -> Option<HashBy> {
+    let name = |prefix: &str| {
+        let n = key.strip_prefix(prefix)?;
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        (!n.is_empty() && n.len() <= 64 && n.bytes().all(plain)).then(|| n.to_owned())
+    };
+    match key {
+        "$remote_addr" | "$binary_remote_addr" => Some(HashBy::Client),
+        "$uri" | "$document_uri" => Some(HashBy::Path),
+        "$request_uri" => Some(HashBy::Uri),
+        "$host" | "$http_host" => Some(HashBy::Header("host".into())),
+        _ => name("$http_")
+            .map(|n| HashBy::Header(n.replace('_', "-")))
+            .or_else(|| name("$cookie_").map(HashBy::Cookie))
+            .or_else(|| name("$arg_").map(HashBy::Query)),
+    }
 }
 
 /// `expires=` of a sticky cookie in seconds: digits and one unit.
@@ -1299,19 +1325,25 @@ fn proxy_pass(p: &Directive, path: &str, exact: bool, imp: &mut Import) -> Optio
         );
         return None;
     }
-    let Some(rest) = url.strip_prefix("http://") else {
-        imp.skip(
-            at(p),
-            text(p),
-            "only plain HTTP backends are converted (the gateway does not speak TLS to backends)",
-        );
-        return None;
+    let (rest, https) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
+        (Some(rest), _) => (rest, false),
+        (_, Some(rest)) => (rest, true),
+        _ => {
+            imp.skip(
+                at(p),
+                text(p),
+                "only http:// and https:// backends are converted",
+            );
+            return None;
+        }
     };
     let (host, uri) = match rest.find('/') {
         Some(i) => (&rest[..i], Some(&rest[i..])),
         None => (rest, None),
     };
-    let group = if imp.groups.iter().any(|g| g.name == host) {
+    let group = if https {
+        https_group(p, host, imp)?
+    } else if imp.groups.iter().any(|g| g.name == host) {
         host.to_owned()
     } else if let Some(sock) = host.strip_prefix("unix:") {
         // `http://unix:/run/app.sock:/path`
@@ -1334,6 +1366,35 @@ fn proxy_pass(p: &Directive, path: &str, exact: bool, imp: &mut Import) -> Optio
     });
     let rewrite = rewrite.filter(|w| exact || prefix_of(path) != *w);
     Some(Action::Proxy { group, rewrite })
+}
+
+/// The group behind `proxy_pass https://<host>`: `host`'s own `upstream`
+/// block, its servers reached over TLS, or the one address.
+fn https_group(p: &Directive, host: &str, imp: &mut Import) -> Option<String> {
+    let block = imp.groups.iter().find(|g| g.name == host).cloned();
+    let targets = match &block {
+        Some(g) => g.targets.clone(),
+        None => vec![(host.to_owned(), 1)],
+    };
+    if targets.iter().any(|(t, _)| t.starts_with("unix:")) {
+        imp.skip(at(p), text(p), "TLS over a Unix socket is not converted");
+        return None;
+    }
+    // NGINX checks nothing unless told to, so its owner may not know that
+    // the certificate would not pass.
+    imp.skip(
+        at(p),
+        text(p),
+        "converted, and the gateway checks the application's certificate, which NGINX does only with proxy_ssl_verify on: for a private or self-signed one, set tls.ca, tls.pins or tls.server_name on the upstream, or its requests fail",
+    );
+    let targets = targets
+        .into_iter()
+        .map(|(t, weight)| (format!("https://{t}"), weight))
+        .collect();
+    Some(match block {
+        Some(g) => imp.group_with(Group { targets, ..g }),
+        None => imp.group_for(targets),
+    })
 }
 
 fn ret(r: &Directive, imp: &mut Import) -> Option<Action> {
@@ -1584,6 +1645,29 @@ server {
                 .iter()
                 .any(|s| s.harmless && s.what == "proxy_set_header Host $host")
         );
+    }
+
+    #[test]
+    fn the_key_of_a_hash_is_taken_over_or_reported() {
+        for (key, by) in [
+            ("$remote_addr", Some(HashBy::Client)),
+            ("$uri", Some(HashBy::Path)),
+            ("$request_uri consistent", Some(HashBy::Uri)),
+            ("$http_x_user_id", Some(HashBy::Header("x-user-id".into()))),
+            ("$cookie_sid", Some(HashBy::Cookie("sid".into()))),
+            ("$arg_id consistent", Some(HashBy::Query("id".into()))),
+            ("$scheme$request_uri", None),
+            ("$http_", None),
+        ] {
+            let imp = read(&format!(
+                "upstream u {{ hash {key}; server a:80; server b:80; }}\nserver {{ server_name h.test; location / {{ proxy_pass http://u; }} }}"
+            ))
+            .expect("read");
+            let g = &imp.groups[0];
+            assert_eq!(g.balancing, Some("consistent_hash"), "{key}");
+            assert_eq!(g.hash_by, by.clone().unwrap_or_default(), "{key}");
+            assert_eq!(imp.skipped.is_empty(), by.is_some(), "{key}");
+        }
     }
 
     #[test]
@@ -1945,12 +2029,80 @@ server {
     }
 
     #[test]
+    fn https_backends_are_reached_over_tls_and_the_check_is_reported() {
+        let imp = one(
+            r#"upstream app { least_conn; server 10.0.0.1:8443 weight=2; server app2.internal:443; }
+               server { listen 80; server_name a.test;
+                location / { proxy_pass https://app; }
+                location /plain/ { proxy_pass http://app; }
+                location /one/ { proxy_pass https://10.0.0.9/x; } }"#,
+        );
+        let group = |prefix: &str| {
+            let l = imp.sites[0].locations.iter().find(|l| l.prefix == prefix);
+            let Some(Action::Proxy { group, .. }) = l.map(|l| &l.action) else {
+                panic!("{prefix} is not proxied");
+            };
+            imp.groups.iter().find(|g| &g.name == group).expect("group")
+        };
+        let app = group("/");
+        assert_eq!(app.balancing, Some("least_connections"));
+        assert_eq!(
+            app.targets,
+            [
+                ("https://10.0.0.1:8443".to_owned(), 2),
+                ("https://app2.internal:443".to_owned(), 1)
+            ]
+        );
+        assert_eq!(group("/plain").targets[0].0, "10.0.0.1:8443");
+        assert_eq!(group("/one").targets[0].0, "https://10.0.0.9");
+        let told = imp
+            .skipped
+            .iter()
+            .filter(|s| s.reason.contains("proxy_ssl_verify"));
+        assert_eq!(told.count(), 2);
+    }
+
+    /// One address with and without TLS is two backends, whichever comes
+    /// first, and the same one twice is one.
+    #[test]
+    fn the_same_address_with_and_without_tls_stays_apart() {
+        for (a, b) in [("http", "https"), ("https", "http")] {
+            for host in ["app.internal", "10.0.0.9:8443"] {
+                let imp = one(&format!(
+                    "server {{ listen 80; server_name a.test;
+                      location /1/ {{ proxy_pass {a}://{host}; }}
+                      location /2/ {{ proxy_pass {b}://{host}; }}
+                      location /3/ {{ proxy_pass {a}://{host}; }} }}"
+                ));
+                let target = |prefix: &str| {
+                    let l = imp.sites[0].locations.iter().find(|l| l.prefix == prefix);
+                    let Some(Action::Proxy { group, .. }) = l.map(|l| &l.action) else {
+                        panic!("{prefix} is not proxied");
+                    };
+                    let g = imp.groups.iter().find(|g| &g.name == group).expect("group");
+                    g.targets[0].0.clone()
+                };
+                let of = |scheme: &str| match (scheme, host.contains(':')) {
+                    ("https", _) => format!("https://{host}"),
+                    (_, true) => host.to_owned(),
+                    (_, false) => format!("{host}:80"),
+                };
+                assert_eq!(target("/1"), of(a), "{a} {host}");
+                assert_eq!(target("/2"), of(b), "{b} {host}");
+                assert_eq!(target("/3"), of(a), "{a} {host}");
+                assert_eq!(imp.groups.len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn unconverted_handlers_answer_503_instead_of_falling_through() {
         let r = routes(&one(r#"server { listen 80; server_name a.test; root /srv;
                 location /app/ { fastcgi_pass unix:/run/php.sock; }
                 location /files/ { alias /srv/private/; }
-                location /tls/ { proxy_pass https://10.0.0.1; } }"#));
-        for p in ["/app", "/files", "/tls"] {
+                location /sock/ { proxy_pass https://unix:/run/app.sock; }
+                location /ws/ { proxy_pass ws://10.0.0.1; } }"#));
+        for p in ["/app", "/files", "/sock", "/ws"] {
             assert_eq!(r[p], Action::Respond(503), "{p}");
         }
     }

@@ -747,13 +747,11 @@ impl RateLimiter<IpAddr> {
 #[derive(Debug)]
 struct BasicAuth {
     users: HashMap<Box<str>, Arc<str>>,
+    /// The users' hashes again: what an unknown name is checked against.
+    decoys: Box<[Arc<str>]>,
     /// SHA-256 of a verified `user:password` with its hash → expiry.
     cache: Mutex<HashMap<[u8; 32], Instant>>,
 }
-
-/// A valid bcrypt hash checked when the user is unknown, so a wrong user
-/// name costs as much time as a wrong password.
-const DUMMY_HASH: &str = "$2b$10$abcdefghijklmnopqrstuuSSVu0D5d4ZFSU.LqYCrBizmq0ln3EPi";
 
 /// Longest wait for a verification slot.
 const BCRYPT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -768,13 +766,38 @@ fn bcrypt_slots() -> &'static Arc<Semaphore> {
 
 impl BasicAuth {
     fn new(users: &[ployrix_gateway_config::BasicAuthUser]) -> Self {
+        let users: HashMap<Box<str>, Arc<str>> = users
+            .iter()
+            .map(|u| (u.username.as_str().into(), u.hash.as_str().into()))
+            .collect();
+        let mut decoys: Vec<Arc<str>> = users.values().cloned().collect();
+        decoys.sort_unstable();
         Self {
-            users: users
-                .iter()
-                .map(|u| (u.username.as_str().into(), u.hash.as_str().into()))
-                .collect(),
+            decoys: decoys.into(),
+            users,
             cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The hash an unknown `user` is checked against (and refused whatever
+    /// comes of it), so that a wrong name takes as long as a wrong password:
+    /// how long depends on the cost in the hash. One of the users' own,
+    /// chosen by the name with the hashes themselves as the key: the same
+    /// one on every route and node with this list and after every reload (a
+    /// name whose time changes would not be a user's), and not to be told
+    /// from outside. Where the costs differ, a time still says which users
+    /// it may be; one cost for all says nothing.
+    fn decoy(&self, user: &str) -> Option<Arc<str>> {
+        let n = u64::try_from(self.decoys.len()).ok()?;
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        for hash in &self.decoys {
+            ctx.update(&(hash.len() as u64).to_be_bytes());
+            ctx.update(hash.as_bytes());
+        }
+        ctx.update(user.as_bytes());
+        let first = *ctx.finish().as_ref().first_chunk::<8>()?;
+        let at = u64::from_be_bytes(first).checked_rem(n)?;
+        self.decoys.get(usize::try_from(at).ok()?).cloned()
     }
 
     async fn verify(&self, header: Option<&HeaderValue>) -> bool {
@@ -782,7 +805,9 @@ impl BasicAuth {
             return false;
         };
         let known = self.users.get(user.as_str()).cloned();
-        let hash: Arc<str> = known.clone().unwrap_or_else(|| DUMMY_HASH.into());
+        let Some(hash) = known.clone().or_else(|| self.decoy(&user)) else {
+            return false;
+        };
         let key = cache_key(&user, &password, &hash);
         let now = Instant::now();
         if known.is_some()
@@ -1111,6 +1136,32 @@ mod tests {
         assert!(!auth.verify(Some(&hv("Basic b3BzOndyb25n"))).await);
         assert!(!auth.verify(Some(&hv("Basic bm9ib2R5OnMzY3JldA=="))).await);
         assert!(!auth.verify(None).await);
-        assert!(bcrypt::verify("x", DUMMY_HASH).is_ok(), "dummy hash parses");
+    }
+
+    /// An unknown name is checked against a hash of the cost the users'
+    /// have, and refused even with that user's password.
+    #[tokio::test]
+    async fn an_unknown_user_costs_what_a_known_one_does() {
+        let user = |name: &str, cost| ployrix_gateway_config::BasicAuthUser {
+            username: name.into(),
+            hash: bcrypt::hash("s3cret", cost).expect("hash"),
+        };
+        let (ops, dev) = (user("ops", 5), user("dev", 5));
+        let auth = BasicAuth::new(&[ops.clone(), dev.clone()]);
+        // Another route or node, or the next configuration.
+        let again = BasicAuth::new(&[dev, ops]);
+        for name in ["nobody", "root", "admin", ""] {
+            let decoy = auth.decoy(name).expect("a decoy");
+            assert!(decoy.starts_with("$2b$05$"), "{decoy}");
+            assert_eq!(again.decoy(name), Some(decoy), "the same everywhere");
+        }
+        // Names spread over the users.
+        let seen: std::collections::HashSet<_> =
+            (0..64).filter_map(|n| auth.decoy(&n.to_string())).collect();
+        assert_eq!(seen.len(), 2);
+        // nobody:s3cret
+        let hv = HeaderValue::from_static("Basic bm9ib2R5OnMzY3JldA==");
+        assert!(!auth.verify(Some(&hv)).await);
+        assert!(auth.cache.lock().expect("lock").is_empty());
     }
 }

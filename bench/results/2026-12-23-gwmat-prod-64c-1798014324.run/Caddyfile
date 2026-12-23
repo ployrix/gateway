@@ -1,0 +1,21 @@
+{
+  auto_https off
+  admin off
+  log {
+    level ERROR
+  }
+}
+http://bench.test:8000 {
+  log {
+    output file /tmp/access.log
+    format json
+  }
+  header {
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Referrer-Policy "strict-origin-when-cross-origin"
+  }
+  reverse_proxy 192.168.237.2:8080 192.168.237.3:8080 {
+    lb_policy round_robin
+  }
+}

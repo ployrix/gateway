@@ -40,7 +40,7 @@ What this does:
 
 | Field | Default | Meaning | If set badly |
 |---|---|---|---|
-| `memory_bytes` | 67108864 (64 MiB) | Memory for stored responses. | Too large and the server swaps. Too small and little is kept. |
+| `memory_bytes` | 67108864 (64 MiB) | Memory for stored responses. When it is full, pages asked for only once go first, so a crawler does not push out the popular ones. | Too large and the server swaps. Too small and little is kept. |
 | `max_object_bytes` | 8388608 (8 MiB) | A larger response passes through without being stored. | |
 | `disk` | off | An object with `path` and `max_bytes`: a second tier on disk that survives restarts. | A full or unwritable disk. |
 

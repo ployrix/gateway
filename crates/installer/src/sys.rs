@@ -128,8 +128,11 @@ pub fn write_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
         std::process::id()
     ));
     let written = (|| {
+        // One left by a killed run goes; whatever else is there, a link
+        // above all, is never written through.
+        let _ = std::fs::remove_file(&tmp);
         let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
+        o.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -168,6 +171,26 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).expect("tmp");
         d
+    }
+
+    /// A link in the temporary file's place is replaced, not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_is_not_written_through() {
+        let dir = tmp("planted");
+        let (target, victim) = (dir.join("unit"), dir.join("victim"));
+        std::fs::write(&victim, "keep").expect("victim");
+        let name = format!(".unit.tmp-{}", std::process::id());
+        std::os::unix::fs::symlink(&victim, dir.join(name)).expect("link");
+        write_file(&target, b"new", 0o644).expect("written");
+        assert_eq!(std::fs::read(&victim).expect("victim"), b"keep");
+        assert_eq!(std::fs::read(&target).expect("target"), b"new");
+        assert!(
+            !std::fs::symlink_metadata(&target)
+                .expect("meta")
+                .is_symlink()
+        );
+        std::fs::remove_dir_all(&dir).expect("clean");
     }
 
     #[test]

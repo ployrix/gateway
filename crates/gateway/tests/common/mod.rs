@@ -91,7 +91,11 @@ pub async fn backend(
     paths: Arc<std::sync::Mutex<Vec<String>>>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let path = req.uri().path().to_owned();
-    if path == "/health" {
+    // `/health`, and `/app` for an application that is broken when it is not.
+    if path == "/health" || path == "/app" {
+        if path == "/app" {
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
         let code = if healthy.load(Ordering::SeqCst) {
             StatusCode::OK
         } else {
@@ -137,6 +141,9 @@ pub async fn backend(
             s.push_str(&format!("{}: {}\n", k, v.to_str().unwrap_or("?")));
         }
         s
+    } else if path == "/size" {
+        let sent = req.into_body().collect().await;
+        sent.map_or(0, |b| b.to_bytes().len()).to_string()
     } else {
         // Drain any request body so keep-alive works.
         let _ = req.into_body().collect().await;

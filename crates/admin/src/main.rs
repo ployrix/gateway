@@ -448,6 +448,8 @@ async fn serve(o: Opts) -> Result<(), String> {
             "--public-url must be https:// when the panel is reachable from the network".into(),
         );
     }
+    // First: a second panel on this folder changes nothing in it.
+    let lock = ployrix_gateway_admin::store::lock(&o.data_dir).map_err(|e| e.to_string())?;
     let store = Store::open(&o.data_dir).await.map_err(|e| e.to_string())?;
     if o.root_socket.is_some() {
         // The account requests on root's socket act as.
@@ -469,7 +471,6 @@ async fn serve(o: Opts) -> Result<(), String> {
             "no account exists yet: open the panel and create the first owner with the setup token in this file"
         );
     }
-    let lock = ployrix_gateway_admin::store::lock(&o.data_dir).map_err(|e| e.to_string())?;
     let state = Arc::new(State {
         store,
         gateway,
@@ -1199,7 +1200,7 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_ansi(colours)
-        .with_writer(std::io::stderr)
+        .with_writer(|| ployrix_gateway_config::log_line::OneLine(std::io::stderr()))
         .init();
     let o = match parse(&args) {
         Ok(o) => o,

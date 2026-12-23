@@ -118,7 +118,7 @@ Doctor hiçbir zaman soru sormaz. Bir CI işi `ployrix-gateway-admin doctor --co
 | `CFG-001` | Belge ayrıştırılamıyor ya da doğrulanamıyor. | Kanıtta adı geçen alanları düzeltin. |
 | `CFG-003` | Genel bir listener'da aşırı yük koruması kapalı. | `"limits": {"protection": "standard"}` ayarlayın ([Sınırlar](/tr/configure/limits/)). |
 | `CFG-004` | Güvenlik başlığı politikası olmayan HTTPS rotaları. | `"security_headers": {"profile": "standard"}` ekleyin ([Güvenlik ayarları](/tr/configure/security/)). |
-| `CFG-009` | Birkaç target'ı olan ve sağlık kontrolü olmayan bir upstream. | `health_check` veya `passive_health` ekleyin ([Upstream'ler](/tr/configure/upstreams/)). |
+| `CFG-009` | Bir upstream'in başarısız target'larının nasıl atlandığı. | Bir şey yapmanız gerekmez, bu yerleşiktir. `health_check`, henüz hizmet veremeyen bir target'ı da fark eder ([Upstream'ler](/tr/configure/upstreams/)). |
 | `TLS-001` | Bir sertifika dosyası eksik ya da sertifika içermiyor (kritik). Dosya yalnızca Doctor'un çalıştığı hesap tarafından okunamıyorsa (gateway'in kendi `0600` dosyaları, panelden içe aktarılan sertifikalar için), sonuç bir sertifika sorunu değil, `unknown` olur. | Yolu ya da içeriği düzeltin. `unknown` sonucu için Doctor'u gateway'in kullanıcısıyla ya da root olarak çalıştırın; dosyaları başkalarının okuyabileceği hale getirmeyin. |
 | `TLS-002` | Bir sertifikanın süresi doldu ya da yakında doluyor. | Yenileyin. ACME için bkz. `ACME-001`. |
 | `ACME-001` | Bir ACME sertifikası başarısız oluyor. | DNS'i ve 80. portu denetleyin ([HTTPS rehberi](/tr/guides/https-lets-encrypt/)). |

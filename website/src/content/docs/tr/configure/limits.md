@@ -82,9 +82,12 @@ Bunları üst düzey `limits` nesnesi altında ayarlayın. Tüm gateway'e uygula
 | `max_connections_per_client` | `256` | Bir istemcinin (IPv4 adresi ya da IPv6 /64) açık bağlantıları. `0` kapatır. | Bağlantı hemen kapatılır. |
 | `max_requests_per_client` | kapalı | İstemci başına işlemdeki istekler. | `429` |
 | `max_request_body_bytes` | 104857600 (100 MiB) | En büyük istek gövdesi. | `413` |
-| `request_header_timeout_ms` | `10000` | İstek başlıklarını göndermek için tanınan süre. | `408` |
+| `request_body_idle_timeout_ms` | `30000` | İstek gövdesinin sonraki parçası için en uzun bekleme. | `408` |
+| `min_request_body_rate` | `1024` | İlk 10 saniyeden sonra kabul edilen en düşük ortalama gövde hızı (bayt/sn). `0` kapatır. | `408` |
+| `request_body_timeout_ms` | `600000` | Bir istek gövdesinin tamamı için en uzun süre. | `408` |
+| `request_header_timeout_ms` | `10000` | İstek başlığının tamamı için tanınan süre. | Bağlantı kapanır. |
 | `max_request_headers` | `100` | Başlık sayısı (8 ile 1.000 arası). | İstek reddedilir. |
-| `idle_connection_timeout_ms` | `75000` | Boşta duran bir istemci bağlantısı bu süreden sonra kapatılır. | Bağlantı kapanır. |
+| `idle_connection_timeout_ms` | `75000` | Boşta duran bir istemci bağlantısı bu süreden sonra kapatılır. Öndeki yük dengeleyicinin boşta bekleme süresinden (çoğunlukla 60 sn) uzun tutun. | Bağlantı kapanır. |
 | `max_request_head_bytes` | yok: HTTP/1 için yaklaşık 417.000 bayt | En büyük istek satırı artı başlıklar (8.192 ile 1.048.576 arası). | `431` |
 
 Yüklemeler için `max_request_body_bytes` değerini artırırsanız yalnızca yükleme route'u değil, her route daha büyük gövdeleri kabul eder. Değeri yalnızca en büyük yüklemenizin gerektirdiği kadar artırmayı tercih edin.

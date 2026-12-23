@@ -11,6 +11,40 @@ Before you update:
 - With `--kubernetes-controller`, `PUT /config` answers 409.
 - The access log file has no query strings any more; `--access-log-query` brings them back.
 
+### Load balancing
+- `round_robin`, the default, no longer sends a full share to a target that is clearly slower than the others, answers with errors or lets requests wait. It is asked now and then and gets its share back when it is well. Different weights are kept to exactly. `"balancing": "strict_round_robin"` is what `round_robin` was.
+- A target that is added or comes back starts with a tenth of its share and has all of it after 30 seconds. This holds for a canary too.
+- An upstream with several targets skips one that fails five times in a row, without `passive_health`. The built-in form never takes the last target away.
+- A request goes on to the next target when no connection could be made, also one with a body (a form, an upload): nothing of it was sent. It got a 502 before. Three targets are tried, up to eight while they refuse at once; it was two.
+- `consistent_hash`: one very busy client no longer drowns its target. `upstreams[].hash_by` puts the path, a header, a cookie or a query parameter in the client address's place.
+- `health_check.expect_status` and `expect_body` say what a healthy answer is, for applications that send their error page with 200.
+- An import takes over health checks (Traefik, Caddy) and hash keys (NGINX, Caddy, Traefik's `hrw`), and no longer writes a `passive_health` that would leave out an only target.
+- Neither do Docker labels, the panel's domain form and the Kubernetes controller: an only target that failed five times answered 503 for a while, also when it was back.
+- The status of a target, and the panel, say how long it recently took to answer (`answers_in_ms`) and whether it is still starting (`starting`).
+- Doctor: `CFG-009` no longer recommends `passive_health`, which is built in now.
+
+### Cache
+- A crawler or a scan no longer pushes the popular pages out of memory: what was asked for only once goes first.
+- Visitors who wait for a page another one is fetching no longer wait for that one's connection. When it reads slowly, one of them fetches the page anew; they waited up to ten seconds.
+
+### HTTPS to applications
+- A target can be `https://host:port`: the gateway reaches the application over TLS, HTTP/1.1 or HTTP/2 (`"protocol": "h2"`). Its certificate is always checked, against the system's authorities or what `upstreams[].tls` says: a private authority (`ca`), another name (`server_name`), or the fingerprint of a self-signed certificate (`pins`). There is no switch to turn the check off.
+- `upstreams[].tls.client_certificate` is what the gateway shows to an application that asks for a certificate.
+- The labels `scheme=https`, `server_name` and `pins` do the same for a container.
+- An import takes over `https://` servers of Traefik, NGINX and Caddy, and says in its report where the source did not check the certificate.
+- The status of a target says why its last health check failed (`check_error`).
+- The panel shows the state of targets given by name; it said "not running yet" for them.
+- Security: an operator, who may not send traffic to the gateway's own machine, could name it in a way the panel took for a host name (`localhost:+9901`, a space before the name). The panel now reads an address with the gateway's own parser, and a port is digits only. Whether beta.1 could be reached this way depends on the system's resolver; on macOS it refused such names.
+- An operator can set the path of a health check and of `forward_auth`; the panel refused them as paths on the machine.
+- The import no longer mixes up two Traefik services of the same name from different providers: the routers of the second went to the first one's servers.
+
+### Sign-in, mirrors and the log
+- A mirrored copy carries none of the headers by which the gateway tells the application who the visitor is (consumer, e-mail, client certificate, forward auth). Only those of forward auth were left out. `Referer`, which holds the query string of the page before, is copied with `include_query` only, and never where an API key may be in the query.
+- Basic auth: a wrong name takes as long to refuse as a wrong password, whatever cost the passwords are hashed with. Give all users of a list the same cost: where they differ, a time still hints at whose it is.
+- One event of the process log is one line. What PHP writes to its error output could add lines that looked like the gateway's own.
+- A certificate has at most 10,000 `hosts`.
+- A warning says so when the record of the last pushed configuration cannot be read.
+
 ### Many routes
 - A host with many routes no longer slows down with their number: the route is looked up by path instead of trying one after another.
 - A document with thousands of routes takes 14 to 23 % less memory than with beta.1 (docs/BENCHMARKS.md). Counters of a route are made when its first request comes.
@@ -19,6 +53,39 @@ Before you update:
 - A reload (SIGHUP) that finds an unusable file reads it again for 1.5 s before it is given up. Under Docker on a Mac the shared folder sometimes showed a new file cut to the old one's length; the reload was skipped with a warning, and the old document, with a certificate it still let in, stayed until the next signal.
 - A reload given up because its file cannot be read or is not valid is counted as `rejected` and shown as `last_rejected` in `/status`; it was only in the log.
 - The Compose file bounds the container's log (5 files of 20 MB) and its number of processes.
+- `memory_shedding` works with the systemd unit in `deploy/systemd` as well. The unit hides `/proc/meminfo`, so without `MemoryMax` or a limit of its own the gateway did not know the machine's memory, said so once in its log, and never shed.
+- The gateway's unit that the installer writes hides other processes (`ProtectProc=invisible`, `ProcSubset=pid`), as the one in `deploy/systemd` does.
+- A second panel started on a data folder in use ends without having changed anything there. It could write its own address into the running panel's settings and replace the setup token first.
+
+### Kept connections
+- `idle_connection_timeout_ms` (75 s) now holds for HTTP/1.1 too. The header timeout (10 s) also ran between two requests, so an idle connection was closed long before; a load balancer that keeps connections for 60 s could send a request on one just being closed and answer 502. A connection without any request still has the header timeout only, and so has every head from its first byte. With `0` an idle HTTP/1.1 connection now stays open, as HTTP/2 ones did.
+- HTTP/1.1 over TLS without ALPN, which many load balancers and health checks speak, is served like any other HTTP/1.1 connection: same speed, same timeouts, and no buffers held while it is idle.
+- The first request's head has one deadline from the connection's start (over TLS: from the end of the handshake), however it arrives. A connection that agreed on HTTP/2 and then sends nothing is closed by it as well.
+- A client that vanished without closing (power, NAT, network) is found by TCP keepalive after about three minutes on Linux, so it no longer holds its place in a quiet tunnel or where the idle timeout is off.
+- A client that stops taking the last part of an answer is dropped after `client_write_timeout_ms` in every case; with the idle timeout off, some connections had no limit there.
+- A client that takes a long answer slowly but steadily is no longer cut off. An answer from the cache goes out as one piece, and the time for a piece ran for all of it: 10 MB at 1 Mbit/s ended after a minute. The time starts anew whenever the client takes some, and the connection is idle only once the answer is out.
+- Over HTTPS, the end of what an application has sent so far no longer waits in the gateway until the application sends more, when the client's connection was full at that moment.
+- A connection whose first request arrives as the gateway begins to stop is answered; it could be reset.
+- An answer that began while the gateway was stopping is sent whole. When it came in several pieces, only the first was sent and the connection closed; without a `Content-Length` it looked complete.
+- A streamed answer (chunked) goes out in fewer writes: chunks that are there at once are sent together, nothing is held back while the next one is waited for. A third less CPU per answer (docs/BENCHMARKS.md).
+- A new connection costs less, and a request with `Connection: close` or `Connection: keep-alive` (what browsers and many load balancers send) is served by the gateway's own HTTP/1.1 loop like any other.
+- Empty lines on an idle connection neither keep it open nor delay a stop of the gateway.
+- A request that was already received when the gateway began to stop is answered; it could be closed unanswered. So is one that arrives within a moment of it.
+- A client that does not read its answer no longer holds up a stop for the whole grace period: its limits go on.
+- HTTP/2: a browser on a slow line that asks for many things at once gets all of them. What waited behind the others counted as not taken, and the connection was closed after a minute. A client that keeps its window shut is dropped, also when the answer is a small one.
+- `min_response_rate` holds for the end of an answer too. It is judged by what the client's socket takes, no longer piece by piece, and with room for the bursts in which the kernel takes it: a client that read steadily, well over the rate, could be dropped because a piece took it more than ten seconds. One under the rate is dropped once it is behind by a minute's worth.
+- A client that takes the end of an answer over HTTPS slowly but steadily has its time anew whenever it takes some, as over HTTP.
+- HTTP/3 has the limits of the others: `idle_connection_timeout_ms`, `client_write_timeout_ms` and `min_response_rate`. A client that kept its connection alive and did not read, or asked for nothing, could hold it for as long as it liked. One connection carries 100 requests at once instead of 256. A slow download is not cut off: the time is longer for a client that took a lot already, and the idle timeout waits for the end of an answer that is on its way.
+- HTTP/3: a gateway that stops tells clients exactly which requests it did not serve; they were told that the last one was not either, and could send it twice.
+- HTTP/2: a client that asks and takes it back at once, over and over (rapid reset, CVE-2023-44487), loses its connection. The library's own bound covers only requests that are reset before the gateway sees them.
+- HTTP/2: a stream whose client is not ready holds 64 KiB of its answer instead of 400 KiB.
+- The admin API takes 512 connections per address it listens on, 64 of them from one other machine. One that asks for nothing is closed after 10 s, one that stands still in the middle of a request after a minute.
+- A second target has the whole `response_header_ms`, and an upload its whole time, when the first target could not be reached. The time the first took was counted before, and so was the time a request waited in the queue of a full upstream.
+- An application that works on an upload with a `Content-Length` for longer than `request_body_idle_timeout_ms` (30 s) is waited for as `response_header_ms` says. It got a 504, and the target counted as failing.
+- The cache never puts an answer that was read slowly in the place of a newer one, and counts its age from when it began. Those who waited for a page that was no longer fresh once it had arrived get it, instead of all asking for it again at once.
+
+### Terminal screens
+- `ployrix-gateway manage` and the setup wizard end when their terminal goes away (a closed window, a dropped SSH connection). They stayed behind with one processor core busy. An installation that is running is finished first.
 
 ### TLS
 - A client that offers no post-quantum key exchange now gets P-384 before X25519 and P-256, as rustls 0.23.49 decides: the stronger group. Such a client's new connections cost about twice the CPU (docs/BENCHMARKS.md); kept connections and current browsers (X25519MLKEM768) are not affected.

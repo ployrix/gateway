@@ -14,6 +14,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
 use http_body_util::BodyExt;
 use prometheus_client::metrics::counter::Counter;
 
+use crate::balancer::Tried;
 use crate::client::Body;
 use crate::snapshot::UpstreamRt;
 
@@ -62,11 +63,13 @@ pub enum Sample {
 }
 
 impl MirrorRt {
-    /// `identity`: headers a sign-in service sets on the request, which are
-    /// not copied either.
+    /// `identity`: headers the route's authentication sets on the request
+    /// or reads a key from, which are not copied either. `key_in_query`: it
+    /// reads one from the query string.
     pub fn new(
         p: &ployrix_gateway_config::MirrorPolicy,
-        identity: &[String],
+        identity: &[&str],
+        key_in_query: bool,
         route: &str,
         metrics: &crate::metrics::Metrics,
     ) -> Self {
@@ -77,9 +80,14 @@ impl MirrorRt {
         exclude.extend(
             p.exclude_headers
                 .iter()
-                .chain(identity)
+                .map(String::as_str)
+                .chain(identity.iter().copied())
                 .filter_map(|h| HeaderName::from_bytes(h.as_bytes()).ok()),
         );
+        // It holds the query string of the page before.
+        if key_in_query || !p.include_query {
+            exclude.push(http::header::REFERER);
+        }
         Self {
             upstream: p.upstream.as_str().into(),
             percent: u64::from(p.percent.clamp(1, 100)),
@@ -137,7 +145,8 @@ impl MirrorRt {
     }
 
     /// Sends a copy of the request described by `method`, `uri` and
-    /// `headers` (as the client sent them, before the gateway's own changes)
+    /// `headers` (as the route's checks left them, before what forwarding
+    /// changes)
     /// with `body` to `up`, in a task of its own. Over `max_in_flight`
     /// copies, it is dropped.
     pub fn send(
@@ -229,14 +238,15 @@ async fn copy(
     headers: HeaderMap,
     body: Option<Bytes>,
 ) -> bool {
-    let Some(attempt) = up.balancer.pick(client, None) else {
-        return false;
-    };
-    let addr = attempt.address.clone();
     let Ok(pq) = http::uri::PathAndQuery::try_from(pq) else {
         return false;
     };
-    let uri = if up.h2c {
+    let key = up.balancer.key(client, &headers, &pq.clone().into());
+    let Some(attempt) = up.balancer.pick(key, &Tried::default()) else {
+        return false;
+    };
+    let addr = attempt.address.clone();
+    let uri = if up.h2 {
         let mut parts = http::uri::Parts::default();
         parts.scheme = Some(http::uri::Scheme::HTTP);
         let Some(authority) = attempt.authority(&up.balancer) else {
@@ -257,7 +267,7 @@ async fn copy(
     });
     *req.method_mut() = method;
     *req.uri_mut() = uri;
-    *req.version_mut() = if up.h2c {
+    *req.version_mut() = if up.h2 {
         http::Version::HTTP_2
     } else {
         http::Version::HTTP_11
@@ -297,7 +307,7 @@ mod tests {
 
     fn policy(json: serde_json::Value) -> MirrorRt {
         let p: ployrix_gateway_config::MirrorPolicy = serde_json::from_value(json).expect("policy");
-        MirrorRt::new(&p, &[], "r", &crate::metrics::Metrics::new())
+        MirrorRt::new(&p, &[], false, "r", &crate::metrics::Metrics::new())
     }
 
     fn req(method: Method, len: Option<u64>) -> Request<Body> {

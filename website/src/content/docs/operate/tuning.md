@@ -55,7 +55,7 @@ The last two are ways back to the earlier engine if you suspect a problem. They 
 
 | Setting | Default | Allowed | Meaning | If set badly |
 |---|---|---|---|---|
-| `limits.idle_connection_timeout_ms` | `75000` | `0` (off) or 100 to 86,400,000 | Frees slots held by idle connections. | Off lets idle clients hold slots for ever. |
+| `limits.idle_connection_timeout_ms` | `75000` | `0` (off) or 100 to 86,400,000 | Frees slots held by idle connections. | Off lets idle clients hold slots for ever. Shorter than a load balancer's own (often 60 s), and it answers `502` now and then. |
 | `limits.client_write_timeout_ms` | `60000` | `0` (off) or 100 to 86,400,000 | Drops clients that stop reading. | Off lets slow readers pin memory. |
 | `limits.max_connections_per_client` | `256` | 0 (off) to 1,000,000 | Open connections one client may hold. | Behind a proxy or NAT, many users share one address and hit it. |
 | `limits.request_header_timeout_ms` | `10000` | 100 to 600,000 | Time to send the request head. | Too low drops slow mobile clients. |

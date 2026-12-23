@@ -29,11 +29,11 @@ Rapor iki bölümden oluşur: gözden geçirilecek öğeler (nerede olduklarıyl
 
 | Kaynak | Neyin neye dönüştüğü |
 |---|---|
-| NGINX | `upstream` blokları (ağırlıklar, `least_conn`, `ip_hash`), `server_name`, `listen ... ssl`, `location` önekleri ve `=` location'ları, `proxy_pass` (yolla birlikte: önek yeniden yazımı), `return` (durum, HTTPS yönlendirmesi, başka bir origin'e yönlendirme), `root` ve `index`, `try_files ... /index.html`, sabit `proxy_set_header` ve `add_header`, `allow ...; deny all`, `gzip on`, istemci adresi başına `limit_req` |
-| Traefik | `Host`, `PathPrefix`, `Path` ve `Method` kuralları, yük dengeleyici servisleri, `redirectScheme`, www'dan yalın ada `redirectRegex`, `stripPrefix`, özel `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), istemci adresi başına `rateLimit`, `http://` adresindeki `forwardAuth`, `chain` |
-| Caddy | host ve yol eşleştiricileri, `reverse_proxy` (`lb_policy` ile), `handle_path`, `redir`, `respond`, `root` ile `file_server`, `encode`, `header`, `basic_auth` (bcrypt) ve 443'teki sunucular için HTTP'den HTTPS'e yönlendirme |
+| NGINX | `upstream` blokları (ağırlıklar, `least_conn`, `ip_hash`, tek değişkenle `hash`), `server_name`, `listen ... ssl`, `location` önekleri ve `=` location'ları, `proxy_pass` (yolla birlikte: önek yeniden yazımı), `return` (durum, HTTPS yönlendirmesi, başka bir origin'e yönlendirme), `root` ve `index`, `try_files ... /index.html`, sabit `proxy_set_header` ve `add_header`, `allow ...; deny all`, `gzip on`, istemci adresi başına `limit_req` |
+| Traefik | `Host`, `PathPrefix`, `Path` ve `Method` kuralları, yük dengeleyici servisleri ve `healthCheck` ayarları, `redirectScheme`, www'dan yalın ada `redirectRegex`, `stripPrefix`, özel `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), istemci adresi başına `rateLimit`, `forwardAuth`, `chain` |
+| Caddy | host ve yol eşleştiricileri, `reverse_proxy` (`lb_policy` ve aktif sağlık kontrolleriyle), `handle_path`, `redir`, `respond`, `root` ile `file_server`, `encode`, `header`, `basic_auth` (bcrypt) ve 443'teki sunucular için HTTP'den HTTPS'e yönlendirme |
 
-Her zaman raporlanır, asla çevrilmez: düzenli ifadeler, koşullar (`if`), adlandırılmış location'lar, arka uçlara TLS, adreslerde ya da başlıklarda değişkenler ve yer tutucular, parola dosyaları, NGINX ve Caddy'deki forward auth ve TCP ile UDP.
+Her zaman raporlanır, asla çevrilmez: düzenli ifadeler, koşullar (`if`), adlandırılmış location'lar, adreslerde ya da başlıklarda değişkenler ve yer tutucular, parola dosyaları, NGINX ve Caddy'deki forward auth ve TCP ile UDP.
 
 ## 3. Kendiliğinden hiçbir şey açılmaz
 
@@ -60,6 +60,7 @@ Bunların hiçbiri kaynağın reddettiği bir şeyi açmaz:
 
 | Fark | Ayrıntı |
 |---|---|
+| HTTPS arka uçlar | Gateway arka ucun sertifikasını her zaman denetler. NGINX bunu yalnızca `proxy_ssl_verify on` ile yapar, Traefik ve Caddy'de denetim kapatılabilir. Özel ya da kendi imzalı sertifika için upstream'de `tls` ayarlayın ([Uygulamaya HTTPS ile bağlanma](/tr/configure/upstreams/#uygulamaya-https-ile-bağlanma)); rapor yerlerini söyler. |
 | `Host` başlığı | Gateway, istemcinin `Host` değerini arka uca gönderir. NGINX, `proxy_set_header Host` ayarlı değilse upstream'in adını gönderir. |
 | Hız sınırı aşılınca | Gateway `429` yanıtı verir. NGINX'te `limit_req` varsayılanı `503`'tür. |
 | Bilinmeyen host | Gateway, hiçbir route'un adlandırmadığı bir host'a `404` yanıtı verir. NGINX'in varsayılan sunucusu ya da Caddy'nin HTTP'den HTTPS'e yönlendirmesi farklı yanıt verirdi. |

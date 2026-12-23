@@ -96,7 +96,8 @@ async fn a_canary_takes_its_share_of_real_traffic() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(canary_hits(&env, 10).await, 0);
 
-    // 25 %: round robin is smooth and exact over each cycle of 4.
+    // 25 %, which a target that was just added reaches within half a
+    // minute: never more, and some from the first moment.
     let plan = step(&mut b, &canary, 25).await;
     assert_eq!(plan["share"], 25.0, "{plan}");
     assert!(
@@ -107,10 +108,16 @@ async fn a_canary_takes_its_share_of_real_traffic() {
         plan["notes"].to_string().contains("no health check"),
         "{plan}"
     );
-    assert_eq!(canary_hits(&env, 40).await, 10);
+    assert!(
+        plan["notes"].to_string().contains("within 30 seconds"),
+        "{plan}"
+    );
+    let hits = canary_hits(&env, 200).await;
+    assert!((1..=50).contains(&hits), "{hits} of 200");
 
     step(&mut b, &canary, 50).await;
-    assert_eq!(canary_hits(&env, 40).await, 20);
+    let hits = canary_hits(&env, 200).await;
+    assert!((1..=100).contains(&hits), "{hits} of 200");
 
     // Abort: only the stable target is left.
     let (s, plan) = b

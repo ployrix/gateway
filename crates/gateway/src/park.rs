@@ -36,11 +36,13 @@
 use bytes::Bytes;
 use hyper::body::Incoming;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpStream;
+
+use crate::tls_socket::TlsSocket;
 
 /// Connections parked so far, counted in debug builds only (tests assert
 /// that parking happens; release builds keep the hot path free of a shared
@@ -125,7 +127,8 @@ impl Parker {
             let Some(state) = weak.upgrade() else {
                 return false;
             };
-            if state.ready() && epoch.wrapping_sub(state.idle_epoch.load(Ordering::Acquire)) >= 2 {
+            if state.resting() && epoch.wrapping_sub(state.idle_epoch.load(Ordering::Acquire)) >= 2
+            {
                 state.nudge.notify_one();
             }
             true
@@ -161,7 +164,7 @@ pub(crate) struct ParkState {
     clean: AtomicBool,
     /// The last socket operation was a completed flush.
     flushed: AtomicBool,
-    /// Never park (again): a body was abandoned, or hyper was not idle.
+    /// Never park (again): hyper was not idle when it was stopped.
     spoiled: AtomicBool,
     /// hyper is being stopped for parking: its shutdown of the socket is
     /// swallowed.
@@ -170,7 +173,24 @@ pub(crate) struct ParkState {
     heads: AtomicU32,
     /// Writes to the socket.
     writes: AtomicU32,
+    /// Bytes of a next head came in while hyper held the connection.
+    begun: AtomicBool,
+    /// A request body was let go of before its end, and what hyper reads
+    /// may be the rest of it: [`DROPPED`] until hyper runs next,
+    /// [`DRAINING`] while it does. (hyper drains what is there in that one
+    /// turn, or ends the connection.)
+    undrained: AtomicU8,
+    /// Bytes of empty lines read since the last head.
+    blank: AtomicU32,
+    /// Bytes the socket took.
+    taken: AtomicU64,
 }
+
+/// Bytes of empty lines passed over before a request; more begin its head.
+const MAX_BLANK: u32 = 8;
+
+const DROPPED: u8 = 1;
+const DRAINING: u8 = 2;
 
 impl ParkState {
     pub(crate) fn new(parker: Arc<Parker>) -> Arc<Self> {
@@ -185,6 +205,10 @@ impl ParkState {
             spoiled: AtomicBool::new(false),
             heads: AtomicU32::new(0),
             writes: AtomicU32::new(0),
+            begun: AtomicBool::new(false),
+            undrained: AtomicU8::new(0),
+            blank: AtomicU32::new(0),
+            taken: AtomicU64::new(0),
             parking: AtomicBool::new(false),
         })
     }
@@ -217,6 +241,13 @@ impl ParkState {
     /// asked right after hyper's connection future returned `Pending`.
     #[inline]
     pub(crate) fn ready(&self) -> bool {
+        self.resting() && self.undrained.load(Ordering::Acquire) == 0
+    }
+
+    /// As [`Self::ready`], as far as another task can tell: whether hyper
+    /// still has the rest of an unread body to drain is only known after
+    /// its next turn, which the sweeper's nudge brings about.
+    fn resting(&self) -> bool {
         self.clean.load(Ordering::Acquire)
             && self.flushed.load(Ordering::Acquire)
             && self.open.load(Ordering::Acquire) == 0
@@ -260,6 +291,89 @@ impl ParkState {
     /// A new hyper connection starts: nothing served on it yet.
     pub(crate) fn resumed(&self) {
         self.clean.store(false, Ordering::Release);
+        self.begun.store(false, Ordering::Relaxed);
+        self.undrained.store(0, Ordering::Relaxed);
+    }
+
+    /// hyper runs for one turn, `turn`.
+    #[inline]
+    pub(crate) fn hyper_turn<T>(&self, turn: impl FnOnce() -> T) -> T {
+        // (A body can be dropped on another thread at any point of this.)
+        let step = |from, to| {
+            if self.undrained.load(Ordering::Acquire) == from {
+                let _ =
+                    self.undrained
+                        .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire);
+            }
+        };
+        step(DROPPED, DRAINING);
+        let done = turn();
+        step(DRAINING, 0);
+        done
+    }
+
+    /// hyper read `bytes`. With no exchange open they begin the next head;
+    /// a few empty lines before a request begin nothing. (A part of a head
+    /// that came in one read with the request before it goes unnoticed
+    /// here. Parking the connection brings it to light: what hyper read
+    /// and did not use comes back with the socket.)
+    #[inline]
+    pub(crate) fn read(&self, bytes: &[u8]) {
+        if self.open.load(Ordering::Acquire) == 0
+            && self.heads.load(Ordering::Relaxed) > 0
+            && self.undrained.load(Ordering::Acquire) == 0
+            && !bytes.is_empty()
+        {
+            let head = bytes.iter().any(|b| !matches!(b, b'\r' | b'\n')) || {
+                let more = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                let had = self
+                    .blank
+                    .fetch_add(more.min(MAX_BLANK + 1), Ordering::Relaxed);
+                had.saturating_add(more) > MAX_BLANK
+            };
+            if head {
+                self.begun.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Whether a head has begun to arrive after the last exchange; said
+    /// once per head, and not before the answer to that exchange is sent:
+    /// until then hyper does not look at the head, and the time would be
+    /// the slow reader's, not the slow sender's.
+    #[inline]
+    pub(crate) fn take_begun(&self) -> bool {
+        self.begun.load(Ordering::Relaxed)
+            && self.flushed.load(Ordering::Acquire)
+            && self.begun.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether the end of an answer, all of it handed to hyper, still waits
+    /// for the client to take it.
+    #[inline]
+    pub(crate) fn sending_the_end(&self) -> bool {
+        !self.flushed.load(Ordering::Acquire)
+            && self.open.load(Ordering::Acquire) == 0
+            && self.heads.load(Ordering::Relaxed) > 0
+    }
+
+    /// How many bytes the socket took so far.
+    pub(crate) fn taken(&self) -> u64 {
+        self.taken.load(Ordering::Relaxed)
+    }
+
+    /// `n` bytes went on to the client that the stream above the socket had
+    /// taken before.
+    pub(crate) fn went_on(&self, n: u64) {
+        self.taken.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// The outcome of a write to the socket.
+    #[inline]
+    pub(crate) fn wrote_some(&self, r: &Poll<std::io::Result<usize>>) {
+        if let Poll::Ready(Ok(n)) = r {
+            self.taken.fetch_add(*n as u64, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -283,6 +397,8 @@ impl ParkState {
         self.open.fetch_add(2, Ordering::AcqRel);
         self.heads.fetch_add(1, Ordering::AcqRel);
         self.clean.store(false, Ordering::Release);
+        self.begun.store(false, Ordering::Relaxed);
+        self.blank.store(0, Ordering::Relaxed);
         let keep = req.version() == http::Version::HTTP_11 && !asks_close(req.headers());
         (
             InGuard(self.clone()),
@@ -422,13 +538,17 @@ impl http_body::Body for TrackedIn {
 impl Drop for TrackedIn {
     fn drop(&mut self) {
         if let Some(guard) = self.guard.take() {
-            if !(self.ended
+            let whole = self.ended
                 || self
                     .inner
                     .as_ref()
-                    .is_none_or(http_body::Body::is_end_stream))
-            {
-                guard.0.spoil();
+                    .is_none_or(http_body::Body::is_end_stream);
+            // hyper learns of it first, then this, then that the exchange
+            // is over: whatever turn of hyper's falls in between, the rest
+            // of the body is not taken for a head.
+            drop(self.inner.take());
+            if !whole {
+                guard.0.undrained.store(DROPPED, Ordering::Release);
             }
             guard.0.open.fetch_sub(1, Ordering::AcqRel);
         }
@@ -442,6 +562,12 @@ pub(crate) trait ParkIo {
     /// broken and the error was taken from it, so a read may not show it
     /// again; the connection is to be closed.
     fn poll_park(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>>;
+
+    /// Bytes the socket has taken, for a stream that keeps some of what is
+    /// written to it (TLS): what of a flush that waits is under way.
+    fn sent(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl ParkIo for TcpStream {
@@ -450,7 +576,11 @@ impl ParkIo for TcpStream {
     }
 }
 
-impl ParkIo for tokio_rustls::server::TlsStream<TcpStream> {
+impl ParkIo for tokio_rustls::server::TlsStream<TlsSocket> {
+    fn sent(&self) -> Option<u64> {
+        Some(self.get_ref().0.sent())
+    }
+
     fn poll_park(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         use std::io::BufRead;
         // A read that gave data and then failed keeps its error in the
@@ -468,7 +598,7 @@ impl ParkIo for tokio_rustls::server::TlsStream<TcpStream> {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 _ => return Poll::Ready(Ok(())),
             }
-            if tcp.poll_read_ready(cx).is_ready() {
+            if tcp.tcp().poll_read_ready(cx).is_ready() {
                 return Poll::Ready(Ok(()));
             }
         }
@@ -551,7 +681,10 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let accept = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.expect("accept");
-            acceptor.accept(tcp).await.expect("handshake")
+            acceptor
+                .accept(TlsSocket::new(tcp))
+                .await
+                .expect("handshake")
         });
         let tcp = TcpStream::connect(addr).await.expect("connect");
         let name = rustls::pki_types::ServerName::try_from("h.test").expect("name");
@@ -584,7 +717,7 @@ mod tests {
         // The socket has nothing more, and the runtime knows it.
         let mut one = [0u8; 1];
         assert!(matches!(
-            served.get_ref().0.try_read(&mut one),
+            served.get_ref().0.tcp().try_read(&mut one),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
         ));
         let parked = tokio::time::timeout(

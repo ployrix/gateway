@@ -54,6 +54,31 @@ describe('upstream', () => {
     expect(out.targets).toEqual([{ address: '10.0.0.1:80', weight: 2 }, { address: 'app:80' }]);
     expect('balancing' in out).toBe(false);
   });
+  it('keeps the hash key and what a check expects', () => {
+    const base = { id: 'u', tenant: 't', targets: [{ address: '10.0.0.1:80' }], balancing: 'consistent_hash' };
+    for (const hash_by of ['path', { header: 'X-User' }, { query: 'id' }]) {
+      const item = { ...base, hash_by, health_check: { path: '/', expect_status: 204, expect_body: 'ok' } };
+      const f = upstreamToForm(item, { tenant: '' });
+      expect(formToUpstream(item, f)).toEqual(item);
+      expect('hash_by' in formToUpstream(item, { ...f, balancing: 'round_robin' })).toBe(false);
+      expect('hash_by' in formToUpstream(item, { ...f, hash_by: 'client' })).toBe(false);
+    }
+  });
+  it('round-trips how https applications are recognized', () => {
+    const targets = [{ address: 'https://app.internal:8443' }];
+    for (const tls of [
+      { server_name: 'app', ca: 'PEM\n', client_certificate: { cert_path: '/c.pem', key_path: '/k.pem' } },
+      { pins: [`sha256:${'00'.repeat(32)}`, `sha256:${'11'.repeat(32)}`], future: 1 },
+    ]) {
+      const u = { ...up, targets, tls };
+      const f = upstreamToForm(u, { tenant: 't' });
+      expect(formToUpstream(u, f).tls).toEqual(tls);
+      // Without an https:// target the gateway refuses the block.
+      expect(formToUpstream(u, { ...f, targets: [{ address: '10.0.0.1:80', weight: '' }] }).tls).toBeUndefined();
+    }
+    const plain = { ...up, targets };
+    expect(formToUpstream(plain, upstreamToForm(plain, { tenant: 't' })).tls).toBeUndefined();
+  });
   it('round-trips a sticky cookie', () => {
     for (const sticky of [{}, { cookie: 'node', max_age_seconds: 60, future: 1 }]) {
       const u = { ...up, sticky };

@@ -1,4 +1,4 @@
-import type { TargetHealth, TargetStatus } from './types';
+import type { GatewayStatus, TargetHealth, TargetStatus } from './types';
 
 export type HealthTone = 'ok' | 'warn' | 'bad' | 'neutral';
 export type HealthCounts = Record<TargetHealth, number>;
@@ -49,4 +49,24 @@ export function healthTone(c: HealthCounts): HealthTone {
   if (down === total) return 'bad';
   if (down > 0) return 'warn';
   return c.healthy > 0 ? 'ok' : 'neutral';
+}
+
+/** A target as the gateway names it: lower case, https:// with its port and no slash at the end. */
+function spelled(address: string): string {
+  const a = address.trim().toLowerCase();
+  if (!a.startsWith('https://')) return a;
+  const rest = a.slice('https://'.length).replace(/\/$/, '');
+  return `https://${/(^|[^:\]]|\]):\d+$/.test(rest) ? rest : `${rest}:443`}`;
+}
+
+/**
+ * The live state of a configured target. A name stands for every address it resolved to: the
+ * one in the worst state is shown, so a failing one is not hidden behind the others.
+ */
+export function liveTarget(status: Pick<GatewayStatus, 'upstreams'> | null, upstream: string, address: string): TargetStatus | null {
+  const want = spelled(address);
+  const name = want.replace(/^https:\/\//, '');
+  const found = status?.upstreams.find((u) => u.id === upstream)?.targets.filter((t) => t.address === want || t.name?.toLowerCase() === name) ?? [];
+  const rank = (t: TargetStatus) => ['unhealthy', 'failing', 'unchecked', 'healthy'].indexOf(targetHealth(t));
+  return found.reduce<TargetStatus | null>((worst, t) => (worst && rank(worst) <= rank(t) ? worst : t), null);
 }

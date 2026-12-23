@@ -57,9 +57,22 @@ Names (`backend:80`) are resolved when a document is applied and again every `re
 
 | Value | Behavior | Use it when |
 |---|---|---|
-| `round_robin` (default) | Smooth weighted round robin: each target in turn, in proportion to its weight. | Requests cost about the same. |
+| `round_robin` (default) | Each target in turn, in proportion to its weight. With equal weights, a target that is clearly slower than the others, fails, or has many requests waiting gets fewer until it is well again. | Nearly always. |
 | `least_connections` | The target with the fewest requests in flight, relative to its weight. | Requests vary a lot in time. |
-| `consistent_hash` | A client address stays on one target while it is available. | You want a client on the same copy and it has no cookies, such as a TCP route. |
+| `consistent_hash` | A client address, or what `hash_by` names, stays on one target while it is available. | You want a client on the same copy and it has no cookies, such as a TCP route, or each target caches a part of your content. |
+| `strict_round_robin` | Each target in turn, however slow it is. | You want exactly equal shares. |
+
+With `consistent_hash`, `hash_by` says what stays together: `"client"` (default), `"path"`, `"uri"` (path and query), `{"header": "X-User"}`, `{"cookie": "sid"}` or `{"query": "id"}`. This example sends each page to the target that already has it in its own cache:
+
+```json
+"balancing": "consistent_hash", "hash_by": "path"
+```
+
+You do not have to set anything for these:
+
+- A target that is new or comes back starts with a tenth of its share and has all of it after 30 seconds, so a cold application is not flooded.
+- When a target cannot be reached, the request goes to the next one. The visitor does not notice, also when they are sending a form or a file.
+- A target that fails several times in a row is left out for a while. See [Passive health](#passive-health).
 
 ### Keep a visitor on one target
 
@@ -77,7 +90,36 @@ The gateway sets a cookie that names the target which answered first. While that
 
 All details: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#sticky).
 
-`protocol` is `http1` (default) or `h2c` (HTTP/2 without TLS, for gRPC backends). `h2c` does not support WebSocket upgrades.
+`protocol` is `http1` (default), `h2c` (HTTP/2 without TLS, for gRPC backends) or `h2` (HTTP/2 over TLS, with `https://` targets). WebSocket upgrades need `http1`.
+
+## HTTPS to the application
+
+If the application runs on another machine, or only speaks HTTPS, write its address with `https://`:
+
+```json
+{"id": "app", "tenant": "default", "targets": [{"address": "https://app.example.com"}]}
+```
+
+The gateway always checks the application's certificate. This example works when the certificate comes from a public authority and is for `app.example.com`. For other certificates, add `tls`:
+
+| Your certificate | Set in `tls` |
+|---|---|
+| Signed by your own authority | `"ca": "-----BEGIN CERTIFICATE-----\n..."` |
+| For another name than the address | `"server_name": "app.internal"` |
+| Self-signed | `"pins": ["sha256:..."]` |
+| The application asks the gateway for one | `"client_certificate": {"cert_path": "/…/gw.pem", "key_path": "/…/gw.key"}` |
+
+To get the fingerprint for `pins`, run this on the application's machine, with the path of its certificate:
+
+```bash
+openssl x509 -in app.pem -outform der | sha256sum
+```
+
+Write `sha256:` before the result. When the application gets a new certificate, add its fingerprint first; two can be listed at the same time.
+
+`client_certificate` can only be set by an owner in the panel. From then on only an owner can change where that upstream leads, so nobody else can point the gateway's certificate at another application.
+
+If the check fails, visitors get the gateway's error page (`502` or `503`). The panel shows the reason next to the target when the upstream has a health check. All details: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#https-targets).
 
 ## Active health checks
 
@@ -95,8 +137,10 @@ All details: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/doc
 | `unhealthy_threshold` | `2` | Failures in a row before it is left out. |
 | `host` | the target address | The `Host` header sent with the check. |
 | `port` | the target's port | Check a different port, for a separate health listener. |
+| `expect_status` | `200` to `399` | What a healthy target answers: `200`, `"2xx"` or `"200-299, 401"`. |
+| `expect_body` | any answer | Text the answer must contain, in its first 64 KiB. |
 
-A check passes when the target answers with a success (`2xx`) or a redirect (`3xx`) status. Checks always use HTTP/1.1.
+A check passes when the target answers with a success (`2xx`) or a redirect (`3xx`) status. Some applications send their error page with `200`: give `expect_body` a text that only the working page has. Checks always use HTTP/1.1.
 
 Without a health check nothing probes the targets: `GET /status`, `ployrix-gateway upstream list`, the panel and the terminal manager show them as `unchecked` (not healthy) until a request to one fails, which makes it `failing` while passive health holds it out. `healthy` in `GET /status` stays `true` for unchecked targets, for older clients; read `health`.
 
@@ -109,6 +153,8 @@ While an upstream has a health check, a target gets traffic only after it passed
 ```
 
 A target that fails `max_failures` requests in a row (default 5; connection refused or reset, no response headers in time) gets no traffic for `ejection_seconds` (default 30). Then one trial request goes through. If it works, the target is back. If it fails, it is left out for twice as long. HTTP status codes never count: a `503` from your application is its answer, not a broken target.
+
+With several targets this is on without the setting, with the defaults. The built-in form never leaves out the last target. Write `passive_health` when you want other numbers, or a quick `503` when every target is out.
 
 ## Timeouts
 
@@ -156,7 +202,7 @@ Copy a share of requests to a second upstream to test a new version with real tr
 "mirror": {"upstream": "canary", "percent": 10}
 ```
 
-The visitor sees only the primary answer. By default only `GET` and `HEAD` are copied, without a body and without the query string. Copies never carry `Authorization`, `Cookie` or similar credentials. A route behind the WAF cannot have a mirror.
+The visitor sees only the primary answer. By default only `GET` and `HEAD` are copied, without a body and without the query string. Copies never carry `Authorization`, `Cookie` or similar credentials, nor the headers that tell the application who the visitor is. A route behind the WAF cannot have a mirror.
 
 ## Look at the state
 

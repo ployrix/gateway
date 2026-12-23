@@ -1,6 +1,7 @@
 //! Upstream HTTP client and the body types shared by the proxy.
 
 use crate::endpoint::EndpointAddr;
+use crate::upstream_tls::{Purpose, UpstreamTls};
 use bytes::{Bytes, BytesMut};
 use http::{Request, Response};
 use http_body::Body as _;
@@ -11,7 +12,6 @@ use http_body_util::combinators::BoxBody;
 use hyper::body::Incoming;
 use hyper::client::conn::http2::SendRequest;
 use hyper::rt::{Read, ReadBufCursor, Write};
-use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::collections::HashMap;
 use std::future::Future;
@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UnixStream};
+use tokio_rustls::client::TlsStream;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -171,20 +172,22 @@ pub fn no_body() -> InBody {
     Body::Empty
 }
 /// How the proxy reaches upstream targets: pooled HTTP/1.1 connections,
-/// or HTTP/2 with prior knowledge (h2c) over one multiplexed connection per
-/// target. Cheap to clone; shared by upstreams with the same settings and
-/// across reloads.
+/// or HTTP/2 (prior knowledge without TLS, agreed on in the handshake with
+/// it) over one multiplexed connection per target. Cheap to clone; shared
+/// by upstreams with the same settings and across reloads.
 #[derive(Debug, Clone)]
 pub enum ProxyClient {
     Http1(Arc<H1Pool>),
-    H2c(Arc<H2Pool>),
+    Http2(Arc<H2Pool>),
 }
 
-/// A connection to an upstream endpoint, TCP or Unix.
+/// A connection to an upstream endpoint: TCP, TCP with TLS, or Unix.
 #[derive(Debug)]
 pub enum UpstreamIo {
     Tcp(TokioIo<TcpStream>),
     Unix(TokioIo<UnixStream>),
+    /// Boxed: it holds the session, many times the size of a socket.
+    Tls(Box<TokioIo<TlsStream<TcpStream>>>),
     #[cfg(test)]
     Duplex(TokioIo<tokio::io::DuplexStream>),
 }
@@ -198,6 +201,7 @@ impl Read for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s).poll_read(cx, buf),
         }
@@ -213,6 +217,7 @@ impl Write for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s).poll_write(cx, buf),
         }
@@ -222,6 +227,7 @@ impl Write for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Unix(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s).poll_flush(cx),
         }
@@ -231,6 +237,7 @@ impl Write for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s).poll_shutdown(cx),
         }
@@ -240,6 +247,7 @@ impl Write for UpstreamIo {
         match self {
             Self::Tcp(s) => s.is_write_vectored(),
             Self::Unix(s) => s.is_write_vectored(),
+            Self::Tls(s) => s.is_write_vectored(),
             #[cfg(test)]
             Self::Duplex(s) => s.is_write_vectored(),
         }
@@ -253,6 +261,7 @@ impl Write for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tls(s) => Pin::new(&mut **s).poll_write_vectored(cx, bufs),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s).poll_write_vectored(cx, bufs),
         }
@@ -304,6 +313,9 @@ impl UpstreamIo {
         match self {
             Self::Tcp(s) => s.inner().as_fd().try_clone_to_owned().ok(),
             Self::Unix(s) => s.inner().as_fd().try_clone_to_owned().ok(),
+            // What the session has already taken from the socket, hyper's
+            // own read finds.
+            Self::Tls(s) => s.inner().get_ref().0.as_fd().try_clone_to_owned().ok(),
             #[cfg(test)]
             Self::Duplex(_) => return Some(Watch::Memory),
         }
@@ -315,6 +327,15 @@ impl UpstreamIo {
         match self {
             Self::Tcp(s) => socket_quiet(s.inner()),
             Self::Unix(s) => socket_quiet(s.inner()),
+            // The session may hold what the socket no longer does: bytes
+            // decrypted along with the last answer, or the peer's goodbye.
+            Self::Tls(s) => {
+                let (socket, session) = s.inner_mut().get_mut();
+                socket_quiet(socket)
+                    && session.process_new_packets().is_ok_and(|state| {
+                        state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed()
+                    })
+            }
             // An in-memory pipe has no readiness cache: a read tells.
             #[cfg(test)]
             Self::Duplex(_) => {
@@ -336,6 +357,7 @@ impl tokio::io::AsyncRead for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s.inner_mut()).poll_read(cx, buf),
             Self::Unix(s) => Pin::new(s.inner_mut()).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.inner_mut()).poll_read(cx, buf),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s.inner_mut()).poll_read(cx, buf),
         }
@@ -351,6 +373,7 @@ impl tokio::io::AsyncWrite for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s.inner_mut()).poll_write(cx, buf),
             Self::Unix(s) => Pin::new(s.inner_mut()).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.inner_mut()).poll_write(cx, buf),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s.inner_mut()).poll_write(cx, buf),
         }
@@ -360,6 +383,7 @@ impl tokio::io::AsyncWrite for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s.inner_mut()).poll_flush(cx),
             Self::Unix(s) => Pin::new(s.inner_mut()).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.inner_mut()).poll_flush(cx),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s.inner_mut()).poll_flush(cx),
         }
@@ -369,22 +393,22 @@ impl tokio::io::AsyncWrite for UpstreamIo {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
             Self::Unix(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
             #[cfg(test)]
             Self::Duplex(s) => Pin::new(s.inner_mut()).poll_shutdown(cx),
         }
     }
 }
 
-impl Connection for UpstreamIo {
-    fn connected(&self) -> Connected {
-        Connected::new()
-    }
-}
-
-/// Opens a connection to `addr`, giving up after `timeout`.
-pub async fn connect_endpoint(
+/// Opens a connection to `addr`, giving up after `timeout`, the TLS
+/// handshake included. `tls`: how the upstream's `https://` targets are
+/// recognized; without it a connection to one fails, it is never made in
+/// the clear.
+pub(crate) async fn connect_endpoint(
     addr: &EndpointAddr,
     timeout: Duration,
+    tls: Option<&UpstreamTls>,
+    purpose: Purpose,
 ) -> std::io::Result<UpstreamIo> {
     let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out");
     match addr {
@@ -401,39 +425,24 @@ pub async fn connect_endpoint(
                 .map_err(|_| timed_out())??;
             Ok(UpstreamIo::Unix(TokioIo::new(s)))
         }
-    }
-}
-
-/// Connects the pooled clients to the endpoint a URI names (see
-/// [`EndpointAddr::from_uri`]).
-#[derive(Debug, Clone)]
-pub struct UpstreamConnector {
-    timeout: Duration,
-}
-
-impl UpstreamConnector {
-    pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
-    }
-}
-
-impl tower_service::Service<http::Uri> for UpstreamConnector {
-    type Response = UpstreamIo;
-    type Error = std::io::Error;
-    type Future = Pin<Box<dyn Future<Output = std::io::Result<UpstreamIo>> + Send>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, uri: http::Uri) -> Self::Future {
-        let timeout = self.timeout;
-        Box::pin(async move {
-            let addr = EndpointAddr::from_uri(&uri).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an upstream endpoint")
-            })?;
-            connect_endpoint(&addr, timeout).await
-        })
+        EndpointAddr::Tls(target) => {
+            let Some(tls) = tls else {
+                return Err(std::io::Error::other(
+                    "TLS: no settings for this upstream (see the gateway's log)",
+                ));
+            };
+            // Boxed: a handshake's state is large, and most connections
+            // have none.
+            let connect = Box::pin(async {
+                let s = TcpStream::connect(target.addr()).await?;
+                let _ = s.set_nodelay(true);
+                tls.handshake(target, s, purpose).await
+            });
+            let s = tokio::time::timeout(timeout, connect)
+                .await
+                .map_err(|_| timed_out())??;
+            Ok(UpstreamIo::Tls(Box::new(TokioIo::new(s))))
+        }
     }
 }
 
@@ -480,15 +489,15 @@ impl ProxyClient {
             Self::Http1(pool) => pool.request_upstream_at(target, req, now).await,
             // Boxed: its state is several times that of the HTTP/1 path,
             // which would otherwise carry it in every request's future.
-            Self::H2c(pool) => Box::pin(pool.request(target, req))
+            Self::Http2(pool) => Box::pin(pool.request(target, req))
                 .await
                 .map(|r| r.map(UpstreamBody::Incoming)),
         }
     }
 
     /// Sends `req` to `target`. The request's URI is
-    /// `http://<target><path>`; for h2c the `:authority` becomes the Host
-    /// header instead (HTTP/2 has no Host header).
+    /// `http://<target><path>`; for HTTP/2 the `:authority` becomes the
+    /// Host header instead (HTTP/2 has no Host header).
     pub async fn request(
         &self,
         target: &EndpointAddr,
@@ -501,12 +510,16 @@ impl ProxyClient {
 }
 
 /// A client whose connection attempts give up after `connect_timeout`:
-/// HTTP/1.1, or HTTP/2 with prior knowledge (`h2c`).
-pub fn proxy_client(connect_timeout: Duration, h2c: bool) -> ProxyClient {
-    if h2c {
-        return ProxyClient::H2c(Arc::new(H2Pool::new(connect_timeout)));
+/// HTTP/1.1, or HTTP/2 (`h2`). `tls` belongs to its `https://` targets.
+pub(crate) fn proxy_client(
+    connect_timeout: Duration,
+    h2: bool,
+    tls: Option<Arc<UpstreamTls>>,
+) -> ProxyClient {
+    if h2 {
+        return ProxyClient::Http2(Arc::new(H2Pool::new(connect_timeout, tls)));
     }
-    ProxyClient::Http1(H1Pool::new(connect_timeout))
+    ProxyClient::Http1(H1Pool::with_tls(connect_timeout, tls))
 }
 
 /// How long an HTTP/1.1 connection is kept unused before it is closed.
@@ -613,6 +626,7 @@ impl PoolShard {
 #[derive(Debug)]
 pub struct H1Pool {
     connect_timeout: Duration,
+    tls: Option<Arc<UpstreamTls>>,
     shards: [PoolShard; H1_SHARDS],
     /// The current bound on unused connections per target: [`H1_MAX_IDLE`],
     /// raised while requests arrive in waves larger than it (every answer
@@ -673,6 +687,8 @@ impl RawConn {
         {
             let Self { io, out, .. } = self;
             tokio::io::AsyncWriteExt::write_all(io, out).await?;
+            // TLS may still hold the end of it; a socket has nothing to do.
+            tokio::io::AsyncWriteExt::flush(io).await?;
         }
         loop {
             let had = self.buf.len();
@@ -748,9 +764,15 @@ impl IdleConn {
 }
 
 impl H1Pool {
+    #[cfg(test)]
     fn new(connect_timeout: Duration) -> Arc<Self> {
+        Self::with_tls(connect_timeout, None)
+    }
+
+    fn with_tls(connect_timeout: Duration, tls: Option<Arc<UpstreamTls>>) -> Arc<Self> {
         let pool = Arc::new(Self {
             connect_timeout,
+            tls,
             shards: std::array::from_fn(|_| PoolShard::default()),
             idle_cap: AtomicUsize::new(H1_MAX_IDLE),
             closed_for_cap: AtomicUsize::new(0),
@@ -1047,14 +1069,17 @@ impl H1Pool {
         panic!("target not kept in pool");
     }
 
+    async fn dial(&self, target: &EndpointAddr) -> std::io::Result<UpstreamIo> {
+        let tls = self.tls.as_deref();
+        connect_endpoint(target, self.connect_timeout, tls, Purpose::Requests).await
+    }
+
     async fn connect_io(&self, target: &EndpointAddr) -> Result<UpstreamIo, UpstreamFailure> {
-        connect_endpoint(target, self.connect_timeout)
-            .await
-            .map_err(|e| UpstreamFailure {
-                connect: true,
-                unsent: None,
-                source: e.into(),
-            })
+        self.dial(target).await.map_err(|e| UpstreamFailure {
+            connect: true,
+            unsent: None,
+            source: e.into(),
+        })
     }
 
     /// A hyper connection on `io`.
@@ -1122,7 +1147,7 @@ impl H1Pool {
         target: &EndpointAddr,
         req: Request<Body>,
     ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
-        let io = match connect_endpoint(target, self.connect_timeout).await {
+        let io = match self.dial(target).await {
             Ok(io) => io,
             Err(e) => {
                 return Err(UpstreamFailure {
@@ -1823,15 +1848,17 @@ impl Drop for Returning {
 #[derive(Debug)]
 pub struct H2Pool {
     connect_timeout: Duration,
+    tls: Option<Arc<UpstreamTls>>,
     conns: Mutex<HashMap<EndpointAddr, (SendRequest<Body>, Instant)>>,
 }
 
 const H2_IDLE: Duration = Duration::from_secs(90);
 
 impl H2Pool {
-    fn new(connect_timeout: Duration) -> Self {
+    fn new(connect_timeout: Duration, tls: Option<Arc<UpstreamTls>>) -> Self {
         Self {
             connect_timeout,
+            tls,
             conns: Mutex::new(HashMap::new()),
         }
     }
@@ -1854,7 +1881,8 @@ impl H2Pool {
             unsent: None,
             source,
         };
-        let io = connect_endpoint(target, self.connect_timeout)
+        let tls = self.tls.as_deref();
+        let io = connect_endpoint(target, self.connect_timeout, tls, Purpose::Requests)
             .await
             .map_err(|e| failed(e.into()))?;
         let (send, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
@@ -1867,7 +1895,7 @@ impl H2Pool {
         let name = target.clone();
         tokio::spawn(async move {
             if let Err(e) = conn.await {
-                tracing::debug!(target = %name, error = %e, "h2c upstream connection ended");
+                tracing::debug!(target = %name, error = %e, "HTTP/2 upstream connection ended");
             }
         });
         self.conns
@@ -1912,14 +1940,15 @@ impl H2Pool {
         let authority = req
             .headers_mut()
             .remove(http::header::HOST)
-            .and_then(|h| h.to_str().ok().map(str::to_owned));
+            .and_then(|h| h.to_str().ok().map(str::to_owned))
+            .or_else(|| req.uri().authority().map(ToString::to_string));
         if let Some(a) = authority {
-            let pq = req
-                .uri()
-                .path_and_query()
-                .map_or("/", |pq| pq.as_str())
-                .to_owned();
-            if let Ok(uri) = http::Uri::try_from(format!("http://{a}{pq}")) {
+            let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
+            let scheme = match target {
+                EndpointAddr::Tls(_) => "https",
+                _ => "http",
+            };
+            if let Ok(uri) = http::Uri::try_from(format!("{scheme}://{a}{pq}")) {
                 *req.uri_mut() = uri;
             }
         }

@@ -17,17 +17,21 @@ use std::path::PathBuf;
 
 pub mod ai_gateway;
 pub mod api_gateway;
+mod balancing;
 mod client_certificate;
 mod cors;
 mod forward_auth;
+pub mod log_line;
 pub mod modules;
 pub mod security_headers;
 mod sticky;
+mod upstream_tls;
 pub mod waf;
 pub use ai_gateway::{AiGatewaySettings, AiRoute};
 pub use api_gateway::{
     ApiGatewaySettings, ApiKeyAuth, IntrospectionAuth, JwtAuth, OidcAuth, Quota,
 };
+pub use balancing::{HashBy, MAX_EXPECT_BODY, Statuses};
 pub use client_certificate::{
     ClientCertificate, MAX_CLIENT_CA_BYTES, MAX_CLIENT_CERTIFICATES, MAX_CLIENT_CRL_BYTES,
     fingerprint_entry,
@@ -40,6 +44,10 @@ pub use security_headers::{
     SecurityProfile,
 };
 pub use sticky::{MAX_STICKY_AGE_SECONDS, Sticky};
+pub use upstream_tls::{
+    HttpsAddress, HttpsHost, MAX_UPSTREAM_CA_BYTES, MAX_UPSTREAM_PINS, UpstreamClientCertificate,
+    UpstreamTls,
+};
 pub use waf::{WafEndpoint, WafFailMode, WafPolicy};
 
 /// The schema version this crate reads and writes.
@@ -58,6 +66,7 @@ pub mod bounds {
     pub const MAX_TCP_ROUTES: usize = 10_000;
     pub const MAX_TARGETS_PER_UPSTREAM: usize = 1_024;
     pub const MAX_HOSTS_PER_ROUTE: usize = 256;
+    pub const MAX_HOSTS_PER_CERTIFICATE: usize = 10_000;
     pub const MAX_WEIGHT: u32 = 1_000;
     pub const MAX_TOTAL_WEIGHT: u32 = 65_536;
     pub const MAX_ID_LEN: usize = 128;
@@ -1401,6 +1410,9 @@ pub struct Upstream {
     pub targets: Vec<Target>,
     #[serde(default)]
     pub balancing: Balancing,
+    /// What `consistent_hash` keeps on one target.
+    #[serde(default, skip_serializing_if = "HashBy::is_client")]
+    pub hash_by: HashBy,
     /// Keeps a visitor on one target by a cookie the gateway sets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky: Option<Sticky>,
@@ -1415,6 +1427,10 @@ pub struct Upstream {
     /// HTTP/1.1.
     #[serde(default, skip_serializing_if = "UpstreamProtocol::is_default")]
     pub protocol: UpstreamProtocol,
+    /// How to recognize `https://` targets whose certificate the system
+    /// does not trust by itself, and what to show them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<UpstreamTls>,
     /// An upstream of the same tenant that takes the traffic while no
     /// target of this one may receive it (all unhealthy or ejected). It
     /// cannot have a fallback itself.
@@ -1560,9 +1576,17 @@ pub enum UpstreamProtocol {
     Http1,
     /// HTTP/2 without TLS, prior knowledge (gRPC backends). No upgrades.
     H2c,
+    /// HTTP/2 over TLS, for `https://` targets (gRPC backends). No
+    /// upgrades.
+    H2,
 }
 
 impl UpstreamProtocol {
+    /// Whether requests go out as HTTP/2, with TLS or without.
+    pub fn is_h2(self) -> bool {
+        matches!(self, Self::H2c | Self::H2)
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Self::Http1
     }
@@ -1585,6 +1609,15 @@ pub struct PassiveHealth {
     pub ejection_seconds: u64,
 }
 
+impl Default for PassiveHealth {
+    fn default() -> Self {
+        Self {
+            max_failures: default_max_failures(),
+            ejection_seconds: default_ejection_seconds(),
+        }
+    }
+}
+
 fn default_max_failures() -> u32 {
     5
 }
@@ -1596,7 +1629,9 @@ fn default_ejection_seconds() -> u64 {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Target {
-    /// `ip:port`, `[ipv6]:port`, `name:port` or `unix:/absolute/path`.
+    /// `ip:port`, `[ipv6]:port`, `name:port`, `unix:/absolute/path`, or
+    /// `https://host:port` for an application reached over TLS (port 443
+    /// when left out).
     /// Names are resolved by the control path, never per request.
     pub address: TargetAddress,
     #[serde(default = "default_weight")]
@@ -1619,6 +1654,9 @@ pub enum TargetAddress {
     /// `unix:/absolute/path`: an HTTP server listening on a Unix domain
     /// socket. Only HTTP routes can use it, not `tcp_routes`.
     Unix(PathBuf),
+    /// `https://host:port`: reached over TLS, its certificate checked.
+    /// Only HTTP routes can use it, not `tcp_routes`.
+    Https(HttpsAddress),
 }
 
 /// Longest Unix socket path: `sun_path` holds 108 bytes on Linux,
@@ -1631,7 +1669,20 @@ impl TargetAddress {
         match self {
             Self::Ip(a) => Some(a.port()),
             Self::Name { port, .. } => Some(*port),
+            Self::Https(a) => Some(a.port),
             Self::Unix(_) => None,
+        }
+    }
+
+    /// The DNS name and port the gateway has to resolve, if any.
+    pub fn dns_name(&self) -> Option<(&str, u16)> {
+        match self {
+            Self::Name { host, port } => Some((host, *port)),
+            Self::Https(HttpsAddress {
+                host: HttpsHost::Name(host),
+                port,
+            }) => Some((host, *port)),
+            Self::Ip(_) | Self::Unix(_) | Self::Https(_) => None,
         }
     }
 }
@@ -1674,6 +1725,46 @@ impl fmt::Display for TargetAddress {
             Self::Ip(a) => a.fmt(f),
             Self::Name { host, port } => write!(f, "{host}:{port}"),
             Self::Unix(p) => write!(f, "unix:{}", p.display()),
+            Self::Https(a) => a.fmt(f),
+        }
+    }
+}
+
+/// A port written as digits and nothing else. `u16`'s own parser also takes
+/// a sign, and `127.0.0.1:+80` is then an address to one reader and a name
+/// to another.
+fn port_number(text: &str) -> Option<u16> {
+    text.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// A host name as the gateway uses it: lower case, without space around it
+/// and without the dot of a fully qualified one.
+fn normal_name(host: &str) -> String {
+    let mut h = host.trim().to_ascii_lowercase();
+    if h.ends_with('.') {
+        h.pop();
+    }
+    h
+}
+
+impl TargetAddress {
+    /// The host and the port the gateway connects to, read the way it does;
+    /// `None` for a Unix socket. For whoever has to judge an address.
+    pub fn host_and_port(&self) -> Option<(String, u16)> {
+        match self {
+            Self::Ip(a) => Some((a.ip().to_string(), a.port())),
+            Self::Name { host, port } => Some((normal_name(host), *port)),
+            Self::Https(a) => Some((
+                match &a.host {
+                    HttpsHost::Ip(ip) => ip.to_string(),
+                    HttpsHost::Name(host) => normal_name(host),
+                },
+                a.port,
+            )),
+            Self::Unix(_) => None,
         }
     }
 }
@@ -1685,6 +1776,14 @@ impl std::str::FromStr for TargetAddress {
         if let Some(path) = s.strip_prefix("unix:") {
             return parse_unix_path(path).map(Self::Unix);
         }
+        if let Some(rest) = s.strip_prefix("https://") {
+            return HttpsAddress::parse(rest).map(Self::Https);
+        }
+        if s.starts_with("http://") {
+            return Err(format!(
+                "'{s}': write host:port for an application without TLS, https://host:port for one with it"
+            ));
+        }
         if let Ok(a) = s.parse::<SocketAddr>() {
             return Ok(Self::Ip(a));
         }
@@ -1694,9 +1793,7 @@ impl std::str::FromStr for TargetAddress {
         if host.contains(':') || host.starts_with('[') {
             return Err(format!("'{s}' is not a valid IPv6 socket address"));
         }
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| format!("'{s}' has an invalid port"))?;
+        let port = port_number(port).ok_or_else(|| format!("'{s}' has an invalid port"))?;
         Ok(Self::Name {
             host: host.to_owned(),
             port,
@@ -1713,7 +1810,8 @@ pub fn json_schema() -> schemars::Schema {
         .into_root_schema_for::<GatewayConfig>()
 }
 
-/// Written as one string: `ip:port`, `host:port` or `unix:/path`.
+/// Written as one string: `ip:port`, `host:port`, `unix:/path` or
+/// `https://host:port`.
 #[cfg(feature = "schema")]
 impl schemars::JsonSchema for TargetAddress {
     fn schema_name() -> std::borrow::Cow<'static, str> {
@@ -1721,8 +1819,8 @@ impl schemars::JsonSchema for TargetAddress {
     }
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "ip:port, host:port or unix:/absolute/path",
-            "examples": ["127.0.0.1:8080"],
+            "description": "ip:port, host:port, unix:/absolute/path or https://host:port",
+            "examples": ["127.0.0.1:8080", "https://app.internal:8443"],
             "type": "string",
         })
     }
@@ -1745,16 +1843,21 @@ impl<'de> Deserialize<'de> for TargetAddress {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Balancing {
-    /// Smooth weighted round robin (plain round robin when weights are equal).
+    /// The targets take turns (smooth weighted round robin). With equal
+    /// weights a target that is clearly slower than another one, fails, or
+    /// has more requests waiting is passed over until it is well again.
     #[default]
     RoundRobin,
+    /// The targets take turns whatever their state, as long as they are
+    /// available.
+    StrictRoundRobin,
     /// The target with the fewest requests in flight relative to its
     /// weight; ties rotate.
     LeastConnections,
-    /// Rendezvous (highest random weight) hashing of the client address:
-    /// a client stays on one target while it is available, and adding or
-    /// removing a target moves only the clients that must move. Weights
-    /// scale each target's share.
+    /// Rendezvous (highest random weight) hashing of the client address or
+    /// of what `hash_by` names: a client stays on one target while it is
+    /// available, and adding or removing a target moves only the clients
+    /// that must move. Weights scale each target's share.
     ConsistentHash,
 }
 
@@ -1779,6 +1882,13 @@ pub struct HealthCheck {
     pub healthy_threshold: u32,
     #[serde(default = "default_unhealthy_threshold")]
     pub unhealthy_threshold: u32,
+    /// Statuses of a healthy answer, such as `200` or `"2xx, 401"`.
+    /// Default: 200 to 399.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_status: Option<Statuses>,
+    /// Text a healthy answer has in its first 64 KiB, letter by letter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_body: Option<String>,
 }
 
 fn default_interval_ms() -> u64 {
@@ -2760,6 +2870,29 @@ impl Middlewares {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The headers this route's authentication sets on requests for the
+    /// application (the consumer, an e-mail address, a client certificate,
+    /// what a sign-in service answers) or reads a key from.
+    pub fn identity_headers(&self) -> Vec<&str> {
+        let mut out: Vec<&String> = Vec::new();
+        if let Some(k) = &self.api_key {
+            out.extend(k.consumer_header.iter().chain(&k.header));
+        }
+        for j in [&self.jwt, &self.introspection].into_iter().flatten() {
+            out.extend(&j.consumer_header);
+        }
+        if let Some(o) = &self.oidc {
+            out.extend(o.consumer_header.iter().chain(&o.email_header));
+        }
+        if let Some(c) = &self.client_certificate {
+            out.extend(c.name_header.iter().chain(&c.fingerprint_header));
+        }
+        if let Some(f) = &self.forward_auth {
+            out.extend(&f.response_headers);
+        }
+        out.into_iter().map(String::as_str).collect()
+    }
 }
 
 /// Token bucket per client address: `average` requests per
@@ -3177,6 +3310,9 @@ pub struct Limits {
     pub memory_shedding: Option<MemoryShedding>,
     #[serde(default = "default_max_body")]
     pub max_request_body_bytes: u64,
+    /// Time for a whole request head: from the connection's start for its
+    /// first request, from the first byte of the head for later ones. The
+    /// wait between two requests is `idle_connection_timeout_ms`.
     #[serde(default = "default_header_read_ms")]
     pub request_header_timeout_ms: u64,
     #[serde(default = "default_tls_handshake_ms")]
@@ -3509,10 +3645,7 @@ impl GatewayConfig {
             .map(|t| &t.address)
             // The WAF's address, when it is a name, is resolved the same way.
             .chain(self.waf.as_ref().map(|w| &w.address))
-            .filter_map(|a| match a {
-                TargetAddress::Name { host, port } => Some((host.as_str(), *port)),
-                TargetAddress::Ip(_) | TargetAddress::Unix(_) => None,
-            })
+            .filter_map(TargetAddress::dns_name)
             .collect()
     }
 
@@ -3569,20 +3702,22 @@ impl GatewayConfig {
                     .flat_map(|a| a.certificates.iter_mut())
                     .flat_map(|c| c.hosts.iter_mut()),
             );
-        let target_names = self
-            .upstreams
-            .iter_mut()
-            .flat_map(|u| u.targets.iter_mut())
-            .filter_map(|t| match &mut t.address {
-                TargetAddress::Name { host, .. } => Some(host),
-                TargetAddress::Ip(_) | TargetAddress::Unix(_) => None,
-            });
+        let target_names = self.upstreams.iter_mut().flat_map(|u| {
+            let sni = u.tls.as_mut().and_then(|t| t.server_name.as_mut());
+            u.targets
+                .iter_mut()
+                .filter_map(|t| match &mut t.address {
+                    TargetAddress::Name { host, .. }
+                    | TargetAddress::Https(HttpsAddress {
+                        host: HttpsHost::Name(host),
+                        ..
+                    }) => Some(host),
+                    TargetAddress::Ip(_) | TargetAddress::Unix(_) | TargetAddress::Https(_) => None,
+                })
+                .chain(sni)
+        });
         for host in hosts.chain(target_names) {
-            let mut h = host.trim().to_ascii_lowercase();
-            if h.ends_with('.') {
-                h.pop();
-            }
-            *host = h;
+            *host = normal_name(host);
         }
     }
 
@@ -4258,6 +4393,13 @@ impl Validator {
                     "must list at least one host unless the certificate is the default",
                 );
             }
+            if cert.hosts.len() > MAX_HOSTS_PER_CERTIFICATE {
+                self.err(
+                    format!("{p}.hosts"),
+                    format!("more than {MAX_HOSTS_PER_CERTIFICATE} hosts"),
+                );
+                continue;
+            }
             for (j, h) in cert.hosts.iter().enumerate() {
                 if let Err(why) = check_host_pattern(h) {
                     self.err(format!("{p}.hosts[{j}]"), why);
@@ -4668,6 +4810,17 @@ impl Validator {
                             ),
                         );
                     }
+                    // It passes the client's bytes on as they are.
+                    if u.is_https() {
+                        self.err(
+                            format!("{p}.upstream"),
+                            format!(
+                                "upstream '{}' has https:// targets; tcp routes pass bytes on \
+                                 without adding TLS, so write its targets as host:port",
+                                r.upstream
+                            ),
+                        );
+                    }
                 }
             }
             if !(1..=86_400).contains(&r.idle_timeout_seconds) {
@@ -4795,7 +4948,12 @@ impl Validator {
                 }
             }
             None => {
-                if let Err(why) = s.fpm.parse::<TargetAddress>() {
+                let why = match s.fpm.parse::<TargetAddress>() {
+                    Ok(TargetAddress::Https(_)) => Some("FastCGI has no TLS".to_owned()),
+                    Ok(_) => None,
+                    Err(why) => Some(why),
+                };
+                if let Some(why) = why {
                     self.err(
                         format!("{p}.fpm"),
                         format!("unix:/path or host:port: {why}"),
@@ -5904,6 +6062,8 @@ impl Validator {
     fn upstream(&mut self, p: &str, u: &Upstream, protection: Protection) {
         use bounds::*;
         self.sticky(p, u);
+        self.hash_by(p, u);
+        self.upstream_tls(p, u);
         if u.targets.is_empty() {
             self.err(format!("{p}.targets"), "must list at least one target");
         }
@@ -5989,6 +6149,7 @@ impl Validator {
             if let Err(why) = check_path_prefix(&h.path) {
                 self.err(format!("{p}.health_check.path"), why);
             }
+            self.expect_body(p, h.expect_body.as_deref());
             if let Some(host) = &h.host
                 && check_host_pattern(host).is_err()
             {

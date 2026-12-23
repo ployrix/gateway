@@ -32,6 +32,18 @@ pub(crate) struct Asked {
     https: bool,
 }
 
+/// The value of the request's first cookie of this name.
+pub(crate) fn cookie<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
+    h.get_all(header::COOKIE)
+        .iter()
+        .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
+        .find_map(|pair| {
+            pair.trim_ascii()
+                .strip_prefix(name.as_bytes())?
+                .strip_prefix(b"=")
+        })
+}
+
 fn token(upstream: &str, target: &str) -> Token {
     let mut c = ring::digest::Context::new(&ring::digest::SHA256);
     c.update(upstream.as_bytes());
@@ -69,15 +81,7 @@ impl Sticky {
     }
 
     pub(crate) fn ask(&self, h: &HeaderMap, https: bool) -> Asked {
-        let value = h
-            .get_all(header::COOKIE)
-            .iter()
-            .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
-            .find_map(|pair| {
-                pair.trim_ascii()
-                    .strip_prefix(self.name.as_bytes())?
-                    .strip_prefix(b"=")
-            });
+        let value = cookie(h, &self.name);
         Asked {
             target: value.and_then(|v| self.tokens.iter().position(|t| t == v)),
             https,
