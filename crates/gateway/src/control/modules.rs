@@ -308,22 +308,28 @@ impl Gateway {
                 #[cfg(feature = "api-gateway")]
                 {
                     let (tasks, providers, keys) = self.jwks.footprint();
-                    let (intro, oidc, sessions, cached) = self.api_shared.footprint();
+                    let held = self.api_shared.footprint();
                     f.tasks = tasks
                         + usize::from(
                             self.quota_flusher
                                 .lock()
                                 .is_ok_and(|t| t.as_ref().is_some_and(|t| !t.is_finished())),
                         );
-                    f.clients = providers + intro;
+                    f.clients = providers + held.introspectors + held.directories;
                     if let Some(a) = &st.api {
                         let (consumers, api_keys) = a.consumers.counts();
                         let (series, tracked) = a.analytics.footprint();
                         f.storage.push(format!(
                             "memory: {consumers} consumers, {api_keys} API key digests, {keys} JWKS keys, \
                              {} quota counters, {series} analytics series ({tracked} consumers), \
-                             {cached} introspection answers, {sessions} OIDC sessions ({oidc} clients)",
-                            a.quotas.len()
+                             {} introspection answers, {} OIDC sessions ({} clients), \
+                             {} LDAP sign-ins ({} directories)",
+                            a.quotas.len(),
+                            held.answers,
+                            held.sessions,
+                            held.oidc_clients,
+                            held.sign_ins,
+                            held.directories
                         ));
                         if a.quota_settings.persist && self.state_dir.is_some() {
                             f.storage.push(format!(
@@ -535,13 +541,23 @@ impl Gateway {
                     ok(format!("{protected} routes go through the WAF"))
                 }
             }
-            ModuleId::Cluster => ok(format!(
-                "{} challenge peers",
-                snap.config
+            ModuleId::Cluster => {
+                let peers = snap
+                    .config
                     .cluster
                     .as_ref()
-                    .map_or(0, |c| c.challenge_peers.len())
-            )),
+                    .map_or(0, |c| c.challenge_peers.len());
+                let limits = match self.usage_shared_since() {
+                    Some(d) if d < std::time::Duration::from_secs(30) => {
+                        "rate limits and quotas are counted together with the panel's other gateways"
+                    }
+                    Some(_) => {
+                        "the panel stopped exchanging rate limit and quota counts: this gateway counts alone"
+                    }
+                    None => "rate limits and quotas are counted on this gateway alone",
+                };
+                ok(format!("{peers} challenge peers; {limits}"))
+            }
             _ => ok(if users.is_empty() {
                 format!("running for {}", process_users.join(", "))
             } else {

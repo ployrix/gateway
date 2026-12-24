@@ -131,7 +131,7 @@
         <EmptyState icon="chart" title={filtered ? 'Nothing matches these filters' : `No API requests in the ${windowText}`}
           text={filtered
             ? 'No request of this route or consumer was counted in this window. Clear the filters or choose a longer window.'
-            : 'Requests on routes with API key, JWT, token introspection or browser-login authentication are counted here, refused ones included. Analytics start empty when the gateway starts.'}>
+            : 'Requests on routes with API key, JWT, token introspection, browser-login or LDAP authentication are counted here, refused ones included. Analytics start empty when the gateway starts.'}>
           {#snippet actions()}
             {#if filtered}<button class="btn btn-sm" onclick={() => setFilter({ ...filter, route: '', consumer: '' })}>Clear filters</button>
             {:else}<a class="btn btn-sm" href="#/config/routes">Configure routes</a>{/if}

@@ -8,7 +8,7 @@
 //! public JWKS URL; HMAC (shared-secret) algorithms are not offered at all.
 //! See `docs/adr/G0011-api-gateway.md`.
 
-use crate::{Middlewares, RouteAction, Validator, is_valid_id};
+use crate::{LdapDirectory, Middlewares, RouteAction, Validator, is_valid_id};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -38,6 +38,8 @@ pub const MAX_URL_LEN: usize = 2_048;
 pub const MAX_LEEWAY_SECONDS: u32 = 300;
 pub const MAX_INTROSPECTION_PROVIDERS: usize = 16;
 pub const MAX_OIDC_CLIENTS: usize = 16;
+/// Groups one route lists.
+pub const MAX_ROUTE_GROUPS: usize = 64;
 /// Largest limit of one quota window.
 pub const MAX_QUOTA: u64 = 1_000_000_000_000;
 
@@ -107,6 +109,10 @@ pub struct ApiGatewaySettings {
     /// OpenID Connect clients for browser logins (`middlewares.oidc`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oidc_clients: Vec<OidcClient>,
+    /// LDAP directories (Active Directory, OpenLDAP) that check a name and
+    /// a password, for routes with `middlewares.ldap`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ldap_directories: Vec<LdapDirectory>,
     /// Usage and error analytics kept in memory.
     #[serde(default, skip_serializing_if = "AnalyticsSettings::is_default")]
     pub analytics: AnalyticsSettings,
@@ -318,7 +324,9 @@ fn default_timeout_ms() -> u32 {
 /// An OpenID Connect client for browser logins: the provider is found
 /// through `issuer`'s discovery document; the login is the authorization
 /// code flow with PKCE (S256), `state` and `nonce`; the session is a
-/// cookie signed by the gateway that names a session kept in memory.
+/// cookie signed by the gateway that names a session kept in memory. When
+/// the provider gives a refresh token, the session is confirmed with it as
+/// often as the access token runs out (at most an hour apart).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -347,8 +355,15 @@ pub struct OidcClient {
     /// (`Origin`, or `Sec-Fetch-Site: same-origin`).
     #[serde(default = "default_logout_path")]
     pub logout_path: String,
+    /// After a logout, send the browser to the provider's
+    /// `end_session_endpoint` (when its discovery document names one), so
+    /// that the user is logged out there too.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub provider_logout: bool,
     /// Where the browser goes after logout: a path on the same host.
-    /// Without one, `/`.
+    /// Without one, `/`. It is also where the provider sends the browser
+    /// back to after its own logout (`post_logout_redirect_uri`, to be
+    /// registered there as `https://<host><post_logout_path>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_logout_path: Option<String>,
     /// Absolute path of a file (a regular file, mode 0600 or 0400) with
@@ -357,9 +372,10 @@ pub struct OidcClient {
     /// key per process: sessions end when the gateway restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie_key_file: Option<PathBuf>,
-    /// How long a session lasts after login (300-604800 seconds). The ID
-    /// token is only checked at login; it is not refreshed, so a user the
-    /// provider disables keeps the session until it ends or they log out.
+    /// How long a session lasts after login (300-604800 seconds). Without a
+    /// refresh token from the provider (many give one for the scope
+    /// `offline_access`), a user it disables keeps the session until it
+    /// ends or they log out.
     #[serde(default = "default_session_seconds")]
     pub session_seconds: u32,
     /// Sessions kept (10-100000). When full, expired ones go; when it is
@@ -376,6 +392,10 @@ pub struct OidcClient {
     /// they travel in the browser's sealed login cookie.
     #[serde(default = "default_max_pending")]
     pub max_pending: u32,
+    /// Where the ID token names the user's groups: a claim, or a path into
+    /// one with dots (`realm_access.roles`). A list of texts or one text.
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
     #[serde(default = "default_algorithms")]
     pub algorithms: Vec<JwtAlgorithm>,
     #[serde(default = "default_leeway")]
@@ -386,6 +406,9 @@ pub struct OidcClient {
     pub allow_private_addresses: bool,
 }
 
+fn default_groups_claim() -> String {
+    "groups".into()
+}
 fn default_oidc_scopes() -> Vec<String> {
     vec!["openid".into()]
 }
@@ -711,6 +734,16 @@ pub struct OidcAuth {
     /// the client's request in any case).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email_header: Option<String>,
+    /// Groups that may pass (at most 64): a user in none of them gets 403.
+    /// Empty: everybody who can log in. Compared exactly with the names in
+    /// the client's `groups_claim`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    /// Send the user's groups upstream in this header, separated by commas
+    /// (`%`, commas and anything but printable ASCII in a name are
+    /// percent-encoded); removed from the client's request in any case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_header: Option<String>,
 }
 
 /// Headers a credential or consumer header may not be.
@@ -757,6 +790,7 @@ enum ProviderKind {
     Jwt,
     Introspection,
     Oidc,
+    Ldap,
 }
 
 impl Validator {
@@ -779,6 +813,11 @@ impl Validator {
                             .iter()
                             .map(|p| (p.id.as_str(), (ProviderKind::Oidc, p.tenant.as_deref()))),
                     )
+                    .chain(
+                        a.ldap_directories
+                            .iter()
+                            .map(|p| (p.id.as_str(), (ProviderKind::Ldap, p.tenant.as_deref()))),
+                    )
             })
             .collect();
         if let Some(a) = &c.api_gateway {
@@ -796,6 +835,7 @@ impl Validator {
                     (m.jwt.is_some(), "jwt"),
                     (m.introspection.is_some(), "introspection"),
                     (m.oidc.is_some(), "oidc"),
+                    (m.ldap.is_some(), "ldap"),
                     (m.quota.is_some(), "quota"),
                     (
                         m.rate_limit.is_some_and(|r| !r.key.is_ip()),
@@ -815,24 +855,25 @@ impl Validator {
                 m.jwt.is_some(),
                 m.introspection.is_some(),
                 m.oidc.is_some(),
+                m.ldap.is_some(),
             ];
             if checks.iter().filter(|x| **x).count() > 1 {
                 self.err(
                     &p,
-                    "only one of api_key, jwt, introspection and oidc per route; use two routes",
+                    "only one of api_key, jwt, introspection, oidc and ldap per route; use two routes",
                 );
             }
             if !m.api_auth() {
                 if m.quota.is_some() {
                     self.err(
                         format!("{p}.quota"),
-                        "needs api_key, jwt, introspection or oidc on the route (quotas are per consumer)",
+                        "needs api_key, jwt, introspection, oidc or ldap on the route (quotas are per consumer)",
                     );
                 }
                 if m.rate_limit.is_some_and(|r| !r.key.is_ip()) {
                     self.err(
                         format!("{p}.rate_limit.key"),
-                        "needs api_key, jwt, introspection or oidc on the route",
+                        "needs api_key, jwt, introspection, oidc or ldap on the route",
                     );
                 }
                 continue;
@@ -844,7 +885,7 @@ impl Validator {
                 ),
                 Some(crate::RateLimitKey::Subject) if m.api_key.is_some() => self.err(
                     format!("{p}.rate_limit.key"),
-                    "subject needs jwt, introspection or oidc",
+                    "subject needs jwt, introspection, oidc or ldap",
                 ),
                 _ => {}
             }
@@ -880,6 +921,12 @@ impl Validator {
                         "oidc.client",
                         "oidc_clients",
                     ),
+                    (
+                        m.ldap.as_ref().map(|l| &l.directory),
+                        ProviderKind::Ldap,
+                        "ldap.directory",
+                        "ldap_directories",
+                    ),
                 ];
                 for (id, kind, field, list) in wanted {
                     let Some(id) = id else { continue };
@@ -890,10 +937,10 @@ impl Validator {
                                     format!("{p}.{field}"),
                                     format!(
                                         "{} '{id}' belongs to another tenant",
-                                        if kind == ProviderKind::Oidc {
-                                            "client"
-                                        } else {
-                                            "provider"
+                                        match kind {
+                                            ProviderKind::Oidc => "client",
+                                            ProviderKind::Ldap => "directory",
+                                            _ => "provider",
                                         }
                                     ),
                                 );
@@ -970,16 +1017,40 @@ impl Validator {
             for (f, h) in [
                 ("consumer_header", &o.consumer_header),
                 ("email_header", &o.email_header),
+                ("groups_header", &o.groups_header),
             ] {
                 if let Some(h) = h {
                     self.consumer_header(&format!("{q}.{f}"), h, None);
                 }
             }
-            if let (Some(a), Some(b)) = (&o.consumer_header, &o.email_header)
-                && a.eq_ignore_ascii_case(b)
-            {
+            let same = |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
+            if same(&o.consumer_header, &o.email_header) {
                 self.err(format!("{q}.email_header"), "is the consumer header");
             }
+            if same(&o.groups_header, &o.consumer_header) || same(&o.groups_header, &o.email_header)
+            {
+                self.err(
+                    format!("{q}.groups_header"),
+                    "is the consumer or the e-mail header",
+                );
+            }
+            if o.groups.len() > MAX_ROUTE_GROUPS {
+                self.err(
+                    format!("{q}.groups"),
+                    format!("more than {MAX_ROUTE_GROUPS} groups"),
+                );
+            }
+            for (i, g) in o.groups.iter().enumerate() {
+                if g.is_empty() || g.len() > 256 || g.chars().any(char::is_control) {
+                    self.err(
+                        format!("{q}.groups[{i}]"),
+                        "must be 1-256 bytes without control characters",
+                    );
+                }
+            }
+        }
+        if let Some(l) = &m.ldap {
+            self.ldap_middleware(p, l);
         }
         if let Some(quota) = &m.quota {
             self.quota(&format!("{p}.quota"), quota, true);
@@ -1003,9 +1074,13 @@ impl Validator {
         }
     }
 
-    /// An absolute path of at most 1024 bytes (files the gateway reads).
-    fn file_path(&mut self, at: &str, path: &std::path::Path) {
-        if !path.is_absolute() || path.as_os_str().len() > 1_024 {
+    /// An absolute path of at most 1024 bytes (files the gateway reads, and
+    /// folders it writes in).
+    pub(crate) fn file_path(&mut self, at: &str, path: &std::path::Path) {
+        if !path.is_absolute()
+            || path.as_os_str().len() > 1_024
+            || path.as_os_str().as_encoded_bytes().contains(&0)
+        {
             self.err(at, "must be an absolute path of at most 1024 bytes");
         }
     }
@@ -1037,7 +1112,7 @@ impl Validator {
         }
     }
 
-    fn consumer_header(&mut self, at: &str, h: &str, key_header: Option<&str>) {
+    pub(crate) fn consumer_header(&mut self, at: &str, h: &str, key_header: Option<&str>) {
         let lower = h.to_ascii_lowercase();
         if !header_name_ok(h) {
             self.err(at, "must be an HTTP header name");
@@ -1069,7 +1144,7 @@ impl Validator {
         }
     }
 
-    fn text(&mut self, at: &str, s: &str, max: usize) {
+    pub(crate) fn text(&mut self, at: &str, s: &str, max: usize) {
         if s.is_empty() || s.len() > max || s.chars().any(char::is_control) {
             self.err(
                 at,
@@ -1107,6 +1182,16 @@ impl Validator {
             );
             return;
         }
+        if a.ldap_directories.len() > crate::ldap::MAX_LDAP_DIRECTORIES {
+            self.err(
+                "api_gateway.ldap_directories",
+                format!(
+                    "more than {} directories",
+                    crate::ldap::MAX_LDAP_DIRECTORIES
+                ),
+            );
+            return;
+        }
         let an = &a.analytics;
         if !(10..=10_000).contains(&an.max_consumers) {
             self.err("api_gateway.analytics.max_consumers", "must be 10-10000");
@@ -1120,6 +1205,7 @@ impl Validator {
         let mut provider_ids = BTreeSet::new();
         self.introspection_providers(a, &mut provider_ids);
         self.oidc_clients(a, &mut provider_ids);
+        self.ldap_directories(a, &mut provider_ids);
         for (i, p) in a.jwt_providers.iter().enumerate() {
             let at = format!("api_gateway.jwt_providers[{i}]");
             self.id(&format!("{at}.id"), &p.id);
@@ -1277,7 +1363,7 @@ impl Validator {
                     self.err(
                         format!("{sat}.provider"),
                         format!(
-                            "no jwt_providers, introspection_providers or oidc_clients entry '{}'",
+                            "no jwt_providers, introspection_providers, oidc_clients or ldap_directories entry '{}'",
                             s.provider
                         ),
                     );
@@ -1398,6 +1484,7 @@ impl Validator {
             if !c.scopes.iter().any(|s| s == "openid") {
                 self.err(format!("{at}.scopes"), "must contain 'openid'");
             }
+            self.claim_name(&format!("{at}.groups_claim"), &c.groups_claim);
             self.local_path(&format!("{at}.redirect_path"), &c.redirect_path);
             self.local_path(&format!("{at}.logout_path"), &c.logout_path);
             if c.redirect_path == c.logout_path {

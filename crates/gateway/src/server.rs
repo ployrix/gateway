@@ -99,6 +99,9 @@ pub struct DataPlane {
 pub struct BoundListener {
     pub spec: Listener,
     socket: TcpListener,
+    /// Further sockets on the same address, so that every connection
+    /// worker has one of its own (Linux).
+    further: Vec<TcpListener>,
     /// HTTP/3's UDP socket, on the same port.
     #[cfg(feature = "http3")]
     udp: Option<std::net::UdpSocket>,
@@ -108,6 +111,13 @@ pub struct BoundListener {
 /// connection bursts (`c >= 512`) do not hit `std::net::TcpListener`'s 128-slot
 /// backlog and trigger 1-second TCP SYN retransmission stalls.
 const TCP_LISTEN_BACKLOG: u32 = 4096;
+
+/// Most sockets one listener has. (Workers beyond that are given
+/// connections by the others.)
+const MAX_SOCKETS: usize = 64;
+
+/// How often one socket repeats that it cannot accept.
+const ACCEPT_FAILED_AGAIN: Duration = Duration::from_secs(5);
 
 const QUIET_BEFORE_PROBES: Duration = Duration::from_secs(60);
 
@@ -121,13 +131,78 @@ pub(crate) fn keepalive() -> socket2::TcpKeepalive {
 }
 
 impl BoundListener {
-    pub async fn bind(spec: &Listener) -> std::io::Result<Self> {
-        let sock = match spec.address {
+    /// `workers`: how many connection workers will accept from it.
+    pub async fn bind(spec: &Listener, workers: usize) -> std::io::Result<Self> {
+        // With port 0 the system picks a free TCP port; HTTP/3 needs the
+        // same one for UDP, which another program may have.
+        let mut tries = if spec.address.port() == 0 { 8 } else { 1 };
+        loop {
+            tries -= 1;
+            match Self::bind_once(spec, workers) {
+                Err(e) if tries > 0 && e.kind() == std::io::ErrorKind::AddrInUse => {}
+                done => return done,
+            }
+        }
+    }
+
+    fn bind_once(spec: &Listener, workers: usize) -> std::io::Result<Self> {
+        let sock = Self::new_socket(spec.address)?;
+        // Alone at first: an address another program listens on, or another
+        // gateway, is an error and not shared with it.
+        sock.bind(spec.address)?;
+        let further = if cfg!(target_os = "linux") {
+            workers.clamp(1, MAX_SOCKETS) - 1
+        } else {
+            0
+        };
+        // Set after that and before listening, it lets the gateway's own
+        // user add sockets to the address.
+        if further > 0 {
+            sock.set_reuseport(true)?;
+        }
+        let socket = Self::listen(sock)?;
+        let address = socket.local_addr()?;
+        let mut others = Vec::with_capacity(further);
+        for _ in 0..further {
+            let one_more = Self::new_socket(address).and_then(|s| {
+                s.set_reuseport(true)?;
+                s.bind(address)?;
+                Self::listen(s)
+            });
+            match one_more {
+                Ok(s) => others.push(s),
+                Err(e) => {
+                    // Fewer sockets than workers: those without one are
+                    // given connections by the others.
+                    tracing::debug!(listener = %spec.name, error = %e, "no further listening socket");
+                    break;
+                }
+            }
+        }
+        #[cfg(feature = "http3")]
+        let udp = match spec.http3 {
+            Some(_) => Some(crate::http3::bind(address)?),
+            None => None,
+        };
+        Ok(Self {
+            spec: spec.clone(),
+            socket,
+            further: others,
+            #[cfg(feature = "http3")]
+            udp,
+        })
+    }
+
+    fn new_socket(address: SocketAddr) -> std::io::Result<TcpSocket> {
+        let sock = match address {
             SocketAddr::V4(_) => TcpSocket::new_v4()?,
             SocketAddr::V6(_) => TcpSocket::new_v6()?,
         };
         sock.set_reuseaddr(true)?;
-        sock.bind(spec.address)?;
+        Ok(sock)
+    }
+
+    fn listen(sock: TcpSocket) -> std::io::Result<TcpListener> {
         // A client that vanished (no FIN: power, NAT, network) is found and
         // its places are freed, also where no idle timeout would do it: a
         // tunnel, or `idle_connection_timeout_ms` at 0. Accepted sockets
@@ -135,18 +210,7 @@ impl BoundListener {
         socket2::SockRef::from(&sock).set_tcp_keepalive(&keepalive())?;
         // Linux hands this on to accepted sockets too.
         sock.set_nodelay(true)?;
-        let socket = sock.listen(TCP_LISTEN_BACKLOG)?;
-        #[cfg(feature = "http3")]
-        let udp = match spec.http3 {
-            Some(_) => Some(crate::http3::bind(socket.local_addr()?)?),
-            None => None,
-        };
-        Ok(Self {
-            spec: spec.clone(),
-            socket,
-            #[cfg(feature = "http3")]
-            udp,
-        })
+        sock.listen(TCP_LISTEN_BACKLOG)
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -243,18 +307,33 @@ pub fn start(
     tracing::info!(listener = %name, address = %local_addr, protocol = ?bound.spec.protocol, "listening");
     let h3_port = Arc::new(AtomicU16::new(0));
     let slots = crate::overload::Gate::new(max_connections as usize, 0, Duration::ZERO);
-    let socket = Accepting::new(bound.socket).map_err(|e| {
-        rustls::Error::General(format!("the listening socket cannot be waited on: {e}"))
-    })?;
-    tokio::spawn(accept_loop(
-        socket,
-        name,
-        acceptor,
-        plane.clone(),
-        slots.clone(),
-        stop_rx,
-        h3_port.clone(),
-    ));
+    let own_socket = cfg!(target_os = "linux");
+    for (i, socket) in std::iter::once(bound.socket)
+        .chain(bound.further)
+        .enumerate()
+    {
+        // Where it is waited on: its worker's event loop, if it has one.
+        let runtime = plane.workers.runtime(i).filter(|_| own_socket).cloned();
+        let here = runtime.is_some().then_some(i);
+        let runtime = runtime.unwrap_or_else(tokio::runtime::Handle::current);
+        let socket = {
+            let _on = runtime.enter();
+            Accepting::new(socket)
+        }
+        .map_err(|e| {
+            rustls::Error::General(format!("the listening socket cannot be waited on: {e}"))
+        })?;
+        runtime.spawn(accept_loop(
+            socket,
+            here,
+            name.clone(),
+            acceptor.clone(),
+            plane.clone(),
+            slots.clone(),
+            stop_rx.clone(),
+            h3_port.clone(),
+        ));
+    }
     #[allow(unused_mut)]
     let mut running = RunningListener {
         spec: bound.spec,
@@ -304,8 +383,11 @@ impl Accepting {
     }
 }
 
+/// Accepts from `socket`; `here`: on this connection worker.
+#[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     socket: Accepting,
+    here: Option<usize>,
     name: Arc<str>,
     acceptor: Option<TlsAcceptor>,
     plane: DataPlane,
@@ -315,13 +397,19 @@ async fn accept_loop(
 ) {
     let mut draining = plane.draining.clone();
     let gauge = plane.metrics.connections(&name);
+    let mut told: Option<tokio::time::Instant> = None;
     loop {
         let (stream, peer) = tokio::select! {
             r = socket.accept() => match r {
                 Ok(s) => s,
                 Err(e) => {
-                    // EMFILE and friends: back off instead of spinning.
-                    tracing::warn!(listener = %name, error = %e, "accept failed");
+                    // EMFILE and friends: back off instead of spinning, and
+                    // say so once in a while, not at every try of every
+                    // socket.
+                    if told.is_none_or(|t| t.elapsed() > ACCEPT_FAILED_AGAIN) {
+                        told = Some(tokio::time::Instant::now());
+                        tracing::warn!(listener = %name, error = %e, "accept failed");
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -360,7 +448,7 @@ async fn accept_loop(
         let workers = plane.workers.clone();
         match acceptor {
             None => {
-                workers.serve(stream, move |stream| async move {
+                workers.serve(stream, here, move |stream| async move {
                     gauge.inc();
                     // The places go with the connection: an upgraded tunnel
                     // (WebSocket) outlives `serve_plain` and keeps them while it is open.
@@ -370,7 +458,7 @@ async fn accept_loop(
                 });
             }
             Some(acc) => {
-                workers.serve(stream, move |stream| async move {
+                workers.serve(stream, here, move |stream| async move {
                     gauge.inc();
                     serve_tls(stream, peer, name, acc, plane, h3_port, (permit, global)).await;
                     gauge.dec();
@@ -379,7 +467,9 @@ async fn accept_loop(
             }
         }
     }
-    tracing::info!(listener = %name, "stopped accepting");
+    if here.unwrap_or(0) == 0 {
+        tracing::info!(listener = %name, "stopped accepting");
+    }
 }
 
 async fn resolve_peer(
@@ -1503,13 +1593,43 @@ mod keepalive_tests {
     use super::*;
 
     /// Accepted connections are probed when quiet, without a call for each.
+    /// Each worker has a socket of its own (Linux), and the address is
+    /// still the gateway's alone.
+    #[tokio::test]
+    async fn a_listener_has_a_socket_per_worker_and_shares_its_address_with_nobody() {
+        let mut spec: Listener = serde_json::from_value(serde_json::json!({
+            "name": "web", "address": "127.0.0.1:0", "protocol": "http"
+        }))
+        .expect("listener");
+        let bound = BoundListener::bind(&spec, 4).await.expect("bind");
+        let sockets = 1 + bound.further.len();
+        assert_eq!(sockets, if cfg!(target_os = "linux") { 4 } else { 1 });
+        spec.address = bound.local_addr().expect("address");
+        for s in &bound.further {
+            assert_eq!(s.local_addr().expect("address"), spec.address);
+        }
+        let again = BoundListener::bind(&spec, 4).await.expect_err("in use");
+        assert_eq!(again.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(std::net::TcpListener::bind(spec.address).is_err());
+        // Nothing of it stays: the address can be had again at once.
+        drop(bound);
+        let bound = BoundListener::bind(&spec, 2).await.expect("free again");
+        assert_eq!(bound.local_addr().expect("address"), spec.address);
+        // Never more sockets than the bound, and one without workers.
+        spec.address.set_port(0);
+        let many = BoundListener::bind(&spec, 1000).await.expect("bind");
+        assert!(many.further.len() < MAX_SOCKETS);
+        let none = BoundListener::bind(&spec, 0).await.expect("bind");
+        assert!(none.further.is_empty());
+    }
+
     #[tokio::test]
     async fn accepted_connections_inherit_the_keepalive() {
         let spec: Listener = serde_json::from_value(serde_json::json!({
             "name": "web", "address": "127.0.0.1:0", "protocol": "http"
         }))
         .expect("listener");
-        let bound = BoundListener::bind(&spec).await.expect("bind");
+        let bound = BoundListener::bind(&spec, 1).await.expect("bind");
         let addr = bound.local_addr().expect("address");
         let (client, accepted) = tokio::join!(TcpStream::connect(addr), bound.socket.accept());
         let _client = client.expect("connect");

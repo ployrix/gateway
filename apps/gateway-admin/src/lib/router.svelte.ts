@@ -1,6 +1,6 @@
 import { parseHash } from './format';
 
-export const PAGES = ['overview', 'doctor', 'traffic', 'cache', 'config', 'containers', 'sites', 'api-gateway', 'ai-gateway', 'security', 'settings'] as const;
+export const PAGES = ['overview', 'doctor', 'traffic', 'requests', 'cache', 'config', 'containers', 'sites', 'api-gateway', 'ai-gateway', 'security', 'settings'] as const;
 export type Page = (typeof PAGES)[number];
 
 /** A page that holds unsaved work: asked before the address leaves it. */

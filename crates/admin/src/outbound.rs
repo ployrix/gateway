@@ -627,6 +627,19 @@ pub async fn post_json(
     if !name.split('/').all(plain) {
         return Err(format!("internal: {name:?} is not a plain path"));
     }
+    post_to(e, tls, &format!("{}{name}", e.path), body, max, deadline).await
+}
+
+/// [`post_json`] to a whole request target (path and query) that is not
+/// one of the panel's own; errors never show it.
+pub async fn post_to(
+    e: &Endpoint,
+    tls: &Arc<ClientConfig>,
+    target: &str,
+    body: Vec<u8>,
+    max: usize,
+    deadline: Duration,
+) -> Result<(u16, Bytes), String> {
     let fut = async {
         let tcp = tokio::net::TcpStream::connect((e.host.as_str(), e.port))
             .await
@@ -638,9 +651,9 @@ pub async fn post_json(
                 .connect(host, tcp)
                 .await
                 .map_err(|err| format!("TLS with {}: {err}", e.host))?;
-            post_on(stream, e, name, body, max).await
+            post_on(stream, e, target, body, max).await
         } else {
-            post_on(tcp, e, name, body, max).await
+            post_on(tcp, e, target, body, max).await
         }
     };
     tokio::time::timeout(deadline, fut)
@@ -651,7 +664,7 @@ pub async fn post_json(
 async fn post_on<S>(
     io: S,
     e: &Endpoint,
-    name: &str,
+    target: &str,
     body: Vec<u8>,
     max: usize,
 ) -> Result<(u16, Bytes), String>
@@ -664,7 +677,7 @@ where
     let driver = tokio::spawn(async move {
         let _ = conn.await;
     });
-    let req = http::Request::post(format!("{}{name}", e.path))
+    let req = http::Request::post(target)
         .header(http::header::HOST, host_header(&e.host, e.port, e.tls))
         .header(http::header::USER_AGENT, "ployrix-gateway-admin")
         .header(http::header::CONTENT_TYPE, "application/json")

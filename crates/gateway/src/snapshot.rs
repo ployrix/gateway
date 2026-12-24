@@ -7,12 +7,12 @@ use crate::health::TargetHealth;
 use crate::metrics::{Metrics, RouteMetrics};
 use crate::middleware::CompiledMiddlewares;
 use crate::resolve::Expanded;
-use crate::router::{Action, CompiledRoute, Rewrite, Router};
+use crate::router::{Action, CompiledRoute, Rewrite, Router, Wanted};
 use crate::tls::CertStore;
-use ployrix_gateway_config::{
-    GatewayConfig, Limits, ListenerProtocol, ModuleSet, PathRewrite, RouteAction,
-};
+use ployrix_gateway_config::path_regex::PathRegex;
+use ployrix_gateway_config::{GatewayConfig, Limits, ListenerProtocol, ModuleSet, RouteAction};
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +32,8 @@ pub struct Snapshot {
     pub challenges: Arc<crate::acme::Challenges>,
     /// The access log file, when one is configured for the process.
     pub access_log: Option<Arc<crate::access_log::AccessLog>>,
+    /// Who is watching requests now; the same object in every snapshot.
+    pub recent: Arc<crate::recent::Recent>,
     /// Query parameters that carry API keys on some route
     /// (`api_key.query_parameter`): masked in the access log.
     pub log_masked_query: Box<[Box<str>]>,
@@ -42,6 +44,8 @@ pub struct Snapshot {
     /// Memory shedding's state while `limits.memory_shedding` is on; the
     /// same object across reloads. `None`: off, requests never look.
     pub pressure: Option<Arc<crate::memory::Pressure>>,
+    /// Clients no route answers (`blocklist`).
+    pub blocklist: Option<Arc<crate::blocklist::Blocklist>>,
 }
 
 #[derive(Debug)]
@@ -110,10 +114,12 @@ impl Snapshot {
             modules: ModuleSet::defaults(),
             challenges: Arc::default(),
             access_log: None,
+            recent: Arc::default(),
             log_masked_query: Box::default(),
             #[cfg(feature = "cache")]
             cache: None,
             pressure: None,
+            blocklist: None,
         }
     }
 
@@ -133,13 +139,29 @@ impl Snapshot {
         rates: &crate::middleware::RateStates,
         gates: &crate::overload::Gates,
         error_files: &HashMap<String, Arc<std::collections::BTreeMap<String, String>>>,
-        geoip: Option<&Arc<crate::geoip::GeoDb>>,
+        geoip: &crate::geoip::Databases,
         api: crate::middleware::ApiCtx<'_>,
         ai: AiCtx<'_>,
     ) -> Self {
         #[cfg(not(feature = "ai-gateway"))]
         let _ = ai;
         let mut guarded = std::collections::HashSet::new();
+        // A directory's passwords are guarded by the strictest numbers of
+        // the routes that ask for them: a route that allows more, or
+        // forgets sooner, is no way around the others.
+        let mut directory_numbers: HashMap<&str, crate::login_guard::Numbers> = HashMap::new();
+        for r in &cfg.routes {
+            if let Some(g) = r.middlewares.guard()
+                && let Some(l) = &r.middlewares.ldap
+            {
+                let n = (&g).into();
+                directory_numbers
+                    .entry(&l.directory)
+                    .and_modify(|have| *have = have.strictest(n))
+                    .or_insert(n);
+            }
+        }
+        let rule_hash = std::hash::RandomState::new();
         let mut limited = std::collections::HashSet::new();
         let mut gated = std::collections::HashSet::new();
         let mut upstreams = HashMap::new();
@@ -234,16 +256,14 @@ impl Snapshot {
                         .and_then(|fb| upstreams.get(fb))
                         .cloned();
                     Action::Forward {
+                        behind: ployrix_gateway_config::waf::behind_hop(upstream)
+                            .filter(|_| r.waf.as_ref().is_some_and(|p| p.is_on()))
+                            .and_then(|app| upstreams.get(app))
+                            .cloned(),
                         upstream: upstream.as_str().into(),
                         resolved,
                         fallback,
-                        rewrite: rewrite.as_ref().map(|rw| match rw {
-                            PathRewrite::Replace { path } => Rewrite::Replace(path.as_str().into()),
-                            PathRewrite::ReplacePrefix { with } => Rewrite::ReplacePrefix {
-                                prefix: r.path_prefix.as_str().into(),
-                                with: with.as_str().into(),
-                            },
-                        }),
+                        rewrite: rewrite.as_ref().map(|rw| Rewrite::new(rw, &r.path_prefix)),
                         retry: r
                             .retry
                             .as_ref()
@@ -344,12 +364,12 @@ impl Snapshot {
             // get here with one; the route then matches on hosts and path
             // alone.
             let mut broken = false;
-            let (headers, methods) = match route_conditions(r) {
+            let (headers, methods, path_regex) = match route_conditions(r) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!(route = %r.id, error = %e, "route conditions do not compile; the route answers 503 on its hosts and path");
                     broken = true;
-                    (Box::default(), Box::default())
+                    (Box::default(), Box::default(), None)
                 }
             };
             let middlewares = if broken {
@@ -379,20 +399,30 @@ impl Snapshot {
                         }),
                         api,
                         service,
-                        &r.id,
-                        &r.tenant,
+                        r,
                     )
                 }) {
                     Ok(m) => m.map(|mut m| {
                         if let Some(limit) = &r.middlewares.rate_limit {
                             m.keep_rate_state(rates, &r.tenant, &r.id, limit, &mut limited);
                         }
-                        if let Some(g) = &r.middlewares.login_guard {
-                            guarded.insert(format!("{}\u{0}{}", r.tenant, r.id));
-                            m.guard = Some(Arc::new(crate::login_guard::Guard::new(
-                                g,
-                                guards.state(&r.tenant, &r.id),
-                            )));
+                        if let Some(g) = &r.middlewares.guard() {
+                            use crate::login_guard::{Guard, Registry};
+                            let mut counts = |key: String| {
+                                guarded.insert(key.clone());
+                                guards.state(key)
+                            };
+                            let of_route = counts(Registry::route(&r.tenant, &r.id));
+                            // A password of a directory is the same one on
+                            // every route that asks for it.
+                            let of_directory = r.middlewares.ldap.as_ref().map(|l| {
+                                let numbers = directory_numbers
+                                    .get(l.directory.as_str())
+                                    .copied()
+                                    .unwrap_or_else(|| (&*g).into());
+                                (counts(Registry::directory(&l.directory)), numbers)
+                            });
+                            m.guard = Some(Arc::new(Guard::new(g, of_route, of_directory)));
                         }
                         Arc::new(m)
                     }),
@@ -448,7 +478,16 @@ impl Snapshot {
                 || r.middlewares
                     .countries
                     .as_ref()
+                    .is_some_and(|c| !c.allow.is_empty())
+                || r.middlewares
+                    .asn
+                    .as_ref()
                     .is_some_and(|c| !c.allow.is_empty());
+            let rules: Box<[u64]> = r
+                .access_rules()
+                .iter()
+                .map(|rule| rule_hash.hash_one(rule))
+                .collect();
             for l in &r.listeners {
                 let Some(table) = listeners.get_mut(l.as_str()) else {
                     continue;
@@ -466,6 +505,7 @@ impl Snapshot {
                     tenant: r.tenant.as_str().into(),
                     path_prefix: r.path_prefix.as_str().into(),
                     path_exact: r.path_exact,
+                    path_regex: path_regex.clone(),
                     priority: r.priority,
                     headers: headers.clone(),
                     query: r
@@ -481,6 +521,7 @@ impl Snapshot {
                     tenant_gate: tenant_gate.clone(),
                     security: security.clone(),
                     flat_ok: crate::router::flat_ok(&action, middlewares.as_deref()),
+                    rules: rules.clone(),
                 });
                 for h in &r.hosts {
                     table.router.insert(h, compiled.clone());
@@ -495,8 +536,11 @@ impl Snapshot {
                 }
             }
         }
+        let kept = Arc::new(crate::router::Owners::of(&cfg));
         for t in listeners.values_mut() {
             t.router.finish();
+            let https = t.protocol == ployrix_gateway_config::ListenerProtocol::Https;
+            t.router.keep(&kept, https);
         }
         guards.retain(&guarded);
         rates.retain(&limited);
@@ -512,18 +556,21 @@ impl Snapshot {
             certs,
             challenges: Arc::default(),
             access_log: None,
+            recent: Arc::default(),
             log_masked_query,
             #[cfg(feature = "cache")]
             cache: None,
             pressure: None,
+            blocklist: None,
         }
     }
 }
 
-/// A route's header and method conditions, compiled.
+/// A route's header, method and path conditions, compiled.
 type Conditions = (
-    Box<[(http::HeaderName, http::HeaderValue)]>,
+    Box<[(http::HeaderName, Wanted)]>,
     Box<[http::Method]>,
+    Option<Arc<PathRegex>>,
 );
 
 fn route_conditions(r: &ployrix_gateway_config::Route) -> Result<Conditions, String> {
@@ -534,12 +581,19 @@ fn route_conditions(r: &ployrix_gateway_config::Route) -> Result<Conditions, Str
             Ok((
                 http::HeaderName::try_from(h.name.as_str())
                     .map_err(|_| format!("header condition '{}' is not a header name", h.name))?,
-                http::HeaderValue::try_from(h.value.as_str()).map_err(|_| {
-                    format!(
-                        "header condition '{}' has a value that does not parse",
-                        h.name
-                    )
-                })?,
+                match &h.regex {
+                    Some(p) => PathRegex::shared_value(p)
+                        .map(Wanted::Like)
+                        .map_err(|e| format!("header condition '{}': {e}", h.name))?,
+                    None => http::HeaderValue::try_from(h.value.as_str())
+                        .map(Wanted::Exactly)
+                        .map_err(|_| {
+                            format!(
+                                "header condition '{}' has a value that does not parse",
+                                h.name
+                            )
+                        })?,
+                },
             ))
         })
         .collect::<Result<_, String>>()?;
@@ -551,10 +605,15 @@ fn route_conditions(r: &ployrix_gateway_config::Route) -> Result<Conditions, Str
                 .map_err(|_| format!("method condition '{m}' is not a method"))
         })
         .collect::<Result<_, String>>()?;
-    Ok((headers, methods))
+    let path_regex = r
+        .path_regex
+        .as_deref()
+        .map(|p| PathRegex::shared_path(p).map_err(|e| format!("path_regex: {e}")))
+        .transpose()?;
+    Ok((headers, methods, path_regex))
 }
 
-/// The routes whose matchers (header and method conditions) do not
+/// The routes whose matchers (header, method and path conditions) do not
 /// compile, so they cannot be placed as written. An apply of a new write
 /// with one is refused before anything changes (the previous
 /// configuration keeps serving); validation already refuses such
@@ -562,19 +621,32 @@ fn route_conditions(r: &ployrix_gateway_config::Route) -> Result<Conditions, Str
 /// document is not refused for it: at start that would leave the gateway
 /// with no configuration, so [`Snapshot::compile`] places such a route on
 /// its hosts and path, answering 503.
-pub fn unplaceable_routes(cfg: &GatewayConfig) -> Vec<ployrix_gateway_config::ConfigError> {
-    cfg.routes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| {
-            route_conditions(r)
-                .err()
-                .map(|e| ployrix_gateway_config::ConfigError {
-                    path: format!("routes[{i}]"),
-                    message: format!("route '{}': {e}", r.id),
-                })
-        })
-        .collect()
+///
+/// The expressions come back too: while they are kept, [`Snapshot::compile`]
+/// does not build them a second time.
+pub fn unplaceable_routes(
+    cfg: &GatewayConfig,
+) -> (
+    Vec<ployrix_gateway_config::ConfigError>,
+    Vec<Arc<PathRegex>>,
+) {
+    let (mut bad, mut expressions) = (Vec::new(), Vec::new());
+    for (i, r) in cfg.routes.iter().enumerate() {
+        match route_conditions(r) {
+            Ok((headers, _, path)) => {
+                let like = headers.into_iter().filter_map(|(_, w)| match w {
+                    Wanted::Like(x) => Some(x),
+                    Wanted::Exactly(_) => None,
+                });
+                expressions.extend(like.chain(path));
+            }
+            Err(e) => bad.push(ployrix_gateway_config::ConfigError {
+                path: format!("routes[{i}]"),
+                message: format!("route '{}': {e}", r.id),
+            }),
+        }
+    }
+    (bad, expressions)
 }
 
 /// Every route's API key query parameter, once.
@@ -627,7 +699,7 @@ mod tests {
             &crate::middleware::RateStates::default(),
             &crate::overload::Gates::default(),
             &HashMap::new(),
-            None,
+            &crate::geoip::Databases::default(),
             None,
             None,
         );
@@ -669,7 +741,7 @@ mod placement_tests {
             &crate::middleware::RateStates::default(),
             &crate::overload::Gates::default(),
             &HashMap::new(),
-            None,
+            &crate::geoip::Databases::default(),
             None,
             None,
         )
@@ -752,7 +824,7 @@ mod placement_tests {
         ] {
             let d = doc(broken.clone());
             let cfg: GatewayConfig = serde_json::from_value(d.clone()).expect("parses");
-            let bad = unplaceable_routes(&cfg);
+            let (bad, _) = unplaceable_routes(&cfg);
             assert_eq!(bad.len(), 1, "{broken}: {bad:?}");
             assert_eq!(bad[0].path, "routes[0]");
             assert!(bad[0].message.starts_with("route 'guarded': "), "{bad:?}");
@@ -763,6 +835,35 @@ mod placement_tests {
         }
         let cfg: GatewayConfig =
             serde_json::from_value(doc(serde_json::json!({}))).expect("parses");
-        assert!(unplaceable_routes(&cfg).is_empty());
+        assert!(unplaceable_routes(&cfg).0.is_empty());
+    }
+
+    /// Building an expression takes a thousand times as long as the rest of
+    /// a route, and a document may use one in all of them.
+    #[test]
+    fn an_expression_of_many_routes_is_built_once() {
+        let route = |i: usize| {
+            serde_json::json!({"id": format!("r{i}"), "tenant": "t", "listeners": ["web"],
+                "hosts": [format!("h{i}.test")], "path_regex": "^/many/[a-z]+$",
+                "headers": [{"name": "x-many", "regex": "^/many/[a-z]+$"}],
+                "action": {"type": "respond", "status": 200}})
+        };
+        let cfg: GatewayConfig = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+            "routes": (0..50).map(route).collect::<Vec<_>>()
+        }))
+        .expect("parses");
+        let (bad, expressions) = unplaceable_routes(&cfg);
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(expressions.len(), 100);
+        let one = &expressions[0];
+        assert!(expressions.iter().all(|x| Arc::ptr_eq(x, one)));
+        let d = serde_json::to_value(&cfg).expect("json");
+        let snap = compile(d);
+        // Those of the check are those of the table.
+        assert_eq!(Arc::strong_count(one), 200);
+        drop(snap);
+        assert_eq!(Arc::strong_count(one), 100);
     }
 }

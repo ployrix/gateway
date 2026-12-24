@@ -41,6 +41,8 @@
       {#await import('./pages/Doctor.svelte')}<PageState kind="loading" />{:then m}<m.default />{:catch}<PageState kind="error" message="Could not load this page. Reload to try again." />{/await}
     {:else if page === 'traffic' && session.can('read')}
       {#await import('./pages/Traffic.svelte')}<PageState kind="loading" />{:then m}<m.default />{:catch}<PageState kind="error" message="Could not load this page. Reload to try again." />{/await}
+    {:else if page === 'requests' && session.can('requests')}
+      {#await import('./pages/Requests.svelte')}<PageState kind="loading" />{:then m}<m.default />{:catch}<PageState kind="error" message="Could not load this page. Reload to try again." />{/await}
     {:else if page === 'cache' && session.can('read')}
       {#await import('./pages/Cache.svelte')}<PageState kind="loading" />{:then m}<m.default />{:catch}<PageState kind="error" message="Could not load this page. Reload to try again." />{/await}
     {:else if page === 'containers' && session.can('read')}
@@ -57,7 +59,7 @@
       {#await import('./pages/Security.svelte')}<PageState kind="loading" />{:then m}<m.default />{:catch}<PageState kind="error" message="Could not load this page. Reload to try again." />{/await}
     {:else if page === 'settings'}
       {#await import('./pages/Settings.svelte')}<PageState kind="loading" />{:then m}<m.default />{:catch}<PageState kind="error" message="Could not load this page. Reload to try again." />{/await}
-    {:else if page === 'overview' || page === 'doctor' || page === 'traffic' || page === 'cache' || page === 'config' || page === 'api-gateway' || page === 'ai-gateway'}<PageState kind="denied" />
+    {:else if page === 'overview' || page === 'doctor' || page === 'traffic' || page === 'requests' || page === 'cache' || page === 'config' || page === 'api-gateway' || page === 'ai-gateway'}<PageState kind="denied" />
     {:else}<PageState kind="notfound" message="This page does not exist." />{/if}
   </Layout>
 {/if}

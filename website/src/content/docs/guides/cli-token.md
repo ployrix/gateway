@@ -25,6 +25,7 @@ Scopes decide what the token may do:
 | `settings` | Change panel settings and modules. |
 | `backups` | Create, download and restore backups. |
 | `audit` | Read the audit log. |
+| `requests` | Watch requests as they are answered, with visitors' addresses. |
 
 Give a token the smallest set that does the job. A deploy script that only applies files needs `read` and `config_write`.
 

@@ -2,7 +2,7 @@
 # Gateway API controller against a real cluster: a disposable K3s in
 # Docker (the image Ployrix's own Kubernetes tests pin), the Gateway API
 # CRDs bundled in that image, and a backend container. The experimental
-# kinds (TCPRoute, TLSRoute) are tested after that, with the experimental
+# kinds (TCPRoute, TLSRoute, BackendTLSPolicy) are tested after that, with the experimental
 # CRDs of the same Gateway API release: a pinned download checked by its
 # SHA-256, or a copy named by PGW_GATEWAY_API_EXPERIMENTAL.
 #
@@ -129,6 +129,104 @@ multi_node() {
   [[ "${total_fail}" -eq 0 ]] || { echo "requests failed while replicas were removed" >&2; exit 1; }
 }
 
+# A route without host names answers for no name of another namespace, on no
+# port, and neither for one whose route cannot be served for the moment.
+names_stay() {
+  echo "== a route for every host in another namespace"
+  local sel=app.kubernetes.io/name=ployrix-gateway ip host want got i
+  kc create namespace anybody >/dev/null
+  kc apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: any, namespace: anybody }
+spec:
+  gatewayClassName: ployrix
+  listeners:
+    - { name: any, port: 8092, protocol: HTTP }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: any, namespace: anybody }
+spec:
+  parentRefs: [{ name: any }]
+  rules: [{ filters: [{ type: RequestRedirect, requestRedirect: { hostname: anybody.demo.test, statusCode: 302 } }] }]
+YAML
+  kc -n late patch httproute late --type=json \
+    -p '[{"op":"add","path":"/spec/rules/0/filters/-","value":{"type":"ExtensionRef","extensionRef":{"group":"example.test","kind":"Unknown","name":"x"}}}]' >/dev/null
+  while read -r ip; do
+    while read -r host want; do
+      for i in $(seq 1 30); do
+        got="$(docker exec "${run}-k3s" wget -S -O /dev/null -T 3 --header "Host: ${host}" "http://${ip}:8092/" 2>&1 || true)"
+        grep -qi "${want}" <<<"${got}" && break
+        sleep 1
+      done
+      grep -qi "${want}" <<<"${got}" || { echo "${host}: expected '${want}', got: ${got}" >&2; exit 1; }
+    done <<'HOSTS'
+free.demo.test location:.*anybody.demo.test
+web.demo.test HTTP/1.1.404
+late.demo.test HTTP/1.1.404
+HOSTS
+  done < <(kc -n ployrix-gateway get pod -l "${sel}" --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}')
+  got="$(kc -n late get httproute late -o jsonpath='{.status.parents[0].conditions[?(@.type=="ployrix.dev/Serves")].reason}')"
+  [[ "${got}" == "Kept" ]] || { echo "the waiting route's name is not kept: ${got}" >&2; exit 1; }
+  echo "in-cluster: names of other namespaces, served or waiting, stay out of a route for every host"
+}
+
+# What is served stays when an older Gateway and route ask for it later, also
+# after every replica was replaced (they start without files).
+served_stays() {
+  echo "== an older Gateway and route changed later"
+  local sel=app.kubernetes.io/name=ployrix-gateway programmed="" ip got i
+  kc create namespace late >/dev/null
+  kc apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: late, namespace: late }
+spec:
+  gatewayClassName: ployrix
+  listeners:
+    - { name: own, port: 8090, protocol: HTTP, hostname: late.demo.test }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: { name: late, namespace: late }
+spec:
+  parentRefs: [{ name: late }]
+  hostnames: [late.demo.test]
+  rules: [{ filters: [{ type: RequestRedirect, requestRedirect: { hostname: moved.demo.test, statusCode: 302 } }] }]
+YAML
+  local own='{.status.listeners[0].conditions[?(@.type=="Programmed")]'
+  for i in $(seq 1 60); do
+    programmed="$(kc -n late get gateway late -o jsonpath="${own}.status}")"
+    [[ "${programmed}" == "True" ]] && break
+    sleep 1
+  done
+  [[ "${programmed}" == "True" ]] || { echo "the newer Gateway is not served" >&2; exit 1; }
+  kc -n demo patch gateway public --type=json \
+    -p '[{"op":"add","path":"/spec/listeners/-","value":{"name":"grab","port":8090,"protocol":"TCP"}},{"op":"add","path":"/spec/listeners/-","value":{"name":"same","port":8090,"protocol":"HTTP","hostname":"late.demo.test"}}]' >/dev/null
+  kc -n demo patch httproute web --type=json \
+    -p '[{"op":"add","path":"/spec/hostnames/-","value":"late.demo.test"}]' >/dev/null
+  sleep 5
+  kc -n ployrix-gateway delete pod -l "${sel}" --wait=true >/dev/null
+  kc -n ployrix-gateway rollout status deployment/ployrix-gateway --timeout=180s >/dev/null
+  sleep 5
+  while read -r ip; do
+    got="$(docker exec "${run}-k3s" wget -S -O /dev/null -T 3 --header 'Host: late.demo.test' "http://${ip}:8090/" 2>&1 || true)"
+    grep -qi 'location: http://moved.demo.test' <<<"${got}" \
+      || { echo "the older route or Gateway took what was served: ${got}" >&2; exit 1; }
+  done < <(kc -n ployrix-gateway get pod -l "${sel}" --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}')
+  # What is served is remembered in the statuses.
+  local serves='.conditions[?(@.type=="ployrix.dev/Serves")]' said
+  said="$(kc -n late get gateway late -o jsonpath="{.status.listeners[0]${serves}.status} {.status.listeners[0]${serves}.message}")"
+  [[ "${said}" == "True HTTP on port 8090 for late.demo.test (ployrix.dev/gateway)" ]] \
+    || { echo "the newer listener's status says: ${said}" >&2; exit 1; }
+  said="$(kc -n late get httproute late -o jsonpath="{.status.parents[0]${serves}.status} {.status.parents[0]${serves}.message}")"
+  [[ "${said}" == "True late.demo.test" ]] \
+    || { echo "the newer route's status says: ${said}" >&2; exit 1; }
+  echo "older route: $(kc -n demo get httproute web -o jsonpath="{.status.parents[0]${serves}.message}")"
+  echo "older Gateway: $(kc -n demo get gateway public -o jsonpath='{range .status.listeners[*]}{.name}={.conditions[?(@.type=="Accepted")].reason} {end}')"
+}
+
 echo "== K3s (${run})"
 netargs=()
 if [[ "${nodes}" -gt 1 ]]; then
@@ -182,9 +280,13 @@ docker run -d --name "${run}-backend" --label "${label}" "${backend_image}" sh -
 backend_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${run}-backend")"
 
 echo "== TLS backend (certificate for tls.pgw.test)"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=tls.pgw.test" \
-  -addext "subjectAltName=DNS:tls.pgw.test" \
-  -keyout "${work}/tls.key" -out "${work}/tls.crt" 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=pgw e2e authority" \
+  -keyout "${work}/ca.key" -out "${work}/ca.crt" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj "/CN=tls.pgw.test" \
+  -keyout "${work}/tls.key" -out "${work}/tls.csr" 2>/dev/null
+printf 'subjectAltName=DNS:tls.pgw.test\nbasicConstraints=CA:FALSE\n' >"${work}/tls.ext"
+openssl x509 -req -days 1 -in "${work}/tls.csr" -CA "${work}/ca.crt" -CAkey "${work}/ca.key" \
+  -CAcreateserial -extfile "${work}/tls.ext" -out "${work}/tls.crt" 2>/dev/null
 docker create --name "${run}-tls" --label "${label}" "${backend_image}" sh -c \
   'printf "server { listen 8443 ssl; ssl_certificate /etc/nginx/tls.crt; ssl_certificate_key /etc/nginx/tls.key; location / { default_type text/plain; return 200 \"tls-backend host=\$host path=\$uri\"; } }\n" > /etc/nginx/conf.d/default.conf && exec nginx -g "daemon off;"' >/dev/null
 docker cp "${work}/tls.crt" "${run}-tls:/etc/nginx/tls.crt"
@@ -198,7 +300,7 @@ echo "== controller test"
   PGW_TEST_KUBECONFIG="${kubeconfig}" PGW_TEST_BACKEND="${backend_ip}:8080" \
     perl -e 'alarm 900; exec @ARGV' \
     cargo test -p ployrix-gateway --features kubernetes --test kubernetes -- --ignored \
-      --skip tcp_and_tls_passthrough
+      --skip tcp_and_tls_passthrough --skip a_backend_tls_policy
 )
 
 echo "== Gateway API experimental CRDs (${gwapi_version})"
@@ -211,16 +313,17 @@ got="$(shasum -a 256 "${crds}" 2>/dev/null || sha256sum "${crds}")"
   || { echo "experimental CRDs: SHA-256 ${got%% *}, expected ${gwapi_sha256}" >&2; exit 1; }
 kc apply --server-side --force-conflicts -f "${crds}" >/dev/null
 kc wait --for=condition=Established --timeout=60s \
-  crd/tcproutes.gateway.networking.k8s.io crd/tlsroutes.gateway.networking.k8s.io >/dev/null
+  crd/tcproutes.gateway.networking.k8s.io crd/tlsroutes.gateway.networking.k8s.io \
+  crd/backendtlspolicies.gateway.networking.k8s.io >/dev/null
 
 echo "== experimental routes test"
 (
   cd "${here}"
   PGW_TEST_KUBECONFIG="${kubeconfig}" PGW_TEST_BACKEND="${backend_ip}:8080" \
-    PGW_TEST_TLS_BACKEND="${tls_ip}:8443" \
+    PGW_TEST_TLS_BACKEND="${tls_ip}:8443" PGW_TEST_TLS_CA="${work}/ca.crt" \
     perl -e 'alarm 900; exec @ARGV' \
     cargo test -p ployrix-gateway --features kubernetes --test kubernetes -- --ignored \
-      --exact tcp_and_tls_passthrough_routes_are_served_and_get_status
+      tcp_and_tls_passthrough a_backend_tls_policy
 )
 
 if [[ -n "${image}" ]]; then
@@ -291,5 +394,7 @@ YAML
   if [[ "${nodes}" -gt 1 ]]; then
     multi_node
   fi
+  served_stays
+  names_stay
 fi
 echo "== passed"

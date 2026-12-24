@@ -6,7 +6,9 @@ const status = (o: Partial<GeoipStatus> = {}): GeoipStatus => ({
   available: true,
   source: 'DB-IP Lite Country (CC BY 4.0)',
   installed_month: '2026-12',
+  installed_asn_month: '2026-12',
   path: '/var/lib/ployrix-gateway-geoip/dbip-country-lite-2026-12.mmdb',
+  asn_path: '/var/lib/ployrix-gateway-geoip/dbip-asn-lite-2026-12.mmdb',
   managed: true,
   last_check: 1_000_000,
   last_error: null,
@@ -22,6 +24,10 @@ describe('status lines', () => {
   it('handle nothing installed and nothing checked', () => {
     expect(statusLines(status({ installed_month: null, last_check: null, next_check: null }))).toEqual(['No DB-IP database installed yet.', 'Not checked yet.']);
     expect(statusLines(status({ enabled: false, installed_month: null, last_check: null, next_check: null }))).toEqual(['No DB-IP database installed yet.', 'Never checked.']);
+  });
+  it('tell when the network database is not from the same month', () => {
+    expect(statusLines(status({ installed_asn_month: null }), 1_000_600)[1]).toMatch(/No network database/);
+    expect(statusLines(status({ installed_asn_month: '2026-11' }), 1_000_600)[1]).toBe('Network database: 2026-11.');
   });
   it('show no next check while updates are off', () => {
     expect(statusLines(status({ enabled: false }), 1_000_600).some((l) => l.startsWith('Next check'))).toBe(false);
@@ -48,6 +54,7 @@ describe('update result', () => {
 describe('the path field', () => {
   it('is managed and read-only while updates are on', () => {
     expect(pathField(status(), '/own.mmdb')).toEqual({ value: status().path, readonly: true });
+    expect(pathField(status(), '', 'asn_path')).toEqual({ value: status().asn_path, readonly: true });
     expect(pathField(status({ path: null }), '/own.mmdb')).toEqual({ value: '', readonly: true });
   });
   it('is the operator’s own while updates are off or not offered', () => {

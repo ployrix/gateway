@@ -1,5 +1,5 @@
-export type Permission = 'read' | 'config_write' | 'certificates' | 'users' | 'settings' | 'backups' | 'audit';
-export const PERMISSIONS: Permission[] = ['read', 'config_write', 'certificates', 'users', 'settings', 'backups', 'audit'];
+export type Permission = 'read' | 'config_write' | 'certificates' | 'users' | 'settings' | 'backups' | 'audit' | 'requests';
+export const PERMISSIONS: Permission[] = ['read', 'config_write', 'certificates', 'users', 'settings', 'backups', 'audit', 'requests'];
 export type Role = 'owner' | 'administrator' | 'operator' | 'viewer';
 export const ROLES: Role[] = ['owner', 'administrator', 'operator', 'viewer'];
 
@@ -134,6 +134,7 @@ export interface GatewayDoc {
     hosts: string[];
     path_prefix?: string;
     path_exact?: boolean;
+    path_regex?: string;
     priority?: number;
     methods?: string[];
     headers?: { name: string; value?: string }[];
@@ -199,6 +200,43 @@ export interface EmailSettings {
   username: string;
   password?: string;
   from: string;
+}
+
+export type AlertKind = 'gateway' | 'certificates' | 'targets' | 'nodes' | 'backups' | 'disk';
+export interface Alert {
+  id: number;
+  kind: AlertKind;
+  critical: boolean;
+  title: string;
+  detail: string;
+  opened_at: number;
+  ended_at: number | null;
+}
+export interface Alerts {
+  open: Alert[];
+  ended: Alert[];
+  enabled: boolean;
+  /** Somebody hears of a problem: email or a webhook is set up. */
+  told: boolean;
+}
+export type WebhookFormat = 'json' | 'slack' | 'discord' | 'telegram';
+export interface AlertSettings {
+  enabled: boolean;
+  /** Empty: every owner. */
+  recipients: string[];
+  muted: AlertKind[];
+  webhook: { format: WebhookFormat; chat?: string; /** Write-only. */ url?: string } | null;
+}
+export interface AlertSettingsView {
+  settings: AlertSettings;
+  webhook_host: string | null;
+  mail_configured: boolean;
+  sent_to: string[];
+  kinds: AlertKind[];
+}
+export interface AlertTest {
+  mail: { sent_to?: string[]; error?: string } | null;
+  webhook: { sent?: boolean; error?: string } | null;
 }
 
 export interface AuditEntry {

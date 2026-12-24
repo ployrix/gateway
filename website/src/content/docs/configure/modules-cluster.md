@@ -49,7 +49,7 @@ A module is a switch for a part of the gateway. Every optional module that is av
 |---|---|---|
 | `load_balancing` | An upstream with several targets, `health_check`, `passive_health`, `fallback`. | Active health checks. |
 | `http_cache` | Top-level `cache` and a route's `cache`. | The cache. `/cache/*` endpoints answer `404`. |
-| `api_gateway` | `api_gateway`, `api_key`, `jwt`, `introspection`, `oidc`, `quota`. | Consumers, JWKS refresh, quotas, analytics. |
+| `api_gateway` | `api_gateway`, `api_key`, `jwt`, `introspection`, `oidc`, `ldap`, `quota`. | Consumers, JWKS refresh, quotas, analytics. |
 | `ai_gateway` | `ai_gateway` and the `ai` action. Needs `api_gateway`. Preview: not in the beta builds, which refuse `"enabled": true` and everything that uses it. | The AI providers and budgets. |
 | `waf` | `waf`. Needs `load_balancing`. | The WAF hops are not compiled. |
 | `advanced_auth` | `basic_auth`, `login_guard`. | The login guard counters. |
@@ -86,11 +86,12 @@ The country filter ([Security settings](/configure/security/#country-filter)) ne
 
 | Field | Default | Rule |
 |---|---|---|
-| `database` | required | An absolute path, at most 1,024 bytes, to a MaxMind DB (`.mmdb`) regular file of at most 128 MiB. A symbolic link as the last part of the path is not followed, and a FIFO is refused at once. Country databases from several providers work, and so do city databases. The country is read from `country.iso_code`. |
+| `asn_database` | absent | The same for a database of network operators (AS numbers), used by the [network filter](/configure/security/#network-filter) and `blocklist.asns`. It is read only while a rule names a number. |
+| `database` | absent | An absolute path, at most 1,024 bytes, to a MaxMind DB (`.mmdb`) regular file of at most 128 MiB. A symbolic link as the last part of the path is not followed, and a FIFO is refused at once. Country databases from several providers work, and so do city databases. The country is read from `country.iso_code`. |
 
 The file is read into memory every time a configuration is applied, also when the document did not change, so replace the file and apply again to load new data. An apply is refused, and the previous database stays live, when the file cannot be opened, is not a valid MaxMind DB, or has no country records; the error is reported at `geoip.database`. A route that uses `countries` with no top-level `geoip` is refused. A gateway built without the `geoip` feature refuses any document that has `geoip`. The feature adds about 49 KB to the binary.
 
-With the admin panel, a setting in Settings can keep a free DB-IP Lite country file current for you. The panel keeps it in its `--geoip-dir` (the installer's is `/var/lib/ployrix-gateway-geoip`) and points `geoip.database` at it. A configuration saved in the panel or with `PUT /api/v1/config` may name exactly those files there (`dbip-country-lite-YYYY-MM.mmdb`, not a link) as `geoip.database`, so countries rules can be added; any other file in that folder, and the same file under another key, is still refused as a protected location.
+With the admin panel, a setting in Settings can keep the free DB-IP Lite country and network files current for you. The panel keeps them in its `--geoip-dir` (the installer's is `/var/lib/ployrix-gateway-geoip`) and points `geoip.database` and `geoip.asn_database` at them. A configuration saved in the panel or with `PUT /api/v1/config` may name exactly those files there (`dbip-country-lite-YYYY-MM.mmdb` and `dbip-asn-lite-YYYY-MM.mmdb`, not a link), so country and network rules can be added; any other file in that folder, and the same file under another key, is still refused as a protected location.
 
 ## If it does not work
 
@@ -98,5 +99,5 @@ With the admin panel, a setting in Settings can keep a free DB-IP Lite country f
 |---|---|
 | `... is disabled but the configuration uses it` | You disabled a module that routes or sections still use. Remove those first. |
 | `built without country filtering` | The build lacks the `geoip` feature. |
-| An apply is refused at `geoip.database` | The file is missing, unreadable, or not a country database. |
+| An apply is refused at `geoip.database` or `geoip.asn_database` | The file is missing, unreadable, or not such a database. |
 | Certificates fail on some nodes | `challenge_peers` is missing, or lists a node that cannot be reached on its HTTP port. |

@@ -15,12 +15,16 @@
 //! CPU runs at a time.
 
 use crate::client::{Body, empty};
-use crate::geoip::{CountryFilter, GeoDb};
+use crate::geoip::{AsnFilter, CountryFilter};
 use crate::metrics::Metrics;
 use crate::net::in_network;
 use crate::proxy::status;
+#[cfg(feature = "api-gateway")]
+use crate::shared_usage::Coming;
+use crate::shared_usage::{ALONE_AFTER, Exchange, Incoming, LimitKey, Share};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Request, Response, StatusCode};
+use ployrix_gateway_config::shared_usage::LetThrough;
 use ployrix_gateway_config::{AccessStep, Middlewares, parse_cidr};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -32,33 +36,93 @@ pub const MAX_RATE_CLIENTS: usize = 65_536;
 pub const MAX_AUTH_CACHE: usize = 4_096;
 pub const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// What `countries` needs to compile: the live country database, the
-/// route's id and the metrics to count refusals in.
-#[derive(Debug)]
+/// What `countries` and `asn` need to compile: the live databases, the
+/// route's id for the metric, and where to count.
+#[derive(Debug, Clone, Copy)]
 pub struct GeoCtx<'a> {
-    pub db: Option<&'a Arc<GeoDb>>,
+    pub db: &'a crate::geoip::Databases,
     pub route: &'a str,
     pub metrics: &'a Arc<Metrics>,
+}
+
+/// What becomes of a header, in the order the rules of a map run: what is
+/// added comes to what was set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderRule {
+    Remove,
+    Set(HeaderValue),
+    Add(HeaderValue),
+}
+
+/// The `redirect` rule: what comes before the host the request asked for
+/// and after it, or a whole origin before nothing.
+#[derive(Debug)]
+struct Redirect {
+    before: Box<str>,
+    /// None when the origin names a host of its own.
+    after_host: Option<Box<str>>,
+    path: Option<crate::router::Rewrite>,
+    code: StatusCode,
+}
+
+impl Redirect {
+    fn new(r: &ployrix_gateway_config::OriginRedirect, prefix: &str) -> Self {
+        let (before, after) = match r.to.split_once(ployrix_gateway_config::REQUESTED_HOST) {
+            Some((before, after)) => (before, Some(after.into())),
+            None => (r.to.as_str(), None),
+        };
+        Self {
+            before: before.into(),
+            after_host: after,
+            path: (r.path.as_ref()).map(|p| crate::router::Rewrite::new(p, prefix)),
+            // Validation allows only these four.
+            code: match r.code() {
+                301 => StatusCode::MOVED_PERMANENTLY,
+                307 => StatusCode::TEMPORARY_REDIRECT,
+                308 => StatusCode::PERMANENT_REDIRECT,
+                _ => StatusCode::FOUND,
+            },
+        }
+    }
+
+    /// `host`: the one the request asks for, normalized. The path of the
+    /// answer always starts with `/`, so nothing of it is read as a host.
+    fn answer(&self, uri: &http::Uri, host: &str) -> Option<HeaderValue> {
+        let mut to = self.before.to_string();
+        if let Some(after) = &self.after_host {
+            if host.is_empty() {
+                return None;
+            }
+            to.push_str(host);
+            to.push_str(after);
+        }
+        match &self.path {
+            Some(p) => to.push_str(&p.apply(uri.path(), uri.query())),
+            None => to.push_str(uri.path_and_query().map_or("/", |pq| pq.as_str())),
+        }
+        HeaderValue::try_from(to).ok()
+    }
 }
 
 #[derive(Debug)]
 pub struct CompiledMiddlewares {
     /// The access checks in the order they run (`order`), the first
     /// `access_len` of them.
-    access: [AccessStep; 6],
+    access: [AccessStep; AccessStep::CANONICAL.len()],
     access_len: u8,
     deny: Box<[(IpAddr, u8)]>,
     allow: Option<Box<[(IpAddr, u8)]>>,
     /// The route's CORS policy (`cors`).
     pub(crate) cors: Option<Box<crate::cors::Policy>>,
     countries: Option<CountryFilter>,
+    asn: Option<Box<AsnFilter>>,
     /// The buckets outlive the snapshot while the route's limit stays as
     /// it is (`keep_rate_state`).
     rate: Option<Arc<RateLimiter<IpAddr>>>,
-    redirect: Option<(Box<str>, StatusCode)>,
+    redirect: Option<Box<Redirect>>,
     auth: Option<BasicAuth>,
-    request_headers: Box<[(HeaderName, Option<HeaderValue>)]>,
-    response_headers: Box<[(HeaderName, Option<HeaderValue>)]>,
+    request_headers: Box<[(HeaderName, HeaderRule)]>,
+    response_headers: Box<[(HeaderName, HeaderRule)]>,
     pub compress: bool,
     #[cfg(feature = "cache")]
     pub cache: Option<Arc<crate::cache::Policy>>,
@@ -87,21 +151,28 @@ pub type ApiCtx<'a> = Option<&'a crate::api_gateway::ApiRuntime>;
 #[cfg(not(feature = "api-gateway"))]
 pub type ApiCtx<'a> = Option<&'a std::convert::Infallible>;
 
+/// A route of tenant `t`.
+#[cfg(test)]
+pub(crate) fn a_route(id: &str) -> ployrix_gateway_config::Route {
+    let route = serde_json::json!({"id": id, "tenant": "t", "listeners": ["web"], "hosts": ["*"],
+        "action": {"type": "respond", "status": 200}});
+    serde_json::from_value(route).expect("a route")
+}
+
 impl CompiledMiddlewares {
     /// `None` when the route has no middleware. `m` must have passed
     /// validation; an entry that does not compile makes the whole route
     /// unusable (`Err`) rather than silently weaker.
     /// `error_files`: the pages read from the route's `errors.dir` when the
     /// configuration was applied. `geo`: needed (with a database) by a
-    /// route that uses `countries`.
+    /// route that uses `countries` or `asn`. `of`: the route.
     pub fn compile(
         m: &Middlewares,
         error_files: Option<&std::collections::BTreeMap<String, String>>,
         geo: Option<GeoCtx<'_>>,
         api: ApiCtx<'_>,
         forward_auth: Option<crate::forward_auth::ForwardAuth>,
-        route: &str,
-        tenant: &str,
+        of: &ployrix_gateway_config::Route,
     ) -> Result<Option<Self>, String> {
         if m.is_empty() {
             return Ok(None);
@@ -111,9 +182,7 @@ impl CompiledMiddlewares {
             return Err("forward_auth without its service".into());
         }
         #[cfg(feature = "api-gateway")]
-        let api = crate::api_gateway::RouteApi::compile(m, api, route, tenant)?;
-        #[cfg(not(feature = "api-gateway"))]
-        let _ = (route, tenant);
+        let api = crate::api_gateway::RouteApi::compile(m, api, &of.id, &of.tenant)?;
         #[cfg(not(feature = "api-gateway"))]
         if api.is_none() && m.uses_api_gateway() {
             return Err("this gateway was built without the API Gateway".into());
@@ -131,28 +200,38 @@ impl CompiledMiddlewares {
         };
         let countries = match (&m.countries, geo) {
             (None, _) => None,
-            (
-                Some(c),
-                Some(GeoCtx {
-                    db: Some(db),
-                    route,
-                    metrics,
-                }),
-            ) => Some(CountryFilter::new(c, db.clone(), route, metrics.clone())?),
-            (Some(_), _) => return Err("countries needs the geoip database".into()),
+            (Some(c), Some(g)) => {
+                let db = g.db.country.clone();
+                let db = db.ok_or("countries needs the geoip database")?;
+                Some(CountryFilter::new(c, db, g.route, g.metrics.clone())?)
+            }
+            (Some(_), None) => return Err("countries needs the geoip database".into()),
+        };
+        let asn = match (&m.asn, geo) {
+            (None, _) => None,
+            (Some(c), Some(g)) => {
+                let db = g.db.asn.clone();
+                let db = db.ok_or("asn needs the geoip.asn_database")?;
+                Some(Box::new(AsnFilter::new(c, db, g.route, g.metrics.clone())))
+            }
+            (Some(_), None) => return Err("asn needs the geoip.asn_database".into()),
         };
         let headers = |map: &std::collections::BTreeMap<String, String>| {
-            map.iter()
-                .map(|(k, v)| {
-                    let name = HeaderName::try_from(k.as_str()).map_err(|e| e.to_string())?;
-                    let value = if v.is_empty() {
-                        None
-                    } else {
-                        Some(HeaderValue::try_from(v.as_str()).map_err(|e| e.to_string())?)
-                    };
-                    Ok((name, value))
-                })
-                .collect::<Result<Box<[_]>, String>>()
+            let mut rules = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let name = ployrix_gateway_config::ruled_header(k);
+                let adds = name.len() < k.len();
+                let name = HeaderName::try_from(name).map_err(|e| e.to_string())?;
+                let value = HeaderValue::try_from(v.as_str()).map_err(|e| e.to_string())?;
+                let rule = match (v.is_empty(), adds) {
+                    (true, _) => HeaderRule::Remove,
+                    (_, false) => HeaderRule::Set(value),
+                    (_, true) => HeaderRule::Add(value),
+                };
+                rules.push((name, rule));
+            }
+            rules.sort_by_key(|(_, r)| matches!(r, HeaderRule::Add(_)));
+            Ok::<Box<[_]>, String>(rules.into())
         };
         // Answers may be the visitor's own.
         let identified = !m.basic_auth.is_empty()
@@ -160,7 +239,7 @@ impl CompiledMiddlewares {
             || m.forward_auth.is_some()
             || m.client_certificate.is_some();
         let order = m.access_order();
-        let mut access = [AccessStep::IpAllowlist; 6];
+        let mut access = [AccessStep::IpAllowlist; AccessStep::CANONICAL.len()];
         access[..order.len()].copy_from_slice(&order);
         Ok(Some(Self {
             access,
@@ -173,22 +252,12 @@ impl CompiledMiddlewares {
                 .map(|c| crate::cors::Policy::compile(c).map(Box::new))
                 .transpose()?,
             countries,
+            asn,
             rate: m
                 .rate_limit
                 .filter(|r| r.key.is_ip())
                 .map(|r| Arc::new(RateLimiter::of(&r))),
-            redirect: m.redirect.as_ref().map(|r| {
-                (
-                    r.to.as_str().into(),
-                    // Validation allows only these four.
-                    match r.code() {
-                        301 => StatusCode::MOVED_PERMANENTLY,
-                        307 => StatusCode::TEMPORARY_REDIRECT,
-                        308 => StatusCode::PERMANENT_REDIRECT,
-                        _ => StatusCode::FOUND,
-                    },
-                )
-            }),
+            redirect: (m.redirect.as_ref()).map(|r| Box::new(Redirect::new(r, &of.path_prefix))),
             auth: (!m.basic_auth.is_empty()).then(|| BasicAuth::new(&m.basic_auth)),
             request_headers: headers(&m.request_headers)?,
             response_headers: headers(&m.response_headers)?,
@@ -254,9 +323,14 @@ impl CompiledMiddlewares {
 
     /// Runs the checks; `Some(response)` ends the request there. On success
     /// the `Authorization` header that carried basic-auth credentials is
-    /// removed.
-    pub async fn check<B>(&self, req: &mut Request<B>, peer: IpAddr) -> Option<Response<Body>> {
-        if let Some(resp) = self.check_sync(req, peer) {
+    /// removed. `host`: the one asked for, normalized.
+    pub async fn check<B>(
+        &self,
+        req: &mut Request<B>,
+        peer: IpAddr,
+        host: &str,
+    ) -> Option<Response<Body>> {
+        if let Some(resp) = self.check_sync(req, peer, host) {
             return Some(resp);
         }
         if self.has_async_checks()
@@ -271,13 +345,14 @@ impl CompiledMiddlewares {
             .then(|| status(StatusCode::SERVICE_UNAVAILABLE))
     }
 
-    /// Synchronous middleware checks (IP lists, GeoIP country filter,
-    /// rate limiter, login guard, redirects, CORS preflight) with zero
+    /// Synchronous middleware checks (IP lists, country and network
+    /// filters, rate limiter, login guard, redirects, CORS preflight) with zero
     /// async state.
     pub(crate) fn check_sync<B>(
         &self,
         req: &mut Request<B>,
         peer: IpAddr,
+        host: &str,
     ) -> Option<Response<Body>> {
         let peer = peer.to_canonical();
         // Browsers follow no redirect of a preflight: it is answered here,
@@ -287,17 +362,22 @@ impl CompiledMiddlewares {
             .as_deref()
             .filter(|_| crate::cors::preflight(req.method(), req.headers()).is_some());
         for step in &self.access[..usize::from(self.access_len)] {
-            let refused = match step {
-                AccessStep::IpDenylist => self.check_deny(peer),
-                AccessStep::IpAllowlist => self.check_allow(peer),
-                AccessStep::Countries => self.check_countries(peer),
-                AccessStep::RateLimit => self.check_rate(peer),
-                AccessStep::LoginGuard => self.check_guard(req, peer),
-                AccessStep::Redirect if preflight.is_some() => None,
-                AccessStep::Redirect => self.check_redirect(req),
+            let (refused, why) = match step {
+                AccessStep::IpDenylist => (self.check_deny(peer), "ip_denylist"),
+                AccessStep::IpAllowlist => (self.check_allow(peer), "ip_allowlist"),
+                AccessStep::Countries => (self.check_countries(peer), "countries"),
+                AccessStep::Asn => (self.check_asn(peer), "asn"),
+                AccessStep::RateLimit => (self.check_rate(peer), "rate_limit"),
+                AccessStep::LoginGuard => (self.check_guard(req, peer), "login_guard"),
+                AccessStep::Redirect if preflight.is_some() => continue,
+                // What the route is there to do, not a refusal.
+                AccessStep::Redirect => match self.check_redirect(req, host) {
+                    Some(resp) => return Some(resp),
+                    None => continue,
+                },
             };
-            if refused.is_some() {
-                return refused;
+            if let Some(resp) = refused {
+                return Some(crate::recent::because(resp, why));
             }
         }
         preflight.map(|p| p.answer(req.headers()))
@@ -327,6 +407,12 @@ impl CompiledMiddlewares {
     }
 
     #[inline]
+    fn check_asn(&self, peer: IpAddr) -> Option<Response<Body>> {
+        let c = self.asn.as_ref()?;
+        (!c.permits(peer)).then(|| status(StatusCode::FORBIDDEN))
+    }
+
+    #[inline]
     fn check_rate(&self, peer: IpAddr) -> Option<Response<Body>> {
         let rate = self.rate.as_ref()?;
         (!rate.allow(peer, Instant::now())).then(|| status(StatusCode::TOO_MANY_REQUESTS))
@@ -334,36 +420,30 @@ impl CompiledMiddlewares {
 
     fn check_guard<B>(&self, req: &Request<B>, peer: IpAddr) -> Option<Response<Body>> {
         let g = self.guard.as_ref()?;
-        if (self.auth.is_some() || g.covers(req.uri().path()))
+        if (self.takes_passwords() || g.covers(req.uri().path()))
             && let Some(left) = g.banned(peer, Instant::now())
         {
-            let mut r = status(StatusCode::TOO_MANY_REQUESTS);
-            r.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from(left.as_secs().max(1)),
-            );
-            return Some(r);
+            return Some(crate::login_guard::refused(left));
         }
         // Every POST to a counted path is an attempt (the answer is no
         // reliable sign of success: applications redirect after failures
         // too). The attempt that reaches the limit still goes through.
         if req.method() == http::Method::POST && g.counts(req.uri().path()) {
-            g.record(peer, false, Instant::now());
+            g.posted(peer, Instant::now());
         }
         None
     }
 
-    fn check_redirect<B>(&self, req: &Request<B>) -> Option<Response<Body>> {
-        let (origin, code) = self.redirect.as_ref()?;
-        let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
-        Some(match HeaderValue::try_from(format!("{origin}{pq}")) {
-            Ok(loc) => {
+    fn check_redirect<B>(&self, req: &Request<B>, host: &str) -> Option<Response<Body>> {
+        let rule = self.redirect.as_ref()?;
+        Some(match rule.answer(req.uri(), host) {
+            Some(loc) => {
                 let mut r = Response::new(empty());
-                *r.status_mut() = *code;
+                *r.status_mut() = rule.code;
                 r.headers_mut().insert(header::LOCATION, loc);
                 r
             }
-            Err(_) => status(StatusCode::BAD_REQUEST),
+            None => status(StatusCode::BAD_REQUEST),
         })
     }
 
@@ -386,18 +466,27 @@ impl CompiledMiddlewares {
         req: &mut Request<B>,
         peer: IpAddr,
     ) -> Option<Response<Body>> {
-        let peer = peer.to_canonical();
+        let watch = self
+            .guard
+            .as_deref()
+            .map(|guard| crate::login_guard::Watch {
+                guard,
+                client: peer.to_canonical(),
+            });
+        let too_many = |wait| {
+            let resp = crate::login_guard::refused(wait);
+            Some(crate::recent::because(resp, "login_guard"))
+        };
         if let Some(auth) = &self.auth {
-            let ok = auth.verify(req.headers().get(header::AUTHORIZATION)).await;
-            // A request without credentials is the browser asking for
-            // them, not a failed login.
-            if let Some(g) = &self.guard
-                && req.headers().contains_key(header::AUTHORIZATION)
+            let ok = match auth
+                .verify(req.headers().get(header::AUTHORIZATION), watch)
+                .await
             {
-                g.record(peer, ok, Instant::now());
-            }
+                Ok(ok) => ok,
+                Err(wait) => return too_many(wait),
+            };
             if !ok {
-                let mut r = status(StatusCode::UNAUTHORIZED);
+                let mut r = crate::proxy::status_for(StatusCode::UNAUTHORIZED, "basic_auth");
                 r.headers_mut().insert(
                     header::WWW_AUTHENTICATE,
                     HeaderValue::from_static("Basic realm=\"restricted\", charset=\"UTF-8\""),
@@ -407,12 +496,22 @@ impl CompiledMiddlewares {
             req.headers_mut().remove(header::AUTHORIZATION);
         }
         #[cfg(feature = "api-gateway")]
-        if let Some(api) = &self.api
-            && let Some(refused) = api.check(req).await
-        {
-            return Some(refused);
+        if let Some(api) = &self.api {
+            return match api.check(req, watch).await {
+                Ok(refused) => refused,
+                Err(wait) => too_many(wait),
+            };
         }
         None
+    }
+
+    /// Whether visitors sign in with a password on every request.
+    fn takes_passwords(&self) -> bool {
+        #[cfg(feature = "api-gateway")]
+        if self.api.as_ref().is_some_and(|a| a.takes_passwords()) {
+            return true;
+        }
+        self.auth.is_some()
     }
 
     /// Whether a request must pass something before it can reach the
@@ -445,9 +544,12 @@ impl CompiledMiddlewares {
             // `proxy::route_tail`.
             cors: _,
             countries: _,
+            asn: _,
             rate: _,
-            redirect: _,
             guard: _,
+            // Such a route forwards nothing; the flat path does not know
+            // the host its answer may need.
+            redirect,
             // Checked by `proxy::route_entry`.
             client_certificate: _,
             // Checked by `check_async`, which waits.
@@ -464,6 +566,9 @@ impl CompiledMiddlewares {
             #[cfg(feature = "api-gateway")]
             api,
         } = self;
+        if redirect.is_some() {
+            return false;
+        }
         #[cfg(feature = "cache")]
         if cache.is_some() {
             return false;
@@ -477,7 +582,7 @@ impl CompiledMiddlewares {
         // The list is the exchange's own, so the two cannot drift apart;
         // `Connection` could name any of them.
         let reframes = request_headers.iter().any(|(name, value)| {
-            value.is_some()
+            *value != HeaderRule::Remove
                 && (crate::http1_upstream::UNSENDABLE.contains(name) || name == header::CONNECTION)
         });
         auth.is_none()
@@ -489,21 +594,30 @@ impl CompiledMiddlewares {
     }
 
     pub fn apply_request_headers(&self, h: &mut HeaderMap) {
-        set_headers(h, &self.request_headers);
+        set_headers(h, &self.request_headers, false);
     }
 
-    pub fn apply_response_headers(&self, h: &mut HeaderMap) {
-        set_headers(h, &self.response_headers);
+    pub fn apply_response_headers<B>(&self, resp: &mut http::Response<B>) {
+        let renews = resp.status() == StatusCode::NOT_MODIFIED;
+        set_headers(resp.headers_mut(), &self.response_headers, renews);
     }
 }
 
-fn set_headers(h: &mut HeaderMap, list: &[(HeaderName, Option<HeaderValue>)]) {
-    for (name, value) in list {
-        match value {
-            Some(v) => {
+/// `renews`: a 304, whose headers take the place of those of the page that
+/// a cache or a browser has. A value added to a header that it does not
+/// have would push out the page's own (`Vary`, a policy); that page got the
+/// value when it was stored.
+fn set_headers(h: &mut HeaderMap, list: &[(HeaderName, HeaderRule)], renews: bool) {
+    for (name, rule) in list {
+        match rule {
+            HeaderRule::Set(v) => {
                 h.insert(name.clone(), v.clone());
             }
-            None => {
+            HeaderRule::Add(_) if renews && !h.contains_key(name) => {}
+            HeaderRule::Add(v) => {
+                h.append(name.clone(), v.clone());
+            }
+            HeaderRule::Remove => {
                 h.remove(name);
             }
         }
@@ -558,7 +672,16 @@ pub(crate) fn limiter_clock(now: Instant) -> u64 {
 #[derive(Debug)]
 pub(crate) struct RateCell {
     gcra: Gcra,
-    tat: Mutex<u64>,
+    state: Mutex<CellState>,
+}
+
+#[cfg(feature = "api-gateway")]
+#[derive(Debug, Default)]
+struct CellState {
+    tat: u64,
+    /// Let through since the last exchange with other gateways.
+    spent: u32,
+    coming: Option<Coming>,
 }
 
 #[cfg(feature = "api-gateway")]
@@ -566,15 +689,49 @@ impl RateCell {
     pub(crate) fn new(average: u32, burst: u32, period: Duration) -> Self {
         Self {
             gcra: Gcra::new(average, burst, period),
-            tat: Mutex::new(0),
+            state: Mutex::default(),
         }
     }
 
     /// `Err(wait)` when the request is over the limit.
     pub(crate) fn check(&self, now: Instant) -> Result<(), Duration> {
         let now = limiter_clock(now);
-        let mut tat = self.tat.lock().unwrap_or_else(|e| e.into_inner());
-        self.gcra.step(&mut tat, now).map_err(Duration::from_nanos)
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut *s;
+        if let Some(c) = &mut s.coming {
+            c.settle(&mut s.tat, now);
+        }
+        self.gcra
+            .step(&mut s.tat, now)
+            .map_err(Duration::from_nanos)?;
+        s.spent = s.spent.saturating_add(1);
+        Ok(())
+    }
+
+    /// Takes in what other gateways let through and gives what was let
+    /// through here since the last time (0 after a silence).
+    pub(crate) fn exchange(&self, others: u32, x: Exchange) -> u32 {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut *s;
+        if let Some(c) = &mut s.coming {
+            c.settle(&mut s.tat, x.now);
+        }
+        s.coming = (others > 0 || s.coming.is_some_and(|c| !c.over())).then(|| {
+            let Gcra {
+                interval,
+                tolerance,
+            } = self.gcra;
+            Coming::more(
+                s.coming.as_ref(),
+                others,
+                interval,
+                tolerance,
+                x.now,
+                x.over,
+            )
+        });
+        let spent = std::mem::take(&mut s.spent);
+        if x.fresh { spent } else { 0 }
     }
 }
 
@@ -599,6 +756,22 @@ impl RateStates {
         self.by_key.retain(keep);
     }
 
+    /// Exchanges every limiter's counts with other gateways: takes
+    /// `incoming` in and adds ours to `out` (at most `max` there); `true`:
+    /// more is left.
+    pub(crate) fn exchange(
+        &self,
+        incoming: &Incoming<'_>,
+        x: Exchange,
+        out: &mut Vec<LetThrough>,
+        max: usize,
+    ) -> bool {
+        let more = self.by_ip.exchange(incoming, x, out, max);
+        #[cfg(feature = "api-gateway")]
+        let more = self.by_key.exchange(incoming, x, out, max) | more;
+        more
+    }
+
     /// Routes with buckets kept now.
     #[cfg(test)]
     pub(crate) fn routes(&self) -> usize {
@@ -621,7 +794,28 @@ impl<K> Default for Kept<K> {
     }
 }
 
-impl<K: std::hash::Hash + Eq> Kept<K> {
+impl<K: LimitKey> Kept<K> {
+    fn exchange(
+        &self,
+        incoming: &Incoming<'_>,
+        x: Exchange,
+        out: &mut Vec<LetThrough>,
+        max: usize,
+    ) -> bool {
+        // Off the map before any limiter is locked: a change of the
+        // configuration waits for the map.
+        let limiters: Vec<_> = match self.0.lock() {
+            Ok(m) => m.iter().map(|(k, (_, l))| (k.clone(), l.clone())).collect(),
+            Err(_) => return false,
+        };
+        let mut more = false;
+        for (name, limiter) in limiters {
+            let theirs = incoming.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+            more |= limiter.exchange(&name, theirs, x, out, max);
+        }
+        more
+    }
+
     /// The limiter of `key`: the one kept when it was made for the same
     /// settings, else a new one (which replaces it).
     fn get(&self, key: &str, limit: &ployrix_gateway_config::RateLimit) -> Arc<RateLimiter<K>> {
@@ -662,6 +856,11 @@ pub(crate) struct RateLimiter<K = IpAddr> {
     /// For keys that arrive while the table is full: empty until the
     /// first such key, then [`OVERFLOW_BUCKETS`] long.
     overflow: Mutex<Vec<u64>>,
+    /// Until when (limiter clock) requests let through are remembered for
+    /// other gateways, and theirs count here: past, when there are none.
+    shared_until: std::sync::atomic::AtomicU64,
+    /// Locked after `clients`.
+    share: Mutex<Share<K>>,
     /// Picks a key's overflow bucket.
     overflow_hash: std::collections::hash_map::RandomState,
     /// When a full table was last swept (limiter clock): at most once a
@@ -674,12 +873,14 @@ pub(crate) struct RateLimiter<K = IpAddr> {
 /// host can use a whole /64).
 use crate::limits::client_key;
 
-impl<K: std::hash::Hash + Eq> RateLimiter<K> {
+impl<K: LimitKey> RateLimiter<K> {
     pub(crate) fn new(average: u32, burst: u32, period: Duration) -> Self {
         Self {
             gcra: Gcra::new(average, burst, period),
             clients: Mutex::new(HashMap::new()),
             overflow: Mutex::new(Vec::new()),
+            shared_until: std::sync::atomic::AtomicU64::new(0),
+            share: Mutex::default(),
             overflow_hash: std::collections::hash_map::RandomState::new(),
             last_sweep: std::sync::atomic::AtomicU64::new(0),
         }
@@ -701,8 +902,9 @@ impl<K: std::hash::Hash + Eq> RateLimiter<K> {
         let Ok(mut clients) = self.clients.lock() else {
             return Ok(());
         };
+        let shared = self.shared_until.load(std::sync::atomic::Ordering::Relaxed) > now;
         if let Some(tat) = clients.get_mut(&key) {
-            return self.gcra.step(tat, now).map_err(wait);
+            return self.step(&key, tat, now, shared).map_err(wait);
         }
         let last = self.last_sweep.load(std::sync::atomic::Ordering::Relaxed);
         if clients.len() >= MAX_RATE_CLIENTS && now.saturating_sub(last) >= 1_000_000_000 {
@@ -727,9 +929,55 @@ impl<K: std::hash::Hash + Eq> RateLimiter<K> {
                 .unwrap_or(Ok(()));
         }
         let mut tat = 0;
-        let ok = self.gcra.step(&mut tat, now);
+        let ok = self.step(&key, &mut tat, now, shared);
         clients.insert(key, tat);
         ok.map_err(wait)
+    }
+
+    /// Decides on a key's bucket, with what other gateways let through
+    /// when there are any.
+    fn step(&self, key: &K, tat: &mut u64, now: u64, shared: bool) -> Result<(), u64> {
+        if !shared {
+            return self.gcra.step(tat, now);
+        }
+        let mut share = self.share.lock().unwrap_or_else(|e| e.into_inner());
+        share.settle(key, tat, now);
+        self.gcra.step(tat, now)?;
+        share.spend(key, MAX_RATE_CLIENTS);
+        Ok(())
+    }
+
+    fn exchange(
+        &self,
+        name: &str,
+        incoming: &[(&str, u32)],
+        x: Exchange,
+        out: &mut Vec<LetThrough>,
+        max: usize,
+    ) -> bool {
+        let alone = u64::try_from(ALONE_AFTER.as_nanos()).unwrap_or(u64::MAX);
+        self.shared_until.store(
+            x.now.saturating_add(alone),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let mut share = self.share.lock().unwrap_or_else(|e| e.into_inner());
+        share.settle_all(&mut clients, x.now, MAX_RATE_CLIENTS);
+        drop(clients);
+        let Gcra {
+            interval,
+            tolerance,
+        } = self.gcra;
+        share.exchange(
+            name,
+            incoming,
+            interval,
+            tolerance,
+            MAX_RATE_CLIENTS,
+            x,
+            out,
+            max,
+        )
     }
 
     #[cfg(test)]
@@ -749,8 +997,12 @@ struct BasicAuth {
     users: HashMap<Box<str>, Arc<str>>,
     /// The users' hashes again: what an unknown name is checked against.
     decoys: Box<[Arc<str>]>,
-    /// SHA-256 of a verified `user:password` with its hash → expiry.
+    /// HMAC of a verified `user:password` with its hash → expiry.
     cache: Mutex<HashMap<[u8; 32], Instant>>,
+    /// The HMAC's key, new for each list: what the cache holds is worth
+    /// nothing to somebody who reads it but not the key. `None` without
+    /// random numbers: nothing is cached then.
+    cache_key: Option<ring::hmac::Key>,
 }
 
 /// Longest wait for a verification slot.
@@ -776,6 +1028,11 @@ impl BasicAuth {
             decoys: decoys.into(),
             users,
             cache: Mutex::new(HashMap::new()),
+            cache_key: ring::hmac::Key::generate(
+                ring::hmac::HMAC_SHA256,
+                &ring::rand::SystemRandom::new(),
+            )
+            .ok(),
         }
     }
 
@@ -800,40 +1057,74 @@ impl BasicAuth {
         self.decoys.get(usize::try_from(at).ok()?).cloned()
     }
 
-    async fn verify(&self, header: Option<&HeaderValue>) -> bool {
+    /// Whether the header has the name and password of a user. `Err`: the
+    /// client `watch` counts for has tried too often, for so long.
+    async fn verify(
+        &self,
+        header: Option<&HeaderValue>,
+        watch: Option<crate::login_guard::Watch<'_>>,
+    ) -> Result<bool, std::time::Duration> {
         let Some((user, password)) = header.and_then(|h| decode_basic(h.as_bytes())) else {
-            return false;
+            return Ok(false);
         };
         let known = self.users.get(user.as_str()).cloned();
         let Some(hash) = known.clone().or_else(|| self.decoy(&user)) else {
-            return false;
+            return Ok(false);
         };
-        let key = cache_key(&user, &password, &hash);
-        let now = Instant::now();
-        if known.is_some()
-            && self
-                .cache
-                .lock()
-                .is_ok_and(|c| c.get(&key).is_some_and(|exp| *exp > now))
-        {
-            return true;
+        let key = self
+            .cache_key
+            .as_ref()
+            .map(|k| cache_key(k, &user, &password, &hash));
+        let remembered = || {
+            known.is_some()
+                && key.as_ref().is_some_and(|key| {
+                    let now = Instant::now();
+                    self.cache
+                        .lock()
+                        .is_ok_and(|c| c.get(key).is_some_and(|exp| *exp > now))
+                })
+        };
+        if remembered() {
+            return Ok(true);
+        }
+        let attempt = match watch {
+            Some(w) => Some(w.attempt(&user, (&password, &hash)).await?),
+            None => None,
+        };
+        // Others with the same password may have been waited for.
+        if attempt.is_some() && remembered() {
+            return Ok(true);
+        }
+        // Known to be wrong: that costs no more work.
+        if attempt.as_ref().is_some_and(|a| a.repeated()) {
+            return Ok(false);
         }
         // A flood of wrong passwords must not queue genuine sign-ins
         // forever: past this wait the request is refused.
         let Ok(Ok(permit)) =
             tokio::time::timeout(BCRYPT_WAIT, bcrypt_slots().clone().acquire_owned()).await
         else {
-            return false;
+            return Ok(false);
         };
         let check = hash.clone();
+        let is_user = known.is_some();
+        // Counted where it is checked: a client that has gone tried too.
         let ok = tokio::task::spawn_blocking(move || {
+            use crate::login_guard::Outcome;
             let _permit = permit;
-            bcrypt::verify(password.as_bytes(), &check).unwrap_or(false)
+            let ok = bcrypt::verify(password.as_bytes(), &check).unwrap_or(false) && is_user;
+            if let Some(a) = attempt {
+                a.end(if ok { Outcome::Right } else { Outcome::Wrong });
+            }
+            ok
         })
         .await
         .unwrap_or(false);
-        let ok = ok && known.is_some();
-        if ok && let Ok(mut c) = self.cache.lock() {
+        let now = Instant::now();
+        if ok
+            && let Some(key) = key
+            && let Ok(mut c) = self.cache.lock()
+        {
             if c.len() >= MAX_AUTH_CACHE {
                 c.retain(|_, exp| *exp > now);
                 if c.len() >= MAX_AUTH_CACHE {
@@ -842,23 +1133,23 @@ impl BasicAuth {
             }
             c.insert(key, now + AUTH_CACHE_TTL);
         }
-        ok
+        Ok(ok)
     }
 }
 
-fn cache_key(user: &str, password: &str, hash: &str) -> [u8; 32] {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+fn cache_key(key: &ring::hmac::Key, user: &str, password: &str, hash: &str) -> [u8; 32] {
+    let mut ctx = ring::hmac::Context::with_key(key);
     for part in [user, password, hash] {
         ctx.update(&(part.len() as u64).to_be_bytes());
         ctx.update(part.as_bytes());
     }
     let mut out = [0u8; 32];
-    out.copy_from_slice(ctx.finish().as_ref());
+    out.copy_from_slice(ctx.sign().as_ref());
     out
 }
 
 /// `Basic <base64(user:password)>` → (user, password).
-fn decode_basic(value: &[u8]) -> Option<(String, String)> {
+pub(crate) fn decode_basic(value: &[u8]) -> Option<(String, String)> {
     let (scheme, rest) = value.split_at_checked(6)?;
     if !scheme.eq_ignore_ascii_case(b"basic ") {
         return None;
@@ -870,7 +1161,8 @@ fn decode_basic(value: &[u8]) -> Option<(String, String)> {
 }
 
 /// Standard base64 with padding; `None` on anything else. Inputs are capped
-/// at 4 KiB.
+/// at 4 KiB. (By hand because the `base64` crate is part of some features
+/// only; a test holds the two against each other.)
 fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     if input.is_empty() || !input.len().is_multiple_of(4) || input.len() > 4096 {
         return None;
@@ -964,12 +1256,77 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_keeps_or_changes_host_and_path() {
+        let go = |to: &str, path: serde_json::Value, uri: &str, host: &str| {
+            let r = serde_json::json!({"to": to, "path": path});
+            let r = serde_json::from_value(r).expect("a redirect");
+            let to = Redirect::new(&r, "/old").answer(&uri.parse().expect("uri"), host);
+            to.map(|v| v.to_str().expect("text").to_owned())
+        };
+        let same = serde_json::Value::Null;
+        let page = serde_json::json!({"type": "replace", "path": "/new"});
+        let moved = serde_json::json!({"type": "replace_prefix", "with": "/new"});
+        let cut = serde_json::json!({"type": "replace_prefix", "with": "/"});
+        for (to, path, uri, host, want) in [
+            (
+                "https://b.test",
+                &same,
+                "/old/x?a=1",
+                "a.test",
+                "https://b.test/old/x?a=1",
+            ),
+            (
+                "http://{host}:8080",
+                &same,
+                "/old",
+                "a.test",
+                "http://a.test:8080/old",
+            ),
+            ("https://{host}", &same, "/", "[::1]", "https://[::1]/"),
+            (
+                "https://{host}",
+                &page,
+                "/old/x?a=1",
+                "a.test",
+                "https://a.test/new?a=1",
+            ),
+            (
+                "https://b.test:1",
+                &moved,
+                "/old/x?a=1",
+                "a.test",
+                "https://b.test:1/new/x?a=1",
+            ),
+            (
+                "https://{host}",
+                &moved,
+                "/old",
+                "a.test",
+                "https://a.test/new",
+            ),
+            // Whatever is left of the path is never read as a host.
+            (
+                "https://{host}",
+                &cut,
+                "/old//evil.test/x",
+                "a.test",
+                "https://a.test/evil.test/x",
+            ),
+            ("https://{host}", &cut, "/old", "a.test", "https://a.test/"),
+        ] {
+            let got = go(to, path.clone(), uri, host);
+            assert_eq!(got.as_deref(), Some(want), "{to} {path} {uri}");
+        }
+        assert_eq!(go("https://{host}", same, "/", ""), None);
+    }
+
+    #[test]
     fn mapped_allow_entries_are_their_ipv4_range_never_everything() {
         let m = Middlewares {
             ip_allowlist: vec!["::ffff:203.0.113.5".into(), "::ffff:10.0.0.0/104".into()],
             ..Middlewares::default()
         };
-        let c = CompiledMiddlewares::compile(&m, None, None, None, None, "r", "t")
+        let c = CompiledMiddlewares::compile(&m, None, None, None, None, &a_route("r"))
             .expect("compiles")
             .expect("some");
         let allowed = |a: &str| {
@@ -1065,18 +1422,19 @@ mod tests {
             rate_limit: Some(limit),
             ..Middlewares::default()
         };
-        let compiled =
-            |limit: &RateLimit, route: &str, keep: &mut std::collections::HashSet<String>| {
-                let m = Middlewares {
-                    rate_limit: Some(*limit),
-                    ..m.clone()
-                };
-                let mut c = CompiledMiddlewares::compile(&m, None, None, None, None, route, "t")
-                    .expect("compiles")
-                    .expect("some");
-                c.keep_rate_state(&states, "t", route, limit, keep);
-                c
+        let compiled = |limit: &RateLimit,
+                        route: &str,
+                        keep: &mut std::collections::HashSet<String>| {
+            let m = Middlewares {
+                rate_limit: Some(*limit),
+                ..m.clone()
             };
+            let mut c = CompiledMiddlewares::compile(&m, None, None, None, None, &a_route(route))
+                .expect("compiles")
+                .expect("some");
+            c.keep_rate_state(&states, "t", route, limit, keep);
+            c
+        };
         let peer: IpAddr = "192.0.2.7".parse().unwrap();
         let mut keep = std::collections::HashSet::new();
         assert!(compiled(&limit, "r", &mut keep).check_rate(peer).is_none());
@@ -1120,6 +1478,40 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        /// The decoder here and the `base64` crate read the same.
+        #[test]
+        fn base64_is_read_as_the_crate_reads_it(
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..80),
+            text in "[A-Za-z0-9+/=_ -]{1,24}",
+        ) {
+            use base64::Engine as _;
+            use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+            // Bits after the last byte are let go, as clients send them.
+            let theirs = GeneralPurpose::new(
+                &base64::alphabet::STANDARD,
+                GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+            );
+            let encoded = theirs.encode(&bytes);
+            proptest::prop_assert_eq!(base64_decode(encoded.as_bytes()), Some(bytes));
+            proptest::prop_assert_eq!(base64_decode(text.as_bytes()), theirs.decode(&text).ok());
+        }
+    }
+
+    /// What is remembered of a sign-in differs with every list, so it
+    /// cannot be looked up in a table made beforehand.
+    #[test]
+    fn remembered_sign_ins_are_keyed() {
+        let one = BasicAuth::new(&[]);
+        let two = BasicAuth::new(&[]);
+        let of = |a: &BasicAuth, p: &str| {
+            cache_key(a.cache_key.as_ref().expect("random numbers"), "ops", p, "h")
+        };
+        assert_eq!(of(&one, "s3cret"), of(&one, "s3cret"));
+        assert_ne!(of(&one, "s3cret"), of(&one, "s3cret2"));
+        assert_ne!(of(&one, "s3cret"), of(&two, "s3cret"));
+    }
+
     #[tokio::test]
     async fn bcrypt_users_are_verified_and_cached() {
         let hash = bcrypt::hash("s3cret", 4).unwrap();
@@ -1129,13 +1521,26 @@ mod tests {
         }]);
         let hv = |s: &str| HeaderValue::try_from(s).unwrap();
         // ops:s3cret
-        assert!(auth.verify(Some(&hv("Basic b3BzOnMzY3JldA=="))).await);
+        assert_eq!(
+            auth.verify(Some(&hv("Basic b3BzOnMzY3JldA==")), None).await,
+            Ok(true)
+        );
         assert_eq!(auth.cache.lock().unwrap().len(), 1);
-        assert!(auth.verify(Some(&hv("Basic b3BzOnMzY3JldA=="))).await);
+        assert_eq!(
+            auth.verify(Some(&hv("Basic b3BzOnMzY3JldA==")), None).await,
+            Ok(true)
+        );
         // ops:wrong, nobody:s3cret, none
-        assert!(!auth.verify(Some(&hv("Basic b3BzOndyb25n"))).await);
-        assert!(!auth.verify(Some(&hv("Basic bm9ib2R5OnMzY3JldA=="))).await);
-        assert!(!auth.verify(None).await);
+        assert_eq!(
+            auth.verify(Some(&hv("Basic b3BzOndyb25n")), None).await,
+            Ok(false)
+        );
+        assert_eq!(
+            auth.verify(Some(&hv("Basic bm9ib2R5OnMzY3JldA==")), None)
+                .await,
+            Ok(false)
+        );
+        assert_eq!(auth.verify(None, None).await, Ok(false));
     }
 
     /// An unknown name is checked against a hash of the cost the users'
@@ -1161,7 +1566,92 @@ mod tests {
         assert_eq!(seen.len(), 2);
         // nobody:s3cret
         let hv = HeaderValue::from_static("Basic bm9ib2R5OnMzY3JldA==");
-        assert!(!auth.verify(Some(&hv)).await);
+        assert_eq!(auth.verify(Some(&hv), None).await, Ok(false));
         assert!(auth.cache.lock().expect("lock").is_empty());
+    }
+
+    /// `n` gateways that share a limit, each with a client's requests of
+    /// `rate` per second, for `secs`; exchanged every second. Returns what
+    /// passed in all.
+    fn passed(limit: (u32, u32, u64), n: usize, rate: u64, secs: u64, share: bool) -> u64 {
+        let (average, burst, period) = limit;
+        let made = || RateLimiter::<IpAddr>::new(average, burst, Duration::from_secs(period));
+        let gateways: Vec<_> = (0..n).map(|_| made()).collect();
+        let key = IpAddr::from([192, 0, 2, 1]);
+        let start = Instant::now() + Duration::from_secs(3_600);
+        let mut told: Vec<u32> = vec![0; n];
+        let mut passed = 0;
+        for tick in 0..secs * 1_000 {
+            let now = start + Duration::from_millis(tick);
+            if share && tick % 1_000 == 0 {
+                let text = key.to_string();
+                for (i, g) in gateways.iter().enumerate() {
+                    let theirs = [(text.as_str(), std::mem::take(&mut told[i]))];
+                    let mut out = Vec::new();
+                    let x = Exchange {
+                        now: limiter_clock(now),
+                        over: 1_000_000_000,
+                        fresh: tick > 0,
+                    };
+                    g.exchange("r", &theirs, x, &mut out, 100);
+                    for l in out {
+                        for (j, t) in told.iter_mut().enumerate() {
+                            *t += if i == j { 0 } else { l.2 };
+                        }
+                    }
+                }
+            }
+            // Spread over the gateways in turn, at an even pace.
+            let all = rate * n as u64;
+            let due = |t: u64| t * all / 1_000;
+            for r in due(tick)..due(tick + 1) {
+                let g = &gateways[usize::try_from(r).unwrap() % n];
+                passed += u64::from(g.check(key, now).is_ok());
+            }
+        }
+        passed
+    }
+
+    #[test]
+    fn a_limit_shared_by_gateways_holds_over_all_of_them() {
+        // 100 a second, burst 20, three gateways that get 100 each.
+        let alone = passed((100, 20, 1), 3, 100, 30, false);
+        assert!(alone > 8_900, "{alone}");
+        let shared = passed((100, 20, 1), 3, 100, 30, true);
+        assert!((2_800..=3_400).contains(&shared), "{shared}");
+        // A client below the limit is never refused: 99 in all.
+        assert_eq!(passed((100, 20, 1), 3, 33, 30, true), 33 * 3 * 30);
+        // A slow limit (6 a minute, all at once if need be): four minutes
+        // of one request a second and gateway.
+        let shared = passed((6, 6, 60), 3, 1, 240, true);
+        assert!((24..=36).contains(&shared), "{shared}");
+        let alone = passed((6, 6, 60), 3, 1, 240, false);
+        assert!(alone > 80, "{alone}");
+        // One gateway that is told nothing decides as before.
+        assert_eq!(
+            passed((100, 20, 1), 1, 150, 10, true),
+            passed((100, 20, 1), 1, 150, 10, false)
+        );
+    }
+
+    #[cfg(feature = "api-gateway")]
+    #[test]
+    fn a_consumers_own_limit_counts_other_gateways_too() {
+        let cell = RateCell::new(10, 5, Duration::from_secs(10));
+        let start = Instant::now() + Duration::from_secs(3_600);
+        let at = |s: u64| start + Duration::from_secs(s);
+        let x = |s: u64, fresh: bool| Exchange {
+            now: limiter_clock(at(s)),
+            over: 1_000_000_000,
+            fresh,
+        };
+        assert!(cell.check(at(0)).is_ok());
+        assert_eq!(cell.exchange(4, x(0, true)), 1);
+        assert_eq!(cell.exchange(0, x(0, true)), 0);
+        // Its own request and the others' four fill the bucket.
+        assert!(cell.check(at(1)).is_ok(), "one second's worth is free");
+        assert!(cell.check(at(1)).is_err());
+        // Told after a silence: not at all.
+        assert_eq!(cell.exchange(0, x(20, false)), 0);
     }
 }

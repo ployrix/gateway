@@ -48,6 +48,9 @@ pub struct Token {
 pub struct Facts {
     pub now: i64,
     pub public_url: String,
+    /// The panel's host name, when applications behind the gateway answer
+    /// at it too ([`crate::guard::shares_its_host`]).
+    pub shares_its_host: Option<String>,
     pub allow_networks: usize,
     pub proxy_socket: bool,
     /// Whether a TCP listener serves the API (`--listen off`: none).
@@ -59,8 +62,8 @@ pub struct Facts {
     pub root_socket: bool,
     pub browse_roots: usize,
     pub control: Endpoint,
-    /// Whether the reader is an owner: only then are paths of this machine
-    /// (the control socket) written out.
+    /// Whether the reader is an owner: only then are paths and addresses of
+    /// this machine (the control socket) written out.
     pub show_paths: bool,
     pub users: Vec<User>,
     pub tokens: Vec<Token>,
@@ -205,12 +208,29 @@ pub fn assess(f: &Facts) -> Vec<Check> {
         match &f.control {
             Endpoint::Unix(p) if f.show_paths => format!("Unix socket {}", p.display()),
             Endpoint::Unix(_) => "Unix socket".to_owned(),
-            Endpoint::Tcp(a) => format!("{a} (loopback), bearer token from a 0600 file"),
+            Endpoint::Tcp(a) if f.show_paths => {
+                format!("{a} (loopback), bearer token from a 0600 file")
+            }
+            Endpoint::Tcp(_) => "loopback, bearer token from a 0600 file".to_owned(),
             Endpoint::Remote(..) => format!("{} (mutual TLS 1.3), bearer token sealed", f.control),
         },
         None,
         None,
     );
+    if let Some(host) = &f.shares_its_host {
+        push(
+            "PNL-005",
+            Level::Recommendation,
+            "The panel shares its host name with applications",
+            format!(
+                "routes for {host} lead to applications as well; browsers send the panel's cookie to every port of a host name, so whoever runs one of them can take over the session of a signed-in visitor"
+            ),
+            Some(
+                "Give the panel a host name of its own, or a route of its own (tenant \"system\") that names its host.",
+            ),
+            None,
+        );
+    }
 
     // Accounts.
     let active: Vec<&User> = f.users.iter().filter(|u| !u.disabled).collect();
@@ -470,6 +490,7 @@ mod tests {
         Facts {
             now: 100 * DAY,
             public_url: "https://admin.example.com".into(),
+            shares_its_host: None,
             allow_networks: 1,
             proxy_socket: false,
             tcp: true,

@@ -194,6 +194,19 @@ async fn uploaded_releases_are_served_switched_rolled_back_and_protected() {
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let (s, v, _) = op.call(Method::DELETE, "/api/v1/sites/blog", None).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    // Nor while the gateway cannot say what it serves.
+    let token = env.state.gateway.token_file();
+    let aside = token.with_extension("aside");
+    std::fs::rename(token, &aside).expect("token");
+    for path in [
+        format!("/api/v1/sites/blog/releases/{id1}"),
+        "/api/v1/sites/blog".into(),
+    ] {
+        let (s, v, _) = op.call(Method::DELETE, &path, None).await;
+        assert!(s.is_server_error(), "{path}: {s} {v}");
+    }
+    std::fs::rename(&aside, token).expect("token");
+    assert!(Path::new(&root1).join("index.html").exists());
     let (s, _, _) = op
         .call(
             Method::DELETE,

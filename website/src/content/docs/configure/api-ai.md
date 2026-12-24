@@ -109,18 +109,92 @@ Key fields: `id` (16 hex), `hash` (`sha256:` and 64 hex), `scopes` (at most 32),
 - **JWT** (`jwt` middleware with `jwt_providers`): the caller sends a signed token from your identity provider. The gateway checks the signature with the provider's public keys (JWKS), the issuer, the audience and the expiry. Only asymmetric algorithms are accepted (`RS256` by default; no HMAC, no `none`).
 - **Token introspection** (`introspection`): the gateway asks an identity provider whether a token is active.
 - **OpenID Connect** (`oidc`): the gateway signs in browser users through your identity provider.
+- **LDAP** (`ldap`): visitors use the name and password of your own directory.
 - **Quotas per route** (`quota`): counted per caller on that route.
 
-A route may use only one of `api_key`, `jwt`, `introspection` and `oidc`, and not together with `basic_auth` or `cache`. The action must be `forward` or `php`. Fields and examples: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#11b-api_gateway).
+A route may use only one of `api_key`, `jwt`, `introspection`, `oidc` and `ldap`, and not together with `basic_auth` or `cache`. The action must be `forward` or `php`. Fields and examples: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#11b-api_gateway).
+
+### Sign visitors in through your identity provider
+
+With `oidc`, a visitor without a session is sent to your provider (Keycloak, Microsoft Entra ID, Google, Okta, Auth0, Authentik or another one that speaks OpenID Connect) and comes back signed in. Your application needs no code for it. In the panel: **API Gateway → Identity providers → OIDC clients**, then choose the client on the route.
+
+```yaml
+api_gateway:
+  oidc_clients:
+    - id: staff
+      issuer: https://login.example.com/realms/main
+      client_id: gateway
+      client_secret_file: /srv/ployrix-gateway/secrets/oidc-secret
+      scopes: [openid, email]
+      groups_claim: groups
+      post_logout_path: /bye
+routes:
+  - id: intranet
+    hosts: [intranet.example.com]
+    listeners: [websecure]
+    middlewares:
+      oidc:
+        client: staff
+        groups: [staff, admins]
+        email_header: X-User-Email
+        groups_header: X-User-Groups
+    action: {type: forward, upstream: intranet}
+```
+
+At the provider, register `https://intranet.example.com/_oidc/callback` as the redirect address. If you set `post_logout_path`, register `https://intranet.example.com/bye` as the address after a logout too.
+
+- **Groups:** a user in none of the listed groups gets `403`. Names must match exactly; Keycloak writes group paths with a leading `/`. Keycloak roles are under `realm_access.roles`: put that in `groups_claim`. The provider must put the groups into the ID token.
+- **Users who leave:** the gateway asks the provider again while a session lasts, at least every hour, if the provider gives it a refresh token. Entra ID, Okta, Auth0 and Authentik do so when `scopes` has `offline_access`. Without a refresh token, a disabled user keeps the session until `session_seconds` (8 hours) end.
+- **Logout:** `<form method="post" action="/_oidc/logout"><button>Log out</button></form>` ends the session here and at the provider.
+- **Several gateways or a restart:** sessions are in one gateway's memory. On another node the browser goes to the provider and, as it is still signed in there, comes straight back. A form sent to a node that does not know the session gets `401`, so let the load balancer keep a visitor on one node.
+
+### Let visitors in with the password of your directory
+
+With `ldap`, the browser asks for a name and a password and the gateway checks them in your directory (OpenLDAP, Active Directory and others; it has been tried with OpenLDAP so far). In the panel: **API Gateway → Identity providers → LDAP directories**, then choose the directory on the route.
+
+```yaml
+api_gateway:
+  ldap_directories:
+    - id: corp
+      urls: ["ldaps://dc1.example.com", "ldaps://dc2.example.com"]
+      bind_dn: cn=gateway,ou=services,dc=example,dc=com
+      bind_password_file: /srv/ployrix-gateway/secrets/ldap-password
+      base_dn: ou=people,dc=example,dc=com
+routes:
+  - id: wiki
+    hosts: [wiki.example.com]
+    listeners: [websecure]
+    middlewares:
+      ldap:
+        directory: corp
+        groups: [ops]
+        user_header: X-User
+        email_header: X-User-Email
+    action: {type: forward, upstream: wiki}
+```
+
+For Active Directory add two lines to the directory, or press **Fill in for Active Directory**:
+
+```yaml
+      user_filter: (sAMAccountName={user})
+      user_attribute: sAMAccountName
+```
+
+- **Without an account:** `user_dn: "{user}@corp.example.com"` instead of `bind_dn` and its password tries the visitor's own name and password directly.
+- **Encryption:** use `ldaps://`, or `ldap://`, which the gateway encrypts with StartTLS first. With a CA of your own, name it in `ca_bundle`. The server needs a certificate issued by that CA; the CA's own certificate does not work.
+- **Groups:** `ops` means any group of that name. If different parts of your directory have groups of the same name, write the whole entry: `cn=ops,ou=groups,dc=example,dc=com`. A directory that does not keep the groups with the user (OpenLDAP without the `memberof` overlay) needs `group_base_dn`.
+- **Wrong passwords:** after ten in five minutes the address is refused for fifteen, on every route that uses the directory. Change the numbers with `login_guard`.
+- **Users who leave:** a right password is remembered for `cache_seconds` (60). A disabled user can get in that much longer.
 
 ### Answers
 
 | Answer | Meaning |
 |---|---|
 | `401` with `WWW-Authenticate: Bearer realm="api"` | No key, or a wrong, expired or revoked one. |
-| `403` | The key is valid but lacks a required scope, or the consumer is disabled. |
+| `401` with `WWW-Authenticate: Basic realm="restricted"` | No name and password, or wrong ones (`ldap`). |
+| `403` | The key is valid but lacks a required scope, the user is in none of the route's groups, or the consumer is disabled. |
 | `429` | A rate limit or quota is used up. |
-| `503` with `Retry-After: 30` | JWT keys or the introspection endpoint are not available. |
+| `503` with `Retry-After: 30` | JWT keys, the introspection endpoint or the LDAP directory are not available. |
 
 A refused request never reaches your application.
 
@@ -223,7 +297,7 @@ Prompts and answers are never stored or logged. Each call writes one log line wi
 
 | Symptom | Likely cause |
 |---|---|
-| The document is refused: the `ai` action needs API authentication | Add `"api_key": {}` (or `jwt`, `introspection`, `oidc`) to the route's middlewares. |
+| The document is refused: the `ai` action needs API authentication | Add `"api_key": {}` (or `jwt`, `introspection`, `oidc`, `ldap`) to the route's middlewares. |
 | `ai_gateway.providers[0].ca_bundle: system roots: ... No CA certificates were loaded` | The machine has no CA certificates (a bare container). Install them, or set `ca_bundle` for the provider. |
 | `401` with a key that looks right | The hash was made from something other than the whole key (`pgk_<id>_<secret>`), or the id does not match. |
 | `502` `provider_unreachable` | The provider's address, key or network. Check `allow_private_addresses` for local ones. |

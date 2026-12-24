@@ -2347,6 +2347,58 @@ fn gives_cert_files(a: &Answers) -> bool {
     matches!(&a.tls, Some(Tls::Files { cert, key }) if !(cert == plan::PANEL_CERT && key == plan::PANEL_KEY))
 }
 
+/// Longest certificate or key file the answers may name.
+const MAX_GIVEN_PEM: u64 = 1024 * 1024;
+
+/// The panel's certificate and key from the files the answers name. Root
+/// reads them, wherever they are, and the copy of the certificate may be
+/// read by everybody: so nothing is copied that is not what it is said to
+/// be (a link to another file of root's, or a file that holds the key too).
+fn given_certificate(cert: &str, key: &str) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), String> {
+    let has = |b: &[u8], what: &str| b.windows(what.len()).any(|w| w == what.as_bytes());
+    let mut c = given_file(cert)?;
+    if !has(&c, "-----BEGIN CERTIFICATE-----") {
+        return Err(format!("{cert} holds no certificate in PEM form"));
+    }
+    if has(&c, "PRIVATE KEY-----") {
+        return Err(format!(
+            "{cert} holds a private key too; its copy can be read by every user of this server: give a file with the certificates alone"
+        ));
+    }
+    let k = given_file(key)?;
+    if !has(&k, "PRIVATE KEY-----") {
+        return Err(format!("{key} holds no private key in PEM form"));
+    }
+    Ok((std::mem::take(&mut *c), k))
+}
+
+/// A regular file of at most [`MAX_GIVEN_PEM`] bytes. Links are followed
+/// (Let's Encrypt's own `live` folder is made of them); a pipe or a device
+/// is not waited for.
+fn given_file(path: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    use std::io::Read as _;
+    let at = |e: std::io::Error| format!("{path}: {e}");
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let f = o.open(path).map_err(at)?;
+    if !f.metadata().map_err(at)?.is_file() {
+        return Err(format!("{path} is not a regular file"));
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(16 * 1024));
+    f.take(MAX_GIVEN_PEM + 1)
+        .read_to_end(&mut out)
+        .map_err(at)?;
+    if out.len() as u64 > MAX_GIVEN_PEM {
+        return Err(format!("{path} is larger than {MAX_GIVEN_PEM} bytes"));
+    }
+    Ok(out)
+}
+
 /// `--fresh` adopts nothing a plain uninstall kept: the panel's certificate
 /// files there are left as they are and unused (answers that give files
 /// replace them), and the operator is told so.
@@ -2948,8 +3000,7 @@ async fn steps<H: Health>(
         && (gives_cert_files(a) || kept.panel_tls.is_empty())
     {
         progress("Copying the panel's certificate");
-        let c = std::fs::read(cert).map_err(|e| format!("{cert}: {e}"))?;
-        let k = Zeroizing::new(std::fs::read(key).map_err(|e| format!("{key}: {e}"))?);
+        let (c, k) = given_certificate(cert, key)?;
         tx.write(&format!("{}/admin-panel.crt", plan::TLS_DIR), &c, 0o644)?;
         tx.write(&format!("{}/admin-panel.key", plan::TLS_DIR), &k, 0o600)?;
         owned_whole(
@@ -4272,6 +4323,62 @@ mod bundle_tests {
                 .contains("-linux-")
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod given_certificate_tests {
+    use super::*;
+
+    /// What the answers name as certificate and key is read as root, and
+    /// the certificate's copy is for everybody to read: only a certificate
+    /// becomes one.
+    #[test]
+    fn only_a_certificate_is_copied_as_one() {
+        let dir = std::env::temp_dir().join(format!("pgw-given-pem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let put = |name: &str, what: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, what).expect("file");
+            p.display().to_string()
+        };
+        let cert = put("cert.pem", "-----BEGIN CERTIFICATE-----\nAA\n");
+        let key = put("key.pem", "-----BEGIN PRIVATE KEY-----\nAA\n");
+        let both = put(
+            "both.pem",
+            "-----BEGIN CERTIFICATE-----\nAA\n-----BEGIN EC PRIVATE KEY-----\nBB\n",
+        );
+        let other = put("shadow", "root:secret:1:0:::::\n");
+        let big = put("big.pem", &"-----BEGIN CERTIFICATE-----\n".repeat(40_000));
+        let (c, k) = given_certificate(&cert, &key).expect("a pair");
+        assert!(c.starts_with(b"-----BEGIN CERT") && k.starts_with(b"-----BEGIN PRIV"));
+        for (c, k, why) in [
+            (&other, &key, "no certificate"),
+            (&both, &key, "a private key too"),
+            (&cert, &other, "no private key"),
+            (&big, &key, "larger than"),
+            (&dir.display().to_string(), &key, "not a regular file"),
+        ] {
+            let e = given_certificate(c, k).expect_err(why);
+            assert!(e.contains(why) && !e.contains("secret"), "{e}");
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("live.pem");
+            std::os::unix::fs::symlink(&other, &link).expect("link");
+            let link = link.display().to_string();
+            assert!(
+                given_certificate(&link, &key).is_err(),
+                "a link to another file"
+            );
+            std::fs::remove_file(&link).expect("rm");
+            std::os::unix::fs::symlink(&cert, &link).expect("link");
+            assert!(
+                given_certificate(&link, &key).is_ok(),
+                "a link to a certificate"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("clean");
     }
 }
 

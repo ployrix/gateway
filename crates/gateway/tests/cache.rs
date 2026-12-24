@@ -391,6 +391,22 @@ async fn answer(
             }
             b = b.header("cache-control", "max-age=60")
         }
+        // By language; its 304 does not say so again.
+        "/revary" => {
+            let sent = |n| req.headers().get(n).and_then(|v| v.to_str().ok());
+            let lang = sent("x-lang").unwrap_or("-").to_owned();
+            let etag = format!("\"{lang}\"");
+            b = b.header("etag", &etag);
+            if sent("if-none-match") == Some(etag.as_str()) {
+                b = b.status(304).header("cache-control", "max-age=60");
+                return Ok(b.body(Full::new(Bytes::new())).expect("resp"));
+            }
+            b = b
+                .header("cache-control", "max-age=1")
+                .header("vary", "X-Lang")
+                .header("content-security-policy", "app");
+            return Ok(b.body(Full::new(Bytes::from(lang))).expect("resp"));
+        }
         // Answers 304 from the second request on, whatever was asked.
         "/odd304" => {
             if n >= 2 {
@@ -621,6 +637,39 @@ async fn stale_if_error_and_revalidation() {
     // The 304 renewed the entry for 60 s.
     assert_eq!(get(&c, "/revalidate", &[]).await.2, "HIT");
     assert_eq!(o.hits("/revalidate"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn added_headers_do_not_push_out_the_pages_own_when_it_is_renewed() {
+    let (addr, _) = origin().await;
+    let mut doc = cfg(addr, json!({}));
+    doc["routes"][0]["middlewares"]["response_headers"] =
+        json!({"+Vary": "X-Other", "+Content-Security-Policy": "own", "X-Set": "1"});
+    let gw = Gateway::new(None);
+    gw.apply(config(doc)).await.expect("apply");
+    let c = HttpClient::new(gw.listener_addr("web").await.expect("addr"));
+    let ask = async |lang: &str| {
+        let sent = [("x-lang", lang)];
+        let (code, body, h) = c
+            .send("h.test", Method::GET, "/revary", Bytes::new(), &sent)
+            .await;
+        let all = |n: &str| {
+            let v = h.get_all(n).iter().filter_map(|v| v.to_str().ok());
+            v.collect::<Vec<_>>().join(", ")
+        };
+        let (vary, csp) = (all("vary"), all("content-security-policy"));
+        (code, body, all("x-cache"), vary, csp, all("x-set"))
+    };
+    let page = |lang: &str, x: &str| {
+        let of = |s: &str| s.to_owned();
+        let own = (of("X-Lang, X-Other"), of("app, own"));
+        (StatusCode::OK, of(lang), of(x), own.0, own.1, of("1"))
+    };
+    assert_eq!(ask("de").await, page("de", "MISS"));
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(ask("de").await, page("de", "REVALIDATED"));
+    assert_eq!(ask("de").await, page("de", "HIT"));
+    assert_eq!(ask("tr").await, page("tr", "MISS"), "not the page in de");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

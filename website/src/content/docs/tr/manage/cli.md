@@ -56,6 +56,7 @@ ployrix-gateway status
 | Kapsayıcılar | `ployrix-gateway container list` |
 | Doctor | `ployrix-gateway diagnostics run --domain example.com` |
 | Trafik | `ployrix-gateway traffic routes` |
+| Canlı istekler | `ployrix-gateway traffic requests --refused` |
 | Düğümler | `ployrix-gateway node list` |
 | İçe aktarma | `ployrix-gateway migrate nginx nginx.conf --dry-run` |
 | Güvenlik | `ployrix-gateway security posture` |
@@ -75,7 +76,7 @@ Bir şeyi değiştiren komutlar önce farkı yazdırır. Hiçbir şey uygulamama
 
 ## Bir komutun hangi belirteç kapsamına ihtiyaç duyduğu
 
-Bir belirteç kapsamlar taşır: `read`, `config_write`, `certificates`, `users`, `settings`, `backups` ve `audit`. Belirtecin sahip olmadığı bir kapsama ihtiyaç duyan komut `6` ile çıkar ve bunu söyler. `security posture` ve `security tokens` komutları `users` iznini gerektirir (Administrator ya da Owner rolü, ya da `users` kapsamlı bir belirteç); yoksa `6` ile çıkar. Yalnızca sahibin yapabileceği değişiklikler (örneğin bir modülü açıp kapatmak) bir sahibe ait olan ve `settings` kapsamını taşıyan bir belirteç gerektirir. Belirteçler panelde Security, API tokens altında oluşturulur. Terminalin root soketinde oluşturulamazlar.
+Bir belirteç kapsamlar taşır: `read`, `config_write`, `certificates`, `users`, `settings`, `backups`, `audit` ve `requests`. Belirtecin sahip olmadığı bir kapsama ihtiyaç duyan komut `6` ile çıkar ve bunu söyler. `security posture` ve `security tokens` komutları `users` iznini gerektirir (Administrator ya da Owner rolü, ya da `users` kapsamlı bir belirteç); yoksa `6` ile çıkar. Yalnızca sahibin yapabileceği değişiklikler (örneğin bir modülü açıp kapatmak) bir sahibe ait olan ve `settings` kapsamını taşıyan bir belirteç gerektirir. Belirteçler panelde Security, API tokens altında oluşturulur. Terminalin root soketinde oluşturulamazlar.
 
 ## Çıkış durumu
 

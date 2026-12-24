@@ -1,4 +1,5 @@
 import { targetHealth } from './health';
+import { pathNote } from './middleware';
 import type { GatewayDoc, GatewayStatus, TargetHealth } from './types';
 
 type Route = NonNullable<GatewayDoc['routes']>[number];
@@ -88,7 +89,7 @@ export function topology(doc: GatewayDoc, status: GatewayStatus | null): Topolog
       if (up) used.add(up.id);
       const route: TopoRoute = {
         id: r.id,
-        path: `${r.path_prefix ?? '/'}${r.path_exact ? ' (exact)' : ''}${r.query?.length ? ` ?${r.query.map((q) => q.name).join('&')}` : ''}`,
+        path: `${r.path_prefix ?? '/'}${pathNote(r)}${r.query?.length ? ` ?${r.query.map((q) => q.name).join('&')}` : ''}`,
         methods: r.methods ?? [],
         headers: (r.headers ?? []).map((h) => h.name),
         priority: r.priority ?? 0,

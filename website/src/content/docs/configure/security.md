@@ -58,7 +58,7 @@ HSTS tells a browser to use only HTTPS for your site for the given time, and bro
 
 ## Login guard
 
-Brute-force protection for login pages. Each `POST` to a counted path is an attempt. A wrong basic-auth password counts too, and a right one clears the count.
+Brute-force protection for login pages. Each `POST` to a counted path is an attempt. A wrong basic-auth or LDAP password counts too. A right one clears the wrong ones for that user name. Routes with `ldap` always have this guard, and routes of the same directory share one count.
 
 ```json
 "middlewares": {"login_guard": {"paths": ["/login"], "max_failures": 10, "window_seconds": 300, "ban_seconds": 900}}
@@ -66,13 +66,13 @@ Brute-force protection for login pages. Each `POST` to a counted path is an atte
 
 | Field | Default | Meaning |
 |---|---|---|
-| `paths` | none | The login paths, such as `/login`. |
+| `paths` | none | The login paths, such as `/login`. Not needed with `basic_auth` or `ldap`. |
 | `max_failures` | `10` | Attempts allowed within the window. |
 | `window_seconds` | `300` | The length of the window. |
 | `ban_seconds` | `900` | How long a client is refused after it hit the limit. |
 | `preset` | none | `wordpress` counts `/wp-login.php` and keeps a refused client from `/xmlrpc.php`. |
 
-A refused client gets `429`. The guard counts every `POST` to the path, not only failed ones, because the gateway cannot see inside your application. Set `max_failures` high enough for a normal user who mistypes a few times. See [Protect a login page](/guides/protect-login/).
+A refused client gets `429`. The guard counts every `POST` to the path, not only failed ones, because the gateway cannot see inside your application. Passwords are counted before they are checked, so sending many guesses at once does not help. Set `max_failures` high enough for a normal user who mistypes a few times. See [Protect a login page](/guides/protect-login/).
 
 ## Trusted proxies
 
@@ -173,6 +173,40 @@ All fields: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs
 ## Country filter
 
 `middlewares.countries` allows or blocks by country. It needs the top-level `geoip` section with a MaxMind DB country database. Blocked clients get `403`. Details: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#countries).
+
+## Network filter
+
+`middlewares.asn` does the same for network operators: a provider or a hosting company, named by its AS number. It needs `geoip.asn_database`.
+
+```json
+"middlewares": {"asn": {"deny": [64496]}}
+```
+
+With `allow` instead of `deny`, only those networks get in. You find a network's number on [bgp.tools](https://bgp.tools) or with `whois <address>`. A hosting company's network also holds other people's servers, such as monitoring services and webhooks that call your site.
+
+## Block visitors everywhere
+
+The top-level `blocklist` refuses clients on every route, before anything else is done for them. HTTP clients get `403`; on TCP routes the connection is closed.
+
+```json
+"blocklist": {
+  "sources": ["spamhaus-drop"],
+  "addresses": ["203.0.113.0/24"],
+  "asns": [64496],
+  "except": ["203.0.113.7"]
+}
+```
+
+| Field | What it does |
+|---|---|
+| `sources` | Lists the gateway keeps fresh. `spamhaus-drop` is Spamhaus's list of networks run by criminals, free of charge. You can also name an `https://` address (fetched once a day) or a file (read again when it changes) with one address or range a line. |
+| `addresses` | Your own addresses and ranges. |
+| `asns` | Network operators. Needs `geoip.asn_database`. |
+| `except` | Never refused, whatever the lists say. |
+
+In the panel: Settings, Blocked visitors. It also shows how many entries each list has and when it was updated. The Spamhaus list is off until you turn it on, because the gateway then downloads it from spamhaus.org every day. Nothing about your visitors is sent.
+
+If a download fails, the last good list stays in use. A downloaded list never blocks private addresses. All rules: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#11a-2-blocklist).
 
 ## Web application firewall
 

@@ -4,7 +4,7 @@
 //! tokens. (Backups are `backup …` on the panel's host.)
 
 use super::{Failure, Opts, exit, plain, utc, write_new};
-use crate::client::{Client, sanitize};
+use crate::client::{Client, json_line, sanitize};
 use crate::topology;
 use http::Method;
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ fn time(v: &Value) -> String {
 pub(super) async fn upstreams(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let s = c.ok(Method::GET, "/api/v1/gateway/status", None).await?;
     if o.json {
-        println!("{}", s["upstreams"]);
+        println!("{}", json_line(&s["upstreams"]));
         return Ok(exit::OK);
     }
     println!(
@@ -94,7 +94,7 @@ pub(super) async fn topology(c: &Client, o: &Opts) -> Result<u8, Failure> {
                 }})
             })
             .collect();
-        println!("{}", Value::Array(out));
+        println!("{}", json_line(&Value::Array(out)));
         return Ok(exit::OK);
     }
     println!("{}", topology::note(&v));
@@ -121,7 +121,7 @@ pub(super) async fn cache_stats(c: &Client, o: &Opts) -> Result<u8, Failure> {
     };
     let v = c.ok(Method::GET, &path, None).await?;
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
         return Ok(exit::OK);
     }
     let mut rows = Vec::new();
@@ -195,7 +195,10 @@ pub(super) async fn settings(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let system = c.ok(Method::GET, "/api/v1/system", None).await?;
     let modules = c.ok(Method::GET, "/api/v1/modules", None).await?;
     if o.json {
-        println!("{}", json!({"system": system, "modules": modules}));
+        println!(
+            "{}",
+            json_line(&json!({"system": system, "modules": modules}))
+        );
         return Ok(exit::OK);
     }
     for k in [
@@ -233,7 +236,7 @@ pub(super) async fn settings(c: &Client, o: &Opts) -> Result<u8, Failure> {
 pub(super) async fn users(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let v = c.ok(Method::GET, "/api/v1/users", None).await?;
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
         return Ok(exit::OK);
     }
     println!(
@@ -268,7 +271,7 @@ pub(super) async fn users(c: &Client, o: &Opts) -> Result<u8, Failure> {
 pub(super) async fn tokens(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let v = c.ok(Method::GET, "/api/v1/tokens", None).await?;
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
         return Ok(exit::OK);
     }
     println!(

@@ -18,7 +18,6 @@ use super::{ApiError, ApiResult, Shared};
 use crate::rbac::Permission;
 use crate::versions::{self, ApplyError};
 use actix_web::{HttpResponse, web};
-use ployrix_gateway_config::GatewayConfig;
 use ployrix_gateway_config::ai_gateway::{AiBudget, AiModel, AiProvider, ModelPricing};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -173,10 +172,10 @@ async fn change_inner<T: DeserializeOwned + serde::Serialize>(
         );
     }
     let new_text = serde_json::to_string_pretty(&doc).map_err(|e| ApiError::bad(e.to_string()))?;
-    if let Err(e) = GatewayConfig::from_json(new_text.as_bytes()) {
+    if let Err(e) = versions::read(&new_text).await {
         return Err(ApiError::new(422, e.to_string()));
     }
-    guarded(st, a, &doc).await?;
+    guarded(st, a, &std::sync::Arc::new(doc)).await?;
     let note = format!("{} {}", done.action, done.target);
     let version = versions::apply_locked(
         &st.store,
@@ -290,21 +289,8 @@ fn redact_provider(p: &mut Value) {
         o.insert("api_key_file_set".into(), json!(true));
     }
     if let Some(url) = o.get("base_url").and_then(Value::as_str) {
-        let cut = url_origin(url);
+        let cut = crate::guard::url_origin(url);
         o.insert("base_url".into(), json!(cut));
-    }
-}
-
-/// `scheme://host[:port]` of a URL (its path, query and any user part
-/// left out).
-fn url_origin(url: &str) -> String {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("");
-    if scheme.is_empty() {
-        host.to_owned()
-    } else {
-        format!("{scheme}://{host}")
     }
 }
 
@@ -662,6 +648,7 @@ async fn provider_state(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
             if let Some(list) = v.get_mut("providers").and_then(Value::as_array_mut) {
                 list.iter_mut().for_each(redact_provider);
             }
+            super::hide_error_paths(&mut v);
             r.body = serde_json::to_vec(&v).unwrap_or_default().into();
         }
         r
@@ -705,6 +692,8 @@ async fn test(st: Shared, a: Actor, path: web::Path<String>) -> ApiResult<HttpRe
             &a.ip,
         )
         .await;
+    let mut answer = answer;
+    super::for_reader(&a, &mut answer);
     relay(answer)
 }
 

@@ -67,14 +67,16 @@ content-type: text/html; charset=utf-8
 
 ## İstek ve cevap başlıkları
 
-`request_headers`, uygulamanıza gönderilen istekte ayarlanır. `response_headers`, ziyaretçiye gönderilen cevapta ayarlanır. Boş bir değer başlığı kaldırır.
+`request_headers`, uygulamanıza gönderilen istekte ayarlanır. `response_headers`, ziyaretçiye gönderilen cevapta ayarlanır. Boş bir değer başlığı kaldırır. Adın önündeki `+`, değeri var olanların yanına ekler: `"+Set-Cookie": "a=b"` uygulamanızın kendi çerezlerini korur.
+
+`request_headers` içindeki `Host`, uygulamanıza sorulan addır. Uygulama yalnızca kendi adına cevap veren başka bir siteyse ayarlayın (`"Host": "app.example.net"`). Ziyaretçinin yazdığı ad `X-Forwarded-Host` içinde kalır.
 
 | Kural | Değer |
 |---|---|
 | Harita başına başlık | En fazla 32. |
 | Adlar | HTTP başlık adı karakterleri, 1 ile 64 arası, büyük/küçük harf gözetmeden benzersiz. |
 | Değerler | Boşluk, sekme ya da yazdırılabilir ASCII'den en fazla 1.024 karakter. |
-| Ayarlanamaz ya da kaldırılamaz | `host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`, `x-forwarded-prefix`. |
+| Ayarlanamaz ya da kaldırılamaz | cevaplarda `host` (isteklerde de kaldırılamaz ve eklenemez), `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`, `x-forwarded-prefix`. |
 
 Ayrılmış bir adı ayarlarsanız `--check-config` belgeyi reddeder ve yolu adlandırır. Cevap başlıkları arka ucun cevaplarına uygulanır, gateway'in kendi retlerine (`403`, `401`, `429`) uygulanmaz.
 

@@ -429,6 +429,9 @@ fn add(doc: &Value, svc: &Service<'_>, s: &Settings) -> Result<Value, String> {
         "priority": site.priority,
         "action": action,
     });
+    if let Some(x) = &site.path_regex {
+        route["path_regex"] = json!(x);
+    }
     if !mw.is_empty() {
         route["middlewares"] = Value::Object(mw);
     }
@@ -441,10 +444,7 @@ fn add(doc: &Value, svc: &Service<'_>, s: &Settings) -> Result<Value, String> {
         // Plain HTTP goes to HTTPS on 443 only (another port would have to
         // be named in the URL).
         if serve_on.iter().any(|(_, p)| *p == 443) {
-            push(
-                &mut doc,
-                "routes",
-                json!({
+            let mut to_https = json!({
                     "id": format!("{id}-to-https"),
                     "tenant": id,
                     "listeners": http_listeners.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
@@ -452,8 +452,11 @@ fn add(doc: &Value, svc: &Service<'_>, s: &Settings) -> Result<Value, String> {
                     "path_prefix": site.path,
                     "priority": site.priority,
                     "action": {"type": "redirect_https"},
-                }),
-            );
+            });
+            if let Some(x) = &site.path_regex {
+                to_https["path_regex"] = json!(x);
+            }
+            push(&mut doc, "routes", to_https);
         }
         if site.tls != Tls::File {
             if doc.get("acme").is_none() {

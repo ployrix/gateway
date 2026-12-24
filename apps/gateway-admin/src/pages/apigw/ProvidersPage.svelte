@@ -9,9 +9,10 @@
   import { session } from '../../lib/session.svelte';
   import IntrospectionTab from './IntrospectionTab.svelte';
   import JwtProvidersTab from './JwtProvidersTab.svelte';
+  import LdapTab from './LdapTab.svelte';
   import OidcClientsTab from './OidcClientsTab.svelte';
 
-  // JWT issuers, introspection endpoints and OIDC clients: one namespace of ids, one document,
+  // JWT issuers, introspection endpoints, OIDC clients and LDAP directories: one namespace of ids, one document,
   // owners only to change (they make the gateway call out and read secret files).
   const store = new ProvidersStore(liveDeps());
   onMount(() => {
@@ -26,6 +27,7 @@
     { id: 'jwt', label: 'JWT providers', href: '#/api-gateway/providers' },
     { id: 'introspection', label: 'Token introspection', href: '#/api-gateway/providers/introspection' },
     { id: 'oidc', label: 'OIDC clients', href: '#/api-gateway/providers/oidc' },
+    { id: 'ldap', label: 'LDAP directories', href: '#/api-gateway/providers/ldap' },
   ];
   const active = $derived(tabs.find((t) => t.id === router.path[2])?.id ?? 'jwt');
 
@@ -36,7 +38,7 @@
 </script>
 
 <PageHeader title="Identity providers" crumbs={[{ label: 'API Gateway', href: '#/api-gateway/consumers' }]}
-  description="Who vouches for the callers of your APIs: JWT issuers, OAuth token introspection endpoints and OpenID Connect clients for browser logins.">
+  description="Who vouches for the callers of your APIs: JWT issuers, OAuth token introspection endpoints, OpenID Connect clients for browser logins and LDAP directories for passwords.">
   {#snippet actions()}
     <button class="btn btn-sm" onclick={reload} disabled={store.loader.loading}><Icon name="refresh" class="size-3.5" />Reload</button>
   {/snippet}
@@ -70,6 +72,7 @@
     <div id="idp-panel" role="tabpanel" aria-labelledby="idp-{active}" class="pt-4">
       {#if active === 'introspection'}<IntrospectionTab {store} {owner} />
       {:else if active === 'oidc'}<OidcClientsTab {store} {owner} />
+      {:else if active === 'ldap'}<LdapTab {store} {owner} />
       {:else}<JwtProvidersTab {store} {owner} />{/if}
     </div>
   </div>

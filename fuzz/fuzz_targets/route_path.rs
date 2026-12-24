@@ -6,7 +6,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use ployrix_gateway::host::path_is_safe;
-use ployrix_gateway::router::{front_routed, match_path, prefix_matches};
+use ployrix_gateway::router::{front_routed, match_path, prefix_matches, read_escapes};
 use std::borrow::Cow;
 
 fuzz_target!(|data: &[u8]| {
@@ -15,6 +15,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = path_is_safe(s);
     let _ = front_routed(s);
     let _ = match_path(s);
+    let _ = read_escapes(s);
     // A request path starts with a slash.
     if !s.starts_with('/') {
         return;
@@ -52,5 +53,19 @@ fuzz_target!(|data: &[u8]| {
         for seg in read.split('/') {
             assert!(seg != "." && seg != "..", "{s:?} -> {read:?}");
         }
+        // Reading its escapes moves no boundary: the same segments, none
+        // of them a dot segment, no parameter, no control character.
+        let plain = read_escapes(&read);
+        assert_eq!(
+            plain.matches('/').count(),
+            read.matches('/').count(),
+            "{s:?} -> {plain:?}"
+        );
+        assert!(!plain.contains([';', '\\']), "{s:?} -> {plain:?}");
+        assert!(!plain.chars().any(|c| c.is_ascii_control()), "{s:?} -> {plain:?}");
+        for seg in plain.split('/') {
+            assert!(seg != "." && seg != "..", "{s:?} -> {plain:?}");
+        }
+        assert!(matches!(match_path(&plain), Cow::Borrowed(_)), "{s:?} -> {plain:?}");
     }
 });

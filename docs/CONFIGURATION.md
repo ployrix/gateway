@@ -19,7 +19,7 @@ Each Doctor finding names the setting of this reference it concerns.
 - `revision` is an optional opaque label (1-128 printable characters, no
   control characters). The gateway echoes it in its status so the producer can
   tell which document is live.
-- Validation checks the whole document and reports every problem with a path
+- Validation checks the whole document and reports every problem (at most 1,000) with a path
   such as `routes[2].action.upstream`. A document that fails validation is
   never applied; traffic keeps flowing on the last valid configuration.
 - Host names (route `hosts`, certificate `hosts`, ACME certificate `hosts`,
@@ -61,13 +61,15 @@ In the order the schema declares them:
 | `acme` | Acme | absent | no |
 | `cache` | CacheSettings | absent | no |
 | `cluster` | ClusterSettings | absent | no |
-| `geoip` | GeoIp | absent | no (needed by routes with `middlewares.countries`) |
-| `api_gateway` | ApiGatewaySettings | absent | no (needed by routes with `middlewares.api_key`, `jwt`, `introspection`, `oidc`, `quota` or a `rate_limit` keyed by consumer, key or subject) |
+| `geoip` | GeoIp | absent | no (needed by routes with `middlewares.countries` or `asn`, and by `blocklist.asns`) |
+| `blocklist` | Blocklist | absent | no |
+| `api_gateway` | ApiGatewaySettings | absent | no (needed by routes with `middlewares.api_key`, `jwt`, `introspection`, `oidc`, `ldap`, `quota` or a `rate_limit` keyed by consumer, key or subject) |
 | `ai_gateway` | AiGatewaySettings | absent | no (needed by routes with the `ai` action) |
 | `waf` | WafEndpoint | absent | no (needed by routes with a `waf` policy whose mode is not `off`) |
 | `certificate_watch_interval_ms` | integer | `10000` | no (`0` turns the watch of certificate files off) |
 | `error_pages` | ErrorPageSettings | `{"branding": true}` (omitted) | no |
 | `security_headers` | SecurityHeaders | absent (no default profile) | no (routes without their own `middlewares.security_headers` use it) |
+| `exclusive_hosts` | boolean | `false` | no (`true`: a host name belongs to its tenant on every HTTP and HTTPS listener, and a route of another tenant for every host, `*`, does not answer for it where it has no route of its own; it gets 404. On an HTTP listener a `redirect_https` route for `*` still answers. The Kubernetes controller sets it; the names of the tenant `system` are always kept so) |
 
 Document-wide counts (an over-limit document is rejected):
 
@@ -78,6 +80,7 @@ Document-wide counts (an over-limit document is rejected):
 | `upstreams` | 50,000 |
 | `routes` | 100,000 |
 | `tcp_routes` | 10,000 |
+| hosts of all routes, counted once for each listener they are on | 1,000,000 |
 | distinct target names (`name:port` targets) in all upstreams | 10,000 |
 
 (`MAX_TARGET_NAMES` is 10,000 distinct names; `MAX_ADDRESSES_PER_NAME` = 32 is a
@@ -338,7 +341,8 @@ will be trusted.
   the log at level `debug`.
 - Nothing falls back to a connection without TLS.
 - The `Host` sent to the application is the visitor's, as always; `server_name`
-  only decides the certificate.
+  only decides the certificate. An application that is another site needs its
+  own name: set `Host` in the route's `request_headers`.
 - A connection is kept and used again only for the same address and name. Two
   names of one upstream that lead to the same address are one target, by the
   name written first.
@@ -365,7 +369,7 @@ one retry on a refused connection, metrics and the access log. The target is
 named `unix:/path` in the `target` metric label, the `target_addr` access
 field and the `GET /upstreams/<id>` readback. `X-Forwarded-For`, `X-Real-IP` and
 `Forwarded` carry the client address, never the socket path, and the request's
-`Host` is passed on unchanged.
+`Host` is passed on unchanged (unless the route's `request_headers` set it).
 
 Limits: tcp routes (raw TCP and TLS passthrough) connect with TCP only, so a
 document whose `tcp_routes` use an upstream with a `unix:` target is refused
@@ -454,8 +458,9 @@ Matches HTTP requests and says what to do with them.
 | `hosts` | array of strings | none | yes | 1 to 256 entries. Exact names or single-label wildcards (`*.example.com`), or `*` alone: a catch-all for hosts no exact or wildcard route takes (it has no owner). |
 | `path_prefix` | string | `"/"` | no | Matches on segment boundaries: `/api` matches `/api` and `/api/x`, not `/apix`. See "Path rules". |
 | `path_exact` | bool | `false` | no | `path_prefix` must equal the whole path. Exact paths are tried before prefixes of the same priority. |
+| `path_regex` | string | absent | no | A regular expression the path must match as well as `path_prefix`; at most 1,024 bytes, not together with `path_exact`. See "Path expressions". |
 | `priority` | integer (i32) | `0` | no | Higher wins among routes for the same host kind. |
-| `headers` | array of HeaderMatch | `[]` | no | At most 8; all must match. |
+| `headers` | array of HeaderMatch | `[]` | no | At most 8; all must match. See "HeaderMatch". |
 | `query` | array of QueryMatch | `[]` | no | At most 8 query parameters; all must match. See "QueryMatch". |
 | `methods` | array of strings | `[]` (every method) | no | At most 9 HTTP method names (letters, `-`, `_`), matched exactly after upper-casing (`HEAD` is not implied by `GET`). Among routes with the same host, priority, path and headers, one with methods is tried first; a request whose method it does not list goes on to the next route. |
 | `middlewares` | Middlewares | none | no | See section 6. |
@@ -467,10 +472,19 @@ Matches HTTP requests and says what to do with them.
 
 Uniqueness and ownership rules:
 
-- Two routes may not share the same (listener, host, `path_prefix`, `path_exact`, `priority`, `headers`, `query`, `methods`).
+- Two routes may not share the same (listener, host, `path_prefix`, `path_exact`, `path_regex`, `priority`, `headers`, `query`, `methods`).
 - A non-wildcard-`*` host belongs to one tenant: another tenant's route (or TCP route `sni`) naming the same host is rejected.
 - A wildcard `*.parent` owned by one tenant must not cover an exact host owned by a different tenant.
+- A host named by a route of the tenant `system` (the admin panel's own routes) is never answered by another tenant's `*` route, on any listener: a browser sends the panel's cookie to every port of its host. Such a request gets `404` unless a route of `system` takes it. A `*` route whose action is `redirect_https` still redirects it.
 - A route that has middlewares must use a `forward`, `static`, `php`, `respond`, `redirect` or `ai` action; `redirect_https` routes cannot have middlewares.
+
+### Path expressions (`path_regex`)
+
+`"path_regex": "^/users/[0-9]+/orders$"` takes only paths of that form. The expression may match anywhere in the path unless it says `^` and `$`. It sees the path the other route rules see: no query string, repeated slashes as one, nothing after a `;`, percent-encoding read (`/caf%C3%A9` is `/café`); control characters and bytes that are not UTF-8 stay encoded, in capitals (`%0A`, `%FF`). An expression with any other `%XX` could never match and is refused; the message says what to write. `^/admin$` is not `/admin/`: write `^/admin/?$` for both. `(?i)` at the beginning ignores case.
+
+- The syntax is that of Rust's `regex` and Go's `regexp`, without look-around and back-references: the time to match grows with the length of the path only, whatever the expression. `.`, `\d`, `\w` and `(?i)` mean ASCII.
+- An expression whose tables would need more than 256 KiB, or all of a document together more than 32 MiB, is refused (those of `headers` included). So are expressions that together take too long to prepare, seconds instead of milliseconds: use smaller repetitions (`{1,100}`). On Kubernetes one namespace may use 4 MiB and a quarter of the time; its further routes are refused, those of others are not.
+- **Order.** Among routes of the same priority the closer path wins. An expression is as close as the plain text it begins with after `^` (or `path_prefix`, if that is longer): `^/api/v[0-9]+/` comes before the prefix `/api` and after `/api/v2/orders`; `\.php$` comes after every prefix but `/`. So a rule for `/private` also holds for `/private/x.php`. Give the expression a `priority` to put it first.
 
 ### RouteLimits (`limits`)
 
@@ -516,7 +530,7 @@ A policy must retry something (`on_connect_failure`, `on_timeout` or `statuses`)
 A copy of sampled requests of a route goes to a second upstream, for testing a new version with real traffic. The client sees only the primary answer, which never waits for the copy: the copy is sent from a task of its own and its answer is read (at most 1 MiB) and thrown away.
 
 - The upstream must belong to the route's tenant and differ from the route's own; its targets are operator configuration like any upstream's, so a request cannot choose where a copy goes.
-- Copies never carry `Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key` or `X-Auth-Token`, nor the headers the route's own sign-in reads or sets (`api_key.header`, `consumer_header`, the headers of `jwt`, `introspection`, `oidc`, `client_certificate` and `forward_auth` that name the visitor), nor those in `exclude_headers`; the query string, and `Referer` with it, is dropped unless `include_query` (`Referer` always where `api_key.query_parameter` is set). They carry `X-Ployrix-Mirror: 1`, and a request that already has it is never mirrored (no loops). Forwarding headers the client sent (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`, under any `_` spelling) are not copied: the copy carries the client's address as the gateway resolved it in `X-Forwarded-For` and `X-Real-IP`. A route behind the WAF (`waf` on) cannot be mirrored: copies leave before the WAF judges the request. A mirrored body must arrive within 30 seconds (else 408).
+- Copies never carry `Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key` or `X-Auth-Token`, nor the headers the route's own sign-in reads or sets (`api_key.header`, `consumer_header`, the headers of `jwt`, `introspection`, `oidc`, `ldap`, `client_certificate` and `forward_auth` that name the visitor), nor those in `exclude_headers`; the query string, and `Referer` with it, is dropped unless `include_query` (`Referer` always where `api_key.query_parameter` is set). They carry `X-Ployrix-Mirror: 1`, and a request that already has it is never mirrored (no loops). Forwarding headers the client sent (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`, under any `_` spelling) are not copied: the copy carries the client's address as the gateway resolved it in `X-Forwarded-For` and `X-Real-IP`. A route behind the WAF (`waf` on) cannot be mirrored: copies leave before the WAF judges the request. A mirrored body must arrive within 30 seconds (else 408).
 - By default only `GET` and `HEAD` are copied, without a body. Writes need `allow_writes`; bodies need `body` and a known length within `max_body_bytes` (the primary request's body is then read before it is sent; a larger or unknown-length body is not mirrored).
 - Copies in flight are capped by `max_in_flight`; more are dropped and counted.
 
@@ -549,13 +563,19 @@ parameter), and a request that does not match goes on to the next route.
 ### HeaderMatch (`headers`)
 
 Request header conditions: the name (case-insensitive) must carry exactly
-`value` (case-sensitive). Among routes with the same host, priority and prefix,
-the one with more conditions is tried first.
+`value` (case-sensitive), or a value the expression `regex` is found in. Among
+routes with the same host, priority and prefix, the one with more conditions is
+tried first, then the one with more exact ones.
 
 | Field | Type | Rule |
 |---|---|---|
 | `name` | string | HTTP header name (token characters, at most 64). Not duplicated within the route. `host`, `connection`, `transfer-encoding`, `content-length`, `te` and `upgrade` cannot be matched. |
-| `value` | string | 1 to 256 printable ASCII characters (0x20-0x7e). |
+| `value` | string | 1 to 256 printable ASCII characters (0x20-0x7e). This or `regex`. |
+| `regex` | string | A regular expression of 1 to 1,024 bytes, such as `"(?i)bot\|crawler"`. It may match anywhere in the value unless it says `^` and `$`. A header sent on several lines matches when one of them does. Syntax and memory are those of "Path expressions"; both kinds count together. |
+
+A value longer than 8 KiB matches no expression. Do not keep anybody out with a
+header condition alone: a request that does not match goes on to the next
+route, and the client writes its headers itself.
 
 ### Actions
 
@@ -624,7 +644,7 @@ or without `/v1`: `POST /chat/completions`, `POST /embeddings`,
 |---|---|---|---|
 | `models` | array of strings | `[]` (every model of the route's tenant) | At most 256 names of `ai_gateway.models`, each visible to the route's tenant. |
 
-The route needs `middlewares.api_key`, `jwt`, `introspection` or `oidc` (an
+The route needs `middlewares.api_key`, `jwt`, `introspection`, `oidc` or `ldap` (an
 open AI endpoint spends the operator's money for anyone); `cache` and
 `compress` are refused. Needs the `ai_gateway` module and a build with the
 `ai-gateway` cargo feature (a preview: not in the default features, so not in
@@ -695,12 +715,48 @@ start with `/`; at most 1,024 characters; printable ASCII without `?`, `#`, `%`
 or `\`; no `.` or `..` segments; must not end with `/` (except the single path
 `/`).
 
+A request's path is compared with its percent-encoding read: a route for
+`/@admin` also takes `/%40admin`. The application gets the path as the client
+wrote it.
+
+**Paths through a PHP script.** `/index.php/private/x` is `/private/x` to an
+application with a front controller, and `/blog/index.php/private/x` is
+`/blog/private/x`. The gateway cannot know how the application reads it, so such
+a request goes to the closest of the routes for these paths and for the script
+that has the access rules of all of them: a password, address list, firewall or
+other check on any one of them holds (rate limits and the cache are those of the
+route it goes to). When none has them all, the answer is 404. If
+a site needs such addresses and its routes have different rules, give the route
+that should serve them the rules of the others too. A route that takes the path
+as it is written (`/remote.php` beside a `/` with a password) stays open.
+
+- The script runs whatever follows it, so its own rules hold too: a route for
+  `\.css$` does not open `/admin.php/x.css`. Only a route that names the script
+  (`/index.php/s`, or an expression that begins so) goes before them. An
+  expression for several scripts (`^/(remote|public)\.php/`) names none of them:
+  write one route for each script.
+- A script in a folder, `/blog/index.php/private/x`, may also be the front
+  controller of the whole site. The rules for `/private` hold when the folder's
+  route goes to the same application as `/` (the same upstream or address, or
+  document roots one inside the other). A folder with an application of its own
+  has its own paths. So an expression that refuses files of the whole site
+  (`\.(sql|bak|log)$`) also refuses `/cloud/remote.php/dav/files/u/x.sql` when
+  `/cloud` goes to the application of `/`; a route for `/cloud/remote.php`
+  opens it.
+- A path no route takes as it is written is 404, also when one takes what
+  follows the script. Of several scripts in one path up to four are looked at;
+  more are 404.
+- Two rules are the same when their settings are, whatever the order of the
+  addresses, countries or users. Give two routes the same password hashes, not
+  new ones of the same passwords: bcrypt makes each different. Of a firewall
+  policy the `paranoia` of a blocking one counts, and a higher one has the lower.
+
 ## 6. Route `middlewares`
 
 Checks and changes applied to matched requests, in the gateway's phase
-order: access checks (IP deny list, IP allow list, country filter, rate limit by address,
+order: access checks (IP deny list, IP allow list, country filter, network filter, rate limit by address,
 login guard, redirect; reorderable with `order`), basic auth and API
-authentication (`api_key`, `jwt`, `introspection` or `oidc`), scopes, rate
+authentication (`api_key`, `jwt`, `introspection`, `oidc` or `ldap`), scopes, rate
 limits by consumer, key or subject and quotas, the in-flight limits, the
 cache, request headers, the WAF and the upstream, response headers, the
 browser cache, compression, then error pages, CORS and security headers. See
@@ -730,6 +786,7 @@ when empty. All keys are optional.
 | `jwt` | JwtAuth | absent |
 | `introspection` | JwtAuth (provider = an introspection provider) | absent |
 | `oidc` | OidcAuth | absent |
+| `ldap` | LdapAuth | absent |
 | `forward_auth` | ForwardAuth | absent |
 | `cors` | Cors | absent |
 | `quota` | Quota | absent |
@@ -823,6 +880,28 @@ Metric: `gateway_country_blocked_requests_total{route,country}` counts refused
 requests; `country` is the two-letter code or `unknown` (at most 26 x 26 + 1
 values per route).
 
+### `asn`
+
+Allows or blocks clients by the operator of their network: a provider or a
+hosting company, named by its AS number. Works like `countries`, right after
+it, and needs `geoip.asn_database`.
+
+```json
+"middlewares": {"asn": {"deny": [64496, 64511]}}
+```
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `allow` | array of integers | `[]` | AS numbers, 1 to 4294967295; at most 1,024, no duplicates. When not empty, only these networks pass. |
+| `deny` | array of integers | `[]` | Same rules. These networks never pass; `deny` wins. A number cannot be in both lists. |
+| `unknown` | `"allow"` or `"deny"` | `"deny"` when `allow` is not empty, otherwise `"allow"` | What happens to an address of no known network: private, loopback, link-local and unlisted addresses. |
+
+At least one of `allow` and `deny` must have an entry. To refuse a network on
+every route, use the top-level `blocklist`.
+
+Metric: `gateway_asn_blocked_requests_total{route,asn}`; `asn` is a number the
+route denies, `other` (a network that is not allowed) or `unknown`.
+
 ### `rate_limit`
 
 Token bucket per client address: `average` requests per `period_seconds`, bursts
@@ -849,12 +928,14 @@ own limits (section 11b) are kept the same way.
 
 ### `redirect`
 
-Sends every request to another origin, keeping path and query. To send one
-path to a fixed URL elsewhere, use the `redirect` action.
+Sends every request to another origin, keeping the query, and the path unless
+`path` changes it. To send one path to a fixed URL elsewhere, use the
+`redirect` action.
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
-| `to` | string | none (required) | `https://host[:port]` or `http://host[:port]`, no path. Host is an IPv4 address, a bracketed IPv6 literal or a lower-case DNS name (no `_`); port 1-65535 with no leading zeros. |
+| `to` | string | none (required) | `https://host[:port]` or `http://host[:port]`, no path. Host is an IPv4 address, a bracketed IPv6 literal or a lower-case DNS name (no `_`); port 1-65535 with no leading zeros. `{host}` in the host's place is the host the request asks for, without its port: `https://{host}:8443`. |
+| `path` | object | none | The new path, as `action.rewrite` of a `forward` route: `{"type": "replace", "path": "/new"}` for every request, `{"type": "replace_prefix", "with": "/new"}` in place of the route's `path_prefix`. |
 | `permanent` | bool | `false` | 301 when true, 302 otherwise (when `status` is not set). |
 | `status` | integer | none | 301, 302, 307 or 308; overrides `permanent`. 307 and 308 keep the request method and body. `permanent: true` with 302 or 307 is refused. |
 
@@ -958,7 +1039,7 @@ host or a private network.
 - It runs after the access checks and before the limits, the WAF and the
   action, for WebSocket upgrades too. Every request is asked about (answers are
   not kept), a CORS preflight (`OPTIONS`) included.
-- Not together with `basic_auth`, `api_key`, `jwt`, `introspection`, `oidc` or
+- Not together with `basic_auth`, `api_key`, `jwt`, `introspection`, `oidc`, `ldap` or
   `cache`. Copies to a `mirror` carry no identity headers.
 - `Set-Cookie` of a 2xx answer is not passed on.
 - The service's own pages need a route without `forward_auth`. Authelia: a
@@ -974,7 +1055,15 @@ Tested with Authelia 4.39.28 and Authentik 2026.11.1.
 
 Maps of header name to value. `request_headers` is set on the request sent
 upstream; `response_headers` on the response sent to the client. An empty value
-removes the header.
+removes the header. A `+` before the name adds the value beside those there
+instead of replacing them, after the other rules: `{"+Set-Cookie": "a=b"}`
+keeps the application's cookies. On a `304` a value is added only to a header
+the answer has: the page it confirms has the others.
+
+`Host` in `request_headers` is what the application is asked for (`host` or
+`host:port`; `:authority` over HTTP/2); `X-Forwarded-Host` keeps the visitor's.
+An application that builds its addresses from `Host` then builds them with this
+one, also in redirects, which the gateway does not rewrite.
 
 `response_headers` apply to every answer the route's action gives: the
 upstream's or PHP's response (an intercepted one included), a static file and
@@ -1035,7 +1124,7 @@ stored.
 | `soft_purge` | bool | on with a `preset`, else off | Purge items of the application's `X-Ployrix-Cache-Purge` that are URLs or tags mark the matching shared pages stale instead of removing them (see "Soft purge" below). An explicit `false` always wins over a preset. |
 | `warm` | object | a preset: `{"paths": ["/"], "sitemap": "/wp-sitemap.xml"}`, else none | Pages the gateway fetches itself (see "Warm-up" below): `paths` (at most 64 absolute paths, each starting with a single `/`, an optional query, at most 2048 visible characters, no `#`), `sitemap` (such a path), `max_urls` (1 to 2000, default 200), `concurrency` (1 to 8, default 2). The preset's default applies only when `warm` is absent; `{"paths": []}` switches it off. |
 
-On a route that authenticates its callers (`basic_auth`, `api_key`, `jwt`, `introspection`, `oidc`), which take the credential off the request, an answer is stored in the shared tier only when it says it may be shared: `Cache-Control` with `public`, `s-maxage` or `must-revalidate` (RFC 9111 §3.5); `default_ttl_seconds` and a plain `max-age` or `Expires` are not enough, so one caller's answer never reaches another. An application that reads its caller's credential from a header of its own (`X-Api-Key` and the like, see `bypass_headers`) is covered the same way from the other side: a request that carries one never reads or fills the shared cache. The host the upstream is told is part of the key when it is not the route's normalized host: `h.test:1337` or a trusted proxy's `X-Forwarded-Host` get entries of their own (an application that renders the host into links or redirects cannot poison `h.test`), and a purge by host removes them with the rest. Only the plain spelling of a host uses the cache: lower case, no trailing dot, and a port, if any, written without leading zeros. Other spellings of the same host (`H.TEST`, `h.test.`, `h.test:01337`) are answered from the upstream without the cache (`X-Cache: BYPASS`), so they cannot multiply the entries of one page.
+On a route that authenticates its callers (`basic_auth`, `api_key`, `jwt`, `introspection`, `oidc`, `ldap`), which take the credential off the request, an answer is stored in the shared tier only when it says it may be shared: `Cache-Control` with `public`, `s-maxage` or `must-revalidate` (RFC 9111 §3.5); `default_ttl_seconds` and a plain `max-age` or `Expires` are not enough, so one caller's answer never reaches another. An application that reads its caller's credential from a header of its own (`X-Api-Key` and the like, see `bypass_headers`) is covered the same way from the other side: a request that carries one never reads or fills the shared cache. The host the upstream is told is part of the key when it is not the route's normalized host: `h.test:1337` or a trusted proxy's `X-Forwarded-Host` get entries of their own (an application that renders the host into links or redirects cannot poison `h.test`), and a purge by host removes them with the rest. Only the plain spelling of a host uses the cache: lower case, no trailing dot, and a port, if any, written without leading zeros. Other spellings of the same host (`H.TEST`, `h.test.`, `h.test:01337`) are answered from the upstream without the cache (`X-Cache: BYPASS`), so they cannot multiply the entries of one page.
 
 A request whose cache key left query parameters out (`ignore_query`, the presets' tracking list) may be answered from the cache, but what it fetches is never stored, refreshed or revalidated into the entry, and it leads no coalesced fetch: an upstream that reflects such a parameter into the page cannot poison the entry everyone shares. A response that carries `X-Ployrix-Cache-Control` is never stored in the shared tier. Purges are tracked per (tenant, route): a fill is dropped only by a purge that reached its own route (or an admin purge of its tenant), and a purge of one route never drops another route's fills. Background refreshes and `304` revalidations are checked the same way, under the shard's lock. Upstream purge scans are bounded: per route 10 a second, 50 a second in all, and when the table of routes is full later purges are merged and run by the flusher (on a blocking thread), never on the request that asked. Compressing a cached body and reading the disk tier use a limited number of blocking threads (the larger of 2 and the CPU count): when none is free a client gets the identity body and a disk entry counts as a miss.
 
@@ -1302,13 +1391,34 @@ shared value per header (no formatting).
 ### `login_guard`
 
 Brute-force protection for login endpoints. Every `POST` to a counted path is an
-attempt, and so is a basic-auth request with wrong credentials; right basic-auth
-credentials clear the client's count. A refused client gets 429.
+attempt, and so is a request with a wrong basic-auth or LDAP password. A refused
+client gets 429 with `Retry-After`.
+
+- **Counted before it is checked.** A client never has more passwords in work
+  than it has attempts left; the next one waits for them, up to ten seconds, then
+  gets 429. Sending many guesses at once, or hanging up before the answer, gives
+  no more of them: a question to a directory is finished and counted all the
+  same.
+- **The same wrong password again** for the same name counts once: a phone with
+  an old password does not lock its owner's network out. Another one counts.
+- **A right password** clears the wrong ones for the same user name only.
+  Signing in to an account of one's own between guesses does not help.
+- **Not counted:** what was not checked, because the directory did not answer or
+  the request had no usable name and password.
+- **LDAP:** routes that use the same directory share one count for each client,
+  with the strictest numbers any of them has. Another spelling of a name
+  (capital letters, spaces) is the same name. The directory is asked about the
+  same wrong password again after ten seconds at the earliest, so a device with
+  an old password can still use up the attempts of a directory that locks
+  accounts itself.
+
+A route with `ldap` always has this guard, with the numbers below unless it
+sets its own: `disabled` does not switch it off there.
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
 | `preset` | `"wordpress"` | absent | Counts `/wp-login.php`; a refused client is also kept from `/xmlrpc.php`. |
-| `paths` | array of strings | `[]` | Login paths compared after percent-decoding; at most 32; each starts with `/`, at most 1,024 bytes, no spaces, `?` or control characters. At least one of `preset` or `paths` is required. |
+| `paths` | array of strings | `[]` | Login paths compared after percent-decoding; at most 32; each starts with `/`, at most 1,024 bytes, no spaces, `?` or control characters. At least one of `preset` or `paths` is required, except on a route with `basic_auth` or `ldap`, whose passwords are counted on every path. |
 | `max_failures` | integer | `10` | 1 to 1,000. |
 | `window_seconds` | integer | `300` | 1 to 86,400. |
 | `ban_seconds` | integer | `900` | 1 to 604,800. |
@@ -1412,7 +1522,7 @@ closed. The others apply to new connections and requests. All fields are optiona
 | Field | Type | Default | Allowed range |
 |---|---|---|---|
 | `max_connections_per_listener` | integer | `10000` | 1 to 1,000,000 |
-| `max_connections` | integer | absent (no total) | 0 (off) to 10,000,000; open connections across all listeners: HTTP, HTTPS, TCP and HTTP/3, an upgraded tunnel (WebSocket) included until it closes (so does `max_connections_per_listener`). At the limit TCP listeners stop accepting (the kernel backlog holds new connections; at most one accepted connection per listener waits for a place) and HTTP/3 refuses new connections. Counted all the time, so a limit turned on is exact at once. Each proxied connection may hold an upstream connection too: keep it well under the process's open-file limit (`LimitNOFILE`, `ulimit -n`). |
+| `max_connections` | integer | absent (no total) | 0 (off) to 10,000,000; open connections across all listeners: HTTP, HTTPS, TCP and HTTP/3, an upgraded tunnel (WebSocket) included until it closes (so does `max_connections_per_listener`). At the limit TCP listeners stop accepting (the kernel backlog holds new connections; at most one accepted connection per listening socket waits for a place; on Linux a listener has one socket per connection worker, so one per core) and HTTP/3 refuses new connections. Counted all the time, so a limit turned on is exact at once. Each proxied connection may hold an upstream connection too: keep it well under the process's open-file limit (`LimitNOFILE`, `ulimit -n`). |
 | `protection` | string | `off` | Protection profile: `off`, `standard` or `adaptive`; fills the overload limits left unset here and on routes and upstreams. See "Protection profiles" below. |
 | `max_in_flight_per_tenant` | integer | absent (no limit) | 0 (off) to 1,000,000; requests one tenant may have in flight at once across all its routes and domains, from when a request passed its route's middlewares (and route limit) until its response body is sent. Over it the request gets **503** with `Retry-After: 1` at once (no queue, so one tenant's backlog never waits in front of another's), counted as `gateway_overload_rejections_total{kind="tenant_in_flight"}`. A fair share by cap: with N tenants, no tenant can hold more than this many of the gateway's requests, whatever its traffic. |
 | `tenant_in_flight` | object (tenant → integer) | `{}` | Exceptions per tenant: a tenant listed here gets its own limit instead of `max_in_flight_per_tenant`; `0` exempts it. Keys must be valid tenant identifiers; at most 10,000 entries, values 0 to 1,000,000. |
@@ -1662,47 +1772,51 @@ answers when memory has evicted it.
 
 ## 11a. `geoip`
 
-The IP-to-country database that `middlewares.countries` looks clients up in.
-The gateway does not ship one; download it under its provider's licence (see
-SECURITY.md).
+The databases that `middlewares.countries`, `middlewares.asn` and
+`blocklist.asns` look clients up in. The gateway does not ship them; download
+them under their provider's licence (see SECURITY.md).
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
-| `database` | path | none | Required. Absolute, at most 1,024 bytes; a MaxMind DB (`.mmdb`) regular file of at most 128 MiB, opened without following a link in its last part and without waiting (a FIFO is refused at once): GeoLite2-Country, DB-IP Country Lite, IPinfo country, or a city database. The country is read from `country.iso_code`, else `registered_country.iso_code`, else a top-level `country_code`. |
+| `database` | path | none | The country of an address. Absolute, at most 1,024 bytes; a MaxMind DB (`.mmdb`) regular file of at most 128 MiB, opened without following a link in its last part and without waiting (a FIFO is refused at once): GeoLite2-Country, DB-IP Country Lite, IPinfo country, or a city database. The country is read from `country.iso_code`, else `registered_country.iso_code`, else a top-level `country_code`. |
+| `asn_database` | path | none | The network operator of an address, with the same rules for the file: GeoLite2-ASN, DB-IP ASN Lite or IPinfo. The number is read from `autonomous_system_number`, else from a top-level `asn` (`"AS64496"`). It is read only while a running rule names an AS number, so it costs no memory otherwise. |
 
-The file is read into memory every time a configuration is applied (also when
+At least one of the two is set. A file is read into memory every time a configuration is applied (also when
 the document is unchanged), so replacing the file and applying again loads the
 new data. An apply is refused, and the previous database stays live, when the
 file cannot be opened, is not a regular file, is not a valid MaxMind DB
-(search tree and data section are verified) or has no country records; the
-error is reported at `geoip.database`. A gateway built without the `geoip`
+(search tree and data section are verified) or has no country records (AS
+numbers); the error is reported at `geoip.database` or `geoip.asn_database`. A gateway built without the `geoip`
 cargo feature refuses any document that has `geoip` (message: "built without
 country filtering"). The feature adds about 49 KB to the release binary.
 
 ### Automatic updates (admin panel)
 
-With the admin panel, Settings → Country database can keep a DB-IP Lite
-Country file (CC BY 4.0) current without any manual download. It is a setting
-of the panel (`geoip_auto_update`, off by default), not a field of the
-document; what it changes in the document is `geoip.database`.
+With the admin panel, Settings → Country and network databases can keep the
+DB-IP Lite Country and ASN files (CC BY 4.0) current without any manual
+download. It is a setting of the panel (`geoip_auto_update`, off by default),
+not a field of the document; what it changes in the document is
+`geoip.database` and `geoip.asn_database`.
 
 - The panel checks on start, when the setting is turned on, and daily. When no
   file of the current UTC month is installed it downloads
-  `https://download.db-ip.com/free/dbip-country-lite-YYYY-MM.mmdb.gz` (the URL
-  is built from the date alone; the previous month is used when the new
+  `https://download.db-ip.com/free/dbip-country-lite-YYYY-MM.mmdb.gz` and
+  `dbip-asn-lite-YYYY-MM.mmdb.gz` from the same place (the URL is built from the date alone; the previous month is used when the new
   month's file is not published yet, which is the case on the 1st). A
   download is at most 64 MiB compressed and 256 MiB unpacked, has a deadline,
   uses TLS with the bundled root certificates and follows no redirect.
 - The file is unpacked next to its place, flushed, checked (a MaxMind DB that
-  verifies, has country records and answers 8.8.8.8 with a two-letter code) and
-  only then renamed into `<geoip dir>/dbip-country-lite-YYYY-MM.mmdb` (mode
-  0644). The gateway is then pointed at it through the usual versioned path
+  verifies, has country records and answers 8.8.8.8 with a two-letter code, or
+  with an AS number) and only then renamed into
+  `<geoip dir>/dbip-country-lite-YYYY-MM.mmdb` or `dbip-asn-lite-YYYY-MM.mmdb`
+  (mode 0644). When the ASN file cannot be had, the country file is put to use
+  all the same and the panel shows the error. The gateway is then pointed at it through the usual versioned path
   (validate, record, apply) as a new configuration version with the note
   "geoip database updated to YYYY-MM" and audit entries `geoip.downloaded` and
   `geoip.updated`. The previous file stays until the gateway has accepted the
-  new one; then only the two newest files are kept.
+  new one; then only the two newest files of each kind are kept.
 - The configuration is changed when the setting is on (a missing `geoip` section
-  is created), or when `geoip.database` already names one of the panel's files.
+  is created), or when `geoip` already names one of the panel's files.
   A database you set up yourself (GeoLite2, IPinfo) is never replaced while the
   setting is off; while it is on, the path is managed by the panel (shown
   read-only).
@@ -1716,16 +1830,83 @@ document; what it changes in the document is `geoip.database`.
   gateway, so it is not used. Without `--geoip-dir` the updates are not offered.
 - API (config writers; CSRF on every write): `GET`/`PUT /api/v1/settings/geoip`
   (`{"enabled": true}`), `GET /api/v1/geoip/status` (`enabled`, `available`,
-  `source`, `installed_month`, `path`, `managed`, `last_check`, `last_error`,
-  `next_check`, `attribution`), `POST /api/v1/geoip/update-now`.
+  `source`, `installed_month`, `installed_asn_month`, `path`, `asn_path`, `managed`, `last_check`, `last_error`,
+  `next_check`, `attribution`), `POST /api/v1/geoip/update-now`. The two paths
+  are for accounts with `settings`.
 
 **Attribution (CC BY 4.0).** DB-IP asks for a link to <https://db-ip.com> where
 its data is used. The panel shows "IP geolocation by DB-IP" with that link in
-Settings → Country database whenever the database in use is DB-IP's. If you
+Settings → Country and network databases whenever the database in use is DB-IP's. If you
 show results of country lookups to your own visitors or publish them, add the
 same notice (for example "IP geolocation by DB-IP", linked to https://db-ip.com)
 to your site. The gateway's built-in 403 page carries none: it does not show
 the data, only acts on it.
+
+## 11a-2. `blocklist`
+
+Clients no route answers, whatever the route says. HTTP requests that match a
+route get 403 through the usual error pages, before any middleware runs; on
+TCP routes the connection is closed. The client is the same address the IP
+deny list sees. ACME challenges are not affected.
+
+```json
+"blocklist": {
+  "sources": ["spamhaus-drop", "/etc/ployrix-gateway/bad.txt"],
+  "addresses": ["203.0.113.0/24"],
+  "asns": [64496],
+  "except": ["203.0.113.7"]
+}
+```
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `sources` | array of strings | `[]` | At most 16 lists: `spamhaus-drop`, an `https://` address, or the absolute path of a file. |
+| `addresses` | array of strings | `[]` | Your own addresses and CIDR ranges; at most 4,096. |
+| `asns` | array of integers | `[]` | AS numbers; at most 1,024. Needs `geoip.asn_database`. |
+| `except` | array of strings | `[]` | Addresses and ranges that are never refused by the three above; at most 4,096. |
+
+At least one of `sources`, `addresses` and `asns` must have an entry.
+
+A list is text with one address or CIDR range a line; what follows a space,
+`;` or `#` is a comment. JSON Lines with a `cidr` field (the format of
+Spamhaus) are read too.
+
+- `spamhaus-drop` is the DROP list of [The Spamhaus
+  Project](https://www.spamhaus.org/blocklists/do-not-route-or-peer/)
+  (IPv4 and IPv6): networks hijacked or run by spam and malware operations.
+  It is free of charge under Spamhaus's terms; the data stays © The Spamhaus
+  Project SLU. The gateway downloads it once a day. Nothing about your
+  visitors is sent.
+- An `https://` list is downloaded once a day. After a failure it is tried
+  again after a minute, then less often, at least every hour. The certificate
+  is checked, redirects are not followed, and the server must have a public
+  address. The last good copy is kept in `<state dir>/blocklists` and is used
+  at the next start.
+- A file is looked at every 5 seconds and read again when it changed. A new
+  document whose file cannot be read is refused; a file that disappears later
+  leaves the last good list in use.
+- An apply does not wait for a download: until the first one is there, that
+  list blocks nobody.
+- Entries of downloaded lists that are not public addresses, or wider than
+  a `/8` (IPv4) or `/16` (IPv6), are skipped. A downloaded list that is empty,
+  mostly unreadable, or holds more than a sixteenth of the public IPv4
+  addresses (or 2^115 IPv6 ones) is refused and the list before it stays in
+  use. To block that much on purpose, use a file of your own or the routes'
+  `countries`. The same bound holds for all downloaded lists together: when they
+  pass it, the widest is left out, its `error` says so, and the others stay in
+  use. A list holds at most 500,000 entries and 16 MiB.
+- Put a key to a list in the query (`?key=…`): the query is left out of logs,
+  metrics, `GET /blocklist` and what panel viewers see. The path is not.
+
+`GET /blocklist` on the admin API answers how each list is doing:
+`{"sources": [{"source", "entries", "skipped", "updated_at", "error"}]}`.
+
+Metric: `gateway_blocklist_refused_total{list}`; `list` is the source (an
+address without its query), `addresses` or `asns`.
+
+Downloads need the `api-gateway` cargo feature (on by default); a gateway built
+without it refuses `https://` lists and `spamhaus-drop`. See ADR
+[G0021](adr/G0021-networks-and-bad-addresses.md).
 
 ## 11b. `api_gateway`
 
@@ -1744,11 +1925,12 @@ by any tool that follows the same format.
 | `jwt_providers` | array of JwtProvider | `[]` | At most 16. |
 | `introspection_providers` | array of IntrospectionProvider | `[]` | At most 16. |
 | `oidc_clients` | array of OidcClient | `[]` | At most 16. |
+| `ldap_directories` | array of LdapDirectory | `[]` | At most 16. |
 | `analytics` | Analytics | see below | Bounds of the in-memory usage analytics. |
 | `quotas` | QuotaSettings | see below | Persistence of quota counters. |
 
-Ids of JWT providers, introspection providers and OIDC clients are unique
-across the three lists ("duplicate provider or client id"); a consumer's
+Ids of JWT providers, introspection providers, OIDC clients and LDAP
+directories are unique across the four lists ("duplicate provider or client id"); a consumer's
 `jwt_subjects` may name any of them.
 
 Files a provider or client reads (`client_secret_file`, `cookie_key_file`,
@@ -1779,7 +1961,7 @@ appear in the document, in the admin API or in logs.
 | `tags` | array of strings | `[]` | At most 16, each 1-64 characters of `a-z`, `0-9`, `.`, `_`, `-`. |
 | `enabled` | bool | `true` | `false` refuses every key and token of the consumer (401 / 403). |
 | `api_keys` | array of ApiKey | `[]` | At most 16; key ids unique across all consumers. |
-| `jwt_subjects` | array of `{"provider", "subject"}` | `[]` | At most 16; the provider (a JWT or introspection provider or an OIDC client) must exist; a (provider, subject) pair belongs to one consumer. |
+| `jwt_subjects` | array of `{"provider", "subject"}` | `[]` | At most 16; the provider (a JWT or introspection provider, an OIDC client or an LDAP directory) must exist; a (provider, subject) pair belongs to one consumer. |
 | `quota` | Quota | absent | The consumer's requests per calendar window, over all its keys and tokens. |
 | `rate_limit` | RateLimit | absent | The consumer's own token bucket (`average`, `burst`, `period_seconds` as in section 6; `key` must be `ip` or absent), on every route it calls. Its state survives document changes while these settings stay the same. |
 
@@ -1825,10 +2007,13 @@ RateLimit: "minute";r=37;t=23
 ```
 
 (`RateLimit` names the window with the fewest requests left: `r` requests
-remaining, `t` seconds until it resets). Counters are kept per gateway
-(clustered quotas follow ADR G0010), in two budgets: 200,000 for consumers,
-keys and route quotas of consumers, and 100,000 for route quotas of callers
-that are no consumer (token subjects, tokens without a subject), so a flood of
+remaining, `t` seconds until it resets). With further nodes the panel keeps
+the counts of all its gateways together, about once a second and without a
+setting; so it does with rate limits (ADR G0020: how exact this is, and what
+is not shared). A gateway that has no contact with the panel counts alone.
+Counters are kept in two budgets: 200,000 for consumers, keys and route
+quotas of consumers, and 100,000 for route quotas of callers that are no
+consumer (token subjects, tokens without a subject), so a flood of
 made-up subjects never takes room from consumers. A counter is idle once every
 window it is limited in has passed (a minute quota does not keep its counter
 for the month). When a budget is full, idle counters are swept at most every
@@ -1950,10 +2135,12 @@ the route middleware `oidc`.
 | `client_auth` | string | `basic` | As for IntrospectionProvider. |
 | `scopes` | array of strings | `["openid"]` | Must contain `openid`. |
 | `redirect_path` | string | `/_oidc/callback` | The callback path on the route's host; register `https://<host><redirect_path>` at the provider. A path starting with one `/`, printable ASCII without `?`, `#` or `\`. |
-| `logout_path` | string | `/_oidc/logout` | Ends the session here (local logout; the provider's session is not ended). |
-| `post_logout_path` | string | absent (`/`) | Where logout sends the browser; a local path as above. |
-| `cookie_key_file` | path | absent | 32 to 4,096 bytes (a secret file, mode 0600 or 0400, see above): the session cookie's HMAC key, and through HKDF-SHA256 the login cookie's AES-256-GCM key. Set it so sessions survive a restart and work on every node. Absent: a random key per start. |
-| `session_seconds` | integer | `28,800` | 300 to 604,800; how long a session lasts. The ID token is checked at login only and not refreshed. |
+| `logout_path` | string | `/_oidc/logout` | Ends the session here, and at the provider (`provider_logout`). |
+| `provider_logout` | bool | `true` | After a logout, send the browser to the provider's `end_session_endpoint` when its discovery document names one, with `client_id`, the ID token as `id_token_hint` and, when `post_logout_path` is set, `post_logout_redirect_uri`. Without it the next visit logs the same user in again unasked. |
+| `post_logout_path` | string | absent (`/`) | Where logout sends the browser; a local path as above. When set, register `https://<host><post_logout_path>` at the provider as well: it is where its logout page leads back to. |
+| `groups_claim` | string | `groups` | Where the ID token names the user's groups: a claim (one whose name has dots is found first) or a path into one, `realm_access.roles`. A list of texts, or one text that is one group; the first 256 names of at most 256 bytes are read. |
+| `cookie_key_file` | path | absent | 32 to 4,096 bytes (a secret file, mode 0600 or 0400, see above): the session cookie's HMAC key, and through HKDF-SHA256 the login cookie's AES-256-GCM key. Set it so a login that has begun can finish after a restart or on another node. Sessions themselves are in one gateway's memory: after a restart, or on another node, the browser is sent to the provider, which as a rule sends it straight back. Absent: a random key per start. |
+| `session_seconds` | integer | `28,800` | 300 to 604,800; how long a session lasts at most. In that time it is confirmed at the provider, when that gave a refresh token (see below). |
 | `max_sessions` | integer | `10,000` | 10 to 100,000. When full, expired sessions go; when it is still full of live sessions a new login is refused with 503 (`Retry-After: 60`): nobody is logged out to make room. |
 | `max_sessions_per_subject` | integer | `5` | 1 to 100 sessions per user; a further login ends that user's oldest session. |
 | `max_pending` | integer | `1,000` | 10 to 10,000 used logins remembered (each until its 10 minutes end) so a replayed callback is refused. Logins in progress are not kept by the gateway (see below). |
@@ -1984,12 +2171,71 @@ the ID token's `email_verified` is the boolean `true`. The gateway's cookies
 are removed before the request goes upstream. A route with `oidc` must listen
 only on `https` listeners.
 
+A provider that gives a refresh token at login (most do for the scope
+`offline_access`; Keycloak without it) is asked with it whether the session
+still stands: as often as the access token runs out (`expires_in`), at most an
+hour apart, by the first request that comes after that and before that request
+goes on. When it answers `invalid_grant`, `access_denied` or
+`unauthorized_client` (the user was disabled, or logged out there) the session
+ends and the browser is sent to log in. `invalid_client`, or
+`unauthorized_client` with status 401, says that the gateway's own secret is
+wrong: sessions go on for 15 minutes, time to put it right, and end then. An ID token in the
+answer must be the same user's, is checked as at login, and brings the current
+groups and e-mail address; one that names no groups any more also leads to a
+new login. A provider that cannot be reached, or fails otherwise, leaves the session as
+it is, is asked again a minute later, and is named in the log. Refresh tokens
+are used once, kept in memory only and never logged or sent on. Without one,
+the groups and the user's being there are those of the login until
+`session_seconds` end.
+
 Logout (`logout_path`) is a `POST` from the site itself: the request's
 `Origin` must be `https://<host>` of the request (port included when not 443),
 or, when the browser sent no `Origin`, `Sec-Fetch-Site` must be `same-origin`.
 `GET` and other methods get 405 (`Allow: POST`), a POST from elsewhere 403;
-neither ends the session. A logout answers 303 to `post_logout_path`. An
-application logs out with a form or `fetch(logout_path, {method: "POST"})`.
+neither ends the session. A logout answers 303 to the provider's logout page
+(`provider_logout`), or to `post_logout_path`. An application logs out with a
+form (`<form method="post" action="/_oidc/logout">`); a page with a
+Content-Security-Policy that has `form-action` must allow the provider there.
+With `fetch(logout_path, {method: "POST"})` only the session here ends: a
+script cannot follow to another site, so the answer (told by
+`Sec-Fetch-Mode`) stays on this one.
+
+### LdapDirectory
+
+A directory that checks names and passwords (OpenLDAP, Active Directory and
+others that speak LDAP v3), for routes with the middleware `ldap`. The design
+is in ADR G0022.
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `id` | string | none | Unique across the four lists. |
+| `tenant` | string | absent | Only this tenant's routes may use it. |
+| `urls` | array of strings | none | 1 to 4 servers of the same directory: `ldaps://host` (port 636) or `ldap://host` (port 389), with `:port` if it is another. Private addresses are allowed, as directories are nearly always on one. |
+| `start_tls` | bool | `true` | Encrypt `ldap://` servers with StartTLS before anything is sent. `false`: passwords cross the network readable; the gateway then connects to private addresses only. |
+| `ca_bundle` | absolute path | absent | PEM roots that alone are trusted; without it, the system's. The server's certificate must name the host in `urls` and be issued by a CA. A self-signed certificate that is itself marked as a CA (`openssl req -x509` makes such ones) is refused. |
+| `bind_dn` | string | absent | The account that looks users up. Absent, without `user_dn`: the directory is asked without signing in. |
+| `bind_password_file` | absolute path | absent | Its password, on the first line. Goes with `bind_dn`. |
+| `user_dn` | string | absent | Try the visitor's password under this name, `{user}` being what they typed: a DN (`uid={user},ou=people,dc=example,dc=com`) or a login (`{user}@corp.example.com`). Instead of `bind_dn`. |
+| `base_dn` | string | absent | Where users are looked up, with everything below it. Required except with a DN in `user_dn`. |
+| `user_filter` | string | `(uid={user})` | The visitor's entry. More than one match is refused. Active Directory: `(sAMAccountName={user})`. |
+| `user_attribute` | string | `uid` | Names the user to the application, in limits and in quotas. Active Directory: `sAMAccountName`. |
+| `email_attribute` | string | `mail` | |
+| `group_attribute` | string | `memberOf` | The user's groups in their entry. |
+| `group_base_dn` | string | absent | Look the groups up below this entry instead, for directories that keep no list with the user. |
+| `group_filter` | string | `(\|(member={dn})(uniqueMember={dn})(memberUid={user}))` | Which groups are the user's; `{dn}` is their entry. Active Directory, groups within groups: `(member:1.2.840.113556.1.4.1941:={dn})`. |
+| `cache_seconds` | integer | `60` | 0 to 3600. How long a right password is remembered: a changed password or a disabled account may get in that much longer. |
+| `timeout_ms` | integer | `5000` | 100 to 30000, over all servers together. |
+
+What a visitor types is one value of a filter or a name, whatever characters
+it has. Names of more than 256 bytes and empty passwords are refused without
+asking (a directory takes an empty password as "not signing in" and says yes).
+
+A server that does not answer goes last for 30 seconds. A wrong password is
+remembered for 10 seconds, and equal questions at the same time are asked once,
+so a page with many pictures does not use up the directory's own lockout. When
+the directory refuses `bind_dn`, it is not tried again for a minute. Up to
+1,000 groups are read. Referrals are not followed. In Active Directory the
+primary group (usually `Domain Users`) is not in `memberOf`.
 
 ### Route `api_key` (ApiKeyAuth)
 
@@ -2021,6 +2267,28 @@ application logs out with a form or `fetch(logout_path, {method: "POST"})`.
 | `client` | string | none | An `oidc_clients` id (of the route's tenant, or of none). |
 | `consumer_header` | string | absent | The consumer id the subject maps to, else `oidc:<client id>:<subject>`. Client copies removed first. |
 | `email_header` | string | absent | The ID token's `email`, only when its `email_verified` is `true` (left out otherwise, and when it does not fit a header). Client copies are always removed. Must differ from `consumer_header`. |
+| `groups` | array of strings | `[]` | At most 64. A user in none of them gets 403; empty: everybody who can log in. Compared exactly (case, and the leading `/` of Keycloak's group paths, count) with the names in the client's `groups_claim`. |
+| `groups_header` | string | absent | The user's groups upstream, separated by commas; `%`, commas and anything but printable ASCII in a name are percent-encoded, and names that do not fit 8 KiB are left out. Client copies are always removed. Must differ from the other two. |
+
+### Route `ldap` (LdapAuth)
+
+| Field | Type | Default | Rule |
+|---|---|---|---|
+| `directory` | string | none | An `ldap_directories` id (of the route's tenant, or of none). |
+| `groups` | array of strings | `[]` | At most 64. A user in none of them gets 403; empty: everybody in the directory. A name (`ops`), which any group of that name has wherever it is, or a whole entry (`cn=ops,ou=groups,dc=example,dc=com`). Capital letters do not matter. |
+| `user_header` | string | absent | The user's name (`user_attribute`, so always the directory's spelling; of several values the one in the entry's own name, else the first in alphabetical order). Client copies are always removed. |
+| `email_header` | string | absent | Their e-mail address. |
+| `groups_header` | string | absent | The names of their groups (`ops`, not the whole entry), separated by commas, written as with `oidc`. Two groups of the same name in different places look the same here: tell them apart with `groups`. |
+
+The browser asks for a name and a password (HTTP Basic authentication) and
+sends them with every request: use `https` listeners only (a warning says so
+otherwise). `Authorization` is removed before the request goes on. In quotas,
+limits and analytics the user is `ldap:<directory id>:<name>`, and a
+consumer's `jwt_subjects` may name them.
+
+A wrong name or password is a failure for `login_guard`, which such a route
+always has, counted over all routes of the directory. Without a directory that answers, nobody gets in (503); who was
+let in within `cache_seconds` still does.
 
 ### Route `quota`
 
@@ -2033,10 +2301,10 @@ applies (it never falls back to "no limit").
 
 Answers: no or bad credential `401` with `WWW-Authenticate: Bearer realm="api"`
 (tokens: `error="invalid_token"`); a missing scope `403` (`insufficient_scope`);
-JWT keys or the introspection endpoint not available `503` with
-`Retry-After: 30`; over a rate limit or quota `429` (above). A refused request
+(`ldap`: `Basic realm="restricted"`); JWT keys, the introspection endpoint or
+the LDAP directory not available `503` with `Retry-After: 30`; over a rate limit or quota `429` (above). A refused request
 never reaches the upstream. One route has at most one of `api_key`, `jwt`,
-`introspection` and `oidc`, none together with `basic_auth` or `cache`; `quota`
+`introspection`, `oidc` and `ldap`, none together with `basic_auth` or `cache`; `quota`
 and a `rate_limit` keyed by consumer, key or subject need one of them; the route
 action must be `forward` or `php`. Order on a request: address allow list and
 countries, rate limit by address, redirect, basic auth, API authentication,
@@ -2091,8 +2359,8 @@ issuing answer only. Each change is a new configuration version (optional
 (`api_gateway.consumer_created`, `_updated`, `_deleted`, `key_issued`,
 `key_rotated`, `key_revoked`, `key_updated`, `change_refused`,
 `change_conflict`, `change_failed`; key ids only). Changing
-`api_gateway.jwt_providers`, `introspection_providers` or `oidc_clients` is for
-owners only (outbound endpoints and secret files).
+`api_gateway.jwt_providers`, `introspection_providers`, `oidc_clients` or
+`ldap_directories` is for owners only (outbound endpoints and secret files).
 
 Quotas, rate limits and analytics in the panel API (paths under
 `/api/v1/api-gateway`):
@@ -2129,7 +2397,7 @@ The AI Gateway (ADR G0012): one OpenAI-compatible endpoint (routes with the
 `ai` action) over OpenAI, Anthropic, Gemini, Ollama and any OpenAI-compatible
 server, with model aliases, weighted routing, fallbacks, token accounting,
 budgets and cost estimates. Callers are API Gateway consumers (section 11b):
-the route's `api_key`, `jwt`, `introspection` or `oidc` middleware says who
+the route's `api_key`, `jwt`, `introspection`, `oidc` or `ldap` middleware says who
 calls, and budgets name consumers, keys and tenants. Needs the `ai_gateway`
 module (depends on `api_gateway`) and the `ai-gateway` cargo feature (no extra
 dependency).
@@ -2250,7 +2518,7 @@ room is answered `429` with `{"error": {"type": "insufficient_quota", "code":
 spend budget applies, a candidate without a price is not tried; when no
 candidate has one the call is answered `403` (`unpriced_model`).
 
-Callers authenticated by `jwt`, `introspection` or `oidc` whose subject maps
+Callers authenticated by `jwt`, `introspection`, `oidc` or `ldap` whose subject maps
 to no consumer have no consumer or key budget: only their route's tenant
 budget limits them (a shared limit for every such caller). Give such routes a
 `tenant` budget, map subjects to consumers (section 11b), or use API keys
@@ -2526,7 +2794,7 @@ build contains (compile-time weight); `modules` decides what runs.
 | `core_proxy` | required | | | (cannot be disabled) |
 | `load_balancing` | optional | | an upstream with more than one target, a non-default `balancing`, `health_check`, `passive_health`, `fallback` | the active health-check tasks and their HTTP client |
 | `http_cache` | optional (feature `cache`) | | top-level `cache`, a route's `middlewares.cache` | the cache's refresh worker, scheduler and warm-ups; the memory tier and the open disk tier (files stay on disk); `/cache/*` admin endpoints answer 404 |
-| `api_gateway` | optional (feature `api-gateway`, default) | | top-level `api_gateway`, a route's `middlewares.api_key`, `jwt`, `introspection`, `oidc`, `quota` and keyed `rate_limit` | the consumer table, every JWKS refresh task and its HTTPS client, introspection clients and caches, OIDC sessions, quota counters (and their flush task), analytics; `/api-gateway/*` admin endpoints answer 404 |
+| `api_gateway` | optional (feature `api-gateway`, default) | | top-level `api_gateway`, a route's `middlewares.api_key`, `jwt`, `introspection`, `oidc`, `ldap`, `quota` and keyed `rate_limit` | the consumer table, every JWKS refresh task and its HTTPS client, introspection clients and caches, OIDC sessions, LDAP directories and sign-ins, quota counters (and their flush task), analytics; `/api-gateway/*` admin endpoints answer 404 |
 | `waf` | optional | `load_balancing` | top-level `waf`, a route's `waf` | nothing runs in the gateway for it: the routes' WAF hops are no longer compiled (a document that still has them is refused) |
 | `advanced_auth` | optional | | a route's `basic_auth`, `login_guard`, `forward_auth` | the login-guard counters, the questions to sign-in services |
 | `ai_gateway` | optional (feature `ai-gateway`, a preview that is not in the default build) | `api_gateway` | top-level `ai_gateway`, a route's `ai` action | the providers (their connections, concurrency slots and health), the spend flush task, usage analytics; `/ai-gateway/*` admin endpoints answer 404 |
@@ -2668,7 +2936,9 @@ another controller owns its configuration) and, with a managed WAF,
 gateway has no check-only endpoint for these. A dry run connects only to
 the running document's WAF health listener, never to an address or port in
 the submitted document: when the WAF's admin API does not answer and the
-document names another WAF endpoint, `not_checked` also lists `waf_health`.
+document names another WAF endpoint, `not_checked` also lists `waf_health`;
+`content_manifests` when a release has no manifest yet and an upload is being
+unpacked, which it does not wait for.
 Every dry run is recorded in the audit log as `config.dry_run`, with its
 outcome (`ok`, or the refusal's status and reason). `warnings` lists what the
 real apply only warns about (a served release that cannot get its
@@ -2774,11 +3044,11 @@ ployrix-gateway [options]
 | `--otlp-headers-file <file>` | `Name: value` lines sent to the collector (credentials). Needs `--otlp-endpoint`. A regular file of at most 64 KiB; one that group or others can read is used with a warning. |
 | `--kubernetes-controller <name>` | Serve the cluster's Gateway API objects for GatewayClasses with this `controllerName`. Needs `--state-dir`; `--config` is then only the template for limits, resolver, cache, ACME. When the cluster cannot be read at start (no answer within 2 minutes, a listing refused, no Gateway API CRDs), the reason is logged and the start is tried again every 10 s; a last known good document stays live meanwhile, and without one `/readyz` answers 503. Build option: feature `kubernetes`. |
 | `--kubernetes-bind <ip>` | Address Gateway listeners bind (default `0.0.0.0`). |
-| `--kubernetes-no-status` | Do not write status to Gateway API objects. |
+| `--kubernetes-no-status` | Do not write status to Gateway API objects. What is served is then not remembered: an older Gateway or route changed later can take host names, ports and certificates from newer ones. |
 | `--version` | Print the version and exit. |
 | `-h`, `--help` | Print usage and exit. |
 
-Build options (cargo features): `kubernetes`, `otel`, `http3`, `post-quantum`, `zstd` (Zstandard responses; links the C library, off by default).
+Build options (cargo features): `kubernetes`, `otel`, `http3`, `post-quantum`, `zstd` (Zstandard responses; links the C library, off by default). `post-quantum` is on unless built with `--no-default-features`.
 `--otlp-endpoint` and `--kubernetes-controller` are refused by a build without
 the matching feature; `listeners[].http3` needs a build with `http3`. The
 `post-quantum` feature has no flag or configuration field in the files
@@ -2797,7 +3067,7 @@ Read once at start. They change how the data plane works inside, never what a co
 |---|---|---|
 | `GATEWAY_HTTP1_FAST` | on | `0` or `false`: HTTP/1.1 connections and upstream exchanges are served by hyper instead of the gateway's own HTTP/1 loop. Also turns `GATEWAY_HTTP1_FLAT` off. |
 | `GATEWAY_HTTP1_FLAT` | on | `0` or `false`: every request takes the general request chain. On, a request without a body on a plain forward route (no retry, mirror, cache, compression, basic auth, API gateway, route error pages or browser cache) is served by a shorter path that runs the same checks, limits, header rules, metrics and access log. |
-| `GATEWAY_CONNECTION_WORKERS` | one per core | How many single-threaded workers serve client connections; `0` serves them on the shared runtime. |
+| `GATEWAY_CONNECTION_WORKERS` | one per core | How many single-threaded workers serve client connections; `0` serves them on the shared runtime. On Linux each worker has its own listening socket on every address (`SO_REUSEPORT`, at most 64), so a new connection is served where it arrives; one that arrives at a clearly busier worker is handed to another. An address that another program listens on is still an error. |
 
 At start the gateway raises its soft limit on open files to the hard limit (builds without the `hosting` feature log the current limit instead).
 
@@ -2821,6 +3091,7 @@ only with the token).
 | `GET /status` | bearer token | `200`, JSON status document of the gateway (includes the live `revision` and node id). |
 | `GET /config` | bearer token | `200`, the live configuration document as JSON. |
 | `POST /explain` | bearer token | Route Inspector, read-only. Body `{"host", "path", "method"?, "listener"?, "headers"?: {name: value}}` (at most 64 KiB, 32 headers). `200` with `{generation, host (normalized), method, path, listeners: [{listener, protocol, route, tenant, acme_challenge}]}`: the route each HTTP listener's live router gives the request, the same lookup traffic uses (`route: null` means 404). TCP listeners are listed with a note. `400` for a bad host, path, method or header. |
+| `POST /requests` | bearer token | The requests answered since the last question (ADR G0023). Body, all optional (at most 64 KiB): `{"after": <last>, "filter": {"route", "unmatched": true, "host", "path", "method", "client", "status", "min_ms", "refused": true}}`; `host` and `path` match a part, `client` is an address or a network, `status` a number or a class (`5xx`). `200` with `{last, started, missed, watch_seconds, requests: [{seq, at_ms, ms, client, method, host, path, version, tls, listener, status, why?, route?, upstream?, target?, cache?, consumer?, request_id?}]}`. Send `last` as the next `after`. The first question starts the watch (`started: true`, an empty list); 15 s without one end it. A watch holds 500 requests; `missed` counts the others. `ms` is the time until the answer began, `why` the rule that refused. Never the query string, headers or bodies. `400` for a filter that cannot be read, `429` when 8 other filters are being watched. |
 | `PUT /config` | bearer token | Body: a complete configuration document (at most 64 MiB). Optional header `X-Expected-Generation: <n>` (the `generation` of `GET /status`): `409` and no change when the running generation differs, or always when the configuration comes from Docker labels (`--docker`) or a cluster (`--kubernetes-controller`); `400` if it is not a whole number. On success `200` with the applied result. `422` with `{"error": ..., "errors": [{"path", "message"}]}` if the document is not valid JSON for the schema or is rejected on validation/apply (the previous configuration stays live). `413` if the body is too large. `503` (nothing applied, try again) when the node's content folder (`--content-dir`) stayed busy for 30 s. The whole document is replaced atomically. |
 | `GET /content` | bearer token; mutual TLS, admin socket or loopback | With `--content-dir`: `{"dir", "releases": [{"site", "release", "digest"}]}`, the committed releases. Without it every `/content` endpoint answers `404` ("this gateway has no content folder"). |
 | `PUT /content/{site}/{release}` | bearer token; mutual TLS, admin socket or loopback | Body: the release's manifest (at most 32 MiB, within 120 s, else `408`): one line `<sha256-hex> <size> <path>\n` per file, sorted by path, paths relative, `/`-separated, without `..`, empty parts or hidden names (`.well-known` excepted); at most 20,000 files, 256 MiB each, 1 GiB together. Header `X-Content-Digest: sha256:<hex>` of the body is required (`400` otherwise). Starts or resumes the upload: `200 {"committed": false, "digest", "needed": [paths]}`; `200 {"committed": true}` when that release is already committed with that digest; `409` when it is committed with another digest or a folder of that name exists that this gateway did not commit. |
@@ -2830,9 +3101,10 @@ only with the token).
 | `POST /cache/purge` | bearer token | Body (at most 64 KiB): `{"tenant": "...", "host"?: "...", "path_prefix"?: "/...", "urls"?: [...], "tags"?: [...], "soft"?: bool}`. `tenant` is required; with only `tenant` (and `host`) everything of the tenant (host) goes. Criteria combine (all must match). At most 256 tags; `path_prefix` must start with `/`. `urls` (needs `host`; at most 256 entries of at most 2048 visible characters, each starting with `/`): a URL without `?` purges that path and every query variant of it, one with `?` only that exact path and query; compared with the path as cached, that is the request's less the route's `ignore_query` parameters. `soft: true` (with `urls` or `tags` only; otherwise ignored) marks the shared pages that match stale and has the gateway refresh them instead of removing them (see "Soft purge"). Returns `{"purged": n}` (`"soft": true` added when pages were marked). A fill that began before the purge is not stored. `422` on invalid input; `501` if the gateway was built without the cache. |
 | `GET /cache/paths` | bearer token | Query `tenant` and `host` (required), `prefix` (starts with `/`, default `/`) and `limit` (1 to 100, default 20), each once. `200` with `{"paths": ["/a", ...]}`: the distinct paths cached for that tenant and host, most recently used first, from the shared memory tier only (never a visitor's private page, never another tenant's; the query string is dropped; the disk index is not read). At most 10 000 groups are looked at per shard. `422` on a missing, unknown, repeated or invalid parameter; `501` without the cache. The panel and Ployrix use it for form suggestions. |
 | `GET /cache/stats` | bearer token | Optional query `tenant` and `host` (each once). `200` with `{"hosts": [{"tenant", "host", "hit", "private_hit", "stale", "revalidated", "miss", "bypass", "warmed"}]}` sorted by host: what the cache did for requests of cached routes since start. At most 4096 hosts are counted one by one; later ones share one entry with tenant `""` and host `(other)`, listed when no filter is given. The same list is `cache.hosts` in `GET /status`. `422` on unknown or repeated parameters; `501` without the cache. |
+| `POST /shared-usage` | bearer token | For the panel: tells what other gateways counted for quotas and let through under rate limits, and answers with the same of this gateway (ADR G0020). `404` when the module `cluster` is off. Body at most 16 MiB. |
 | `GET /api-gateway/consumers` | bearer token | `200` with `{"consumers": [...]}`: each consumer's `id`, `name`, `tags`, `enabled`, `jwt_subjects` and `api_keys` (`id`, `prefix`, `scopes`, `label`, `created_at`, `expires_at`, `state`), never a digest. |
 | `GET /api-gateway/jwt-providers` | bearer token | `200` with `{"providers": [...]}`: per provider `id`, `issuer`, `jwks_url`, `discovery` (bool), `state` (`ok`, `pending`, `stale`, `unavailable`), `keys`, `key_ids`, `fetched_at_unix`, `age_seconds`, `fetches`, `failures`, `last_error`. OIDC clients' own providers are listed as `oidc:<client id>`. |
-| `GET /api-gateway/providers` | bearer token | `200` with `{"jwt_providers": [as above], "introspection_providers": [{"id", "introspection_url", "cached", "calls", "cache_hits", "failures", "last_error"}], "oidc_clients": [{"id", "issuer", "discovered", "sessions", "pending_logins", "logins", "failed_logins", "provider": {JWT provider status}}]}`. No secret, token or cookie. |
+| `GET /api-gateway/providers` | bearer token | `200` with `{"jwt_providers": [as above], "introspection_providers": [{"id", "introspection_url", "cached", "calls", "cache_hits", "failures", "last_error"}], "oidc_clients": [{"id", "issuer", "discovered", "sessions", "used_logins", "logins", "failed_logins", "renewals", "ended_by_provider", "provider": {JWT provider status}}], "ldap_directories": [{"id", "urls", "cached", "calls", "cache_hits", "refused", "failures", "last_error"}]}`. No secret, token, password or cookie. |
 | `GET /api-gateway/analytics` | bearer token | Query `window` (`1h`, default, or `24h`), `route`, `consumer`, `limit` (1-500, default 50), each at most once, values percent-encoded. `200` with `{"window", "bucket_seconds" (60 or 3600), "now_unix", "totals": {"requests", "errors", "by_class": {"1xx".."5xx"}, "latency_avg_ms"}, "timeline": [{"start_unix", "requests", "errors", "by_class": [5 counts], "latency_avg_ms"}] (60 or 24 buckets, oldest first), "matched", "series": [{"route", "consumer", "key_id", "requests", "errors", "by_class", "latency_avg_ms", "latency_ms": {"p50", "p95", "p99"}, "lifetime": {by class since start}, "top_errors": [{"status", "count"}]}] (most requests first, at most `limit`), "top_errors", "tracked_series", "max_series", "tracked_consumers", "max_consumers", "overflowed_requests"}`. `errors` are 4xx and 5xx; `consumer` is `-` for unauthenticated requests and `_other` past the bounds; status `0` in `top_errors` is "other statuses". `422` on an unknown, repeated or invalid parameter. |
 | `GET /api-gateway/quotas` | bearer token | Optional query `consumer`. `200` with `{"now_unix", "counters", "quotas": [{"kind": "consumer" \| "key" \| "route", "subject" (consumer id, `consumer/key id`, or `route/consumer`), "windows": [{"window", "limit", "used", "remaining", "resets_at"}]}]}` for every quota of the live document. |
 | `GET /ai-gateway/providers` | bearer token | `200` with `{"providers": [{"id", "kind", "base_url", "has_api_key_file", "healthy", "consecutive_failures", "in_flight", "max_concurrency", "last_ok_unix", "last_error": {"at_unix", "error"} or null}]}`. Never a key; the key file's path appears only inside an error about that file. |

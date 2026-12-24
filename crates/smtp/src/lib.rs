@@ -7,13 +7,15 @@ use std::{
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest one message may take, however the server drips its answers.
+const SESSION: Duration = Duration::from_secs(60);
 const MAX_REPLY: usize = 64 * 1024;
 
 /// How the connection is protected.
@@ -90,9 +92,43 @@ pub fn valid_address(a: &str) -> bool {
     }
 }
 
+/// A socket nothing is waited for after a certain time.
+struct Timed {
+    stream: TcpStream,
+    until: Instant,
+}
+
+impl Timed {
+    /// How long the next call may wait.
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(Some(left.min(TIMEOUT)))
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(self.left()?)?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 enum Conn {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(Timed),
+    Tls(Box<StreamOwned<ClientConnection, Timed>>),
 }
 
 impl Read for Conn {
@@ -133,8 +169,13 @@ impl Session {
     /// One reply (possibly multi-line): (code, text lines).
     fn reply(&mut self) -> Result<(u16, Vec<String>), String> {
         let mut lines = Vec::new();
+        let mut size = 0;
         loop {
             let line = self.line()?;
+            size += line.len();
+            if size > MAX_REPLY {
+                return Err("the server's reply is too long".into());
+            }
             let code = line
                 .get(..3)
                 .and_then(|c| c.parse::<u16>().ok())
@@ -200,7 +241,7 @@ impl Session {
     }
 }
 
-fn tls(stream: TcpStream, host: &str, roots: Arc<RootCertStore>) -> Result<Conn, String> {
+fn tls(stream: Timed, host: &str, roots: Arc<RootCertStore>) -> Result<Conn, String> {
     #[allow(deprecated)] // ring has no post-quantum groups; enough for SMTP
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
@@ -284,8 +325,13 @@ pub fn send_from_domain(
     // Every address in turn (`localhost` is often ::1 first, the relay on 127.0.0.1).
     let mut last = format!("host {} not found", server.host);
     let mut stream = None;
+    let until = Instant::now() + SESSION;
     for addr in &addrs {
-        match TcpStream::connect_timeout(addr, TIMEOUT) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(addr, left.min(TIMEOUT)) {
             Ok(s) => {
                 stream = Some(s);
                 break;
@@ -294,12 +340,7 @@ pub fn send_from_domain(
         }
     }
     let stream = stream.ok_or(last)?;
-    stream
-        .set_read_timeout(Some(TIMEOUT))
-        .map_err(io("socket"))?;
-    stream
-        .set_write_timeout(Some(TIMEOUT))
-        .map_err(io("socket"))?;
+    let stream = Timed { stream, until };
     let conn = match server.security {
         Security::Tls => tls(stream, server.host, roots.clone())?,
         _ => Conn::Plain(stream),
@@ -447,5 +488,60 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("only allowed"), "{e}");
+    }
+
+    /// A server on this machine that answers with `write`.
+    fn with_server(
+        write: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> (Result<(), String>, Duration) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || write(l.accept().unwrap().0));
+        let to = vec!["a@x.io".to_owned()];
+        let mail = Mail {
+            from: "p@x.io",
+            to: &to,
+            subject: "s",
+            body: "b",
+        };
+        let server = Server {
+            host: "127.0.0.1",
+            port,
+            security: Security::None,
+            username: None,
+            password: None,
+        };
+        let at = Instant::now();
+        let r = send_from_domain(&server, &mail, default_roots(), "ployrix");
+        (r, at.elapsed())
+    }
+
+    #[test]
+    fn an_endless_reply_ends() {
+        let line = format!("220-{}\r\n", "x".repeat(1_000));
+        let (r, _) = with_server(move |mut s| while s.write_all(line.as_bytes()).is_ok() {});
+        assert_eq!(r, Err("the server's reply is too long".into()));
+    }
+
+    #[test]
+    fn nothing_is_waited_for_after_its_time() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut peer = l.accept().unwrap().0;
+        let drip = std::thread::spawn(move || {
+            while peer.write_all(b"2").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let until = Instant::now() + Duration::from_millis(300);
+        let mut s = Session {
+            conn: Conn::Plain(Timed { stream, until }),
+            buf: Vec::new(),
+        };
+        let e = s.expect(220, "greeting").unwrap_err();
+        assert!(e.contains("timed out") || e.contains("would block"), "{e}");
+        assert!(until.elapsed() < Duration::from_secs(5));
+        drop(s);
+        drip.join().unwrap();
     }
 }

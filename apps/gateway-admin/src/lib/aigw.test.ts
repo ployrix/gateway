@@ -241,6 +241,11 @@ describe('server answers', () => {
     expect(errors).toEqual({ 'targets.0.weight': 'must be 1-1000', '': 'bad' });
     expect(rest.map((p) => p.path)).toEqual(['routes[0].action.models[0]']);
   });
+  it('puts a path nobody may use under its field', () => {
+    const f = aiFailure(new ApiError(403, '/ai_gateway/providers/[openai]/api_key_file: use an absolute path without . or .. components'));
+    if (f.kind !== 'invalid') throw new Error(`expected invalid, got ${f.kind}`);
+    expect(entryErrors(f.problems, 'providers', 3)).toEqual({ errors: { api_key_file: 'use an absolute path without . or .. components' }, rest: [] });
+  });
   it('explains refusals in AI terms', () => {
     expect(aiFailure(new ApiError(403, 'only an owner may change `ai_gateway.providers`')).message).toMatch(/^Only an owner can change AI providers/);
     expect(aiFailure(new ApiError(403, 'missing permission')).message).toMatch(/configuration permission/);

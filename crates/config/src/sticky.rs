@@ -48,7 +48,11 @@ impl crate::Validator {
 /// Routes for which their upstream's `sticky` does nothing: TCP ones carry
 /// no cookies, and behind the firewall it is the firewall that connects.
 pub(crate) fn warnings(c: &GatewayConfig) -> impl Iterator<Item = crate::ConfigError> + '_ {
-    let sticky = |id: &str| c.upstreams.iter().any(|u| u.id == id && u.sticky.is_some());
+    let with_cookie = c.upstreams.iter().filter(|u| u.sticky.is_some());
+    let with_cookie: std::collections::HashSet<&str> = with_cookie.map(|u| u.id.as_str()).collect();
+    let with_cookie = std::rc::Rc::new(with_cookie);
+    let sticky = move |id: &str| with_cookie.contains(id);
+    let behind_waf = sticky.clone();
     let tcp = c.tcp_routes.iter().enumerate();
     let tcp = tcp.filter(move |(_, r)| sticky(&r.upstream)).map(|(i, r)| {
         (
@@ -58,7 +62,7 @@ pub(crate) fn warnings(c: &GatewayConfig) -> impl Iterator<Item = crate::ConfigE
         )
     });
     let waf = c.waf_routes().filter_map(move |(i, r, _)| match &r.action {
-        crate::RouteAction::Forward { upstream, .. } if sticky(upstream) => Some((
+        crate::RouteAction::Forward { upstream, .. } if behind_waf(upstream) => Some((
             format!("routes[{i}].action.upstream"),
             upstream,
             "on a route behind the web application firewall, which connects to the application itself",

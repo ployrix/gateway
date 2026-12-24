@@ -114,6 +114,7 @@ Tüm etiketler `ployrix.gateway.` ile başlar. Adlar küçük harflidir ve alt �
 | `hosts` | Virgülle ayrılmış host adları. Zorunlu. |
 | `port` | Kapsayıcı portu. Varsayılan: açılan tek TCP portu. |
 | `path` | Bir path öneki. Varsayılan: host'un tamamı. |
+| `path_regex` | Path'in ayrıca uyması gereken düzenli ifade, örneğin `^/users/[0-9]+$`. |
 | `strip_path` | `true`, iletmeden önce öneki kaldırır. |
 | `tls` | `auto` (varsayılan), `acme`, `file` veya `off`. |
 | `scheme` | Konteyner kendisi TLS konuşuyorsa `https`. Ayrıca `server_name` ya da `pins` gerekir. Varsayılan: `http`. |

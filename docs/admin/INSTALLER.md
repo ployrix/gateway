@@ -423,13 +423,15 @@ accepted only for a mirror on the same machine.
 
 In panel mode the installer also creates `/var/lib/ployrix-gateway-geoip`
 (the panel's account, the gateway's group, mode 0750) and passes it as
-`--geoip-dir`: Settings → Country database can then keep a DB-IP Lite file
+`--geoip-dir`: Settings → Country and network databases can then keep DB-IP Lite files
 current, in a place the gateway can read (CONFIGURATION.md, "Automatic
 updates"). `uninstall --purge` removes it. Its name is a protected one
 (`/var/lib/ployrix-gateway-*`), but a configuration saved through the panel
 or `PUT /api/v1/config` may name exactly the databases the panel keeps
-there (`dbip-country-lite-YYYY-MM.mmdb` directly in the folder, not a link)
-as `geoip.database`, so countries rules can be added; nothing else in it.
+there (`dbip-country-lite-YYYY-MM.mmdb` and `dbip-asn-lite-YYYY-MM.mmdb`
+directly in the folder, not a link) as `geoip.database` and
+`geoip.asn_database`, so country and network rules can be added; nothing else
+in it.
 
 `panel_host` is used in lowercase (in `--public-url`, the gateway's routes
 and the recorded exposure): browsers send the host in lowercase in

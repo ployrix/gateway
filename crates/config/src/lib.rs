@@ -10,7 +10,7 @@
 //! to build and pre-validate documents before sending them.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,12 +18,16 @@ use std::path::PathBuf;
 pub mod ai_gateway;
 pub mod api_gateway;
 mod balancing;
+pub mod blocklist;
 mod client_certificate;
 mod cors;
 mod forward_auth;
+pub mod ldap;
 pub mod log_line;
 pub mod modules;
+pub mod path_regex;
 pub mod security_headers;
+pub mod shared_usage;
 mod sticky;
 mod upstream_tls;
 pub mod waf;
@@ -38,6 +42,7 @@ pub use client_certificate::{
 };
 pub use cors::{Cors, CorsOrigin, MAX_CORS_AGE_SECONDS};
 pub use forward_auth::{ForwardAuth, MAX_FORWARD_AUTH_HEADERS};
+pub use ldap::{LdapAuth, LdapDirectory};
 pub use modules::{ModuleId, ModuleSet, Modules};
 pub use security_headers::{
     FrameOptions, OpenerPolicy, ResolvedSecurityHeaders, ResourcePolicy, SecurityHeaders,
@@ -66,6 +71,9 @@ pub mod bounds {
     pub const MAX_TCP_ROUTES: usize = 10_000;
     pub const MAX_TARGETS_PER_UPSTREAM: usize = 1_024;
     pub const MAX_HOSTS_PER_ROUTE: usize = 256;
+    /// Hosts of routes on listeners, all together: a route for 3 hosts on 2
+    /// listeners takes 6. The gateway keeps an entry for each.
+    pub const MAX_PLACES: usize = 1_000_000;
     pub const MAX_HOSTS_PER_CERTIFICATE: usize = 10_000;
     pub const MAX_WEIGHT: u32 = 1_000;
     pub const MAX_TOTAL_WEIGHT: u32 = 65_536;
@@ -151,9 +159,12 @@ pub struct GatewayConfig {
     /// Settings for several gateway nodes serving the same names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterSettings>,
-    /// The country database routes with `middlewares.countries` use.
+    /// The databases of `middlewares.countries` and `middlewares.asn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geoip: Option<GeoIp>,
+    /// Clients no route answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocklist: Option<blocklist::Blocklist>,
     /// The gateway's own error pages (no route, upstream down, ...).
     #[serde(default, skip_serializing_if = "ErrorPageSettings::is_default")]
     pub error_pages: ErrorPageSettings,
@@ -178,19 +189,32 @@ pub struct GatewayConfig {
     /// `middlewares.security_headers`. Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_headers: Option<SecurityHeaders>,
+    /// A host name is its tenant's on every HTTP and HTTPS listener: routes
+    /// of other tenants for every host (`*`) do not answer for it where it
+    /// has no route, but for `redirect_https` on an HTTP listener. Always so
+    /// for the names of the installation's own tenant, `system`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive_hosts: bool,
 }
 
-/// The IP-to-country database (MaxMind DB format: GeoLite2-Country,
-/// DB-IP Country Lite, IPinfo country). The gateway does not ship one;
-/// the operator downloads it under the provider's licence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Databases that say where an address belongs (MaxMind DB format). The
+/// gateway does not ship one; the operator downloads them under the
+/// provider's licence. At least one is needed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GeoIp {
-    /// Absolute path of the `.mmdb` file. It is read again on every
+    /// Absolute path of a country `.mmdb` file (GeoLite2-Country, DB-IP
+    /// Country Lite, IPinfo country). It is read again on every
     /// configuration apply, so replacing the file and applying the same
     /// document loads the new data.
-    pub database: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<PathBuf>,
+    /// Absolute path of an `.mmdb` file with the network operator (AS
+    /// number) of each address (GeoLite2-ASN, DB-IP ASN Lite, IPinfo ASN).
+    /// Read like `database`, but only while a rule names an AS number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn_database: Option<PathBuf>,
 }
 
 /// How the gateway's built-in error pages look.
@@ -1977,13 +2001,20 @@ pub struct Route {
     /// before prefixes of the same priority.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub path_exact: bool,
+    /// A regular expression that must also be found in the path, for
+    /// example `^/users/[0-9]+/orders$` ([`path_regex`]). Without `^` and
+    /// `$` it may match anywhere in it. Among routes of the same priority
+    /// it is as specific as the plain text it begins with after `^`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_regex: Option<String>,
     /// Higher wins among routes for the same host kind (see the routing
     /// order in the gateway's ARCHITECTURE.md).
     #[serde(default)]
     pub priority: i32,
-    /// Request headers that must all be present with exactly these values.
-    /// Among routes with the same host, priority and prefix, one with more
-    /// header conditions is tried first.
+    /// Request headers that must all be present with these values. Among
+    /// routes with the same host, priority and prefix, one with more header
+    /// conditions is tried first; with as many, the one with fewer
+    /// expressions among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<HeaderMatch>,
     /// Query parameters that must all be present with exactly these values.
@@ -2313,10 +2344,13 @@ pub struct Middlewares {
     pub redirect: Option<OriginRedirect>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub basic_auth: Vec<BasicAuthUser>,
-    /// Set on the request sent upstream; an empty value removes the header.
+    /// Set on the request sent upstream; an empty value removes the header,
+    /// `+` before the name adds the value to those there. `host` is what the
+    /// application is asked for, `host[:port]`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub request_headers: BTreeMap<String, String>,
-    /// Set on the response sent to the client; an empty value removes it.
+    /// Set on the response sent to the client; an empty value removes it,
+    /// `+` before the name adds the value to those there.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub response_headers: BTreeMap<String, String>,
     /// Compress text-like responses with Brotli or gzip. Off by default:
@@ -2341,6 +2375,10 @@ pub struct Middlewares {
     /// refused clients get 403.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub countries: Option<Countries>,
+    /// Allow or block clients by the operator of their network (needs
+    /// `geoip.asn_database`); refused clients get 403.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<AsnRule>,
     /// Refuse clients that try to log in too often (429 on the login
     /// paths and basic auth for a while).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2367,6 +2405,11 @@ pub struct Middlewares {
     /// one are sent to the identity provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<Box<OidcAuth>>,
+    /// Ask for a name and a password that an
+    /// `api_gateway.ldap_directories` directory (Active Directory,
+    /// OpenLDAP) says are right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldap: Option<Box<LdapAuth>>,
     /// Ask an external sign-in service (Authelia, Authentik,
     /// oauth2-proxy, ...) about every request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2385,7 +2428,7 @@ pub struct Middlewares {
     /// The order of the route's access checks, which answer from the
     /// client's address and the request line before anything else runs.
     /// Listed checks run first, in this order; the others follow in the
-    /// canonical order (`ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`,
+    /// canonical order (`ip_denylist`, `ip_allowlist`, `countries`, `asn`, `rate_limit`,
     /// `login_guard`, `redirect`). Authentication, authorization, quotas,
     /// limits, the cache, the WAF and the upstream always follow, in a
     /// fixed order no setting changes.
@@ -2395,6 +2438,78 @@ pub struct Middlewares {
     /// as if they were not set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<MiddlewareKind>,
+}
+
+impl Route {
+    /// What the route asks of those it lets in, an entry for each rule:
+    /// an equal entry of another route asks the same. Limits (rates,
+    /// quotas, failed logins) are none: they count, they do not tell who
+    /// may come.
+    pub fn access_rules(&self) -> Vec<String> {
+        fn rule<T: Serialize>(kind: MiddlewareKind, settings: &T) -> String {
+            // One that cannot be written down is like no other rule.
+            let settings = serde_json::to_value(settings).map_or_else(
+                |_| format!("{:p}", std::ptr::from_ref(settings)),
+                |mut v| {
+                    in_order(&mut v);
+                    v.to_string()
+                },
+            );
+            format!("{kind:?} {settings}")
+        }
+        /// The order of a list (addresses, users, countries) says nothing.
+        fn in_order(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Array(list) => {
+                    list.iter_mut().for_each(in_order);
+                    list.sort_by_cached_key(ToString::to_string);
+                    list.dedup();
+                }
+                serde_json::Value::Object(o) => o.values_mut().for_each(in_order),
+                _ => {}
+            }
+        }
+        let m = &self.middlewares;
+        let mut out = Vec::new();
+        for kind in MiddlewareKind::ALL {
+            if !m.runs(kind) {
+                continue;
+            }
+            out.push(match kind {
+                MiddlewareKind::IpDenylist => rule(kind, &m.ip_denylist),
+                MiddlewareKind::IpAllowlist => rule(kind, &m.ip_allowlist),
+                MiddlewareKind::Countries => rule(kind, &m.countries),
+                MiddlewareKind::Asn => rule(kind, &m.asn),
+                MiddlewareKind::ClientCertificate => rule(kind, &m.client_certificate),
+                MiddlewareKind::BasicAuth => rule(kind, &m.basic_auth),
+                MiddlewareKind::ApiKey => rule(kind, &m.api_key),
+                MiddlewareKind::Jwt => rule(kind, &m.jwt),
+                MiddlewareKind::Introspection => rule(kind, &m.introspection),
+                MiddlewareKind::Oidc => rule(kind, &m.oidc),
+                MiddlewareKind::Ldap => rule(kind, &m.ldap),
+                MiddlewareKind::ForwardAuth => rule(kind, &m.forward_auth),
+                MiddlewareKind::RateLimit
+                | MiddlewareKind::LoginGuard
+                | MiddlewareKind::Redirect
+                | MiddlewareKind::Quota
+                | MiddlewareKind::Cache
+                | MiddlewareKind::RequestHeaders
+                | MiddlewareKind::ResponseHeaders
+                | MiddlewareKind::SecurityHeaders
+                | MiddlewareKind::BrowserCache
+                | MiddlewareKind::Compress
+                | MiddlewareKind::Errors
+                | MiddlewareKind::Cors => continue,
+            });
+        }
+        if let Some(w) = self.waf.as_ref().filter(|w| w.mode == waf::WafMode::Block) {
+            // A stricter level asks for all that a lower one does. What a
+            // policy leaves out is fitted to one route's application, and
+            // is no rule: two of them would refuse everybody.
+            out.extend((1..=w.paranoia).map(|level| format!("waf {level}")));
+        }
+        out
+    }
 }
 
 /// A check of a route's access phase (see [`Middlewares::order`]). Each
@@ -2408,6 +2523,7 @@ pub enum AccessStep {
     IpDenylist,
     IpAllowlist,
     Countries,
+    Asn,
     RateLimit,
     LoginGuard,
     Redirect,
@@ -2415,10 +2531,11 @@ pub enum AccessStep {
 
 impl AccessStep {
     /// The order without an `order` setting.
-    pub const CANONICAL: [AccessStep; 6] = [
+    pub const CANONICAL: [AccessStep; 7] = [
         AccessStep::IpDenylist,
         AccessStep::IpAllowlist,
         AccessStep::Countries,
+        AccessStep::Asn,
         AccessStep::RateLimit,
         AccessStep::LoginGuard,
         AccessStep::Redirect,
@@ -2429,6 +2546,7 @@ impl AccessStep {
             AccessStep::IpDenylist => MiddlewareKind::IpDenylist,
             AccessStep::IpAllowlist => MiddlewareKind::IpAllowlist,
             AccessStep::Countries => MiddlewareKind::Countries,
+            AccessStep::Asn => MiddlewareKind::Asn,
             AccessStep::RateLimit => MiddlewareKind::RateLimit,
             AccessStep::LoginGuard => MiddlewareKind::LoginGuard,
             AccessStep::Redirect => MiddlewareKind::Redirect,
@@ -2444,6 +2562,7 @@ pub enum MiddlewareKind {
     IpDenylist,
     IpAllowlist,
     Countries,
+    Asn,
     RateLimit,
     LoginGuard,
     Redirect,
@@ -2453,6 +2572,7 @@ pub enum MiddlewareKind {
     Jwt,
     Introspection,
     Oidc,
+    Ldap,
     ForwardAuth,
     Quota,
     Cache,
@@ -2466,10 +2586,11 @@ pub enum MiddlewareKind {
 }
 
 impl MiddlewareKind {
-    pub const ALL: [MiddlewareKind; 22] = [
+    pub const ALL: [MiddlewareKind; 24] = [
         MiddlewareKind::IpDenylist,
         MiddlewareKind::IpAllowlist,
         MiddlewareKind::Countries,
+        MiddlewareKind::Asn,
         MiddlewareKind::RateLimit,
         MiddlewareKind::LoginGuard,
         MiddlewareKind::Redirect,
@@ -2479,6 +2600,7 @@ impl MiddlewareKind {
         MiddlewareKind::Jwt,
         MiddlewareKind::Introspection,
         MiddlewareKind::Oidc,
+        MiddlewareKind::Ldap,
         MiddlewareKind::ForwardAuth,
         MiddlewareKind::Quota,
         MiddlewareKind::Cache,
@@ -2497,6 +2619,7 @@ impl MiddlewareKind {
             MiddlewareKind::IpDenylist => "ip_denylist",
             MiddlewareKind::IpAllowlist => "ip_allowlist",
             MiddlewareKind::Countries => "countries",
+            MiddlewareKind::Asn => "asn",
             MiddlewareKind::RateLimit => "rate_limit",
             MiddlewareKind::LoginGuard => "login_guard",
             MiddlewareKind::Redirect => "redirect",
@@ -2505,6 +2628,7 @@ impl MiddlewareKind {
             MiddlewareKind::Jwt => "jwt",
             MiddlewareKind::Introspection => "introspection",
             MiddlewareKind::Oidc => "oidc",
+            MiddlewareKind::Ldap => "ldap",
             MiddlewareKind::ForwardAuth => "forward_auth",
             MiddlewareKind::Quota => "quota",
             MiddlewareKind::Cache => "cache",
@@ -2525,6 +2649,7 @@ impl MiddlewareKind {
             MiddlewareKind::IpDenylist
             | MiddlewareKind::IpAllowlist
             | MiddlewareKind::Countries
+            | MiddlewareKind::Asn
             | MiddlewareKind::RateLimit
             | MiddlewareKind::LoginGuard
             | MiddlewareKind::Redirect => Phase::Access,
@@ -2533,6 +2658,7 @@ impl MiddlewareKind {
             | MiddlewareKind::Jwt
             | MiddlewareKind::Introspection
             | MiddlewareKind::Oidc
+            | MiddlewareKind::Ldap
             | MiddlewareKind::ClientCertificate
             | MiddlewareKind::ForwardAuth => Phase::Authentication,
             MiddlewareKind::Quota => Phase::Authorization,
@@ -2594,6 +2720,7 @@ impl Middlewares {
             MiddlewareKind::IpDenylist => !self.ip_denylist.is_empty(),
             MiddlewareKind::IpAllowlist => !self.ip_allowlist.is_empty(),
             MiddlewareKind::Countries => self.countries.is_some(),
+            MiddlewareKind::Asn => self.asn.is_some(),
             MiddlewareKind::RateLimit => self.rate_limit.is_some(),
             MiddlewareKind::LoginGuard => self.login_guard.is_some(),
             MiddlewareKind::Redirect => self.redirect.is_some(),
@@ -2602,6 +2729,7 @@ impl Middlewares {
             MiddlewareKind::Jwt => self.jwt.is_some(),
             MiddlewareKind::Introspection => self.introspection.is_some(),
             MiddlewareKind::Oidc => self.oidc.is_some(),
+            MiddlewareKind::Ldap => self.ldap.is_some(),
             MiddlewareKind::ForwardAuth => self.forward_auth.is_some(),
             MiddlewareKind::Quota => self.quota.is_some(),
             MiddlewareKind::Cache => self.cache.is_some(),
@@ -2621,6 +2749,7 @@ impl Middlewares {
             MiddlewareKind::IpDenylist => self.ip_denylist.clear(),
             MiddlewareKind::IpAllowlist => self.ip_allowlist.clear(),
             MiddlewareKind::Countries => self.countries = None,
+            MiddlewareKind::Asn => self.asn = None,
             MiddlewareKind::RateLimit => self.rate_limit = None,
             MiddlewareKind::LoginGuard => self.login_guard = None,
             MiddlewareKind::Redirect => self.redirect = None,
@@ -2629,6 +2758,7 @@ impl Middlewares {
             MiddlewareKind::Jwt => self.jwt = None,
             MiddlewareKind::Introspection => self.introspection = None,
             MiddlewareKind::Oidc => self.oidc = None,
+            MiddlewareKind::Ldap => self.ldap = None,
             MiddlewareKind::ForwardAuth => self.forward_auth = None,
             MiddlewareKind::Quota => self.quota = None,
             MiddlewareKind::Cache => self.cache = None,
@@ -2645,7 +2775,22 @@ impl Middlewares {
 
     /// Whether the middleware is set and not switched off.
     pub fn runs(&self, k: MiddlewareKind) -> bool {
-        self.has(k) && !self.disabled.contains(&k)
+        // See `guard`.
+        let always = k == MiddlewareKind::LoginGuard && self.runs_ldap();
+        always || (self.has(k) && !self.disabled.contains(&k))
+    }
+
+    fn runs_ldap(&self) -> bool {
+        self.ldap.is_some() && !self.disabled.contains(&MiddlewareKind::Ldap)
+    }
+
+    /// The route's login guard. One that signs visitors in with `ldap`
+    /// always has one, as its passwords open more than this route: without
+    /// `login_guard`, with that setting's own numbers.
+    pub fn guard(&self) -> Option<LoginGuard> {
+        self.login_guard
+            .clone()
+            .or_else(|| self.runs_ldap().then(LoginGuard::default))
     }
 
     /// The middlewares as the route runs them: disabled ones cleared,
@@ -2677,12 +2822,13 @@ impl Middlewares {
     }
 
     /// Whether the route authenticates API callers (`api_key`, `jwt`,
-    /// `introspection` or `oidc`).
+    /// `introspection`, `oidc` or `ldap`).
     pub fn api_auth(&self) -> bool {
         self.api_key.is_some()
             || self.jwt.is_some()
             || self.introspection.is_some()
             || self.oidc.is_some()
+            || self.ldap.is_some()
     }
 
     /// What the route's order and switches leave without effect (see
@@ -2697,6 +2843,7 @@ impl Middlewares {
             MiddlewareKind::Jwt,
             MiddlewareKind::Introspection,
             MiddlewareKind::Oidc,
+            MiddlewareKind::Ldap,
         ]
         .into_iter()
         .any(|k| self.runs(k))
@@ -2743,6 +2890,52 @@ impl Countries {
             Some(u) => u == UnknownCountry::Allow,
             None => self.allow.is_empty(),
         }
+    }
+}
+
+/// Network filter of a route: like [`Countries`], by the number of the
+/// autonomous system (the operator: a provider, a hosting company) an
+/// address belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AsnRule {
+    /// AS numbers (`64496`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<u32>,
+    /// What to do with an address no operator is known for. Default:
+    /// `deny` when `allow` is set, `allow` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<UnknownCountry>,
+}
+
+impl AsnRule {
+    /// Whether an address of an unknown network passes.
+    pub fn unknown_allowed(&self) -> bool {
+        match self.unknown {
+            Some(u) => u == UnknownCountry::Allow,
+            None => self.allow.is_empty(),
+        }
+    }
+}
+
+impl GatewayConfig {
+    /// Whether a rule that runs names AS numbers (`geoip.asn_database` is
+    /// read only then).
+    pub fn uses_asns(&self) -> bool {
+        self.blocklist.as_ref().is_some_and(|b| !b.asns.is_empty())
+            || self
+                .routes
+                .iter()
+                .any(|r| r.middlewares.runs(MiddlewareKind::Asn))
+    }
+
+    /// Whether an AS number is written anywhere, also in a rule that is
+    /// switched off.
+    pub fn names_asns(&self) -> bool {
+        self.uses_asns() || self.routes.iter().any(|r| r.middlewares.asn.is_some())
     }
 }
 
@@ -2828,6 +3021,18 @@ pub struct LoginGuard {
     pub ban_seconds: u32,
 }
 
+impl Default for LoginGuard {
+    fn default() -> Self {
+        Self {
+            preset: None,
+            paths: Vec::new(),
+            max_failures: default_login_failures(),
+            window_seconds: default_login_window(),
+            ban_seconds: default_login_ban(),
+        }
+    }
+}
+
 fn default_login_failures() -> u32 {
     10
 }
@@ -2884,6 +3089,11 @@ impl Middlewares {
         }
         if let Some(o) = &self.oidc {
             out.extend(o.consumer_header.iter().chain(&o.email_header));
+            out.extend(&o.groups_header);
+        }
+        if let Some(l) = &self.ldap {
+            out.extend(l.user_header.iter().chain(&l.email_header));
+            out.extend(&l.groups_header);
         }
         if let Some(c) = &self.client_certificate {
             out.extend(c.name_header.iter().chain(&c.fingerprint_header));
@@ -2925,7 +3135,8 @@ pub enum RateLimitKey {
     Consumer,
     /// The API key's id (`api_key` routes only).
     ApiKey,
-    /// The token's subject (`jwt`, `introspection` and `oidc` routes).
+    /// The token's subject (`jwt`, `introspection`, `oidc` and `ldap`
+    /// routes).
     Subject,
 }
 
@@ -2940,12 +3151,14 @@ fn default_rate_period() -> u32 {
     1
 }
 
-/// Sends every request to another origin, keeping path and query.
+/// Sends every request to another origin, keeping the query, and the path
+/// unless `path` changes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct OriginRedirect {
-    /// `https://host[:port]` or `http://host[:port]`, no path.
+    /// `https://host[:port]` or `http://host[:port]`, no path. `{host}` as
+    /// the host is the one the request asks for (`https://{host}:8443`).
     pub to: String,
     /// 301 when true, 302 otherwise (when `status` is not set).
     #[serde(default)]
@@ -2954,7 +3167,13 @@ pub struct OriginRedirect {
     /// and body. Overrides `permanent`, which must not contradict it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// Changes the path, as the `rewrite` of a `forward` action does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathRewrite>,
 }
+
+/// Stands for the requested host in [`OriginRedirect::to`].
+pub const REQUESTED_HOST: &str = "{host}";
 
 impl OriginRedirect {
     /// The status code this redirect answers with.
@@ -3032,14 +3251,29 @@ pub const RESERVED_HEADERS: [&str; 10] = [
     "x-forwarded-prefix",
 ];
 
+/// The header a name in `request_headers` or `response_headers` is about:
+/// without the `+` of an added value.
+pub fn ruled_header(name: &str) -> &str {
+    name.strip_prefix('+').unwrap_or(name)
+}
+
 /// A request header condition: the name (case-insensitive) must carry
-/// exactly `value` (case-sensitive).
+/// exactly `value` (case-sensitive), or a value in which `regex` is found.
+/// Exactly one of the two is given. A header sent more than once matches
+/// with any of its values.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HeaderMatch {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub value: String,
+    /// A regular expression ([`path_regex`]), for example
+    /// `(?i)googlebot|bingbot`. Without `^` and `$` it may match anywhere
+    /// in the value. Values over [`path_regex::MAX_VALUE`] bytes never
+    /// match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
 }
 
 /// A query parameter condition. Name and value are written as the
@@ -3221,6 +3455,23 @@ pub enum PathRewrite {
     /// sends it as `/v1/x`. The removed prefix goes upstream in
     /// `X-Forwarded-Prefix`.
     ReplacePrefix { with: String },
+}
+
+impl PathRewrite {
+    /// The field that is wrong, and why. A target may end with '/' (`/v2/`
+    /// keeps the slash before the rest of the path); otherwise it obeys the
+    /// path prefix rules.
+    fn check(&self) -> Result<(), (&'static str, String)> {
+        let (field, value) = match self {
+            Self::Replace { path } => ("path", path),
+            Self::ReplacePrefix { with } => ("with", with),
+        };
+        let value = match value.strip_suffix('/') {
+            Some(t) if !t.is_empty() => t,
+            _ => value,
+        };
+        check_path_prefix(value).map_err(|why| (field, why))
+    }
 }
 
 fn default_redirect_status() -> u16 {
@@ -3611,6 +3862,14 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 impl GatewayConfig {
+    /// The upstreams by id, for whoever looks up more than one: going
+    /// through the list for each takes minutes for the largest documents.
+    #[must_use]
+    pub fn upstreams_by_id(&self) -> HashMap<&str, &Upstream> {
+        let all = self.upstreams.iter();
+        all.map(|u| (u.id.as_str(), u)).collect()
+    }
+
     /// An empty document of the current schema version.
     pub fn empty() -> Self {
         Self {
@@ -3628,12 +3887,14 @@ impl GatewayConfig {
             cache: None,
             cluster: None,
             geoip: None,
+            blocklist: None,
             error_pages: ErrorPageSettings::default(),
             modules: Modules::default(),
             api_gateway: None,
             ai_gateway: None,
             waf: None,
             security_headers: None,
+            exclusive_hosts: false,
         }
     }
 
@@ -3824,6 +4085,7 @@ impl GatewayConfig {
                 }),
         );
         out.extend(forward_auth::warnings(self));
+        out.extend(ldap::warnings(self));
         out.extend(cors::warnings(self));
         out.extend(sticky::warnings(self));
         // Every client looks like the balancer there, so the list would
@@ -3992,6 +4254,11 @@ impl Validator {
 /// traffic), so no route may be named like it.
 pub const UNMATCHED_ROUTE_LABEL: &str = "none";
 
+/// The tenant of the installation's own routes (the admin panel's). A host
+/// name one of them has is never answered by another tenant's route for
+/// every host, on any listener.
+pub const SYSTEM_TENANT: &str = "system";
+
 #[derive(Default)]
 struct Validator {
     errors: Vec<ConfigError>,
@@ -4002,11 +4269,34 @@ struct Validator {
     /// `max_connections` per PHP-FPM address: the gateway keeps one pool
     /// per address, so routes sharing one must agree.
     fpm_limits: BTreeMap<String, Option<u32>>,
+    /// Bytes the tables of the routes' expressions take.
+    path_tables: usize,
+    /// Steps to build them, and which are counted: one that is there twice
+    /// is built once.
+    path_steps: usize,
+    seen_expressions: BTreeSet<String>,
+    /// Expressions refused so far.
+    refused_expressions: usize,
+}
+
+/// Errors listed for one document, and how long each may be: whoever may
+/// read can have one checked, and a broken rule can be broken a million
+/// times in it.
+const MAX_ERRORS: usize = 1_000;
+const MAX_ERROR_LEN: usize = 2_000;
+
+/// `text`, cut where it goes on for too long.
+fn cut_short(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= MAX_ERROR_LEN {
+        return text.into();
+    }
+    format!("{}…", &text[..text.floor_char_boundary(MAX_ERROR_LEN)]).into()
 }
 
 impl Validator {
     /// A route's `retry` and `mirror`.
-    fn retry_and_mirror(&mut self, c: &GatewayConfig, p: &str, r: &Route) {
+    fn retry_and_mirror(&mut self, upstreams: &HashMap<&str, &Upstream>, p: &str, r: &Route) {
+        use bounds::MAX_METHOD_MATCHES;
         let primary = match &r.action {
             RouteAction::Forward { upstream, .. } => Some(upstream.as_str()),
             _ => None,
@@ -4022,6 +4312,12 @@ impl Validator {
             if t.methods.is_empty() {
                 self.err(format!("{at}.methods"), "must list at least one method");
             }
+            if t.methods.len() > MAX_METHOD_MATCHES {
+                self.err(
+                    format!("{at}.methods"),
+                    format!("at most {MAX_METHOD_MATCHES} methods"),
+                );
+            }
             for (j, m) in t.methods.iter().enumerate() {
                 if !matches!(m.as_str(), "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE") {
                     self.err(
@@ -4030,6 +4326,9 @@ impl Validator {
                     );
                 }
             }
+            if t.statuses.len() > 16 {
+                self.err(format!("{at}.statuses"), "at most 16 statuses");
+            }
             for (j, code) in t.statuses.iter().enumerate() {
                 if !(*code == 429 || (500..=599).contains(code)) {
                     self.err(
@@ -4037,9 +4336,6 @@ impl Validator {
                         "only 429 and 500-599 may be retried",
                     );
                 }
-            }
-            if t.statuses.len() > 16 {
-                self.err(format!("{at}.statuses"), "at most 16 statuses");
             }
             if t.on_timeout && t.per_try_timeout_ms.is_none() {
                 self.err(format!("{at}.on_timeout"), "needs per_try_timeout_ms");
@@ -4100,7 +4396,7 @@ impl Validator {
                     format!("{at}.upstream"),
                     "must differ from the route's own upstream",
                 ),
-                Some(_) => match c.upstreams.iter().find(|u| u.id == m.upstream) {
+                Some(_) => match upstreams.get(m.upstream.as_str()) {
                     None => self.err(
                         format!("{at}.upstream"),
                         format!("unknown upstream '{}'", m.upstream),
@@ -4117,6 +4413,12 @@ impl Validator {
             }
             if m.methods.is_empty() {
                 self.err(format!("{at}.methods"), "must list at least one method");
+            }
+            if m.methods.len() > MAX_METHOD_MATCHES {
+                self.err(
+                    format!("{at}.methods"),
+                    format!("at most {MAX_METHOD_MATCHES} methods"),
+                );
             }
             for (j, meth) in m.methods.iter().enumerate() {
                 match meth.as_str() {
@@ -4163,10 +4465,48 @@ impl Validator {
     }
 
     fn err(&mut self, path: impl Into<String>, message: impl Into<String>) {
-        self.errors.push(ConfigError {
-            path: path.into(),
-            message: message.into(),
-        });
+        if self.errors.len() < MAX_ERRORS {
+            self.errors.push(ConfigError {
+                path: cut_short(&path.into()).into_owned(),
+                message: cut_short(&message.into()).into_owned(),
+            });
+        }
+    }
+
+    /// Whether the routes are few and short enough to look at each: what
+    /// they have in common is looked for by host and listener.
+    fn places(&mut self, c: &GatewayConfig) -> bool {
+        use bounds::{MAX_HOSTS_PER_ROUTE, MAX_LISTENERS, MAX_PLACES};
+        let http = c.routes.iter().enumerate();
+        let http = http.map(|(i, r)| ("routes", i, &r.listeners, "hosts", &r.hosts));
+        let tcp = c.tcp_routes.iter().enumerate();
+        let tcp = tcp.map(|(i, r)| ("tcp_routes", i, &r.listeners, "sni", &r.sni));
+        let before = self.errors.len();
+        let mut places = 0usize;
+        for (list, i, listeners, field, hosts) in http.chain(tcp) {
+            if listeners.len() > MAX_LISTENERS {
+                self.err(
+                    format!("{list}[{i}].listeners"),
+                    format!("at most {MAX_LISTENERS} listeners"),
+                );
+            }
+            if hosts.len() > MAX_HOSTS_PER_ROUTE {
+                self.err(
+                    format!("{list}[{i}].{field}"),
+                    format!("more than {MAX_HOSTS_PER_ROUTE} hosts"),
+                );
+            }
+            places = places.saturating_add(listeners.len().saturating_mul(hosts.len().max(1)));
+        }
+        if places > MAX_PLACES {
+            self.err(
+                "routes",
+                format!(
+                    "the hosts of all routes, counted once for each listener they are on, are {places}; at most {MAX_PLACES}"
+                ),
+            );
+        }
+        self.errors.len() == before
     }
 
     /// The propagation wait and check of a DNS-01 publisher at `at`.
@@ -4175,13 +4515,16 @@ impl Validator {
             self.err(format!("{at}.propagation_seconds"), "must be at most 600");
         }
         if let Some(p) = check {
-            if p.resolvers.len() > MAX_CHECK_SERVERS || p.nameservers.len() > MAX_CHECK_SERVERS {
-                self.err(
-                    format!("{at}.propagation_check"),
-                    format!(
-                        "at most {MAX_CHECK_SERVERS} resolvers and {MAX_CHECK_SERVERS} nameservers"
-                    ),
-                );
+            for (field, n) in [
+                ("resolvers", p.resolvers.len()),
+                ("nameservers", p.nameservers.len()),
+            ] {
+                if n > MAX_CHECK_SERVERS {
+                    self.err(
+                        format!("{at}.propagation_check.{field}"),
+                        format!("at most {MAX_CHECK_SERVERS} servers"),
+                    );
+                }
             }
             if p.nameserver_port == 0
                 || p.resolvers
@@ -4242,6 +4585,9 @@ impl Validator {
                 return;
             }
         }
+        if !self.places(c) {
+            return;
+        }
         self.limits(&c.limits);
         if c.certificate_watch_interval_ms != 0
             && !(1_000..=3_600_000).contains(&c.certificate_watch_interval_ms)
@@ -4285,6 +4631,10 @@ impl Validator {
         }
 
         let mut listener_names = HashMap::new();
+        let listener_numbers: HashMap<&str, u32> = (c.listeners.iter())
+            .map(|l| l.name.as_str())
+            .zip(0..)
+            .collect();
         let mut addresses = BTreeSet::new();
         for (i, l) in c.listeners.iter().enumerate() {
             let p = format!("listeners[{i}]");
@@ -4411,9 +4761,7 @@ impl Validator {
                 }
             }
             for (field, path) in [("cert_path", &cert.cert_path), ("key_path", &cert.key_path)] {
-                if !path.is_absolute() {
-                    self.err(format!("{p}.{field}"), "must be an absolute path");
-                }
+                self.file_path(&format!("{p}.{field}"), path);
             }
             defaults += usize::from(cert.default);
         }
@@ -4452,7 +4800,11 @@ impl Validator {
         let mut host_owner: BTreeMap<&str, &str> = BTreeMap::new();
         // (listener, host, path prefix, priority) must be unique: two routes
         // with the same key would be ordered only by id, which hides mistakes.
-        let mut match_keys = BTreeSet::new();
+        // What a route asks of a request besides its host has a number, so
+        // that the entries are small.
+        let mut asked = BTreeMap::new();
+        let mut hosts_seen: HashMap<&str, usize> = HashMap::new();
+        let mut match_keys = HashSet::new();
         let mut error_bytes = 0usize;
         for (i, r) in c.routes.iter().enumerate() {
             let p = format!("routes[{i}]");
@@ -4499,7 +4851,7 @@ impl Validator {
                     l.protection.unwrap_or(protection).route().is_some(),
                 );
             }
-            self.retry_and_mirror(c, &p, r);
+            self.retry_and_mirror(&upstreams, &p, r);
             self.middlewares(&p, &r.middlewares);
             if let Some(e) = &r.middlewares.errors {
                 error_bytes += e.pages.values().map(String::len).sum::<usize>();
@@ -4531,12 +4883,20 @@ impl Validator {
                     "only forward, static and php routes serve assets",
                 );
             }
-            if r.hosts.len() > MAX_HOSTS_PER_ROUTE {
-                self.err(
-                    format!("{p}.hosts"),
-                    format!("more than {MAX_HOSTS_PER_ROUTE} hosts"),
-                );
-            }
+            let next = asked.len();
+            let asked = *asked
+                .entry((
+                    r.path_prefix.as_str(),
+                    (r.path_exact, r.path_regex.as_deref()),
+                    r.priority,
+                    &r.headers,
+                    &r.query,
+                    &r.methods,
+                ))
+                .or_insert(next);
+            let its_listeners: Vec<(u32, &str)> = (r.listeners.iter())
+                .filter_map(|l| Some((*listener_numbers.get(l.as_str())?, l.as_str())))
+                .collect();
             for (j, h) in r.hosts.iter().enumerate() {
                 if h != "*" {
                     if let Err(why) = check_host_pattern(h) {
@@ -4553,29 +4913,35 @@ impl Validator {
                         }
                     }
                 }
-                for l in &r.listeners {
-                    if !match_keys.insert((
-                        l.as_str(),
-                        h.as_str(),
-                        r.path_prefix.as_str(),
-                        r.path_exact,
-                        r.priority,
-                        &r.headers,
-                        &r.query,
-                        &r.methods,
-                    )) {
-                        self.err(
-                            format!("{p}.hosts[{j}]"),
-                            format!(
-                                "another route already matches host '{h}', path '{}', priority {} and the same headers, query and methods on listener '{l}'",
-                                r.path_prefix, r.priority
-                            ),
-                        );
+                let next = hosts_seen.len();
+                let host = *hosts_seen.entry(h).or_insert(next);
+                let mut twice = None;
+                for (n, l) in &its_listeners {
+                    if !match_keys.insert((host as u32, asked as u32, *n)) {
+                        twice.get_or_insert(l);
                     }
+                }
+                if let Some(l) = twice {
+                    self.err(
+                        format!("{p}.hosts[{j}]"),
+                        format!(
+                            "another route already matches host '{}', path '{}', priority {} and the same headers, query and methods on listener '{l}'",
+                            cut_short(h),
+                            cut_short(&r.path_prefix),
+                            r.priority
+                        ),
+                    );
                 }
             }
             if let Err(why) = check_path_prefix(&r.path_prefix) {
                 self.err(format!("{p}.path_prefix"), why);
+            }
+            if let Some(pattern) = &r.path_regex {
+                let at = format!("{p}.path_regex");
+                if r.path_exact {
+                    self.err(&at, "path_exact already names the whole path");
+                }
+                self.expression(&at, pattern, path_regex::PathRegex::path_size);
             }
             match &r.action {
                 RouteAction::Forward { upstream, rewrite } => {
@@ -4590,20 +4956,7 @@ impl Validator {
                         ),
                         Some(_) => {}
                     }
-                    let target = match rewrite {
-                        Some(PathRewrite::Replace { path }) => Some(("path", path)),
-                        Some(PathRewrite::ReplacePrefix { with }) => Some(("with", with)),
-                        None => None,
-                    };
-                    // A rewrite target may end with '/' (`/v2/` keeps the
-                    // slash before the rest of the path); otherwise it obeys
-                    // the path prefix rules.
-                    if let Some((field, value)) = target
-                        && let Err(why) = check_path_prefix(match value.strip_suffix('/') {
-                            Some(t) if !t.is_empty() => t,
-                            _ => value,
-                        })
-                    {
+                    if let Some(Err((field, why))) = rewrite.as_ref().map(PathRewrite::check) {
                         self.err(format!("{p}.action.rewrite.{field}"), why);
                     }
                 }
@@ -4634,7 +4987,7 @@ impl Validator {
                         .middlewares
                         .response_headers
                         .keys()
-                        .find(|k| k.eq_ignore_ascii_case("location"))
+                        .find(|k| ruled_header(k).eq_ignore_ascii_case("location"))
                     {
                         self.err(
                             format!("{p}.middlewares.response_headers.{name}"),
@@ -4665,7 +5018,7 @@ impl Validator {
                             .middlewares
                             .response_headers
                             .keys()
-                            .find(|k| k.eq_ignore_ascii_case("location"))
+                            .find(|k| ruled_header(k).eq_ignore_ascii_case("location"))
                     {
                         self.err(
                             format!("{p}.middlewares.response_headers.{name}"),
@@ -4717,7 +5070,6 @@ impl Validator {
         upstreams: &HashMap<&str, &Upstream>,
         host_owner: &mut BTreeMap<&'a str, &'a str>,
     ) {
-        use bounds::MAX_HOSTS_PER_ROUTE;
         let mut ids = BTreeSet::new();
         // (listener, server name or "" for the catch-all) -> taken.
         let mut taken = BTreeSet::new();
@@ -4743,12 +5095,6 @@ impl Validator {
                         format!("listener '{l}' is not a tcp listener"),
                     ),
                 }
-            }
-            if r.sni.len() > MAX_HOSTS_PER_ROUTE {
-                self.err(
-                    format!("{p}.sni"),
-                    format!("more than {MAX_HOSTS_PER_ROUTE} names"),
-                );
             }
             for (j, h) in r.sni.iter().enumerate() {
                 if let Err(why) = check_host_pattern(h) {
@@ -5214,11 +5560,9 @@ impl Validator {
                 self.err(format!("acme.contact[{i}]"), "must be a mailto: address");
             }
         }
-        if !a.storage_dir.is_absolute() {
-            self.err("acme.storage_dir", "must be an absolute path");
-        }
-        if a.ca_bundle.as_ref().is_some_and(|p| !p.is_absolute()) {
-            self.err("acme.ca_bundle", "must be an absolute path");
+        self.file_path("acme.storage_dir", &a.storage_dir);
+        if let Some(p) = &a.ca_bundle {
+            self.file_path("acme.ca_bundle", p);
         }
         if !(1..=60).contains(&a.renew_before_days) {
             self.err("acme.renew_before_days", "must be between 1 and 60");
@@ -5259,9 +5603,7 @@ impl Validator {
                     "must be 1-64 printable characters without ':'",
                 );
             }
-            if !h.password_file.is_absolute() {
-                self.err("acme.dns_hook.password_file", "must be an absolute path");
-            }
+            self.file_path("acme.dns_hook.password_file", &h.password_file);
             self.propagation(
                 "acme.dns_hook",
                 h.propagation_seconds,
@@ -5275,12 +5617,7 @@ impl Validator {
                     "give dns_hook or dns_provider, not both",
                 );
             }
-            if !p.api_token_file.is_absolute() {
-                self.err(
-                    "acme.dns_provider.api_token_file",
-                    "must be an absolute path",
-                );
-            }
+            self.file_path("acme.dns_provider.api_token_file", &p.api_token_file);
             if let Some(z) = &p.zone_id {
                 if p.provider != DnsProviderKind::Cloudflare {
                     self.err(
@@ -5454,27 +5791,63 @@ impl Validator {
         }
     }
 
-    fn geoip(&mut self, c: &GatewayConfig) {
-        if let Some(g) = &c.geoip
-            && (!g.database.is_absolute()
-                || g.database.as_os_str().len() > 1_024
-                || g.database.to_string_lossy().contains('\0'))
-        {
-            self.err(
-                "geoip.database",
-                "must be an absolute path of at most 1024 bytes",
-            );
+    fn asn(&mut self, p: &str, c: &AsnRule) {
+        if c.allow.is_empty() && c.deny.is_empty() {
+            self.err(p, "needs at least one AS number in allow or deny");
         }
-        if c.geoip.is_none() {
-            for (i, r) in c.routes.iter().enumerate() {
-                if r.middlewares.countries.is_some() {
-                    self.err(
-                        format!("routes[{i}].middlewares.countries"),
-                        "needs the top-level 'geoip' database",
-                    );
+        for (name, list) in [("allow", &c.allow), ("deny", &c.deny)] {
+            if list.len() > blocklist::MAX_ASNS {
+                self.err(
+                    format!("{p}.{name}"),
+                    format!("more than {} entries", blocklist::MAX_ASNS),
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for (i, n) in list.iter().enumerate() {
+                if *n == 0 {
+                    self.err(format!("{p}.{name}[{i}]"), "must not be 0");
+                } else if !seen.insert(*n) {
+                    self.err(format!("{p}.{name}[{i}]"), format!("duplicate {n}"));
                 }
             }
         }
+        for (i, n) in c.deny.iter().enumerate() {
+            if c.allow.contains(n) {
+                self.err(format!("{p}.deny[{i}]"), format!("{n} is in allow as well"));
+            }
+        }
+    }
+
+    fn geoip(&mut self, c: &GatewayConfig) {
+        let of = |f: fn(&GeoIp) -> &Option<PathBuf>| c.geoip.as_ref().and_then(|g| f(g).as_ref());
+        let (countries, asns) = (of(|g| &g.database), of(|g| &g.asn_database));
+        for (at, path) in [("geoip.database", countries), ("geoip.asn_database", asns)] {
+            if let Some(p) = path {
+                self.file_path(at, p);
+            }
+        }
+        if c.geoip.is_some() && countries.is_none() && asns.is_none() {
+            self.err("geoip", "needs database or asn_database");
+        }
+        for (i, r) in c.routes.iter().enumerate() {
+            let p = format!("routes[{i}].middlewares");
+            if r.middlewares.countries.is_some() && countries.is_none() {
+                self.err(
+                    format!("{p}.countries"),
+                    "needs the top-level 'geoip' database",
+                );
+            }
+            if r.middlewares.asn.is_some() && asns.is_none() {
+                self.err(
+                    format!("{p}.asn"),
+                    "needs the top-level 'geoip.asn_database'",
+                );
+            }
+        }
+        if asns.is_none() && c.blocklist.as_ref().is_some_and(|b| !b.asns.is_empty()) {
+            self.err("blocklist.asns", "needs the top-level 'geoip.asn_database'");
+        }
+        blocklist::validate(c, &mut self.errors);
     }
 
     fn cache(&mut self, c: &GatewayConfig) {
@@ -5489,12 +5862,7 @@ impl Validator {
                 );
             }
             if let Some(d) = &s.disk {
-                if !d.path.is_absolute() || d.path.as_os_str().len() > 1_024 {
-                    self.err(
-                        "cache.disk.path",
-                        "must be an absolute path of at most 1024 bytes",
-                    );
-                }
+                self.file_path("cache.disk.path", &d.path);
                 if !(16 * 1024 * 1024..=1 << 44).contains(&d.max_bytes) {
                     self.err("cache.disk.max_bytes", "must be between 16 MiB and 16 TiB");
                 }
@@ -5650,7 +6018,10 @@ impl Validator {
         }
         if let Some(g) = &m.login_guard {
             let q = format!("{p}.login_guard");
-            if g.preset.is_none() && g.paths.is_empty() {
+            // With a password on every request there is something to count
+            // on every path.
+            let counts = !m.basic_auth.is_empty() || m.ldap.is_some();
+            if g.preset.is_none() && g.paths.is_empty() && !counts {
                 self.err(&q, "needs a preset or at least one path");
             }
             if g.paths.len() > 32 {
@@ -5682,6 +6053,9 @@ impl Validator {
         if let Some(c) = &m.countries {
             self.countries(&format!("{p}.countries"), c);
         }
+        if let Some(c) = &m.asn {
+            self.asn(&format!("{p}.asn"), c);
+        }
         if let Some(b) = &m.browser_cache {
             self.browser_cache(&format!("{p}.browser_cache"), b);
         }
@@ -5710,8 +6084,11 @@ impl Validator {
             self.rate_limit(&format!("{p}.rate_limit"), rl);
         }
         if let Some(r) = &m.redirect {
-            if let Err(why) = check_origin(&r.to) {
+            if let Err(why) = check_redirect_origin(&r.to) {
                 self.err(format!("{p}.redirect.to"), why);
+            }
+            if let Some(Err((field, why))) = r.path.as_ref().map(PathRewrite::check) {
+                self.err(format!("{p}.redirect.path.{field}"), why);
             }
             match r.status {
                 None | Some(301 | 308) => {}
@@ -5779,24 +6156,35 @@ impl Validator {
                 );
             }
             let mut seen = BTreeSet::new();
-            for (name, value) in map {
+            for (key, value) in map {
+                let name = ruled_header(key);
                 let lower = name.to_ascii_lowercase();
+                let is_host = key.eq_ignore_ascii_case("host") && field == "request_headers";
+                if is_host && let Err(why) = check_origin(&format!("http://{value}")) {
+                    self.err(
+                        format!("{p}.{field}.{key}"),
+                        format!("as `host` or `host:port`: {why}"),
+                    );
+                }
+                if key.starts_with('+') && value.is_empty() {
+                    self.err(format!("{p}.{field}.{key}"), "nothing to add");
+                }
                 let token = !name.is_empty()
                     && name.len() <= 64
                     && name
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
                 if !token {
-                    self.err(format!("{p}.{field}.{name}"), "must be an HTTP header name");
-                } else if RESERVED_HEADERS.contains(&lower.as_str()) {
+                    self.err(format!("{p}.{field}.{key}"), "must be an HTTP header name");
+                } else if RESERVED_HEADERS.contains(&lower.as_str()) && !is_host {
                     self.err(
-                        format!("{p}.{field}.{name}"),
+                        format!("{p}.{field}.{key}"),
                         "cannot be set by a middleware",
                     );
                 }
-                if !seen.insert(lower) {
+                if !seen.insert(key.to_ascii_lowercase()) {
                     self.err(
-                        format!("{p}.{field}.{name}"),
+                        format!("{p}.{field}.{key}"),
                         "listed twice (names ignore case)",
                     );
                 }
@@ -5806,7 +6194,7 @@ impl Validator {
                         .all(|b| b == b' ' || b == b'\t' || b.is_ascii_graphic())
                 {
                     self.err(
-                        format!("{p}.{field}.{name}"),
+                        format!("{p}.{field}.{key}"),
                         format!("value must be at most {MAX_SET_HEADER_VALUE_LEN} printable ASCII characters"),
                     );
                 }
@@ -5932,12 +6320,7 @@ impl Validator {
             );
         }
         if let Some(dir) = &e.dir {
-            if !dir.is_absolute() {
-                self.err(format!("{p}.dir"), "must be an absolute path");
-            }
-            if dir.as_os_str().len() > 1_024 {
-                self.err(format!("{p}.dir"), "longer than 1024 bytes");
-            }
+            self.file_path(&format!("{p}.dir"), dir);
             if dir.components().any(|c| {
                 !matches!(
                     c,
@@ -5969,6 +6352,48 @@ impl Validator {
                     format!("{p}.methods[{i}]"),
                     "must be an HTTP method name (letters, '-' or '_')",
                 );
+            }
+        }
+    }
+
+    /// Counts the table of a route's expression, or says what is wrong.
+    /// After a few that are refused, or once they need too much together,
+    /// the rest is not looked at: the document is refused already, and
+    /// finding out that one is too large takes milliseconds.
+    fn expression(
+        &mut self,
+        at: &str,
+        x: &str,
+        size: fn(&str) -> Result<path_regex::Size, String>,
+    ) {
+        if self.refused_expressions >= 8
+            || self.path_tables > path_regex::MAX_TABLES
+            || self.path_steps > path_regex::MAX_STEPS
+        {
+            return;
+        }
+        match size(x) {
+            Err(why) => {
+                self.refused_expressions += 1;
+                self.err(at, why);
+            }
+            Ok(size) => {
+                self.path_tables = self.path_tables.saturating_add(size.memory);
+                if self.path_tables > path_regex::MAX_TABLES {
+                    self.err(
+                        at,
+                        "the expressions of all routes together need more than 32 MiB",
+                    );
+                }
+                if self.seen_expressions.insert(x.to_owned()) {
+                    self.path_steps = self.path_steps.saturating_add(size.steps);
+                    if self.path_steps > path_regex::MAX_STEPS {
+                        self.err(
+                            at,
+                            "the expressions of all routes together take too long to prepare: use fewer, or smaller repetitions such as {1,100}",
+                        );
+                    }
+                }
             }
         }
     }
@@ -6011,7 +6436,13 @@ impl Validator {
                     format!("header '{}' is listed twice", h.name),
                 );
             }
-            if h.value.is_empty()
+            if let Some(pattern) = &h.regex {
+                let at = format!("{p}.headers[{i}].regex");
+                if !h.value.is_empty() {
+                    self.err(&at, "give either value or regex, not both");
+                }
+                self.expression(&at, pattern, path_regex::PathRegex::value_size);
+            } else if h.value.is_empty()
                 || h.value.len() > MAX_HEADER_VALUE_LEN
                 || !h.value.bytes().all(|b| (0x20..0x7f).contains(&b))
             {
@@ -6338,6 +6769,19 @@ pub fn check_origin(to: &str) -> Result<(), String> {
         return Err("port must be 1 to 65535".into());
     }
     Ok(())
+}
+
+/// An origin as [`check_origin`] takes it, or one with [`REQUESTED_HOST`].
+pub fn check_redirect_origin(to: &str) -> Result<(), String> {
+    let after = to
+        .split_once("://")
+        .and_then(|(scheme, rest)| Some((scheme, rest.strip_prefix(REQUESTED_HOST)?)));
+    match after {
+        Some((scheme, port)) if port.is_empty() || port.starts_with(':') => {
+            check_origin(&format!("{scheme}://host{port}"))
+        }
+        _ => check_origin(to),
+    }
 }
 
 /// A path prefix: starts with '/', printable ASCII without query, fragment,

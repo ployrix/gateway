@@ -19,11 +19,16 @@
 //! not reset a monthly quota; at most one flush interval of counts is lost
 //! on a crash. Overflow counters are not saved.
 //!
-//! Enforcement is local to this gateway: in a cluster every node counts
-//! its own requests (cluster-wide counters are ADR G0010's).
+//! Enforcement is local to this gateway. When a panel runs several, it
+//! tells each what the others counted ([`QuotaStore::take_in`],
+//! [`QuotaStore::report`], ADR G0020), and a subject is refused once the
+//! sum is used up. What a restart brought back from the state file is
+//! counted as others' too: a counter's own part starts at zero with the
+//! process, so the panel can add up processes without counting twice.
 
 use http::header::HeaderValue;
 use ployrix_gateway_config::Quota;
+use ployrix_gateway_config::shared_usage::{CountedElsewhere, CountedHere, MAX_NAME, starts};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -44,61 +49,7 @@ const MAX_STATE_BYTES: u64 = 32 * 1024 * 1024;
 pub const STATE_FILE: &str = "api-quotas.json";
 const SHARDS: usize = 16;
 
-/// Window names, in order (also the `RateLimit` policy names).
-pub const WINDOWS: [&str; 4] = ["minute", "hour", "day", "month"];
-
-/// Days since 1970-01-01 → (year, month 1-12, day 1-31) (H. Hinnant's
-/// `civil_from_days`).
-fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
-    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d)
-}
-
-/// (year, month 1-12, day) → days since 1970-01-01 (`days_from_civil`).
-fn days(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(m);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The window `w` (index into [`WINDOWS`]) that contains `now`: (start,
-/// end) in Unix seconds.
-pub fn window(w: usize, now: u64) -> (u64, u64) {
-    match w {
-        0 => {
-            let s = now - now % 60;
-            (s, s + 60)
-        }
-        1 => {
-            let s = now - now % 3_600;
-            (s, s + 3_600)
-        }
-        2 => {
-            let s = now - now % 86_400;
-            (s, s + 86_400)
-        }
-        _ => {
-            let today = i64::try_from(now / 86_400).unwrap_or(0);
-            let (y, m, _) = civil(today);
-            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-            let start = u64::try_from(days(y, m, 1)).unwrap_or(0) * 86_400;
-            let end = u64::try_from(days(ny, nm, 1)).unwrap_or(0) * 86_400;
-            (start, end)
-        }
-    }
-}
+pub use ployrix_gateway_config::shared_usage::{WINDOWS, window};
 
 /// A quota as limits per window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,21 +115,36 @@ impl Usage {
 #[derive(Debug, Clone, Copy, Default)]
 struct Counter {
     starts: [u64; 4],
+    /// Counted by this process.
     counts: [u64; 4],
+    /// Counted by other gateways, and here before the last restart.
+    others: [u64; 4],
     /// The windows a quota has limited this counter in (bit `w`).
     limited: u8,
+    /// Changed since it was last reported to the panel.
+    unsent: bool,
 }
 
 impl Counter {
     /// Moves every window to the one that contains `now`.
     fn roll(&mut self, now: u64) {
-        for w in 0..4 {
-            let (s, _) = window(w, now);
-            if self.starts[w] != s {
-                self.starts[w] = s;
+        self.roll_to(&starts(now));
+    }
+
+    /// Moves every window to the one that starts at `starts`.
+    fn roll_to(&mut self, starts: &[u64; 4]) {
+        for (w, s) in starts.iter().enumerate() {
+            if self.starts[w] != *s {
+                self.starts[w] = *s;
                 self.counts[w] = 0;
+                self.others[w] = 0;
             }
         }
+    }
+
+    /// Requests counted in each window, here and elsewhere.
+    fn total(&self) -> [u64; 4] {
+        std::array::from_fn(|w| self.counts[w].saturating_add(self.others[w]))
     }
 
     /// Nothing left to enforce: every window it is limited in has passed
@@ -188,7 +154,7 @@ impl Counter {
         (0..4).all(|w| {
             self.limited & (1 << w) == 0
                 || self.starts[w] != window(w, now).0
-                || self.counts[w] == 0
+                || (self.counts[w] == 0 && self.others[w] == 0)
         })
     }
 
@@ -201,19 +167,21 @@ impl Counter {
                 self.limited |= 1 << w;
             }
         }
+        let used = self.total();
         let usage = Usage {
             limits: *limits,
-            used: self.counts,
+            used,
             now,
         };
-        if (0..4).any(|w| limits.0[w].is_some_and(|l| self.counts[w] >= l)) {
+        if (0..4).any(|w| limits.0[w].is_some_and(|l| used[w] >= l)) {
             return Err(usage);
         }
         for n in &mut self.counts {
             *n = n.saturating_add(1);
         }
+        self.unsent = true;
         Ok(Usage {
-            used: self.counts,
+            used: self.total(),
             ..usage
         })
     }
@@ -223,6 +191,19 @@ impl Counter {
         for n in &mut self.counts {
             *n = n.saturating_sub(1);
         }
+        self.unsent = true;
+    }
+
+    /// The counts of the windows a quota limits (the others are nobody's
+    /// business, and would keep a counter alive elsewhere).
+    fn of_limited(&self, counts: [u64; 4]) -> [u64; 4] {
+        std::array::from_fn(|w| {
+            if self.limited & (1 << w) == 0 {
+                0
+            } else {
+                counts[w]
+            }
+        })
     }
 }
 
@@ -257,6 +238,9 @@ pub struct QuotaStore {
     entries: [AtomicUsize; 2],
     /// Routes' shared counters for subjects that found no room.
     overflow: Mutex<Shard>,
+    /// Shards with an `unsent` counter: the others are not looked through
+    /// at each report.
+    changed: [AtomicBool; SHARDS],
     dirty: AtomicBool,
     full_logged: AtomicBool,
     /// When a full table was last swept (Unix seconds): at most every ten
@@ -271,6 +255,7 @@ impl Default for QuotaStore {
             hasher: std::collections::hash_map::RandomState::new(),
             entries: [AtomicUsize::new(0), AtomicUsize::new(0)],
             overflow: Mutex::default(),
+            changed: std::array::from_fn(|_| AtomicBool::new(false)),
             dirty: AtomicBool::new(false),
             full_logged: AtomicBool::new(false),
             last_sweep: std::sync::atomic::AtomicU64::new(0),
@@ -293,9 +278,16 @@ struct SavedFile {
 }
 
 impl QuotaStore {
-    fn shard(&self, subject: &str) -> std::sync::MutexGuard<'_, Shard> {
-        let i = usize::try_from(self.hasher.hash_one(subject) % SHARDS as u64).unwrap_or(0);
+    fn index(&self, subject: &str) -> usize {
+        usize::try_from(self.hasher.hash_one(subject) % SHARDS as u64).unwrap_or(0)
+    }
+
+    fn shard_at(&self, i: usize) -> std::sync::MutexGuard<'_, Shard> {
         self.shards[i].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shard(&self, subject: &str) -> std::sync::MutexGuard<'_, Shard> {
+        self.shard_at(self.index(subject))
     }
 
     /// Counts one request of `subject` against `limits`, or refuses it
@@ -311,7 +303,8 @@ impl QuotaStore {
         {
             self.sweep(now);
         }
-        let mut shard = self.shard(subject);
+        let i = self.index(subject);
+        let mut shard = self.shard_at(i);
         if !shard.contains_key(subject) {
             if self.entries[class].load(Ordering::Relaxed) >= max {
                 drop(shard);
@@ -333,6 +326,9 @@ impl QuotaStore {
             });
         };
         let result = c.charge(limits, now);
+        if result.is_ok() {
+            self.changed[i].store(true, Ordering::Relaxed);
+        }
         if result.is_ok() && (limits.0[2].is_some() || limits.0[3].is_some()) {
             self.dirty.store(true, Ordering::Relaxed);
         }
@@ -389,8 +385,10 @@ impl QuotaStore {
     /// quota of the same request refused it): from the subject's counter,
     /// or from the overflow counter it was counted in.
     pub fn give_back(&self, subject: &str, now: u64) {
-        if let Some(c) = self.shard(subject).get_mut(subject) {
+        let i = self.index(subject);
+        if let Some(c) = self.shard_at(i).get_mut(subject) {
             c.uncharge(now);
+            self.changed[i].store(true, Ordering::Relaxed);
             return;
         }
         if let Some(c) = self
@@ -403,12 +401,89 @@ impl QuotaStore {
         }
     }
 
-    /// Requests counted for `subject` in each current window.
+    /// Requests counted for `subject` in each current window, by every
+    /// gateway.
     pub fn used(&self, subject: &str, now: u64) -> [u64; 4] {
         self.shard(subject).get_mut(subject).map_or([0; 4], |c| {
             c.roll(now);
-            c.counts
+            c.total()
         })
+    }
+
+    /// Takes in what other gateways counted. Totals of a window: they are
+    /// never lowered while it lasts, and those of another window (a clock
+    /// that is off, a late message) are left out. Subjects not known here
+    /// get half of the counters at most, so that no other gateway, however
+    /// many it tells of, takes the room of this one's own callers.
+    pub fn take_in(&self, list: &[CountedElsewhere], now: u64) {
+        let current = starts(now);
+        for CountedElsewhere(subject, at, counts) in list {
+            if subject.is_empty() || subject.len() > MAX_NAME || counts.iter().all(|n| *n == 0) {
+                continue;
+            }
+            let class = class(subject);
+            let mut shard = self.shard(subject);
+            if !shard.contains_key(subject.as_str()) {
+                if self.entries[class].load(Ordering::Relaxed)
+                    >= [MAX_COUNTERS, MAX_OPEN_COUNTERS][class] / 2
+                {
+                    continue;
+                }
+                shard.insert(subject.as_str().into(), Counter::default());
+                self.entries[class].fetch_add(1, Ordering::Relaxed);
+            }
+            let Some(c) = shard.get_mut(subject.as_str()) else {
+                continue;
+            };
+            c.roll_to(&current);
+            let then = starts(*at);
+            for w in 0..4 {
+                if counts[w] > 0 && then[w] == current[w] {
+                    c.others[w] = c.others[w].max(counts[w]);
+                    c.limited |= 1 << w;
+                    if w >= 2 {
+                        self.dirty.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The counters that changed since the last report, at most `max`;
+    /// `true`: more are left.
+    pub fn report(&self, max: usize, now: u64) -> (Vec<CountedHere>, bool) {
+        let current = starts(now);
+        let mut out = Vec::new();
+        for (i, changed) in self.changed.iter().enumerate() {
+            if !changed.swap(false, Ordering::Relaxed) {
+                continue;
+            }
+            for (subject, c) in self.shard_at(i).iter_mut().filter(|(_, c)| c.unsent) {
+                if out.len() >= max {
+                    changed.store(true, Ordering::Relaxed);
+                    return (out, true);
+                }
+                c.unsent = false;
+                c.roll_to(&current);
+                out.push(CountedHere(
+                    subject.to_string(),
+                    now,
+                    c.of_limited(c.counts),
+                    c.of_limited(c.total()),
+                ));
+            }
+        }
+        (out, false)
+    }
+
+    /// Every counter is reported again: to a panel that knows none yet.
+    pub fn report_all_again(&self) {
+        for (i, changed) in self.changed.iter().enumerate() {
+            for c in self.shard_at(i).values_mut() {
+                c.unsent = true;
+            }
+            changed.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -467,11 +542,11 @@ impl QuotaStore {
             let c = shard.entry(s.s.as_str().into()).or_default();
             c.roll(now);
             if s.day[0] == day {
-                c.counts[2] = c.counts[2].max(s.day[1]);
+                c.others[2] = c.others[2].max(s.day[1]);
                 c.limited |= 1 << 2;
             }
             if s.month[0] == month {
-                c.counts[3] = c.counts[3].max(s.month[1]);
+                c.others[3] = c.others[3].max(s.month[1]);
                 c.limited |= 1 << 3;
             }
             if new {
@@ -492,8 +567,9 @@ impl QuotaStore {
         for shard in &*self.shards {
             let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
             for (k, c) in shard.iter() {
-                let d = if c.starts[2] == day { c.counts[2] } else { 0 };
-                let m = if c.starts[3] == month { c.counts[3] } else { 0 };
+                let total = c.total();
+                let d = if c.starts[2] == day { total[2] } else { 0 };
+                let m = if c.starts[3] == month { total[3] } else { 0 };
                 if d > 0 || m > 0 {
                     counters.push(Saved {
                         s: k.to_string(),
@@ -544,27 +620,6 @@ pub(crate) fn write_atomically(dir: &Path, name: &str, body: &[u8]) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn calendar_windows() {
-        // 2026-12-13T10:20:30Z
-        let t = 1_797_157_230;
-        assert_eq!(window(0, t), (1_797_157_200, 1_797_157_260));
-        assert_eq!(window(1, t), (1_797_156_000, 1_797_159_600));
-        assert_eq!(window(2, t), (1_797_120_000, 1_797_206_400));
-        // December 2026 → January 2027.
-        assert_eq!(window(3, t), (1_796_083_200, 1_798_761_600));
-        // February of a leap year has 29 days.
-        let feb_2028 = u64::try_from(days(2028, 2, 10)).unwrap() * 86_400;
-        let (s, e) = window(3, feb_2028);
-        assert_eq!((e - s) / 86_400, 29);
-        for d in -800_000..800_000i64 {
-            if d % 997 == 0 {
-                let (y, m, dd) = civil(d);
-                assert_eq!(days(y, m, dd), d);
-            }
-        }
-    }
 
     #[test]
     fn quotas_count_refuse_and_reset_with_the_window() {
@@ -642,6 +697,113 @@ mod tests {
         let d = QuotaStore::default();
         d.load(&dir, t);
         assert!(d.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_other_gateways_counted_uses_the_quota_up() {
+        let q = QuotaStore::default();
+        let limits = Limits([Some(10), None, None, Some(1_000)]);
+        let t = 1_797_157_230;
+        let from = |n: [u64; 4], at: u64| vec![CountedElsewhere("c:a".into(), at, n)];
+        for _ in 0..3 {
+            q.take("c:a", &limits, t).expect("room");
+        }
+        // Reported once: own counts, and all it knows of, of the limited
+        // windows only.
+        let own = CountedHere("c:a".into(), t, [3, 0, 0, 3], [3, 0, 0, 3]);
+        assert_eq!(q.report(10, t), (vec![own], false));
+        assert_eq!(q.report(10, t), (vec![], false));
+
+        q.take_in(&from([6, 0, 0, 200], t + 1), t + 1);
+        assert_eq!(q.used("c:a", t + 1), [9, 3, 3, 203]);
+        // Told is not counted: nothing to report.
+        assert_eq!(q.report(10, t + 1), (vec![], false));
+        let u = q.take("c:a", &limits, t + 1).expect("the tenth");
+        assert_eq!(u.tightest(), Some((0, 0, 29)));
+        assert!(q.take("c:a", &limits, t + 1).is_err());
+        // A smaller or a repeated total changes nothing.
+        q.take_in(&from([5, 0, 0, 100], t + 2), t + 2);
+        q.take_in(&from([6, 0, 0, 200], t + 2), t + 2);
+        assert_eq!(q.used("c:a", t + 2), [10, 4, 4, 204]);
+        // The next minute: a late total of the minute before is left out,
+        // the month's counts.
+        q.take_in(&from([9, 0, 0, 300], t + 29), t + 31);
+        assert_eq!(q.used("c:a", t + 31), [0, 4, 4, 304]);
+        // A subject never seen here is refused on its first request when
+        // the others used its quota up; odd names are left out.
+        q.take_in(
+            &[
+                CountedElsewhere("k:b".into(), t, [0, 0, 0, 1_000]),
+                CountedElsewhere(String::new(), t, [1; 4]),
+                CountedElsewhere("x".repeat(MAX_NAME + 1), t, [1; 4]),
+                CountedElsewhere("c:zero".into(), t, [0; 4]),
+            ],
+            t,
+        );
+        assert!(q.take("k:b", &limits, t).is_err());
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn what_others_tell_of_leaves_room_for_callers_here() {
+        let q = QuotaStore::default();
+        let t = 1_797_157_230;
+        for (prefix, most) in [("c:", MAX_COUNTERS), ("r:x\0ip:", MAX_OPEN_COUNTERS)] {
+            let before = q.len();
+            let many: Vec<_> = (0..most)
+                .map(|i| CountedElsewhere(format!("{prefix}{i}"), t, [1; 4]))
+                .collect();
+            q.take_in(&many, t);
+            assert_eq!(q.len() - before, most / 2, "{prefix}");
+        }
+        // One known here is still told.
+        q.take("c:here", &Limits([None, None, None, Some(10)]), t)
+            .expect("room");
+        q.take_in(&[CountedElsewhere("c:here".into(), t, [0, 0, 0, 9])], t);
+        assert_eq!(q.used("c:here", t)[3], 10);
+    }
+
+    #[test]
+    fn reports_come_in_parts_and_again_for_another_panel() {
+        let q = QuotaStore::default();
+        let limits = Limits([None, None, None, Some(1_000)]);
+        let t = 1_797_157_230;
+        for i in 0..25 {
+            q.take(&format!("c:{i}"), &limits, t).expect("room");
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut rounds = 0;
+        loop {
+            let (part, more) = q.report(10, t);
+            rounds += 1;
+            assert!(part.len() <= 10);
+            seen.extend(part.into_iter().map(|c| c.0));
+            if !more {
+                break;
+            }
+        }
+        assert_eq!((seen.len(), rounds), (25, 3));
+        q.report_all_again();
+        assert_eq!(q.report(100, t).0.len(), 25);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_sum_and_starts_its_own_part_at_zero() {
+        let dir = std::env::temp_dir().join(format!("pgw-quota-sum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let t = 1_797_157_230;
+        let limits = Limits([None, None, None, Some(100)]);
+        let a = QuotaStore::default();
+        a.take("c:a", &limits, t).expect("room");
+        a.take_in(&[CountedElsewhere("c:a".into(), t, [0, 0, 0, 40])], t);
+        assert!(a.save(&dir, t).expect("saved"));
+        let b = QuotaStore::default();
+        b.load(&dir, t);
+        b.take("c:a", &limits, t).expect("room");
+        assert_eq!(b.used("c:a", t)[3], 42);
+        let CountedHere(_, _, own, all) = b.report(10, t).0.remove(0);
+        assert_eq!((own[3], all[3]), (1, 42));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

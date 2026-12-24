@@ -553,3 +553,104 @@ async fn the_command_line_reads_traffic_audit_labels_and_doctor() {
     .await;
     assert_eq!(code, Some(6), "denied: {out}");
 }
+
+#[actix_web::test]
+async fn requests_are_watched_with_their_own_permission_and_written_down() {
+    let env = start().await;
+    let (mut b, _, _) = owner(&env).await;
+    let (s, _) = Browser::new(env.addr)
+        .post("/api/v1/requests", json!({}))
+        .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, first) = b.post("/api/v1/requests", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["started"], true);
+    hit(&env, "a.test").await;
+    hit(&env, "nobody.test").await;
+    let (s, seen) = b
+        .post("/api/v1/requests", json!({"after": first["last"]}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{seen}");
+    let list = seen["requests"].as_array().expect("requests");
+    assert_eq!(list.len(), 2, "{seen}");
+    assert_eq!(
+        (&list[0]["route"], &list[0]["host"]),
+        (&json!("r"), &json!("a.test"))
+    );
+    assert_eq!(
+        (&list[1]["why"], &list[1]["reason"]),
+        (&json!("no_route"), &json!("no route matches"))
+    );
+
+    // Said by the gateway, told as it is.
+    let (s, e) = b
+        .post("/api/v1/requests", json!({"filter": {"status": "9"}}))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+    assert!(
+        e["error"].as_str().is_some_and(|m| m.contains("status")),
+        "{e}"
+    );
+    let (s, _) = b.post("/api/v1/requests", json!({"node": "none"})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Figures only: a token that reads them does not see visitors.
+    for (scopes, want) in [
+        (json!(["read"]), StatusCode::FORBIDDEN),
+        (json!(["requests"]), StatusCode::OK),
+    ] {
+        let (s, v) = b
+            .post(
+                "/api/v1/tokens",
+                json!({"name": "t", "scopes": scopes, "days": 1}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let mut t = Browser::new(env.addr);
+        t.bearer = v["token"].as_str().map(str::to_owned);
+        let (s, v) = t.post("/api/v1/requests", json!({})).await;
+        assert_eq!(s, want, "{v}");
+    }
+
+    // Nothing is shown for these, and nothing written down.
+    for filter in [json!({"nothing": 1}), json!({"path": "x".repeat(3_000)})] {
+        let (s, e) = b.post("/api/v1/requests", json!({"filter": filter})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+    }
+
+    // Once per account or token for every question, however often asked.
+    let (s, _) = b.post("/api/v1/requests", json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, log) = b.get("/api/v1/audit").await;
+    let mut asked: Vec<(bool, &Value)> = log
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|e| e["action"] == "requests.watched")
+        .map(|e| {
+            let token = e["actor"].as_str().is_some_and(|w| w.contains("API token"));
+            (token, &e["detail"]["filter"])
+        })
+        .collect();
+    asked.reverse();
+    assert_eq!(asked, [(false, &json!({})), (true, &json!({}))], "{log}");
+
+    // Each new filter is an entry: only so many in a minute (and the
+    // gateway keeps requests for only a few at once).
+    let mut refused = 0;
+    for i in 0..70 {
+        let filter = json!({"path": format!("/x{i}")});
+        let (s, _) = b.post("/api/v1/requests", json!({"filter": filter})).await;
+        refused += usize::from(s == StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert!(refused >= 10, "{refused}");
+    let (_, log) = b.get("/api/v1/audit").await;
+    let entries = log.as_array().expect("entries").iter();
+    let written = entries
+        .filter(|e| e["action"] == "requests.watched")
+        .count();
+    assert_eq!(written, 2 + 70 - refused, "one for each that was answered");
+    let (s, _) = b.post("/api/v1/requests", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "one already written down goes on");
+}

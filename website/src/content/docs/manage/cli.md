@@ -56,6 +56,7 @@ ployrix-gateway status
 | Containers | `ployrix-gateway container list` |
 | Doctor | `ployrix-gateway diagnostics run --domain example.com` |
 | Traffic | `ployrix-gateway traffic routes` |
+| Live requests | `ployrix-gateway traffic requests --refused` |
 | Nodes | `ployrix-gateway node list` |
 | Import | `ployrix-gateway migrate nginx nginx.conf --dry-run` |
 | Security | `ployrix-gateway security posture` |
@@ -75,7 +76,7 @@ Commands that change something print the difference first. Add `--dry-run` to ap
 
 ## Which token scope a command needs
 
-A token carries scopes: `read`, `config_write`, `certificates`, `users`, `settings`, `backups` and `audit`. A command that needs a scope the token does not have exits with `6` and says so. `security posture` and `security tokens` need the `users` permission (Administrator or Owner, or a token with the `users` scope); without it they exit `6`. Changes that only the owner may make (for example turning a module on or off) need a token that belongs to an owner and carries the `settings` scope. Tokens are created in the panel under Security, API tokens. They cannot be created on the terminal's root socket.
+A token carries scopes: `read`, `config_write`, `certificates`, `users`, `settings`, `backups`, `audit` and `requests`. A command that needs a scope the token does not have exits with `6` and says so. `security posture` and `security tokens` need the `users` permission (Administrator or Owner, or a token with the `users` scope); without it they exit `6`. Changes that only the owner may make (for example turning a module on or off) need a token that belongs to an owner and carries the `settings` scope. Tokens are created in the panel under Security, API tokens. They cannot be created on the terminal's root socket.
 
 ## Exit status
 

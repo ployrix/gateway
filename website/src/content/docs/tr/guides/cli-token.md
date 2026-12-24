@@ -25,6 +25,7 @@ Belirtecin neler yapabileceğini kapsamlar belirler:
 | `settings` | Panel ayarlarını ve modülleri değiştirmek. |
 | `backups` | Yedek oluşturmak, indirmek ve geri yüklemek. |
 | `audit` | Denetim kaydını okumak. |
+| `requests` | İstekleri cevaplandıkça, ziyaretçi adresleriyle birlikte izlemek. |
 
 Bir belirtece işi görecek en küçük kapsam kümesini verin. Yalnızca dosya uygulayan bir dağıtım betiği için `read` ve `config_write` yeter.
 

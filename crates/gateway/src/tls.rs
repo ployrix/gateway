@@ -450,18 +450,39 @@ pub fn load_pem(
     let ee = webpki::EndEntityCert::try_from(&ck.cert[0])
         .map_err(|e| invalid(format!("cannot parse the certificate: {e:?}")))?;
     for host in hosts {
-        // A wildcard entry must be backed by a wildcard certificate: test it
-        // with a label no exact certificate would name.
-        let probe = match host.strip_prefix("*.") {
-            Some(parent) => format!("ployrix-wildcard-probe.{parent}"),
-            None => host.clone(),
-        };
-        let name = ServerName::try_from(probe.trim_start_matches('[').trim_end_matches(']'))
-            .map_err(|_| invalid(format!("host '{host}' is not a valid server name")))?;
-        ee.verify_is_valid_for_subject_name(&name)
-            .map_err(|_| invalid(format!("certificate is not valid for host '{host}'")))?;
+        valid_for(&ee, host).map_err(invalid)?;
     }
     Ok(ck)
+}
+
+fn valid_for(ee: &webpki::EndEntityCert<'_>, host: &str) -> Result<(), String> {
+    // A wildcard entry must be backed by a wildcard certificate: test it
+    // with a label no exact certificate would name.
+    let probe = match host.strip_prefix("*.") {
+        Some(parent) => format!("ployrix-wildcard-probe.{parent}"),
+        None => host.to_owned(),
+    };
+    let name = ServerName::try_from(probe.trim_start_matches('[').trim_end_matches(']'))
+        .map_err(|_| format!("host '{host}' is not a valid server name"))?;
+    ee.verify_is_valid_for_subject_name(&name)
+        .map_err(|_| format!("certificate is not valid for host '{host}'"))
+}
+
+/// Those of `hosts` that [`load_pem`] would refuse this certificate for.
+#[cfg(feature = "kubernetes")]
+pub(crate) fn not_valid_for(cert_pem: &[u8], hosts: &[String]) -> Vec<String> {
+    let chain = CertificateDer::pem_slice_iter(cert_pem).next();
+    let Some(Ok(leaf)) = chain else {
+        return hosts.to_vec();
+    };
+    let Ok(ee) = webpki::EndEntityCert::try_from(&leaf) else {
+        return hosts.to_vec();
+    };
+    hosts
+        .iter()
+        .filter(|h| valid_for(&ee, h).is_err())
+        .cloned()
+        .collect()
 }
 
 /// Picks the certificate from the live snapshot at handshake time, so

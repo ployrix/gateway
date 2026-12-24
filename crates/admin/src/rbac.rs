@@ -29,9 +29,11 @@ pub enum Permission {
     Backups,
     /// Read the audit log.
     Audit,
+    /// Watch visitors' requests as they are answered: who asked for what.
+    Requests,
 }
 
-pub const ALL: [Permission; 7] = [
+pub const ALL: [Permission; 8] = [
     Permission::Read,
     Permission::ConfigWrite,
     Permission::Certificates,
@@ -39,6 +41,7 @@ pub const ALL: [Permission; 7] = [
     Permission::Settings,
     Permission::Backups,
     Permission::Audit,
+    Permission::Requests,
 ];
 
 impl Role {
@@ -68,7 +71,7 @@ impl Role {
             // Everything but managing owners (checked where roles change)
             // and backups, which hold every secret.
             Self::Administrator => !matches!(p, P::Backups),
-            Self::Operator => matches!(p, P::Read | P::ConfigWrite | P::Certificates),
+            Self::Operator => matches!(p, P::Read | P::ConfigWrite | P::Certificates | P::Requests),
             Self::Viewer => matches!(p, P::Read),
         }
     }
@@ -102,6 +105,11 @@ mod tests {
         assert!(Role::Operator.allows(Permission::ConfigWrite));
         assert!(!Role::Operator.allows(Permission::Users));
         assert!(!Role::Viewer.allows(Permission::ConfigWrite));
+        assert!(Role::Operator.allows(Permission::Requests));
+        assert!(
+            !Role::Viewer.allows(Permission::Requests),
+            "visitors' addresses are not for everybody who may look at figures"
+        );
         assert!(Role::Owner.may_grant(Role::Owner));
         assert!(Role::Administrator.may_grant(Role::Operator));
         assert!(

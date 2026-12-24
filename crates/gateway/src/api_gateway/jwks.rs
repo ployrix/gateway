@@ -232,6 +232,7 @@ impl Provider {
                 leeway: p.leeway_seconds.into(),
                 consumer_claim: p.consumer_claim.clone(),
                 scope_claim: p.scope_claim.clone(),
+                groups_claim: None,
             },
             algorithms: p.algorithms.clone().into_boxed_slice(),
             spec: p.clone(),

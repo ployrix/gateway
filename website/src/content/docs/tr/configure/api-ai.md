@@ -109,18 +109,92 @@ Anahtar alanları: `id` (16 onaltılık), `hash` (`sha256:` ve 64 onaltılık), 
 - **JWT** (`jwt_providers` ile `jwt` middleware'i): çağıran, kimlik sağlayıcınızdan alınmış imzalı bir token gönderir. Gateway imzayı sağlayıcının açık anahtarlarıyla (JWKS), ayrıca yayıncıyı, hedef kitleyi ve son kullanma zamanını denetler. Yalnızca asimetrik algoritmalar kabul edilir (varsayılan `RS256`; HMAC yok, `none` yok).
 - **Token introspection** (`introspection`): gateway bir kimlik sağlayıcısına bir token'ın etkin olup olmadığını sorar.
 - **OpenID Connect** (`oidc`): gateway tarayıcı kullanıcılarının girişini kimlik sağlayıcınız üzerinden yapar.
+- **LDAP** (`ldap`): ziyaretçiler kendi dizininizdeki ad ve parolayla girer.
 - **Rota başına kotalar** (`quota`): o rotada her çağıran için sayılır.
 
-Bir rota `api_key`, `jwt`, `introspection` ve `oidc` arasından yalnızca birini kullanabilir; `basic_auth` ya da `cache` ile birlikte de kullanamaz. Eylem `forward` ya da `php` olmalıdır. Alanlar ve örnekler: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#11b-api_gateway).
+Bir rota `api_key`, `jwt`, `introspection`, `oidc` ve `ldap` arasından yalnızca birini kullanabilir; `basic_auth` ya da `cache` ile birlikte de kullanamaz. Eylem `forward` ya da `php` olmalıdır. Alanlar ve örnekler: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#11b-api_gateway).
+
+### Ziyaretçilerin girişini kimlik sağlayıcınızla yapma
+
+`oidc` ile oturumu olmayan bir ziyaretçi sağlayıcınıza (Keycloak, Microsoft Entra ID, Google, Okta, Auth0, Authentik ya da OpenID Connect konuşan bir başkası) gönderilir ve giriş yapmış olarak geri döner. Uygulamanızda bunun için kod gerekmez. Panelde: **API Gateway → Identity providers → OIDC clients**, sonra rotada istemciyi seçin.
+
+```yaml
+api_gateway:
+  oidc_clients:
+    - id: staff
+      issuer: https://login.example.com/realms/main
+      client_id: gateway
+      client_secret_file: /srv/ployrix-gateway/secrets/oidc-secret
+      scopes: [openid, email]
+      groups_claim: groups
+      post_logout_path: /bye
+routes:
+  - id: intranet
+    hosts: [intranet.example.com]
+    listeners: [websecure]
+    middlewares:
+      oidc:
+        client: staff
+        groups: [staff, admins]
+        email_header: X-User-Email
+        groups_header: X-User-Groups
+    action: {type: forward, upstream: intranet}
+```
+
+Sağlayıcıda yönlendirme adresi olarak `https://intranet.example.com/_oidc/callback` adresini kaydedin. `post_logout_path` kullanıyorsanız çıkış sonrası adresi olarak `https://intranet.example.com/bye` adresini de kaydedin.
+
+- **Gruplar:** listedeki grupların hiçbirinde olmayan kullanıcı `403` alır. Adlar birebir aynı olmalıdır; Keycloak grup yollarını başında `/` ile yazar. Keycloak rolleri `realm_access.roles` altındadır: `groups_claim` alanına bunu yazın. Sağlayıcı, grupları ID token'a koymalıdır.
+- **Ayrılan kullanıcılar:** sağlayıcı bir yenileme token'ı (refresh token) veriyorsa gateway, oturum sürerken en az saatte bir sağlayıcıya yeniden sorar. Entra ID, Okta, Auth0 ve Authentik bunu `scopes` içinde `offline_access` varsa verir. Yenileme token'ı yoksa, devre dışı bırakılan bir kullanıcının oturumu `session_seconds` (8 saat) dolana kadar sürer.
+- **Çıkış:** `<form method="post" action="/_oidc/logout"><button>Çıkış</button></form>` oturumu hem burada hem sağlayıcıda bitirir.
+- **Birden çok gateway ya da yeniden başlatma:** oturumlar tek bir gateway'in belleğindedir. Başka bir düğümde tarayıcı sağlayıcıya gider; orada girişi açık olduğu için hemen geri döner. Oturumu bilmeyen bir düğüme gönderilen form `401` alır; bu yüzden yük dengeleyici bir ziyaretçiyi aynı düğümde tutmalıdır.
+
+### Ziyaretçileri dizininizdeki parolayla içeri alma
+
+`ldap` ile tarayıcı bir ad ve parola sorar, gateway bunları dizininizde (OpenLDAP, Active Directory ve diğerleri; şimdiye kadar OpenLDAP ile denendi) denetler. Panelde: **API Gateway → Identity providers → LDAP directories**, sonra rotada dizini seçin.
+
+```yaml
+api_gateway:
+  ldap_directories:
+    - id: corp
+      urls: ["ldaps://dc1.example.com", "ldaps://dc2.example.com"]
+      bind_dn: cn=gateway,ou=services,dc=example,dc=com
+      bind_password_file: /srv/ployrix-gateway/secrets/ldap-password
+      base_dn: ou=people,dc=example,dc=com
+routes:
+  - id: wiki
+    hosts: [wiki.example.com]
+    listeners: [websecure]
+    middlewares:
+      ldap:
+        directory: corp
+        groups: [ops]
+        user_header: X-User
+        email_header: X-User-Email
+    action: {type: forward, upstream: wiki}
+```
+
+Active Directory için dizine iki satır ekleyin ya da panelde **Fill in for Active Directory** düğmesine basın:
+
+```yaml
+      user_filter: (sAMAccountName={user})
+      user_attribute: sAMAccountName
+```
+
+- **Hesap kullanmadan:** `bind_dn` ve parolası yerine `user_dn: "{user}@corp.example.com"` yazarsanız ziyaretçinin kendi adı ve parolası doğrudan denenir.
+- **Şifreleme:** `ldaps://` ya da gateway'in önce StartTLS ile şifrelediği `ldap://` kullanın. Kendi sertifika kurumunuz (CA) varsa onu `ca_bundle` alanında belirtin. Sunucunun sertifikası bu CA tarafından verilmiş olmalıdır; CA'nın kendi sertifikası çalışmaz.
+- **Gruplar:** `ops`, bu addaki her grup demektir. Dizininizin farklı bölümlerinde aynı adlı gruplar varsa girdinin tamamını yazın: `cn=ops,ou=groups,dc=example,dc=com`. Grupları kullanıcıyla birlikte tutmayan bir dizin (`memberof` eklentisi olmayan OpenLDAP) için `group_base_dn` gerekir.
+- **Yanlış parolalar:** beş dakikada on yanlıştan sonra adres, dizini kullanan her rotada on beş dakika reddedilir. Sayıları `login_guard` ile değiştirin.
+- **Ayrılan kullanıcılar:** doğru bir parola `cache_seconds` (60) boyunca hatırlanır. Devre dışı bırakılan bir kullanıcı o süre daha girebilir.
 
 ### Cevaplar
 
 | Cevap | Anlamı |
 |---|---|
 | `WWW-Authenticate: Bearer realm="api"` ile `401` | Anahtar yok ya da yanlış, süresi dolmuş veya iptal edilmiş. |
-| `403` | Anahtar geçerli ama gereken bir kapsam eksik ya da tüketici devre dışı. |
+| `WWW-Authenticate: Basic realm="restricted"` ile `401` | Ad ve parola yok ya da yanlış (`ldap`). |
+| `403` | Anahtar geçerli ama gereken bir kapsam eksik, kullanıcı rotanın gruplarından hiçbirinde değil ya da tüketici devre dışı. |
 | `429` | Bir hız sınırı ya da kota doldu. |
-| `Retry-After: 30` ile `503` | JWT anahtarları ya da introspection uç noktası kullanılamıyor. |
+| `Retry-After: 30` ile `503` | JWT anahtarları, introspection uç noktası ya da LDAP dizini kullanılamıyor. |
 
 Reddedilen bir istek asla uygulamanıza ulaşmaz.
 
@@ -223,7 +297,7 @@ Gateway rotanın öneki altında, `/v1` ile ya da olmadan, `POST /chat/completio
 
 | Belirti | Olası neden |
 |---|---|
-| Belge reddediliyor: `ai` eylemi API kimlik doğrulaması gerektiriyor | Rotanın middleware'lerine `"api_key": {}` (ya da `jwt`, `introspection`, `oidc`) ekleyin. |
+| Belge reddediliyor: `ai` eylemi API kimlik doğrulaması gerektiriyor | Rotanın middleware'lerine `"api_key": {}` (ya da `jwt`, `introspection`, `oidc`, `ldap`) ekleyin. |
 | `ai_gateway.providers[0].ca_bundle: system roots: ... No CA certificates were loaded` | Makinede CA sertifikası yok (çıplak bir kapsayıcı). Kurun ya da sağlayıcı için `ca_bundle` ayarlayın. |
 | Doğru görünen bir anahtarla `401` | Özet, anahtarın tamamından (`pgk_<id>_<secret>`) başka bir şeyden üretilmiş ya da kimlik eşleşmiyor. |
 | `502` `provider_unreachable` | Sağlayıcının adresi, anahtarı ya da ağı. Yerel olanlar için `allow_private_addresses` ayarına bakın. |

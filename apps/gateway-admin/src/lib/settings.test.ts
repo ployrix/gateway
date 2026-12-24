@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { LIMIT_DEFAULTS, cacheToForm, clusterToForm, fieldToBytes, formToCache, formToCluster, formToGeoIp, formToLimits, geoipToForm, limitsToForm, msToSeconds, routesUsingCache, routesUsingCountries, secondsToMs, sizeToField, validateCache, validateCluster, validateGeoIp, validateLimits } from './settings';
+import { LIMIT_DEFAULTS, cacheToForm, clusterToForm, fieldToBytes, formToCache, formToCluster, formToGeoIp, formToLimits, geoipToForm, limitsToForm, msToSeconds, routesUsingCache, routesUsingCountries,
+  usingAsns, secondsToMs, sizeToField, validateCache, validateCluster, validateGeoIp, validateLimits } from './settings';
 
 describe('sizes', () => {
   it('picks the largest exact unit', () => {
@@ -145,23 +146,30 @@ describe('cluster', () => {
   });
 });
 
-describe('country database', () => {
-  it('reads and writes the path, keeping other fields', () => {
-    expect(geoipToForm(null)).toEqual({ database: '' });
-    expect(geoipToForm({ database: '/data/c.mmdb' })).toEqual({ database: '/data/c.mmdb' });
-    expect(formToGeoIp(null, { database: ' /data/c.mmdb ' })).toEqual({ database: '/data/c.mmdb' });
-    expect(formToGeoIp({ database: '/a', future: 1 }, { database: '/b' })).toEqual({ database: '/b', future: 1 });
-    expect(formToGeoIp({ database: '/a' }, { database: '' })).toBeUndefined();
+describe('country and network databases', () => {
+  const form = (database: string, asn_database = '') => ({ database, asn_database });
+  const none = { countries: [], asns: [] };
+  it('reads and writes the paths, keeping other fields', () => {
+    expect(geoipToForm(null)).toEqual(form(''));
+    expect(geoipToForm({ database: '/data/c.mmdb', asn_database: '/data/a.mmdb' })).toEqual(form('/data/c.mmdb', '/data/a.mmdb'));
+    expect(formToGeoIp(null, form(' /data/c.mmdb '))).toEqual({ database: '/data/c.mmdb' });
+    expect(formToGeoIp({ database: '/a', future: 1 }, form('', '/b'))).toEqual({ asn_database: '/b', future: 1 });
+    expect(formToGeoIp({ database: '/a' }, form(''))).toBeUndefined();
   });
-  it('wants an absolute path, and a database while routes filter by country', () => {
-    expect(validateGeoIp({ database: '/data/c.mmdb' }, { routesUsingCountries: [] })).toEqual({});
-    expect(validateGeoIp({ database: '' }, { routesUsingCountries: [] })).toEqual({});
-    expect(validateGeoIp({ database: 'c.mmdb' }, { routesUsingCountries: [] })).toHaveProperty('database');
-    expect(validateGeoIp({ database: '/' + 'a'.repeat(1030) }, { routesUsingCountries: [] })).toHaveProperty('database');
-    expect(validateGeoIp({ database: '' }, { routesUsingCountries: ['r1'] }).database).toMatch(/r1/);
+  it('wants absolute paths, and a database while something filters by it', () => {
+    expect(validateGeoIp(form('/data/c.mmdb', '/data/a.mmdb'), none)).toEqual({});
+    expect(validateGeoIp(form(''), none)).toEqual({});
+    expect(validateGeoIp(form('c.mmdb', 'a.mmdb'), none)).toEqual({ database: expect.any(String), asn_database: expect.any(String) });
+    expect(validateGeoIp(form('/' + 'a'.repeat(1030)), none)).toHaveProperty('database');
+    expect(validateGeoIp(form(''), { countries: ['r1'], asns: [] }).database).toMatch(/r1/);
+    expect(validateGeoIp(form('/c'), { countries: ['r1'], asns: ['r2'] })).toEqual({ asn_database: expect.stringMatching(/r2/) });
   });
-  it('finds the routes that filter by country', () => {
-    expect(routesUsingCountries([{ id: 'a', middlewares: { countries: { deny: ['IN'] } } }, { id: 'b', middlewares: {} }, { id: 'c' }])).toEqual(['a']);
+  it('finds what filters by country and by network', () => {
+    const routes = [{ id: 'a', middlewares: { countries: { deny: ['IN'] } } }, { id: 'b', middlewares: { asn: { deny: [7] } } }, { id: 'c' }];
+    expect(routesUsingCountries(routes)).toEqual(['a']);
+    expect(usingAsns({ routes })).toEqual(['b']);
+    expect(usingAsns({ routes, blocklist: { asns: [7] } })).toEqual(['b', 'Blocked visitors']);
+    expect(usingAsns({ blocklist: { asns: [] } })).toEqual([]);
   });
 });
 

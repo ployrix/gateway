@@ -9,6 +9,11 @@
 //!   call is on the request path.
 //! - [`admin`] exposes health, readiness, metrics, status and configuration.
 
+// The futures of a connection hold many others: whether they may move to
+// another thread takes the compiler more steps than its default allows,
+// which a coming version refuses.
+#![recursion_limit = "256"]
+
 pub mod access_log;
 pub mod acme;
 pub mod admin;
@@ -18,6 +23,7 @@ pub mod ai_gateway;
 #[cfg(feature = "api-gateway")]
 pub mod api_gateway;
 pub mod balancer;
+pub mod blocklist;
 pub mod browser_cache;
 #[cfg(feature = "cache")]
 pub mod cache;
@@ -74,12 +80,14 @@ pub mod php;
 pub mod proxy;
 pub mod proxy_protocol;
 pub mod quick;
+pub mod recent;
 mod resets;
 pub mod resolve;
 pub mod retry;
 pub mod router;
 pub mod security_headers;
 pub mod server;
+pub mod shared_usage;
 pub mod snapshot;
 #[cfg(feature = "hosting")]
 pub mod static_files;

@@ -4,13 +4,16 @@ Ployrix Gateway is a reverse proxy, TLS terminator, ACME client and PHP/static w
 
 ## Features
 - Reverse proxy over HTTP/1.1 and HTTP/2 (HTTP/3 as a build option), load balancing, health checks, path rewrites, header rules, rate and connection limits, WebSocket and TCP/TLS passthrough.
-- Automatic HTTPS: ACME HTTP-01 and DNS-01 (ten providers: Cloudflare, DigitalOcean, Hetzner, deSEC, Gandi, Vultr, Linode, Porkbun, Hostinger and Route 53, or a hook), wildcard certificates, hot-reloaded certificates; optional post-quantum key exchange.
+- Automatic HTTPS: ACME HTTP-01 and DNS-01 (ten providers: Cloudflare, DigitalOcean, Hetzner, deSEC, Gandi, Vultr, Linode, Porkbun, Hostinger and Route 53, or a hook), wildcard certificates, hot-reloaded certificates, post-quantum key exchange. HTTPS to the applications too, with the certificate checked.
 - Atomic configuration: an immutable snapshot replaced in one step; invalid documents, certificates or listeners are refused before they reach traffic. `--check-config` validates offline.
-- Access control per route: basic auth, sign-in services such as Authelia and Authentik (forward auth), client certificates (mutual TLS), IP allow and deny lists, CORS. Routing by host, path, method, header and query; sticky sessions by cookie.
-- Static files and PHP (FastCGI), response compression, a page cache with purge and WordPress/WooCommerce presets, country filtering (MaxMind DB).
+- Access control per route: basic auth, sign-in services such as Authelia and Authentik (forward auth), OpenID Connect, LDAP directories, JWT and API keys, client certificates (mutual TLS), IP allow and deny lists, CORS. Whole networks (ASN), countries and lists of known bad addresses can be blocked.
+- Routing by host, path (also by regular expression), method, header and query; sticky sessions by cookie; slow or failing targets get less traffic by themselves.
+- Static files and PHP (FastCGI), response compression, a page cache with purge and WordPress/WooCommerce presets.
 - Routes from Docker labels, Swarm, Consul and Nomad, or the Kubernetes Gateway API.
+- Several gateways from one panel: configuration, site files, and rate limits and quotas counted over all of them.
+- Imports from NGINX, Traefik and Caddy. What cannot be converted stays closed and is reported.
 - Prometheus metrics, JSON access logs, OpenTelemetry traces (build option).
-- Admin panel (accounts, MFA and passkeys, configuration history) and an interactive or unattended systemd installer.
+- Admin panel (accounts, MFA and passkeys, configuration history, live requests, alerts by mail and webhook) and an interactive or unattended systemd installer.
 - Preview, not in the beta binaries and images: an AI gateway (one OpenAI-compatible endpoint over OpenAI, Anthropic, Gemini, Ollama and compatible servers, with budgets). Build it in with `cargo build --release --features ployrix-gateway/ai-gateway,ployrix-gateway-admin/ai-gateway`.
 - `unsafe` is forbidden in every crate; fuzz targets, a threat model and security reviews are in `docs/`.
 

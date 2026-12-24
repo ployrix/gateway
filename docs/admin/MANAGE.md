@@ -26,10 +26,10 @@ service account.
 A token is for managing from elsewhere (another machine, or the panel's
 address through an SSH tunnel): create it in the panel under Security → API tokens. Give it only the
 scopes you need: `read` shows the screens, `config_write` allows route edits
-and rollbacks, `audit`, `users` and `settings` add those sections. A token
+and rollbacks, `audit`, `users` and `settings` add those sections, `requests` lets `traffic requests` show visitors' requests. A token
 changes in the configuration what its scopes allow, whoever made it: the
 changes kept to owners (host paths, targets on this machine, certificate
-files, listener trust, cluster peers) need an owner's token that also
+files, listener trust, cluster peers, where the panel is reached) need an owner's token that also
 carries `settings`; without it they are refused like an Operator's, and
 the paths of secret files read `(redacted)`. A section
 the token may not read says so instead of hiding the screen. The token is
@@ -302,12 +302,12 @@ redirects to. The preview shows the notes and differences; applying uses
 ## Middleware sets
 
 A middleware set is a named group of route middlewares (address
-allow-list, countries, login guard, rate limit, response cache, request and
+allow-list, countries, networks, login guard, rate limit, response cache, request and
 response headers, security headers, browser cache, compression, error
 pages) kept by the panel and copied onto routes. The gateway has no shared
 middleware objects and runs every route's middlewares in its own fixed
 order (access checks first); a set cannot reorder them. Credentials and
-identity (basic auth, API keys, JWT, introspection, OIDC, quotas) and the
+identity (basic auth, API keys, JWT, introspection, OIDC, LDAP, quotas) and the
 origin redirect stay per route and are refused in a set.
 
 - Panel: **Configuration → Middleware sets**. **New set** starts from a
@@ -486,6 +486,25 @@ The title shows the mode:
 
 What it costs: [Terminal Traffic screen](#terminal-traffic-screen-measured-2026-12-17).
 
+## Live requests
+
+Requests as one gateway answers them: time, client, method, host, path, route, upstream and target, status, time to the answer, and for a refusal the rule behind it. The panel page is Diagnose → Live requests; the command is `traffic requests`.
+
+`POST /api/v1/requests` with `{"node"?, "after"?, "filter"?}`. Without `node` it is the gateway this panel sits on. The rest is the gateway's own `POST /requests` ([CONFIGURATION.md, section 15](../CONFIGURATION.md#15-admin-api)), and refused requests also get `reason`, the words for `why`.
+
+- Permission `requests`: owners, administrators, operators, and tokens with that scope. `read` is not enough: the list shows visitors' addresses.
+- The audit log gets `requests.watched` with the gateway's name and the filter before the first answer, once in 10 minutes for each account, gateway and filter. A filter the gateway does not know, or one over 2 KB, is refused and shows nothing. More than 60 new filters a minute answer 429.
+- The gateway keeps requests only while it is asked. The page asks every 2 s, stops when it is paused or out of sight, and holds the newest 500.
+- Query strings, headers, cookies and bodies are never shown.
+
+```sh
+ployrix-gateway traffic requests --refused
+ployrix-gateway traffic requests --host shop.example.com --status 5xx
+ployrix-gateway traffic requests --slow 500 --node eu-2
+```
+
+The command runs until Ctrl-C, or until `--limit <n>` requests were shown. `--json` prints one object for each line.
+
 ## Route Inspector
 
 Which route a request gets, asked of the running gateway (its `POST /explain`, the routers' own lookup), so the answer is what traffic gets. Read-only; any token with `read` may ask.
@@ -521,14 +540,14 @@ Panel: Overview → **Gateway nodes** lists each node's kind, admin address, sta
 
 Terminal: the Nodes screen shows the same list and pending invites (never their codes); `s` syncs after a confirmation.
 
-CLI over the API: `node list` (exit 5 when a node is not in sync), `node sync`. API: `GET /api/v1/nodes` (read; nodes and pending invites, never codes or token paths), `POST /api/v1/nodes/sync` (config_write) answers one step per node (`applied`, `in_sync`, `failed`, `not_tried`, with `attempts`), `POST /api/v1/nodes/invites` and `DELETE /api/v1/nodes/{name}` (settings).
+CLI over the API: `node list` (exit 5 when a node is not in sync), `node sync`. API: `GET /api/v1/nodes` (read; nodes and, for accounts with `settings`, pending invites; never codes or token paths, and the address of a gateway on this server for owners only), `POST /api/v1/nodes/sync` (config_write) answers one step per node (`applied`, `in_sync`, `waiting`, `failed`, `not_tried`, `held`, with `attempts`), `POST /api/v1/nodes/invites` and `DELETE /api/v1/nodes/{name}` (settings).
 
-Retries are bounded: a node that cannot be reached is tried twice per rollout, one second apart; a node that refuses a document is not retried. The scheduled reconcile leaves a failing node alone for 1, 2, 4 … up to 10 minutes; an operator's sync always tries every node.
+Retries are bounded: a node that cannot be reached is tried twice per rollout, one second apart; a node that refuses a document is not retried. The scheduled reconcile leaves a failing node alone for 1, 2, 4 … up to 10 minutes; it goes on to the next node after one that fails, and begins with those that took no time lately. A sync somebody asks for tries nodes in this pause too, in name order up to the first that fails. One node takes at most 30 seconds of a rollout, no further node is started after 40 (the rest are `waiting`), and one node takes at most a twentieth of the time the scheduled reconcile keeps changes of the configuration waiting. Site releases that need longer go on being sent in the background, one sender a node; the node is `waiting`, which is no failure: the nodes after it get the version, and a version that needs none of these releases reaches the node at once. What a node answers is read up to 32 MiB, and only the parts the panel uses are kept.
 
 ### Remote nodes
 
 1. On the panel: **Invite remote node** (or `ployrix-gateway-admin node invite <name> --address <host:port>` on the panel's host). The name is lowercase letters, digits and `-`; the address is the node's admin API on a private network. The code is shown once and works once, for 30 minutes. Wrong attempts are refused and counted against the address that sends them (five, then growing waits); they do not withdraw the invite, so knowing a node's name is not enough to spoil its enrollment. An account that is not an owner cannot invite a node at an address on the panel's own machine, a link-local or a cloud metadata address (as written, or as a name resolves); an owner can.
-2. On the node: `ployrix-gateway-admin node enroll --panel https://panel.example.net/ [--dir /etc/ployrix-gateway/node] [--panel-ca <pem>]`, then paste the code when it asks (or give `--invite-file <file>`). The code is never an argument, so it never shows in the process list or shell history. The node makes its own P-256 key (it never leaves the node), the panel signs a 90-day certificate for `<name>.nodes.ployrix-gateway.invalid` with `serverAuth` only, and the command writes the key (0600), the certificate, the panel's node CA, the admin token (0600, derived from the invite on both sides) and a renewal secret (0600). The invite never crosses the network: both sides prove they hold it with HMAC-SHA256, so a forged or tampered answer is refused and nothing is written.
+2. On the node: `ployrix-gateway-admin node enroll --panel https://panel.example.net/ [--dir /etc/ployrix-gateway/node] [--panel-ca <pem>]`, then paste the code when it asks (or give `--invite-file <file>`). The code is never an argument, so it never shows in the process list or shell history. The node makes its own P-256 key (it never leaves the node), the panel signs a 90-day certificate for `<name>.nodes.ployrix-gateway.invalid` with `serverAuth` only, and the command writes the key (0600), the certificate, the panel's node CA, the admin token (0600, derived from the invite on both sides) and a renewal secret (0600). The invite never crosses the network: both sides prove they hold it with HMAC-SHA256, so a forged or tampered answer is refused and nothing is written. When the gateway runs under an account of its own (`User=` in its unit), make the folder first and give it to that account (`install -d -m 0700 -o ployrix-gateway -g ployrix-gateway /etc/ployrix-gateway/node`): run as root, `enroll` and `renew` give every file they write to the folder's owner, so the gateway can read them. The shipped `ployrix-gateway.service` has `DynamicUser=yes`, an account that exists only while it runs and cannot own the folder: create one (`useradd --system --shell /usr/sbin/nologin ployrix-gateway`) and name it in a drop-in (`systemctl edit ployrix-gateway.service`, `[Service]`, `User=ployrix-gateway`).
 3. Start the node's gateway with the flags `enroll` prints: `--admin <private-address>:9901 --admin-tls-cert … --admin-tls-key … --admin-client-ca … --admin-token-file …`. Its admin API then speaks TLS 1.3 only and accepts only the panel's client certificate (`clientAuth`, from the node CA); the bearer token is still required. It gets the running version within 30 seconds.
 4. Renew before expiry: `ployrix-gateway-admin node renew [--dir …]` on the node, weekly; `deploy/systemd/ployrix-gateway-node-renew.{service,timer}` do it for `--dir /etc/ployrix-gateway/node`. It makes a new key, the panel signs it, and the gateway uses the new pair for new admin connections without a restart. Each renewal request is good once: the panel remembers the request's nonce with the node and refuses the same request again (a recorded renewal cannot be replayed to rotate the node's certificates). The panel shows a warning from 30 days before expiry.
 5. Remove: **Remove** (or `node remove <name>` on the panel's host). The panel records the node's certificates as revoked and no longer accepts them (it pins the serials it issued to each node); renewal is refused; the node keeps serving its last configuration. Enrolling it again needs a new invite.
@@ -537,7 +556,7 @@ The node CA is used only for node management, never for websites, and its key an
 
 ## Middleware order
 
-A route's access checks (IP deny and allow lists, countries, rate limit by address,
+A route's access checks (IP deny and allow lists, countries, networks, rate limit by address,
 login guard, redirect) can be reordered and any middleware switched off
 without losing its settings; authentication, authorization, the WAF, the
 cache and the upstream keep the gateway's fixed order, so no arrangement can
@@ -557,9 +576,9 @@ Start the panel with `--sites-dir <folder>` (a folder of its own, for example `/
 
 An upload has 15 minutes to arrive; one that stalls is answered 408, its partial file is removed and its place among the two uploads in progress is free again. Receiving and writing the archive does not hold up other requests.
 
-Safety: archives are unpacked into a staging folder, confined by file descriptor (`openat` without following links), and become visible only when renamed into place; a staging folder or upload left by a crash is removed when the panel starts. Links, hard links, devices, pipes, absolute names and `..` refuse the whole upload; hidden names (`.env`, `.git`, macOS `._*`, `__MACOSX`) are left out, `.well-known` excepted; files get mode 0640 and folders 0750 (set on the open handle, whatever the umask) with the sites folder's group (the gateway's), set by the panel on each entry's own handle and never through a setgid bit, so the gateway reads them and other accounts do not; zip entries are checked against their CRC-32. Files in the sites folder are only ever served as static files: a PHP route whose root is in it is refused for everyone, owners included. Releases in the sites folder are roots any configuration writer may use (like `/var/www` and `/srv`).
+Safety: archives are unpacked into a staging folder, confined by file descriptor (`openat` without following links), and become visible only when renamed into place; a staging folder or upload left by a crash is removed when the panel starts. Links, hard links, devices, pipes, absolute names and `..` refuse the whole upload; hidden names (`.env`, `.git`, macOS `._*`, `__MACOSX`, `Icon`) are left out, `.well-known` excepted; names with control characters and folders with contents of their own refuse the upload; headers, padding and folders an entry only names on its way count toward the limits; nothing is unpacked that would leave less than 512 MiB (or a twentieth of a smaller disk) free (`507`); files get mode 0640 and folders 0750 (set on the open handle, whatever the umask) with the sites folder's group (the gateway's), set by the panel on each entry's own handle and never through a setgid bit, so the gateway reads them and other accounts do not; zip entries are checked against their CRC-32. Files in the sites folder are only ever served as static files: a PHP route whose root is in it is refused for everyone, owners included. Releases in the sites folder are roots any configuration writer may use (like `/var/www` and `/srv`).
 
-API (config_write to change, read to list): `GET /api/v1/sites` (sites, releases, which ones are served, limits), `POST /api/v1/sites` `{name}`, `POST /api/v1/sites/{site}/releases` (the archive as the request body), `DELETE /api/v1/sites/{site}/releases/{id}`, `DELETE /api/v1/sites/{site}`. Every change is audited (`site.created`, `site.release_uploaded`, `site.release_refused`, `site.release_deleted`, `site.deleted`).
+API (config_write to change, read to list): `GET /api/v1/sites` (sites, releases, which ones are served, limits), `POST /api/v1/sites` `{name}`, `POST /api/v1/sites/{site}/releases` (the archive as the request body), `DELETE /api/v1/sites/{site}/releases/{id}`, `DELETE /api/v1/sites/{site}` (neither while the gateway cannot say what it serves). Every change is audited (`site.created`, `site.release_uploaded`, `site.release_refused`, `site.release_deleted`, `site.deleted`).
 
 Releases live on the panel's host. Every release has a content manifest (`<id>.files`: SHA-256, size and path of each file) and its content digest (`<id>.digest`, the SHA-256 of the manifest), shown shortened on the Sites page, in `GET /api/v1/sites` (`content_digest`) and in `site list`; releases uploaded before manifests get theirs the first time a node needs them. Further gateway nodes started with `--content-dir` at the same path as `--sites-dir` receive the releases a version serves before the version itself, and refuse a version whose releases they do not hold: see [HA.md → Static site content](HA.md#static-site-content). Deleting a release (or site) in the panel also deletes unused copies on those nodes (best effort; the outcome per node is in the audit entry).
 
@@ -579,30 +598,50 @@ What each source gives:
 
 | Source | Input | Converted |
 |---|---|---|
-| NGINX | `http` block or `server` blocks | `upstream` (weights, `least_conn`, `ip_hash`), `server_name` (exact, `*.x`, `.x`), `listen … ssl`, prefix and `=` locations, `proxy_pass` (with a path: prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin with `$request_uri`), `root`/`index`/`try_files … /index.html`, static `proxy_set_header` and `add_header`, `allow …; deny all`, `gzip on`, `limit_req` with a `limit_req_zone` per client address (`rate=` in r/s or r/m; `burst` added to the bucket) |
+| NGINX | `http` block or `server` blocks | `upstream` (weights, `least_conn`, `ip_hash`), `server_name` (exact, `*.x`, `.x`), `listen … ssl`, prefix, `=` and expression locations, `proxy_pass` (with a path: prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin with `$request_uri`), `root`/`index`/`try_files … /index.html`, static `proxy_set_header` and `add_header`, `allow …; deny all`, `gzip on`, `limit_req` with a `limit_req_zone` per client address (`rate=` in r/s or r/m; `burst` added to the bucket) |
 | Traefik | dynamic configuration as JSON (YAML: `yq -o=json`), or `/api/rawdata` | `Host`, `PathPrefix`, `Path`, `Method` rules with `&&`, `\|\|` and parentheses; `loadBalancer` services; `redirectScheme`, `redirectRegex` from www to the apex with the path kept (`^https?://www\.example\.com/(.*)` → `https://example.com/${1}`, or `^https?://www\.(.*)` → `https://${1}`), `stripPrefix`, `headers` (custom headers), `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address (whole-second periods up to 1 h), `chain` |
-| Caddy | JSON (`caddy adapt --config Caddyfile`) | host and path matchers, `reverse_proxy` (with `lb_policy`), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt, as `caddy adapt` writes it or base64), also for some paths only (`basic_auth /admin/* {…}`, `header /api/* …`: added to the later routes for those paths); servers on 443 get ACME certificates and Caddy's HTTP → HTTPS redirect |
+| Caddy | JSON (`caddy adapt --config Caddyfile`) | host, `path` (with `*` anywhere) and `path_regexp` matchers, `reverse_proxy` (with `lb_policy`), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt, as `caddy adapt` writes it or base64), also for some paths only (`basic_auth /admin/* {…}`, `header /api/* …`: added to the later routes for those paths); servers on 443 get ACME certificates and Caddy's HTTP → HTTPS redirect |
 
-Not converted, always reported: regular expressions, conditions (`if`), named locations, TLS to backends, variables and placeholders in addresses or headers, password files, forward authentication in NGINX (`auth_request`) and Caddy, other middlewares with no counterpart, TCP/UDP.
+Expressions for paths (`location ~`, `~*`, `PathRegexp`) become `path_regex`, in the order the source tries them.
+
+Not converted, always reported: expressions in rewrites and host names, conditions (`if`), named locations, variables and placeholders in addresses or headers, password files, forward authentication in NGINX (`auth_request`) and Caddy, other middlewares with no counterpart, TCP/UDP.
 
 An import never serves what the source refused. Where something that may restrict access is not converted, the route it covered answers 403 (or 404 for `internal`) instead of being left out, which would let a broader route serve its paths; a handler with no counterpart answers 503. In detail:
 
 - Access rules, authentication and `internal` are inherited from the `http` level, each kept on its own: `auth_basic off` lifts only `auth_basic`, never `internal` or `limit_except`. Nested locations are converted with what they inherit.
-- A regular-expression location that refuses clients (`deny`, authentication, `return 403`) closes the whole server. One that hands scripts to FastCGI, uWSGI or SCGI (PHP) closes the server's static routes, so sources such as `wp-config.php` are never sent as files. One that refuses only hidden files (`location ~ /\.`) changes nothing for static routes, which refuse hidden files anyway, but closes a server that proxies.
-- NGINX prefixes match inside names (`location /admin` also covers `/admin.php`); the gateway matches whole path segments. A restricted prefix without a trailing slash therefore closes its parent directory too, with a note.
+- A location that restricts access and has nothing the gateway can do (its files come from another handler) becomes a route that answers 403. One that restricts nothing answers 404, or 503 when it goes on in a named location or by a `rewrite`: NGINX does not look for a broader location either.
+- NGINX: a redirect that may lead to a sign-in page (302, 303, 307, a `return` with a variable, `rewrite … redirect`) and cannot be converted answers 403, also in front of a `proxy_pass`; one for some paths only (`rewrite ^/admin/ /login redirect`) closes these paths. A permanent one answers 503 in the same way. So do paths a `rewrite … last` sends to a location that refuses clients or only answers, also in several steps (403); inside an `if` it closes the location. `rewrite ^ https://$host$request_uri? permanent` becomes an HTTPS redirect.
+- A path that `path_prefix` cannot name (`/ürün`, `/a b`, `/.`) becomes a path expression. One no request can have (`/x/../y`, `//x`) is left out.
+- NGINX: where `/x` and `/x/` are two locations, the second gets all paths below and the first the path itself. A nested location for paths a location beside its parent is closer to is never reached in NGINX and not converted. A name with a dot before it (`.example.com`) is left out, as in NGINX, when an earlier server on the same port has `example.com` or `*.example.com`; after `*.example.com`, later servers do not get `example.com` either.
+- An expression that cannot be converted (nested in another location, look-around, back-references) and refuses clients (`deny`, authentication, `return 403`) closes the whole server. One that hands scripts to FastCGI, uWSGI or SCGI (PHP) closes the server's static routes, so sources such as `wp-config.php` are never sent as files. One that refuses only hidden files (`location ~ /\.`) changes nothing for static routes, which refuse hidden files anyway, but closes a server that proxies.
+- Prefixes match inside names in NGINX (`location /admin` also covers `/admin.php`), Traefik (`PathPrefix(/admin)`) and Caddy (`/admin*`); the gateway matches whole path segments. A refused or restricted one becomes a path expression (`^/admin`) where another route would serve the rest. Beside routes of your own on the same host, expressions are left to you: imported routes that would serve such paths answer 403 until then.
+- NGINX: a directive the assistant does not know closes its scope (403), because it may be a sign-in module (`auth_jwt`, `auth_pam`, a firewall). Set to `off` it does not. Directives next to the `http` block are only reported.
+- NGINX: `allow` and `deny` lists beside `real_ip` close their scope: they are about an address in a header, and here the listener's `trusted_proxies` decide who the client is.
+- One server is converted for each host name and scheme, as the sources have one per port: the one on 80 or 443, else the one with the widest address. The report names the others.
+- Caddy: patterns ignore letter case, so a route that refuses `/admin/*` refuses `/ADMIN/x` too. A pattern that cannot be converted (placeholders, `%`, sets of characters) closes the paths around it when it refuses clients. A sign-in or an unknown handler in a `route` or `handle` block holds for what follows it, as in Caddy. Two different `basic_auth` on the same path answer 403, since a client had to pass both.
+- Caddy: `forward_auth` (a `reverse_proxy` whose `handle_response` goes on after a good answer) is not converted. The routes behind it answer 403 until you add `forward_auth` to them by hand.
+- Caddy: a route without a host applies to every name of its server, in the order of the source, and a wildcard's restriction that comes first holds for the names under it too.
+- NGINX and Caddy: a name with a server of its own beside a wildcard (`a.example.com` and `*.example.com`) answers 404 where its own server has nothing for a path. The wildcard's server does not take over. When only the wildcard's server listens on the usual port (80 or 443), it answers for the name, as in the source.
+- An `if` about the visitor in NGINX that hands the request to another backend or script closes its location, because the visitor may be refused there.
+- On a host where you have routes of your own, a restricted prefix is not turned into an expression, as it could take paths from them. The report names the other spellings (`/admin.php`) to look at.
+- A text that needs too much work (hundreds of names times hundreds of locations, very many expressions or long lists) is refused as a whole. Split it per site.
+- Traefik: an `ipAllowList` with an `ipStrategy` makes the router answer 403: it is about an address in a header.
 - An `include` of a file the assistant does not know closes its scope until you paste the file's content in its place; `proxy_params`, `fastcgi_params`, `mime.types` and similar files of settings are only reported.
 - A refusing `if`, an `alias`, an unconverted `proxy_pass`, `fastcgi_pass` or other handler closes or answers 503 for its path rather than falling back to files.
 - A server that listens only on loopback gets an allow list for loopback; one bound to another single address answers 403 (the gateway serves every address). The same applies to Caddy `listen` addresses and to Traefik routers on entry points other than `web` and `websecure`.
-- Traefik: a `basicAuth` user that cannot be read, an empty user list, an empty `ipAllowList` or two different allow lists on one router make the router answer 403. Caddy: a matcher other than host and path (`remote_ip`, `not`, headers), authentication with no readable account, and plugin handlers (rate limits, forward authentication) do the same.
+- Traefik: a `basicAuth` user that cannot be read, an empty user list, an empty `ipAllowList` two different allow lists or two sign-ins (two `basicAuth`, or one beside a `forwardAuth`) on one router make the router answer 403. Caddy: a matcher other than host, path and `path_regexp` (`remote_ip`, `not`, headers), authentication with no readable account, and plugin handlers (rate limits, forward authentication) do the same.
 - NGINX: `deny` lines before the first `allow` become an `ip_denylist`; one after an `allow` (an exception to a denied range) closes the location (403), and so does a `deny` where `real_ip` is used: set the listener's `trusted_proxies` first.
 - Traefik: the `accessControl*` options of a `headers` middleware become `cors`. Origins given as regular expressions, or `*` with credentials, are reported and not converted: browsers then get no permission.
 - Sticky cookies (Traefik `sticky.cookie`, NGINX `sticky cookie`, Caddy `lb_policy cookie`) become `sticky` with their name and lifetime. The values differ, so each visitor is balanced once more.
 - Client certificates are not converted. An NGINX server or location with `ssl_verify_client` (any value but `off`), a Traefik router whose TLS options have `clientAuth` or are not in the configuration, and a Caddy server with `client_authentication` answer 403 until you add `client_certificate`. Traefik's *default* TLS options are only reported when the configuration does not have them, as `/api/rawdata` never does: if yours have `clientAuth`, add `client_certificate` before you apply.
 - Traefik: a `forwardAuth` becomes `forward_auth`, its `address` an upstream. One at an `https://` address, a second one on the same router, one beside `basicAuth`, one with `authResponseHeadersRegex` or one after a `stripPrefix` makes the router answer 403. Its other options without a counterpart are reported.
-- Traefik: routers are read in the order of their priority (their own, or the length of the rule), and one that a higher priority hides is left out. When a router that may refuse visitors has a rule that cannot be converted, its hosts answer 403 as a whole (every host, when the rule does not name them). A protected router without `tls` of its own is kept on both HTTP and HTTPS where it listens on both. A route whose backend is not converted answers 503. `PathPrefix(/admin)` also covers `/administrator` in Traefik but not in the gateway; the report says so for protected routers. Middlewares of an entry point are only visible in `/api/rawdata`.
+- Traefik: routers are read in the order of their priority (their own, or the length of the rule), and one that a higher priority hides is left out. When a router that may refuse visitors has a rule that cannot be converted, its hosts answer 403 as a whole (every host, when the rule does not name them). A protected router without `tls` of its own is kept on both HTTP and HTTPS where it listens on both. A route whose backend is not converted answers 503. Middlewares of an entry point are only visible in `/api/rawdata`.
 - Traefik: a `rateLimit` by header, host or forwarded address (`sourceCriterion`), a period under a second, another `redirectRegex`, or a `stripPrefix` that does not match the rule's `PathPrefix` make the router answer 403. NGINX: a `limit_req` whose zone counts something other than the client address, or several `limit_req` in one location, close the location (403).
 - A rate limit the source counted once for several routes (an NGINX zone used by several locations, a Traefik router with several rules) is counted per route by the gateway; the report says so.
 - Caddy runs routes in order and stops at the first that answers; a later route for the same requests (one sorted after a catch-all `handle`, a `handle /admin/public/*` after `handle /admin/*`) is never reached there, so it is reported and not converted (the gateway would prefer its longer path). Two converted routes for the same host and path keep the first, with a note.
+- Caddy: what a `handle` block matches and nothing in it answers (`handle /metrics {}`, or `handle /admin/*` with a proxy for `/admin/public/*` only) is not for the blocks after it. Caddy sends an empty page there; the import makes a route that answers 404. The same goes for the other routes of a `group` after the first that matches, and for a name whose own site answers nothing beside a wildcard's.
+- Caddy: what follows a `route` or `handle` block in the same handler list gets the requests the block leaves, with the sign-in that came before it.
+- Caddy: a redirect the import cannot make (to one fixed address, with another path) answers 503, and a temporary one (302, 303, 307) answers 403: it may lead to a sign-in page.
 - Traefik's `tls` section (certificate files, options, stores) is reported: HTTPS uses ACME or an imported certificate.
 - A source that would take more than 100,000 conversion steps is refused as a whole, never returned in part.
 
@@ -632,6 +671,7 @@ Security → Posture lists the panel's own posture. It names accounts, so it nee
 | PNL-002 | whether `--allow` limits who reaches the panel |
 | PNL-003 | folder browsing roots |
 | PNL-004 | the gateway control channel (Unix socket or loopback) |
+| PNL-005 | whether applications answer at the panel's host name too (recommendation; not listed otherwise). Browsers send the panel's cookie to every port of a host name |
 | ACC-001 | active accounts without a second factor |
 | ACC-002 | passwords found in breach lists at sign-in |
 | ACC-003 | a single owner (recovery depends on the host); critical when the web panel is on and no enabled person's owner is left (nobody can sign in as an owner); ok in terminal mode when the owner is the terminal-management account, which never counts as a person's owner |
@@ -641,6 +681,25 @@ Security → Posture lists the panel's own posture. It names accounts, so it nee
 | SGN-001 | failed sign-ins in the last 24 hours (warning from 20) |
 
 The gateway's configuration (TLS, HSTS, security headers, cookies, HTTPS redirects, key file permissions) is checked by Doctor's security area; the Posture tab links to it and does not repeat those checks. CLI: `security posture` (exit 7 when a check is critical; `--json`). The terminal manager's Security screen lists the checks that are not ok.
+
+## Alerts
+
+The panel looks at the installation every 30 seconds (`crates/admin/src/alerts.rs`) and tells what is wrong by mail and to a webhook. On by default: once mail is set up, every enabled owner is told.
+
+- Sources: the gateway's `/status` (targets) and, every tenth look, `/certificates`; every second look the nodes; the newest backup; the free space of the data directory.
+- A finding opens an alert after 3 looks (certificates and backups: 1) and ends it after as many without it. A look that could not learn anything (the gateway does not answer) neither opens nor ends what depends on it. An alert that opened three times in six hours ends only after an hour of quiet.
+- At most 20 alerts per kind; the rest are counted in one more.
+- Messages: on opening, on turning critical, on ending, and once a day while open; at most one in five minutes per channel. A channel that fails is tried again without repeating the other.
+- Ended alerts are kept for 90 days.
+
+| Method and path | Permission | |
+|---|---|---|
+| `GET /alerts` | read | `open`, `ended` (newest 100), `enabled`, `told` (a channel is set up) |
+| `GET /settings/alerts` | settings | the settings, the webhook's host (never its URL), who gets mail now |
+| `PUT /settings/alerts` | settings, an owner signed in recently | `enabled`, `recipients` (empty: owners), `muted` (kinds), `webhook` (`format` `json`, `slack`, `discord` or `telegram` with `chat`; `url` write-only, left out: kept; `null`: removed) |
+| `POST /settings/alerts/test` | settings, an owner | sends a test on every channel and says what each answered |
+
+The webhook URL is sealed with the panel's key. Requests go to `https://` (or `http://` on this machine), follow no redirect and end after 15 seconds. CLI: `alert list` (exit 7 while a critical one is open).
 
 ## Containers and folders
 
@@ -732,7 +791,7 @@ What stays safe:
   still uses is refused with the users' names, before any request.
 - The schema has no CORS middleware or address deny-list, so the builder
   offers neither; set CORS headers with response headers. Other middlewares
-  (JWT, OIDC, quotas, error pages, …) are edited with `E`.
+  (JWT, OIDC, LDAP, quotas, error pages, …) are edited with `E`.
 
 ## Domains from the command line
 

@@ -54,6 +54,8 @@ Bir route'un `rate_limit` ayarı, istemci adresi başına bir jeton kovasıdır.
 
 IPv6 istemcileri /64 ağlarına göre sayılır. Reddedilen bir istek `429 Too Many Requests` alır. Consumer, API anahtarı ya da subject ile anahtarlanmış bir sınır ayrıca `Retry-After` (saniye) ile `RateLimit-Policy` ve `RateLimit` başlıklarını gönderir. İstemci adresine göre varsayılan sınır göndermez.
 
+Tek panele bağlı birkaç gateway varsa sınır hepsi için birlikte geçerlidir: bkz. [Node'lar](/tr/manage/nodes/#hız-sınırları-ve-kotalar).
+
 Birçok ziyaretçi tek bir adresi paylaşıyorsa (bir ofis, bir mobil ağ ya da gerçek adresi gizleyen bir vekil sunucu) tek bir kovayı paylaşırlar. Bir vekil sunucunun arkasında, gateway'in gerçek istemciyi görmesi için `trusted_proxies` ayarlayın: bkz. [Güvenlik ayarları](/tr/configure/security/#güvenilen-proxyler).
 
 ## IP izin listesi
@@ -70,7 +72,7 @@ Adreslerin ya da aralıkların (CIDR) listesi. Diğer istemciler `403` alır. İ
 "middlewares": {"ip_denylist": ["198.51.100.7", "203.0.113.128/25"]}
 ```
 
-Bu istemciler, izin listesinde olsalar bile `403` alır. Tek tek adresleri dışarıda tutmak için kullanın; bütün bir ülke için [ülke filtresi](/tr/configure/security/#ülke-filtresi) vardır.
+Bu istemciler, izin listesinde olsalar bile `403` alır. Tek tek adresleri dışarıda tutmak için kullanın; bütün bir ülke için [ülke filtresi](/tr/configure/security/#ülke-filtresi), bütün route'lar için [engelleme listesi](/tr/configure/security/#ziyaretçileri-her-yerde-engelleme) vardır.
 
 ## Bağlantı ve istek sınırları
 

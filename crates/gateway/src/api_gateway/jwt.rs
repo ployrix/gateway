@@ -24,6 +24,9 @@ const MAX_HEADER_BYTES: usize = 1_024;
 pub const MAX_KID_LEN: usize = 256;
 /// Scopes read from one token.
 const MAX_TOKEN_SCOPES: usize = 64;
+/// Groups read from one token, and the longest name.
+pub const MAX_TOKEN_GROUPS: usize = 256;
+const MAX_GROUP_LEN: usize = 256;
 /// Audiences read from one token.
 const MAX_TOKEN_AUDIENCES: usize = 32;
 
@@ -178,7 +181,17 @@ pub struct Parsed<'a> {
 /// Splits and decodes a compact JWS, checking its header against the
 /// algorithms the provider accepts.
 pub fn parse<'a>(token: &'a str, allowed: &[JwtAlgorithm]) -> Result<Parsed<'a>, Refusal> {
-    if token.is_empty() || token.len() > MAX_TOKEN_LEN || !token.is_ascii() {
+    parse_up_to(token, allowed, MAX_TOKEN_LEN)
+}
+
+/// [`parse`] for a token of at most `longest` bytes, for one that did not
+/// come with a request.
+pub fn parse_up_to<'a>(
+    token: &'a str,
+    allowed: &[JwtAlgorithm],
+    longest: usize,
+) -> Result<Parsed<'a>, Refusal> {
+    if token.is_empty() || token.len() > longest || !token.is_ascii() {
         return Err(Refusal::Malformed);
     }
     let mut parts = token.split('.');
@@ -230,6 +243,9 @@ pub struct ClaimRules {
     pub leeway: u64,
     pub consumer_claim: String,
     pub scope_claim: String,
+    /// Where an ID token names the user's groups: a claim, or a path into
+    /// one (`realm_access.roles`).
+    pub groups_claim: Option<String>,
 }
 
 /// What a verified token says.
@@ -238,6 +254,9 @@ pub struct Verified {
     /// The provider's `consumer_claim`, when it is a string.
     pub subject: Option<String>,
     pub scopes: Vec<String>,
+    /// The groups of `groups_claim`; `None` when the token has no such
+    /// claim.
+    pub groups: Option<Vec<String>>,
     /// `nonce` (OpenID Connect ID tokens), when a string of at most 256
     /// bytes.
     pub nonce: Option<String>,
@@ -252,6 +271,41 @@ pub struct Verified {
     pub audiences: usize,
     /// `exp` in whole seconds.
     pub exp: u64,
+}
+
+/// The value of `name`: the claim of that name (which may hold dots, as in
+/// `https://example.com/groups`), or else the one a dotted path leads to.
+fn claim_at<'a>(
+    claims: &'a serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Option<&'a serde_json::Value> {
+    if let Some(v) = claims.get(name) {
+        return Some(v);
+    }
+    let (first, rest) = name.split_once('.')?;
+    claims
+        .get(first)?
+        .as_object()
+        .and_then(|m| claim_at(m, rest))
+}
+
+/// Group names: a list of texts, or one text that is one name.
+fn group_names(v: &serde_json::Value) -> Vec<String> {
+    let one = std::slice::from_ref(v);
+    let list = v.as_array().map_or(one, Vec::as_slice);
+    if list.len() > MAX_TOKEN_GROUPS {
+        tracing::warn!(
+            groups = list.len(),
+            read = MAX_TOKEN_GROUPS,
+            "an ID token names more groups than are read"
+        );
+    }
+    list.iter()
+        .take(MAX_TOKEN_GROUPS)
+        .filter_map(|v| v.as_str())
+        .filter(|g| !g.is_empty() && g.len() <= MAX_GROUP_LEN)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn numeric_date(v: &serde_json::Value) -> Option<f64> {
@@ -334,6 +388,11 @@ impl Parsed<'_> {
         Ok(Verified {
             subject,
             scopes,
+            groups: rules
+                .groups_claim
+                .as_deref()
+                .and_then(|c| claim_at(&claims, c))
+                .map(group_names),
             nonce: short("nonce"),
             email: short("email"),
             email_verified: claims.get("email_verified") == Some(&serde_json::Value::Bool(true)),
@@ -449,6 +508,7 @@ mod tests {
             leeway: 30,
             consumer_claim: "sub".into(),
             scope_claim: "scope".into(),
+            groups_claim: None,
         }
     }
 

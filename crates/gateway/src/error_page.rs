@@ -37,6 +37,9 @@ pub struct GatewayError {
     /// No route matched the request (the built-in page says so; no
     /// tenant's page is ever used for it).
     pub no_route: bool,
+    /// Why, for people who watch requests ([`crate::recent`]); never shown
+    /// to the visitor.
+    pub why: Option<&'static str>,
 }
 
 /// The route's pages, carried on its responses to [`finish`].
@@ -83,7 +86,7 @@ impl Ask {
 
     /// The host the client named, normalized (or `None` when it named an
     /// invalid one: then the page shows none).
-    fn host(&self) -> Option<String> {
+    pub(crate) fn host(&self) -> Option<String> {
         if let Some(a) = &self.authority {
             return crate::host::normalize(a.as_str()).ok();
         }

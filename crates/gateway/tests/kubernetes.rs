@@ -274,6 +274,7 @@ async fn gateway_api_objects_are_served_and_get_status() {
         state_dir: state.path().to_path_buf(),
         write_status: true,
         start_limit: ployrix_gateway::kubernetes::START_LIMIT,
+        look_again: ployrix_gateway::kubernetes::LOOK_AGAIN,
     };
     let task = tokio::spawn(k8s::run(client.clone(), settings, gw.clone()));
 
@@ -498,6 +499,7 @@ async fn tcp_and_tls_passthrough_routes_are_served_and_get_status() {
         state_dir: state.path().to_path_buf(),
         write_status: true,
         start_limit: ployrix_gateway::kubernetes::START_LIMIT,
+        look_again: ployrix_gateway::kubernetes::LOOK_AGAIN,
     };
     let task = tokio::spawn(k8s::run(client.clone(), settings, gw.clone()));
 
@@ -604,4 +606,160 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// Requests go to a Service over TLS as its BackendTLSPolicy says, and stop
+/// when what it trusts goes: they never go on without TLS or unchecked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a cluster: scripts/k8s-e2e.sh"]
+async fn a_backend_tls_policy_is_followed_and_gets_status() {
+    let kubeconfig = std::env::var("PGW_TEST_KUBECONFIG").expect("PGW_TEST_KUBECONFIG");
+    let secure: SocketAddr = std::env::var("PGW_TEST_TLS_BACKEND")
+        .expect("PGW_TEST_TLS_BACKEND (ip:port)")
+        .parse()
+        .expect("PGW_TEST_TLS_BACKEND is ip:port");
+    let ca = std::fs::read_to_string(std::env::var("PGW_TEST_TLS_CA").expect("PGW_TEST_TLS_CA"))
+        .expect("authority");
+    let client = cluster_client(&kubeconfig).await;
+    let k = Cluster {
+        client: client.clone(),
+    };
+    let run = format!("pgw-t-{}", std::process::id());
+    let ns = run.clone();
+    let controller = format!("ployrix.dev/gateway-test-{run}");
+    let ns_ar = core_api("", "v1", "Namespace");
+    let map_ar = core_api("", "v1", "ConfigMap");
+    let class_ar = gw_api("v1", "GatewayClass");
+    let gw_ar = gw_api("v1", "Gateway");
+    let route_ar = gw_api("v1", "HTTPRoute");
+    let policy_ar = gw_api("v1alpha3", "BackendTLSPolicy");
+    let port = free_port().port();
+
+    k.apply(
+        &ns_ar,
+        None,
+        json!({ "metadata": { "name": ns, "labels": { "pgw-run": run } } }),
+    )
+    .await;
+    k.apply(
+        &core_api("", "v1", "Service"),
+        Some(&ns),
+        json!({ "metadata": { "name": "secure" }, "spec": { "ports": [{ "name": "p", "port": 443 }] } }),
+    )
+    .await;
+    k.apply(
+        &core_api("discovery.k8s.io", "v1", "EndpointSlice"),
+        Some(&ns),
+        json!({
+            "metadata": { "name": "secure-1", "labels": {
+                "kubernetes.io/service-name": "secure",
+                "endpointslice.kubernetes.io/managed-by": "pgw-test" } },
+            "addressType": if secure.is_ipv4() { "IPv4" } else { "IPv6" },
+            "ports": [{ "name": "p", "port": secure.port() }],
+            "endpoints": [{ "addresses": [secure.ip().to_string()], "conditions": { "ready": true } }]
+        }),
+    )
+    .await;
+    k.apply(
+        &class_ar,
+        None,
+        json!({ "metadata": { "name": run }, "spec": { "controllerName": controller } }),
+    )
+    .await;
+    k.apply(
+        &gw_ar,
+        Some(&ns),
+        json!({ "metadata": { "name": "gw" }, "spec": { "gatewayClassName": run,
+            "listeners": [{ "name": "http", "port": port, "protocol": "HTTP" }] } }),
+    )
+    .await;
+    k.apply(
+        &route_ar,
+        Some(&ns),
+        json!({ "metadata": { "name": "app" }, "spec": {
+            "parentRefs": [{ "name": "gw" }], "hostnames": ["app.pgw.test"],
+            "rules": [{ "timeouts": { "request": "10s", "backendRequest": "5s" },
+                        "backendRefs": [{ "name": "secure", "port": 443 }] }] } }),
+    )
+    .await;
+    let policy = |hostname: &str| {
+        json!({ "metadata": { "name": "tls" }, "spec": {
+            "targetRefs": [{ "group": "", "kind": "Service", "name": "secure" }],
+            "validation": { "hostname": hostname,
+                "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "authority" }] } } })
+    };
+    k.apply(&policy_ar, Some(&ns), policy("tls.pgw.test")).await;
+
+    let state = TempDir::new("k8s-t-state");
+    let gw = Gateway::new(Some(state.path().to_path_buf()));
+    let settings = ControllerSettings {
+        options: Options {
+            controller_name: controller.clone(),
+            bind: IpAddr::from([127, 0, 0, 1]),
+            template: config(json!({ "version": 1 })),
+            reserved_ports: Default::default(),
+            own_ips: Vec::new(),
+        },
+        state_dir: state.path().to_path_buf(),
+        write_status: true,
+        start_limit: ployrix_gateway::kubernetes::START_LIMIT,
+        look_again: ployrix_gateway::kubernetes::LOOK_AGAIN,
+    };
+    let task = tokio::spawn(k8s::run(client.clone(), settings, gw.clone()));
+    let http = SocketAddr::from(([127, 0, 0, 1], port));
+    let answers = |want: StatusCode| async move {
+        tokio::net::TcpStream::connect(http).await.ok()?;
+        let c = HttpClient::new(http);
+        match tokio::time::timeout(Duration::from_secs(4), c.get("app.pgw.test", "/x")).await {
+            Ok((code, body, _)) if code == want => Some(body),
+            _ => None,
+        }
+    };
+    let says = |kind: &'static str, reason: &'static str| {
+        let (k, policy_ar, ns, controller) = (&k, &policy_ar, &ns, &controller);
+        async move {
+            let p = k.get(policy_ar, Some(ns), "tls").await;
+            let a = p["status"]["ancestors"].as_array()?.first()?.clone();
+            (a["controllerName"] == controller.as_str()
+                && a["ancestorRef"]["name"] == "gw"
+                && condition(&a["conditions"], kind)?["reason"] == reason)
+                .then_some(())
+        }
+    };
+
+    // The authority is not there yet: 500, and the policy says why.
+    until("500 without the authority", || {
+        answers(StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await;
+    until("status without the authority", || {
+        says("ResolvedRefs", "InvalidCACertificateRef")
+    })
+    .await;
+    // It comes, and requests arrive over TLS.
+    let map =
+        |text: &str| json!({ "metadata": { "name": "authority" }, "data": { "ca.crt": text } });
+    k.apply(&map_ar, Some(&ns), map(&ca)).await;
+    let body = until("answer over TLS", || answers(StatusCode::OK)).await;
+    assert_eq!(body, "tls-backend host=app.pgw.test path=/x");
+    until("status", || says("Accepted", "Accepted")).await;
+    // A certificate for another name is not accepted.
+    k.apply(&policy_ar, Some(&ns), policy("other.pgw.test"))
+        .await;
+    until("503 for another name", || {
+        answers(StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+    k.apply(&policy_ar, Some(&ns), policy("tls.pgw.test")).await;
+    until("back again", || answers(StatusCode::OK)).await;
+    // What is trusted turns into something that is no certificate.
+    k.apply(&map_ar, Some(&ns), map("not a certificate")).await;
+    until("500 for a broken authority", || {
+        answers(StatusCode::INTERNAL_SERVER_ERROR)
+    })
+    .await;
+
+    task.abort();
+    k.delete(&class_ar, None, &run).await;
+    k.delete(&ns_ar, None, &ns).await;
 }

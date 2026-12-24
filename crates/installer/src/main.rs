@@ -231,6 +231,16 @@ impl Drop for RemoveScratch {
     }
 }
 
+/// Whether the command changes an installation (`install` apart). Without
+/// a value, some only show what is set.
+fn changes(a: &Args) -> bool {
+    match a.cmd.as_str() {
+        "upgrade" | "repair" | "uninstall" | "sources" | "apply-request" => true,
+        "update-source" | "site-uploads" => a.on || a.off || a.url.is_some(),
+        _ => false,
+    }
+}
+
 fn run(args: Args) -> Result<(), String> {
     let host = host(&args);
     let _scratch = RemoveScratch(apply::this_run_dir(&host));
@@ -240,6 +250,15 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let mut log = |s: &str| println!("… {s}");
     let trust = || apply::Trust::of_this_build(args.allow_unsigned, args.allow_downgrade);
+    // Said before anything is begun: half of an upgrade, or of an
+    // uninstall, would otherwise be done before the first refusal.
+    // (`install` and the screen check it with the rest of the system.)
+    if host.live && changes(&args) && checks::effective_uid().is_some_and(|u| u != 0) {
+        return Err(format!(
+            "`{}` changes this server's services and files: run it with sudo. Nothing was changed.",
+            args.cmd
+        ));
+    }
     match args.cmd.as_str() {
         "" => tui::run(host, bundle(&args), trust()?),
         "release-key" => {

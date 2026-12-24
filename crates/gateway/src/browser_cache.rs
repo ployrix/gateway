@@ -164,7 +164,8 @@ impl Policy {
         // dropped): `//static/private/a.css` and `/static;x/private/a.css`
         // are under `/static/private` to the origin that answers them.
         // Borrowed, without allocating, for a path that has neither.
-        let read = crate::router::match_path(path);
+        let merged = crate::router::match_path(path);
+        let read = crate::router::read_escapes(&merged);
         if !self.paths.is_empty() && !self.paths.iter().any(|p| under(&read, p)) {
             return None;
         }

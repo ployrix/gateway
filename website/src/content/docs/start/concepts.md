@@ -140,11 +140,11 @@ In the panel every person has an account with a **role**:
 | Role | In short |
 |---|---|
 | Viewer | Reads. |
-| Operator | Reads and changes routes, upstreams, middlewares and certificates. |
+| Operator | Reads and changes routes, upstreams, middlewares and certificates, and watches live requests. |
 | Administrator | Also manages accounts and settings, and reads the audit log. |
 | Owner | Everything, including backups. |
 
-An **API token** lets a script act for an account. A **scope** is one permission on a token: `read`, `config_write`, `certificates`, `users`, `settings`, `backups` or `audit`. A token gets only the scopes you give it. See [The admin panel](/manage/admin-panel/) and [Use the CLI with an API token](/guides/cli-token/).
+An **API token** lets a script act for an account. A **scope** is one permission on a token: `read`, `config_write`, `certificates`, `users`, `settings`, `backups`, `audit` or `requests`. A token gets only the scopes you give it. See [The admin panel](/manage/admin-panel/) and [Use the CLI with an API token](/guides/cli-token/).
 
 ## Configuration versions and last known good
 

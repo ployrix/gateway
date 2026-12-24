@@ -3,15 +3,24 @@
 //! Order (deterministic, independent of document order):
 //! 1. an exact host match beats a wildcard match;
 //! 2. then the higher `priority`;
-//! 3. then an exact path before a prefix, then the longer path;
+//! 3. then an exact path before a prefix, then the longer path (of a
+//!    `path_regex`, the plain text it begins with), then one with a
+//!    `path_regex` before one without, and the longer expression;
 //! 4. then a route with methods before one without (a route that does not
 //!    list the request's method is skipped), then more header conditions,
 //!    then more query conditions (a route whose conditions do not all match
 //!    is skipped): Gateway API's HTTPRoute precedence;
 //! 5. then the route id (lexicographic): routes with overlapping method
 //!    sets reach it, and it keeps the order total.
+//!
+//! A host name of the installation's own (a route of the tenant
+//! [`SYSTEM_TENANT`] names it) is not for another tenant's route for every
+//! host, on no listener, and with `exclusive_hosts` no tenant's is
+//! ([`Router::keep`]).
 
 use crate::metrics::RouteMetrics;
+use ployrix_gateway_config::path_regex::PathRegex;
+use ployrix_gateway_config::{GatewayConfig, SYSTEM_TENANT};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,9 +32,11 @@ pub struct CompiledRoute {
     pub path_prefix: Box<str>,
     /// `path_prefix` is the whole path.
     pub path_exact: bool,
+    /// Must be found in the path as well.
+    pub path_regex: Option<Arc<PathRegex>>,
     pub priority: i32,
-    /// Headers that must all be present with these exact values.
-    pub headers: Box<[(http::HeaderName, http::HeaderValue)]>,
+    /// Headers that must all be present with such a value.
+    pub headers: Box<[(http::HeaderName, Wanted)]>,
     /// Query parameters that must all be present ([`condition`]).
     pub query: Box<[Box<[u8]>]>,
     /// Methods the route takes; empty: all.
@@ -46,6 +57,87 @@ pub struct CompiledRoute {
     /// The route's requests may be served by the flat path
     /// (`crate::http1_flat`): see [`flat_ok`].
     pub(crate) flat_ok: bool,
+    /// What the route asks of those it lets in (`Route::access_rules`), a
+    /// number for each: equal numbers of one snapshot are equal rules.
+    pub(crate) rules: Box<[u64]>,
+}
+
+/// What a header condition asks of the header's value.
+#[derive(Debug, Clone)]
+pub enum Wanted {
+    Exactly(http::HeaderValue),
+    Like(Arc<PathRegex>),
+}
+
+impl Wanted {
+    fn is_met(&self, value: &http::HeaderValue) -> bool {
+        match self {
+            Self::Exactly(v) => v == value,
+            Self::Like(x) => x.is_value(value.as_bytes()),
+        }
+    }
+}
+
+impl CompiledRoute {
+    /// Whether the route sends every visitor to HTTPS at the same name, and
+    /// asks nobody first (`forward_auth` would show the request, cookies and
+    /// all, to a server of its tenant's).
+    fn only_to_https(&self) -> bool {
+        matches!(*self.action, Action::RedirectHttps { .. })
+            && self.middlewares.as_ref().is_none_or(|m| m.flat_ok())
+    }
+
+    /// How many header conditions it has, and how many name their value.
+    fn told_headers(&self) -> (usize, usize) {
+        let exact = |(_, w): &&(_, Wanted)| matches!(w, Wanted::Exactly(_));
+        (
+            self.headers.len(),
+            self.headers.iter().filter(exact).count(),
+        )
+    }
+
+    /// Whether nobody who passes this route gets by a rule of `other`.
+    fn covers(&self, other: &Self) -> bool {
+        let refused = match &*other.action {
+            Action::Respond(s) | Action::RespondText(s, _) => {
+                s.is_client_error() || s.is_server_error()
+            }
+            _ => false,
+        };
+        // An answer of the gateway's own shows nothing of an application.
+        !self.action.serves()
+            || (!refused && other.rules.iter().all(|rule| self.rules.contains(rule)))
+    }
+
+    /// How closely the route describes a path: among those that match one,
+    /// the greatest serves it (at the same priority).
+    fn closeness(&self) -> (bool, usize, usize) {
+        let regex = self.path_regex.as_deref();
+        (
+            self.path_exact,
+            self.path_prefix
+                .len()
+                .max(regex.map_or(0, |r| r.fixed().len())),
+            regex.map_or(0, |r| r.pattern().len()),
+        )
+    }
+
+    /// Whether every path the route matches begins with `script`, whole.
+    fn names(&self, script: &str) -> bool {
+        let fixed = self.path_regex.as_ref().map_or("", |r| r.fixed());
+        prefix_matches(script, &self.path_prefix) || prefix_matches(script, fixed)
+    }
+
+    /// A prefix, by whole segments, of every path the route matches.
+    fn within(&self) -> &str {
+        let regex = self.path_regex.as_ref().map_or("", |r| r.fixed());
+        let segments = &regex[..regex.rfind('/').unwrap_or(0)];
+        if segments.len() > self.path_prefix.len() {
+            segments
+        } else {
+            &self.path_prefix
+        }
+    }
 }
 
 /// Whether a route with this action and these middlewares is of the kind
@@ -63,6 +155,7 @@ pub(crate) fn flat_ok(
     let Action::Forward {
         upstream: _,
         resolved: _,
+        behind: _,
         fallback: _,
         // Applied by `proxy::upstream_path`, which both paths call.
         rewrite: _,
@@ -82,6 +175,8 @@ pub enum Action {
         /// Pre-resolved upstream runtime from `Snapshot::compile` so hot-path
         /// forwarding skips per-request `HashMap<Arc<str>, _>` SipHash lookups.
         resolved: Option<Arc<crate::snapshot::UpstreamRt>>,
+        /// The application, where `resolved` is the firewall before it.
+        behind: Option<Arc<crate::snapshot::UpstreamRt>>,
         fallback: Option<Arc<crate::snapshot::UpstreamRt>>,
         rewrite: Option<Rewrite>,
         /// The route's retry policy; `None`: the gateway's own single retry
@@ -121,6 +216,65 @@ pub enum Action {
 }
 
 impl Action {
+    /// Whether requests get to an application or to files.
+    fn serves(&self) -> bool {
+        !matches!(
+            self,
+            Self::RedirectHttps { .. }
+                | Self::Redirect { .. }
+                | Self::Respond(_)
+                | Self::RespondText(..)
+        )
+    }
+
+    /// Whether both send requests to one application, as far as can be seen
+    /// from here.
+    fn same_application(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Forward {
+                    upstream,
+                    resolved,
+                    behind,
+                    ..
+                },
+                Self::Forward {
+                    upstream: u,
+                    resolved: r,
+                    behind: b,
+                    ..
+                },
+            ) => {
+                let (a, b) = (
+                    behind.as_ref().or(resolved.as_ref()),
+                    b.as_ref().or(r.as_ref()),
+                );
+                upstream == u
+                    || a.zip(b).is_some_and(|(a, b)| {
+                        let (x, y) = (a.balancer.endpoints(), b.balancer.endpoints());
+                        a.id == b.id || x.iter().any(|x| y.iter().any(|y| x.address == y.address))
+                    })
+            }
+            #[cfg(feature = "hosting")]
+            _ => match (self.files(), other.files()) {
+                (Some(a), Some(b)) => a.starts_with(b) || b.starts_with(a),
+                _ => false,
+            },
+            #[cfg(not(feature = "hosting"))]
+            _ => false,
+        }
+    }
+
+    /// The document root of a site.
+    #[cfg(feature = "hosting")]
+    fn files(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Php(p) => Some(p.root()),
+            Self::Static(s) => Some(s.root()),
+            _ => None,
+        }
+    }
+
     /// Whether the route's responses can be cached (a forward or a PHP site).
     pub fn is_cacheable(&self) -> bool {
         match self {
@@ -140,6 +294,18 @@ pub enum Rewrite {
 }
 
 impl Rewrite {
+    /// `prefix`: the route's own.
+    pub fn new(r: &ployrix_gateway_config::PathRewrite, prefix: &str) -> Self {
+        use ployrix_gateway_config::PathRewrite;
+        match r {
+            PathRewrite::Replace { path } => Self::Replace(path.as_str().into()),
+            PathRewrite::ReplacePrefix { with } => Self::ReplacePrefix {
+                prefix: prefix.into(),
+                with: with.as_str().into(),
+            },
+        }
+    }
+
     /// The upstream path and query for a request path and query. It
     /// always starts with `/`.
     ///
@@ -161,11 +327,11 @@ impl Rewrite {
                 let rest = if &**prefix == "/" {
                     Some(path)
                 } else {
-                    match path.strip_prefix(&**prefix).filter(at_boundary) {
+                    match strip_escaped(path, prefix).filter(at_boundary) {
                         Some(rest) => Some(rest),
                         None => {
                             read = match_path(path);
-                            read.strip_prefix(&**prefix).filter(at_boundary)
+                            strip_escaped(&read, prefix).filter(at_boundary)
                         }
                     }
                 };
@@ -236,7 +402,7 @@ impl PathIndex {
         let mut by_path: HashMap<Box<str>, Vec<u32>> = HashMap::new();
         let mut lengths = std::collections::BTreeSet::new();
         for (i, r) in routes.iter().enumerate() {
-            let key = index_key(&r.path_prefix);
+            let key = index_key(r.within());
             lengths.insert(key.len());
             by_path
                 .entry(key.into())
@@ -285,9 +451,71 @@ pub struct Router {
     wildcard: HashMap<Box<str>, RouteBucket>,
     /// Routes for host `*`: any host no other route takes.
     any: RouteBucket,
+    /// The host names that are kept for their tenants, whatever listener
+    /// they are routed on.
+    kept: Arc<Owners>,
+    /// Whether visitors arrive over HTTPS.
+    https: bool,
+}
+
+/// Host names, each with the tenant it belongs to.
+#[derive(Debug, Default)]
+pub struct Owners {
+    exact: HashMap<Box<str>, Arc<str>>,
+    /// Keyed as in [`Router`].
+    wildcard: HashMap<Box<str>, Arc<str>>,
+}
+
+impl Owners {
+    /// The names to keep of a document: those of the installation's own
+    /// tenant, or everybody's where it says so.
+    pub fn of(cfg: &GatewayConfig) -> Self {
+        let mut out = Self::default();
+        let kept = |t: &str| cfg.exclusive_hosts || t == SYSTEM_TENANT;
+        let http = cfg.routes.iter().map(|r| (&r.tenant, &r.hosts));
+        let tcp = cfg.tcp_routes.iter().map(|r| (&r.tenant, &r.sni));
+        for (tenant, hosts) in http.chain(tcp).filter(|(t, _)| kept(t)) {
+            let tenant: Arc<str> = tenant.as_str().into();
+            for h in hosts.iter().filter(|h| *h != "*") {
+                out.insert(h, tenant.clone());
+            }
+        }
+        out
+    }
+
+    fn insert(&mut self, host: &str, tenant: Arc<str>) {
+        match host.strip_prefix("*.") {
+            Some(parent) => self.wildcard.insert(parent.into(), tenant),
+            None => self.exact.insert(host.into(), tenant),
+        };
+    }
+
+    /// Whose `host` is, if it is kept.
+    fn owner(&self, host: &str) -> Option<&str> {
+        let below = || self.wildcard.get(host.split_once('.')?.1);
+        self.exact.get(host).or_else(below).map(|t| &**t)
+    }
 }
 
 impl Router {
+    /// Keeps the host names of `owners` from other tenants' routes for every
+    /// host.
+    ///
+    /// A browser sends the cookie of a host name to every port of it, and
+    /// this gateway shows the name's certificate on every listener. So one
+    /// where the panel has no route, with another tenant's route for `*`,
+    /// would hand that tenant the session of whoever opens it. Every other
+    /// kind of host is one tenant's already (the document is refused
+    /// otherwise).
+    ///
+    /// Where the tenant's own routes take nothing, another's that only sends
+    /// to HTTPS at the same name answers, but on a listener that is `https`
+    /// already.
+    pub fn keep(&mut self, owners: &Arc<Owners>, https: bool) {
+        self.kept = owners.clone();
+        self.https = https;
+    }
+
     pub fn insert(&mut self, host_pattern: &str, route: Arc<CompiledRoute>) {
         if host_pattern == "*" {
             self.any.routes.push(route);
@@ -312,10 +540,9 @@ impl Router {
             bucket.routes.sort_by(|a, b| {
                 b.priority
                     .cmp(&a.priority)
-                    .then_with(|| b.path_exact.cmp(&a.path_exact))
-                    .then_with(|| b.path_prefix.len().cmp(&a.path_prefix.len()))
+                    .then_with(|| b.closeness().cmp(&a.closeness()))
                     .then_with(|| (!b.methods.is_empty()).cmp(&!a.methods.is_empty()))
-                    .then_with(|| b.headers.len().cmp(&a.headers.len()))
+                    .then_with(|| b.told_headers().cmp(&a.told_headers()))
                     .then_with(|| b.query.len().cmp(&a.query.len()))
                     .then_with(|| a.id.cmp(&b.id))
             });
@@ -334,6 +561,42 @@ impl Router {
     /// its methods, and never reaches its action). No other route's policy
     /// may, or a wide one would permit requests to a route that has none.
     pub fn find(
+        &self,
+        host: &str,
+        method: &http::Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &http::HeaderMap,
+    ) -> Option<&Arc<CompiledRoute>> {
+        self.find_own(host, method, path, query, headers)
+            .or_else(|| self.to_https(host, method, path, query, headers))
+    }
+
+    /// Another tenant's route for every host that sends to HTTPS, for a kept
+    /// name. Its own routes must have been asked: they would be found by
+    /// other readings of the path if this one were among them.
+    fn to_https(
+        &self,
+        host: &str,
+        method: &http::Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &http::HeaderMap,
+    ) -> Option<&Arc<CompiledRoute>> {
+        if self.https || self.any.routes.is_empty() {
+            return None;
+        }
+        self.kept.owner(host)?;
+        let merged = match_path(path);
+        let path = &*read_escapes(&merged);
+        let query = &Query::new(query);
+        let ok = |r: &CompiledRoute| r.only_to_https();
+        first_match(&self.any, method, path, query, headers, &ok)
+    }
+
+    /// The route among those of the tenant whose `host` is, or of everybody
+    /// if it is kept for none.
+    fn find_own(
         &self,
         host: &str,
         method: &http::Method,
@@ -367,34 +630,75 @@ impl Router {
         query: &Query<'_>,
         headers: &http::HeaderMap,
     ) -> Option<&Arc<CompiledRoute>> {
-        let matched = match_path(path);
-        let path = &*matched;
-        let found = self.find_read(host, method, path, query, headers);
+        let merged = match_path(path);
+        let path = &*read_escapes(&merged);
+        // What no route takes as written is not served by a script's name.
+        let found = self.find_read(host, method, path, query, headers)?;
         // `/index.php/private/x` is `/private/x` to an application behind
-        // a PHP front controller, and `/blog/index.php/private/x` is
-        // `/private/x` or `/blog/private/x`, depending on where the
-        // application sits: the request is held to the route for either
-        // path when it is more specific, so a rule on `/private` cannot
-        // be passed by through the script's name.
-        let Some((dir, inner)) = front_routed(path) else {
-            return found;
-        };
-        let mut best = found;
-        let mut hold = |candidate: &str| {
-            if let Some(other) = self.find_read(host, method, candidate, query, headers)
-                && best.is_none_or(|r| {
-                    (other.path_exact, other.path_prefix.len())
-                        > (r.path_exact, r.path_prefix.len())
-                })
-            {
-                best = Some(other);
-            }
-        };
-        hold(inner);
-        if !dir.is_empty() {
-            hold(&format!("{dir}{inner}"));
+        // a PHP front controller, `/blog/index.php/private/x` is
+        // `/blog/private/x` (or `/private/x`, depending on where the
+        // application sits), and both run the script itself. Which of them
+        // an upstream makes of it cannot be known here, so the request
+        // goes to the closest of their routes that asks for everything the
+        // others ask for: neither does a rule on `/private` stay behind
+        // when it is asked for through the script's name, nor one on the
+        // script's directory when the rest names an open path. A route that
+        // takes the path as written too has been weighed against the one
+        // found: `/remote.php` stays open on a site that asks for a
+        // password on `/`.
+        if front_routed(path).is_none() {
+            return Some(found);
         }
-        best
+        let mut readings = Vec::new();
+        if !read_scripts(path, true, 0, &mut readings) {
+            return None;
+        }
+        // The script runs whatever is found, so its own rules may be left
+        // behind only by a route that names it: one for `.css` files does
+        // not open `/admin.php/x.css`.
+        let first = readings.iter().find(|r| r.script);
+        let named = first.is_some_and(|r| found.names(&r.path));
+        // Whether the application the request goes to is the root's, which
+        // may read the rest of the path from there. A route for `/` alone
+        // says little about it: it often only redirects.
+        let of_root = std::cell::LazyCell::new(|| {
+            let root = |also: fn(&CompiledRoute) -> bool| {
+                self.find_where(host, method, "/", query, headers, also)
+                    .is_some_and(|r| found.action.same_application(&r.action))
+            };
+            found.within() == "/" && !found.path_exact || root(|_| true) || root(|r| !r.path_exact)
+        });
+        let of_root =
+            |to: &CompiledRoute| !named && (found.action.same_application(&to.action) || *of_root);
+        let mut routes: Vec<(&Arc<CompiledRoute>, &Reading)> = Vec::new();
+        for r in &readings {
+            match self.find_read(host, method, &r.path, query, headers) {
+                Some(to) if r.likely || of_root(to) => routes.push((to, r)),
+                // Nobody opened the script that would run.
+                None if r.script && r.likely && !named => return None,
+                _ => {}
+            }
+        }
+        let mut by_closeness: Vec<&Arc<CompiledRoute>> = std::iter::once(found)
+            .chain(routes.iter().filter(|(_, r)| !r.script).map(|(to, _)| *to))
+            .collect();
+        by_closeness.sort_by_key(|r| std::cmp::Reverse((r.priority, r.closeness())));
+        by_closeness.extend(routes.iter().filter(|(_, r)| r.script).map(|(to, _)| *to));
+        // An expression that is only found in what follows the script has
+        // been weighed as the rule for that, not for the script.
+        let of_script = |to: &CompiledRoute| {
+            to.path_regex
+                .as_ref()
+                .is_none_or(|x| first.is_some_and(|r| x.is_match(&r.path)))
+        };
+        let weighed = |to: &Arc<CompiledRoute>, r: &Reading| {
+            !Arc::ptr_eq(found, to)
+                && (named || !r.script && of_script(to))
+                && matches(to, method, path, query, headers)
+        };
+        by_closeness.into_iter().find(|c| {
+            c.covers(found) && routes.iter().all(|(to, r)| weighed(to, r) || c.covers(to))
+        })
     }
 
     fn find_read(
@@ -405,6 +709,20 @@ impl Router {
         query: &Query<'_>,
         headers: &http::HeaderMap,
     ) -> Option<&Arc<CompiledRoute>> {
+        self.find_where(host, method, path, query, headers, |_| true)
+    }
+
+    /// The route for `path` among those that `also` takes.
+    fn find_where(
+        &self,
+        host: &str,
+        method: &http::Method,
+        path: &str,
+        query: &Query<'_>,
+        headers: &http::HeaderMap,
+        also: impl Fn(&CompiledRoute) -> bool,
+    ) -> Option<&Arc<CompiledRoute>> {
+        let first_match = |bucket| first_match(bucket, method, path, query, headers, &also);
         let exact_bucket = if !self.exact_small.is_empty() {
             self.exact_small
                 .iter()
@@ -413,7 +731,7 @@ impl Router {
         } else {
             self.exact.get(host)
         };
-        if let Some(r) = exact_bucket.and_then(|b| first_match(b, method, path, query, headers)) {
+        if let Some(r) = exact_bucket.and_then(first_match) {
             return Some(r);
         }
         // Single-label wildcard: `*.example.com` covers `a.example.com`
@@ -422,11 +740,18 @@ impl Router {
             && let Some(r) = host
                 .split_once('.')
                 .and_then(|(_, parent)| self.wildcard.get(parent))
-                .and_then(|b| first_match(b, method, path, query, headers))
+                .and_then(first_match)
         {
             return Some(r);
         }
-        first_match(&self.any, method, path, query, headers)
+        if self.any.routes.is_empty() {
+            return None;
+        }
+        let Some(owner) = self.kept.owner(host) else {
+            return first_match(&self.any);
+        };
+        let theirs = |r: &CompiledRoute| *r.tenant == *owner && also(r);
+        self::first_match(&self.any, method, path, query, headers, &theirs)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -455,8 +780,9 @@ fn first_match<'a>(
     path: &str,
     query: &Query<'_>,
     headers: &http::HeaderMap,
+    also: &impl Fn(&CompiledRoute) -> bool,
 ) -> Option<&'a Arc<CompiledRoute>> {
-    let ok = |r: &CompiledRoute| matches(r, method, path, query, headers);
+    let ok = |r: &CompiledRoute| matches(r, method, path, query, headers) && also(r);
     match &bucket.index {
         None => bucket.routes.iter().find(|r| ok(r)),
         Some(index) => index
@@ -478,9 +804,10 @@ fn matches(
         } else {
             prefix_matches(&r.path_prefix, path)
         })
+        && r.path_regex.as_ref().is_none_or(|x| x.is_match(path))
         && r.headers
             .iter()
-            .all(|(name, value)| headers.get_all(name).iter().any(|v| v == value))
+            .all(|(name, want)| headers.get_all(name).iter().any(|v| want.is_met(v)))
         && r.query.iter().all(|c| query.has(c))
 }
 
@@ -571,6 +898,7 @@ pub(crate) fn decoded(s: &str) -> impl Iterator<Item = u8> + '_ {
 /// `/;a=b/private/x` would pass by the route for `/private`, and what that
 /// route asks for (a credential, an address rule), and reach the same
 /// origin through the route for `/`. The request itself is not rewritten.
+/// Escapes are read after it ([`read_escapes`]).
 /// Borrowed, with one pass and no allocation, for a path that has neither.
 pub fn match_path(path: &str) -> std::borrow::Cow<'_, str> {
     let b = path.as_bytes();
@@ -602,6 +930,69 @@ pub fn match_path(path: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// `path` with its escapes read, as an application reads them: a rule on
+/// `/@admin` is about `/%40admin` too. What cannot be shown as text
+/// (control characters, bytes that are not UTF-8) stays escaped, in upper
+/// case. For a path [`crate::host::path_is_safe`] accepts, reading them
+/// adds no separator, parameter or dot segment. Borrowed without escapes.
+pub fn read_escapes(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.contains('%') {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let b = path.as_bytes();
+    let mut bytes = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        match escape_at(b, i) {
+            Some(read) => {
+                if read < 0x20 || read == 0x7f {
+                    bytes.extend_from_slice(format!("%{read:02X}").as_bytes());
+                } else {
+                    bytes.push(read);
+                }
+                i += 3;
+            }
+            None => {
+                bytes.push(c);
+                i += 1;
+            }
+        }
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The byte an escape at `i` stands for.
+fn escape_at(b: &[u8], i: usize) -> Option<u8> {
+    let hex = |at: usize| {
+        b.get(at)
+            .and_then(|c| char::from(*c).to_digit(16))
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    (b.get(i) == Some(&b'%')).then_some(())?;
+    Some(hex(i + 1)? * 16 + hex(i + 2)?)
+}
+
+/// `path` without `prefix`, which may be written with escapes in it.
+fn strip_escaped<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let b = path.as_bytes();
+    let mut i = 0;
+    for want in prefix.bytes() {
+        match escape_at(b, i) {
+            Some(read) if read == want => i += 3,
+            None if b.get(i) == Some(&want) => i += 1,
+            _ => return None,
+        }
+    }
+    path.get(i..)
+}
+
 /// A path that runs through a PHP script, split around the script's
 /// segment: the directory before it and the path after it
 /// (`/index.php/wp-json/x` gives `("", "/wp-json/x")`,
@@ -621,6 +1012,52 @@ pub fn front_routed(path: &str) -> Option<(&str, &str)> {
         + 4;
     let start = b[..end].iter().rposition(|&c| c == b'/')?;
     Some((&path[..start], &path[end..]))
+}
+
+/// Scripts in one path that are looked at; no application nests as many.
+const MAX_SCRIPTS: usize = 4;
+
+/// What an application may make of a path that runs through a script.
+struct Reading {
+    path: String,
+    /// The script itself, which runs.
+    script: bool,
+    /// Not one that takes a script in a directory for the root's: that is
+    /// so where the root's application lives in a directory (WordPress in
+    /// `/wp`, its site at `/`), and nowhere else.
+    likely: bool,
+}
+
+/// Adds what `path` may be read as, for every script in it: the script,
+/// and the rest of the path in its directory and at the root, where the
+/// rest may name another script. `false`: there are too many.
+fn read_scripts(path: &str, likely: bool, depth: usize, out: &mut Vec<Reading>) -> bool {
+    let Some((dir, inner)) = front_routed(path) else {
+        return true;
+    };
+    if depth == MAX_SCRIPTS {
+        return false;
+    }
+    let mut add = |path: String, script: bool, likely: bool| {
+        if !out
+            .iter()
+            .any(|r| r.script == script && (r.likely || !likely) && r.path == path)
+        {
+            out.push(Reading {
+                path,
+                script,
+                likely,
+            });
+            return true;
+        }
+        false
+    };
+    add(path[..path.len() - inner.len()].to_owned(), true, likely);
+    let in_dir = format!("{dir}{inner}");
+    let more = add(in_dir.clone(), false, likely);
+    let at_root = !dir.is_empty() && add(inner.to_owned(), false, false);
+    (!more || read_scripts(&in_dir, likely, depth + 1, out))
+        && (!at_root || read_scripts(inner, false, depth + 1, out))
 }
 
 /// Segment-boundary prefix match: `/api` matches `/api`, `/api/`,
@@ -647,25 +1084,78 @@ mod tests {
             tenant: "t".into(),
             path_prefix: prefix.into(),
             path_exact: false,
+            path_regex: None,
             priority,
             headers: Box::default(),
             query: Box::default(),
             methods: Box::default(),
             flat_ok: false,
+            rules: Box::default(),
             middlewares: None,
-            action: Arc::new(Action::Forward {
-                upstream: "u".into(),
-                resolved: None,
-                fallback: None,
-                rewrite: None,
-                retry: None,
-                mirror: None,
-            }),
+            action: forward("u"),
             metrics: crate::metrics::Metrics::new().route("l", id),
             gate: None,
             tenant_gate: None,
             security: None,
         })
+    }
+
+    fn forward(upstream: &str) -> Arc<Action> {
+        Arc::new(Action::Forward {
+            upstream: upstream.into(),
+            resolved: None,
+            behind: None,
+            fallback: None,
+            rewrite: None,
+            retry: None,
+            mirror: None,
+        })
+    }
+
+    fn regex(id: &str, prefix: &str, pattern: &str) -> Arc<CompiledRoute> {
+        let mut r = Arc::into_inner(route(id, prefix, 0)).expect("one owner");
+        r.path_regex = Some(Arc::new(PathRegex::new(pattern).expect(pattern)));
+        Arc::new(r)
+    }
+
+    #[test]
+    fn expressions_are_as_specific_as_their_plain_beginning() {
+        let mut r = Router::default();
+        for one in [
+            route("all", "/", 0),
+            route("api", "/api", 0),
+            route("private", "/private", 0),
+            route("orders", "/api/v2/orders", 0),
+            regex("versions", "/", "^/api/v[0-9]+/"),
+            regex("scripts", "/", r"\.php$"),
+            regex("numbers", "/items", "/[0-9]+$"),
+            regex("longer", "/", r"\.(php|phtml)$"),
+        ] {
+            r.insert("a.test", one);
+        }
+        r.finish();
+        let h = http::HeaderMap::new();
+        let find = |p: &str| {
+            r.find("a.test", &http::Method::GET, p, None, &h)
+                .map(|r| r.id.to_string())
+                .expect("a route")
+        };
+        assert_eq!(find("/x"), "all");
+        assert_eq!(find("/api/x"), "api");
+        assert_eq!(find("/api/v1/x"), "versions");
+        assert_eq!(find("/api/v1"), "api");
+        // A longer plain path stays closer than a shorter beginning.
+        assert_eq!(find("/api/v2/orders/7"), "orders");
+        // What is written about a folder holds for the scripts in it.
+        assert_eq!(find("/private/x.php"), "private");
+        assert_eq!(find("/x.php"), "longer");
+        // Both conditions hold.
+        assert_eq!(find("/items/42"), "numbers");
+        assert_eq!(find("/items/x"), "all");
+        assert_eq!(find("/other/42"), "all");
+        // Other spellings of a path do not pass by an expression.
+        assert_eq!(find("//api//v1;a=b/x"), "versions");
+        assert_eq!(find("/index.php/api/v1/x"), "versions");
     }
 
     proptest::proptest! {
@@ -674,14 +1164,17 @@ mod tests {
         #[test]
         fn the_path_index_finds_the_same_route(
             routes in proptest::collection::vec(
-                ("(/[ab;é]{0,2}){0,3}/?", proptest::bool::ANY, 0..2i32, 0..3u8), INDEX_FROM..60),
+                ("(/[ab;é]{0,2}){0,3}/?", proptest::bool::ANY, 0..2i32, 0..3u8,
+                 proptest::option::of("\\^?(/[ab]{1,2}){0,2}(/b[ab]\\+|a\\$)?")), INDEX_FROM..60),
             paths in proptest::collection::vec("(/[abc;é]{0,2}){0,5}/?|\\*", 1..20),
         ) {
             let mut r = Router::default();
-            for (i, (path, exact, priority, method)) in routes.iter().enumerate() {
+            for (i, (path, exact, priority, method, regex)) in routes.iter().enumerate() {
                 let path = if path.is_empty() { "/" } else { path };
                 let mut one = Arc::into_inner(route(&format!("r{i}"), path, *priority)).expect("one owner");
                 one.path_exact = *exact;
+                one.path_regex = regex.as_deref().filter(|x| !exact && !x.is_empty())
+                    .map(|x| Arc::new(PathRegex::new(x).expect(x)));
                 one.methods = match method {
                     0 => [http::Method::GET].into(),
                     1 => [http::Method::POST].into(),
@@ -695,7 +1188,7 @@ mod tests {
             for path in &paths {
                 for m in [http::Method::GET, http::Method::POST] {
                     let slow = r.any.routes.iter().find(|r| matches(r, &m, path, &q, &h));
-                    let fast = first_match(&r.any, &m, path, &q, &h);
+                    let fast = first_match(&r.any, &m, path, &q, &h, &|_| true);
                     proptest::prop_assert_eq!(fast.map(|r| &r.id), slow.map(|r| &r.id), "{} {}", m, path);
                 }
             }
@@ -884,7 +1377,7 @@ mod tests {
         let mut hdr = route("hdr", "/", 0);
         Arc::get_mut(&mut hdr).unwrap().headers = Box::new([(
             http::HeaderName::from_static("x-v"),
-            http::HeaderValue::from_static("1"),
+            Wanted::Exactly(http::HeaderValue::from_static("1")),
         )]);
         r.insert("h", hdr);
         r.insert("h", post);
@@ -949,6 +1442,119 @@ mod tests {
     }
 
     #[test]
+    fn a_name_of_the_installations_own_is_not_for_everybodys_route() {
+        let with = |id: &str, tenant: &str, action: Arc<Action>| {
+            let mut r = Arc::into_inner(route(id, "/", 0)).expect("one owner");
+            r.tenant = tenant.into();
+            r.action = action;
+            Arc::new(r)
+        };
+        let to_https = || {
+            Arc::new(Action::RedirectHttps {
+                status: http::StatusCode::PERMANENT_REDIRECT,
+            })
+        };
+        let mut kept = Owners::default();
+        for h in ["admin.example.com", "*.own.test"] {
+            kept.insert(h, SYSTEM_TENANT.into());
+        }
+        for h in ["shop.test", "*.shop.test"] {
+            kept.insert(h, "shop".into());
+        }
+        let kept = Arc::new(kept);
+        let router = |any: Arc<CompiledRoute>| {
+            let mut r = Router::default();
+            r.insert("*", any);
+            let mut admin = Arc::into_inner(route("admin", "/panel", 0)).expect("one owner");
+            admin.tenant = SYSTEM_TENANT.into();
+            r.insert("both.own.test", Arc::new(admin));
+            r.finish();
+            r.keep(&kept, false);
+            r
+        };
+        let theirs = router(with("theirs", "t", forward("u")));
+        for (host, path, takes) in [
+            ("admin.example.com", "/", None),
+            ("admin.example.com", "/.well-known/acme-challenge/x", None),
+            ("x.own.test", "/", None),
+            ("both.own.test", "/panel", Some("admin")),
+            ("both.own.test", "/other", None),
+            ("own.test", "/", Some("theirs")),
+            ("a.b.own.test", "/", Some("theirs")),
+            ("example.com", "/", Some("theirs")),
+            ("xadmin.example.com", "/", Some("theirs")),
+            ("shop.test", "/", None),
+            ("www.shop.test", "/", None),
+            ("a.www.shop.test", "/", Some("theirs")),
+        ] {
+            assert_eq!(found(&theirs, host, path), takes, "{host}{path}");
+        }
+        // The owner's own for every host answers for its names.
+        let shops = router(with("shops", "shop", forward("u")));
+        assert_eq!(found(&shops, "www.shop.test", "/"), Some("shops"));
+        assert_eq!(found(&shops, "admin.example.com", "/"), None);
+        // The installation's own, and one that only sends to HTTPS.
+        let own = router(with("own", SYSTEM_TENANT, forward("u")));
+        assert_eq!(found(&own, "admin.example.com", "/"), Some("own"));
+        let https = router(with("https", "t", to_https()));
+        assert_eq!(found(&https, "admin.example.com", "/"), Some("https"));
+        assert_eq!(found(&https, "shop.test", "/"), Some("https"));
+        let mut there = router(with("https", "t", to_https()));
+        there.keep(&kept, true);
+        assert_eq!(found(&there, "shop.test", "/"), None);
+        assert_eq!(found(&there, "free.test", "/"), Some("https"));
+    }
+
+    /// Another tenant's route to HTTPS takes what the owner of a name has no
+    /// route for, and changes nothing in what its routes take.
+    #[test]
+    fn a_route_to_https_opens_no_path_of_the_owner_of_a_name() {
+        let of = |id: &str, path: &str, tenant: &str, action: Action| {
+            let mut r = Arc::into_inner(route(id, path, 0)).expect("one owner");
+            r.tenant = tenant.into();
+            r.action = Arc::new(action);
+            Arc::new(r)
+        };
+        let to_https = || Action::RedirectHttps {
+            status: http::StatusCode::PERMANENT_REDIRECT,
+        };
+        let app = || Arc::into_inner(forward("blog")).expect("one owner");
+        let mut kept = Owners::default();
+        kept.insert("a.test", "a".into());
+        let kept = Arc::new(kept);
+        let router = |others: bool| {
+            let mut r = Router::default();
+            r.insert("a.test", of("blog", "/blog", "a", app()));
+            r.insert("*", of("rest", "/files", "a", app()));
+            if others {
+                r.insert("*", of("https", "/", "b", to_https()));
+                r.insert("*", of("closer", "/files/x", "b", to_https()));
+            }
+            r.finish();
+            r.keep(&kept, false);
+            r
+        };
+        let (alone, beside) = (router(false), router(true));
+        for path in [
+            "/blog",
+            "/blog/x",
+            "/files/x",
+            "/files/x/y",
+            "/",
+            "/other",
+            "/admin.php",
+            "/admin.php/blog/x",
+            "/admin/index.php/blog/x",
+            "/index.php/blog",
+        ] {
+            let own = found(&alone, "a.test", path);
+            let https = found(&beside, "a.test", path);
+            assert_eq!(https, own.or(Some("https")), "{path}");
+        }
+        assert_eq!(found(&alone, "a.test", "/admin.php/blog/x"), None);
+    }
+
+    #[test]
     fn exact_host_without_matching_path_falls_back_to_wildcard() {
         let mut r = Router::default();
         r.insert("a.example.com", route("api", "/api", 0));
@@ -985,11 +1591,48 @@ mod tests {
     }
 
     #[test]
+    fn an_expression_is_looked_for_in_every_value_of_a_header() {
+        let agent = http::header::USER_AGENT;
+        let with = |id: &str, want: Wanted| {
+            Arc::new(CompiledRoute {
+                headers: Box::new([(agent.clone(), want)]),
+                ..Arc::into_inner(route(id, "/", 0)).expect("unique")
+            })
+        };
+        let like = |p: &str| Wanted::Like(Arc::new(PathRegex::for_value(p).expect(p)));
+        let mut r = Router::default();
+        r.insert("a.test", route("plain", "/", 0));
+        r.insert("a.test", with("a-like", like("(?i)bot")));
+        r.insert(
+            "a.test",
+            with(
+                "named",
+                Wanted::Exactly(http::HeaderValue::from_static("Bot/1")),
+            ),
+        );
+        r.finish();
+        let id = |values: &[&'static [u8]]| {
+            let mut h = http::HeaderMap::new();
+            for v in values {
+                h.append(&agent, http::HeaderValue::from_bytes(v).expect("value"));
+            }
+            r.find("a.test", &http::Method::GET, "/", None, &h)
+                .map(|r| r.id.to_string())
+        };
+        assert_eq!(id(&[]).as_deref(), Some("plain"));
+        assert_eq!(id(&[b"curl/8"]).as_deref(), Some("plain"));
+        assert_eq!(id(&[b"GoogleBOT/2"]).as_deref(), Some("a-like"));
+        assert_eq!(id(&[b"curl/8", b"x\xffbot"]).as_deref(), Some("a-like"));
+        // The one that names the value goes before the expression.
+        assert_eq!(id(&[b"Bot/1"]).as_deref(), Some("named"));
+    }
+
+    #[test]
     fn header_conditions_must_all_match_and_win_over_plain_routes() {
         let verify = Arc::new(CompiledRoute {
             headers: vec![(
                 http::HeaderName::from_static("x-ployrix-verify"),
-                http::HeaderValue::from_static("abc"),
+                Wanted::Exactly(http::HeaderValue::from_static("abc")),
             )]
             .into(),
             ..Arc::into_inner(route("verify", "/", 0)).expect("unique")
@@ -1137,7 +1780,328 @@ mod tests {
         assert_eq!(found(&only, "h", "/index.php/private"), Some("root"));
     }
 
+    /// A route with these rules (1: a password, 2: an address, ...).
+    fn ruled(id: &str, prefix: &str, rules: &[u64]) -> Arc<CompiledRoute> {
+        let mut r = route(id, prefix, 0);
+        Arc::get_mut(&mut r).expect("unique").rules = rules.into();
+        r
+    }
+
+    #[test]
+    fn no_rule_is_passed_by_through_a_scripts_name() {
+        let table = |routes: Vec<Arc<CompiledRoute>>| {
+            let mut r = Router::default();
+            for x in routes {
+                r.insert("h", x);
+            }
+            r.finish();
+            r
+        };
+        // An open file in a closed folder does not open the folder.
+        let r = table(vec![
+            route("site", "/", 0),
+            ruled("admin", "/wp-admin", &[1]),
+            route("ajax", "/wp-admin/admin-ajax.php", 0),
+            route("uploads", "/wp-content/uploads", 0),
+        ]);
+        for (path, id) in [
+            ("/wp-admin/admin-ajax.php", "ajax"),
+            ("/wp-admin/admin-ajax.php/x", "ajax"),
+            ("/wp-admin/index.php/admin-ajax.php", "admin"),
+            ("/wp-admin/index.php/wp-content/uploads/x", "admin"),
+            ("/wp-admin/index.php/", "admin"),
+            ("/index.php/wp-admin/x", "admin"),
+            ("/index.php/wp-content/uploads/x", "uploads"),
+        ] {
+            assert_eq!(found(&r, "h", path), Some(id), "{path}");
+        }
+        // An expression says little about how close it is; its priority
+        // and its refusal count all the same.
+        let mut hidden = regex("hidden", "/", "(?i)^/app/admin");
+        {
+            let x = Arc::get_mut(&mut hidden).expect("unique");
+            x.priority = 10;
+            x.action = Arc::new(Action::Respond(http::StatusCode::FORBIDDEN));
+        }
+        let r = table(vec![route("app", "/app", 0), hidden]);
+        assert_eq!(found(&r, "h", "/app/admin/x"), Some("hidden"));
+        assert_eq!(found(&r, "h", "/app/index.php/admin/x"), Some("hidden"));
+        assert_eq!(found(&r, "h", "/app/index.php/shop/x"), Some("app"));
+        // What the operator opened by the script's own name, or a
+        // directory of a closed site, stays open.
+        let r = table(vec![
+            ruled("site", "/", &[1]),
+            route("dav", "/remote.php", 0),
+            route("shop", "/shop", 0),
+            ruled("private", "/private", &[2]),
+        ]);
+        for (path, id) in [
+            ("/remote.php/dav/files/x", Some("dav")),
+            ("/shop/index.php/cart", Some("shop")),
+            ("/remote.php/private/x", Some("private")),
+            ("/index.php/x", Some("site")),
+        ] {
+            assert_eq!(found(&r, "h", path), id, "{path}");
+        }
+        // A rule on the script alone goes with whatever follows it.
+        let mut login = ruled("login", "/login.php", &[1]);
+        Arc::get_mut(&mut login).expect("unique").path_exact = true;
+        let mut index = route("index", "/index.php", 0);
+        Arc::get_mut(&mut index).expect("unique").path_exact = true;
+        let r = table(vec![route("site", "/", 0), login, index]);
+        assert_eq!(found(&r, "h", "/login.php/x"), Some("login"));
+        assert_eq!(found(&r, "h", "/index.php/x"), Some("site"));
+        // A route for what follows the script does not open the script.
+        let mut css = regex("css", "/", r"\.css$");
+        Arc::get_mut(&mut css).expect("unique").priority = 5;
+        let r = table(vec![
+            route("site", "/", 0),
+            css.clone(),
+            ruled("admin", "/admin.php", &[1]),
+        ]);
+        assert_eq!(found(&r, "h", "/x/y.css"), Some("css"));
+        assert_eq!(found(&r, "h", "/admin.php/x"), Some("admin"));
+        assert_eq!(found(&r, "h", "/admin.php/x.css"), Some("admin"));
+        let r = table(vec![ruled("site", "/", &[1]), css]);
+        assert_eq!(found(&r, "h", "/x/y.css"), Some("css"));
+        assert_eq!(found(&r, "h", "/index.php/x.css"), Some("site"));
+        // One that names it does, as the operator wrote.
+        let r = table(vec![
+            ruled("site", "/", &[1]),
+            route("shares", "/index.php/s", 0),
+            regex("news", "/", r"^/index\.php/news/[0-9]+"),
+        ]);
+        assert_eq!(found(&r, "h", "/index.php/s/x"), Some("shares"));
+        assert_eq!(found(&r, "h", "/index.php/news/7"), Some("news"));
+        assert_eq!(found(&r, "h", "/index.php/x"), Some("site"));
+        // What is not served as written is not served at all.
+        let r = table(vec![route("shop", "/shop", 0)]);
+        assert_eq!(found(&r, "h", "/index.php/shop/x"), None);
+        assert_eq!(found(&r, "h", "/shop/index.php/x"), Some("shop"));
+        // A script named after a script.
+        let r = table(vec![
+            route("site", "/", 0),
+            ruled("private", "/private", &[1]),
+            ruled("login", "/login.php", &[2]),
+        ]);
+        for (path, id) in [
+            ("/index.php/index.php/private/x", Some("private")),
+            ("/a/index.php/b.php/private/x", Some("private")),
+            ("/a.php/a.php/a.php/a.php/private", Some("private")),
+            ("/index.php/login.php/x", Some("login")),
+            ("/index.php/index.php/x", Some("site")),
+            ("/a.php/a.php/a.php/a.php/a.php/x", None),
+        ] {
+            assert_eq!(found(&r, "h", path), id, "{path}");
+        }
+        // Two rules, and no route that has both: nobody is let in on one.
+        let r = table(vec![
+            ruled("site", "/", &[1]),
+            ruled("private", "/private", &[2]),
+            ruled("both", "/both", &[2, 1]),
+        ]);
+        assert_eq!(found(&r, "h", "/private/x"), Some("private"));
+        assert_eq!(found(&r, "h", "/index.php/private/x"), None);
+        assert_eq!(found(&r, "h", "/index.php/both/x"), Some("both"));
+        // The root's rule does not close an application in a directory.
+        let of = |app: &str, mut r: Arc<CompiledRoute>| {
+            let to = Arc::get_mut(&mut r).expect("unique");
+            to.action = forward(app);
+            r
+        };
+        let r = table(vec![
+            route("site", "/", 0),
+            ruled("admin", "/admin", &[1]),
+            of("shop", route("shop", "/shop", 0)),
+            of("shop", ruled("shop-admin", "/shop/admin", &[2])),
+        ]);
+        assert_eq!(found(&r, "h", "/shop/index.php/admin"), Some("shop-admin"));
+        assert_eq!(found(&r, "h", "/shop/index.php/x"), Some("shop"));
+        assert_eq!(found(&r, "h", "/blog/index.php/admin"), Some("admin"));
+        // It holds where the directory is the root's application.
+        let r = table(vec![
+            ruled("site", "/", &[1]),
+            ruled("members", "/members", &[2]),
+            route("wp", "/wp", 0),
+        ]);
+        assert_eq!(found(&r, "h", "/wp/index.php/x"), Some("wp"));
+        assert_eq!(found(&r, "h", "/index.php/members/x"), None);
+        assert_eq!(found(&r, "h", "/wp/index.php/members/x"), Some("members"));
+        assert_eq!(found(&r, "h", "/blog/index.php/members/x"), None);
+        // Also when the root only turns some away and says nothing else.
+        let closed = |mut r: Arc<CompiledRoute>| {
+            let to = Arc::get_mut(&mut r).expect("unique");
+            to.action = Arc::new(Action::Respond(http::StatusCode::NOT_FOUND));
+            r
+        };
+        let mut routes = vec![
+            route("site", "/", 0),
+            closed(route("config", "/config", 0)),
+            of("shop", route("shop", "/shop", 0)),
+        ];
+        let r = table(routes.clone());
+        assert_eq!(found(&r, "h", "/ocs/v1.php/config"), Some("config"));
+        assert_eq!(found(&r, "h", "/shop/v1.php/config"), Some("shop"));
+        // A `/` that only redirects, or goes elsewhere, is not the root's
+        // application; the route for all that follows it is.
+        for home in [
+            Arc::new(Action::Respond(http::StatusCode::OK)),
+            forward("landing"),
+        ] {
+            let mut to = route("home", "/", 0);
+            let x = Arc::get_mut(&mut to).expect("unique");
+            (x.path_exact, x.action) = (true, home);
+            let mut routes = routes.clone();
+            routes.push(to);
+            let r = table(routes.clone());
+            assert_eq!(found(&r, "h", "/ocs/v1.php/config"), Some("config"));
+            assert_eq!(found(&r, "h", "/shop/v1.php/config"), Some("shop"));
+            routes.push(route("wp", "/wp", 0));
+            let r = table(routes);
+            assert_eq!(found(&r, "h", "/wp/index.php/config"), Some("config"));
+            assert_eq!(found(&r, "h", "/wp/index.php/x"), Some("wp"));
+        }
+        // A rule written as an expression holds as one for a prefix does.
+        let r = table(vec![
+            route("site", "/", 0),
+            route("wp", "/wp", 0),
+            route("dav", "/remote.php", 0),
+            {
+                let mut x = regex("members", "/", "/members(/|$)");
+                Arc::get_mut(&mut x).expect("unique").rules = [1].into();
+                x
+            },
+        ]);
+        for (path, id) in [
+            ("/members/x", "members"),
+            ("/index.php/members/x", "members"),
+            ("/wp/index.php/members/x", "members"),
+            ("/wp/index.php/x", "wp"),
+            ("/wp/members/x", "wp"),
+            ("/remote.php/members/x", "dav"),
+        ] {
+            assert_eq!(found(&r, "h", path), Some(id), "{path}");
+        }
+        // Until the operator names the script.
+        routes.push(route("ocs", "/ocs/v1.php", 0));
+        let r = table(routes);
+        assert_eq!(found(&r, "h", "/ocs/v1.php/config"), Some("ocs"));
+        assert_eq!(found(&r, "h", "/ocs/v2.php/config"), Some("config"));
+        // A script nobody opened does not run for the sake of its ending.
+        let r = table(vec![regex("files", "/", r"\.(css|js)$")]);
+        assert_eq!(found(&r, "h", "/x.css"), Some("files"));
+        assert_eq!(found(&r, "h", "/login.php"), None);
+        assert_eq!(found(&r, "h", "/login.php/x.css"), None);
+        assert_eq!(found(&r, "h", "/a/login.php/b.php/x.css"), None);
+    }
+
+    #[test]
+    fn an_escaped_path_is_the_path_it_stands_for() {
+        for (raw, read) in [
+            ("/a/b", "/a/b"),
+            ("/%40fs/x", "/@fs/x"),
+            ("/a%20b/%C3%A9%c3%a9", "/a b/éé"),
+            ("/%2561", "/%61"),
+            ("/x%0ay%7F", "/x%0Ay%7F"),
+            ("/%ff%C3/%e2%82", "/%FF%C3/%E2%82"),
+            ("/%/%4/%4g/%é", "/%/%4/%4g/%é"),
+            ("/%3Fa=1%23", "/?a=1#"),
+        ] {
+            assert_eq!(read_escapes(raw), read, "{raw}");
+        }
+        assert!(matches!(
+            read_escapes("/a/b"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let mut r = Router::default();
+        r.insert("h", route("site", "/", 0));
+        r.insert("h", route("fs", "/@fs", 0));
+        r.insert("h", regex("coffee", "/", "^/café/"));
+        r.finish();
+        for path in ["/@fs/x", "/%40fs/x", "/%40fs", "/%40fs;v=1/x"] {
+            assert_eq!(found(&r, "h", path), Some("fs"), "{path}");
+        }
+        for path in ["/caf%C3%A9/x", "/caf%c3%a9/x", "/café/x"] {
+            assert_eq!(found(&r, "h", path), Some("coffee"), "{path}");
+        }
+        // What is taken off is what was matched; the rest goes on as sent.
+        let rw = Rewrite::ReplacePrefix {
+            prefix: "/@fs".into(),
+            with: "/".into(),
+        };
+        assert_eq!(rw.apply("/%40fs/a%3Fb%20c", None), "/a%3Fb%20c");
+        assert_eq!(rw.apply("/%40fs;v=1/a%3Fb", None), "/a%3Fb");
+        assert_eq!(rw.apply("/%40fs", Some("q")), "/?q");
+        assert_eq!(rw.apply("/%40fsx/y", None), "/%40fsx/y");
+    }
+
     proptest::proptest! {
+        /// A script's name in a path never leads past a rule: the route
+        /// asks for whatever the routes of the path's certain readings do.
+        #[test]
+        fn a_scripts_name_keeps_every_rule(
+            routes in proptest::collection::vec(
+                ("(/|(/[ab]{1,2}|/x\\.php){1,3})", proptest::option::of("(a\\$|\\^/a|php)"),
+                    0u64..4, -1i32..2, 0u8..4), 1..7),
+            dir in "(/[ab]){0,2}",
+            rest in "(/x\\.php)?(/[ab]{1,2}){1,2}",
+        ) {
+            let mut r = Router::default();
+            for (i, (prefix, expression, rules, priority, closed)) in routes.iter().enumerate() {
+                let mut x = match expression {
+                    Some(e) => regex(&format!("r{i}"), prefix, e),
+                    None => route(&format!("r{i}"), prefix, 0),
+                };
+                let to = Arc::get_mut(&mut x).expect("unique");
+                to.priority = *priority;
+                to.rules = [1, 2].into_iter().filter(|b| rules & b != 0).collect();
+                if *closed == 0 {
+                    to.action = Arc::new(Action::Respond(http::StatusCode::FORBIDDEN));
+                }
+                r.insert("h", x);
+            }
+            r.finish();
+            let h = http::HeaderMap::new();
+            let query = Query::new(None);
+            let get = |p: &str| r.find_read("h", &http::Method::GET, p, &query, &h);
+            let script = format!("{dir}/x.php");
+            let path = format!("{script}{rest}");
+            let got = r.find("h", &http::Method::GET, &path, None, &h);
+            if let Some(got) = got.filter(|r| r.action.serves()) {
+                let written = get(&path).expect("served as written");
+                let mut readings = vec![(script.clone(), true), (format!("{dir}{rest}"), false)];
+                // All routes are one application's, but for those that
+                // refuse everybody.
+                let rest_at_root = get(&rest).is_some_and(|r| r.action.serves())
+                    || get("/").is_some_and(|r| r.action.serves());
+                if !written.names(&script) && rest_at_root {
+                    proptest::prop_assert!(get(&script).is_some());
+                    readings.push((rest.clone(), false));
+                }
+                if let Some(rest) = rest.strip_prefix("/x.php") {
+                    readings.push((format!("{dir}/x.php"), true));
+                    readings.push((format!("{dir}{rest}"), false));
+                }
+                for (reading, ran) in readings {
+                    let Some(other) = get(&reading) else { continue };
+                    let of_script = other
+                        .path_regex
+                        .as_ref()
+                        .is_none_or(|x| x.is_match(&script));
+                    let left = matches(other, &http::Method::GET, &path, &query, &h)
+                        && (written.names(&script) || !ran && of_script);
+                    proptest::prop_assert!(left || other.action.serves(), "{reading}");
+                    for rule in other.rules.iter().filter(|_| !left) {
+                        proptest::prop_assert!(got.rules.contains(rule), "{reading}");
+                    }
+                }
+                proptest::prop_assert!(written.action.serves(), "as written");
+                for rule in &written.rules {
+                    proptest::prop_assert!(got.rules.contains(rule), "as written");
+                }
+            }
+        }
+
         /// Whatever the request path, the route's prefix and what
         /// replaces it: the upstream target starts with one `/`.
         #[test]

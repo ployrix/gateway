@@ -295,6 +295,9 @@ pub struct Limits {
     pub basic_auth_hashes: RateLimit,
     /// Cache purges, per account: each one scans the gateway's cache.
     pub cache_purges: RateLimit,
+    /// New filters for watching requests, by account or token: each is an
+    /// entry of the audit log.
+    pub watched: RateLimit,
     /// "Update now" of the country database: one download per five minutes.
     pub geoip_updates: RateLimit,
     /// Test messages, per account: each connects to the mail server.
@@ -320,6 +323,7 @@ impl Default for Limits {
             login_in_flight: InFlight::new(LOGIN_IN_FLIGHT_PER_IP),
             basic_auth_hashes: RateLimit::new(HASHES_PER_MINUTE, 60),
             cache_purges: RateLimit::new(30, 60),
+            watched: RateLimit::new(60, 60),
             geoip_updates: RateLimit::new(1, crate::geoip::UPDATE_NOW_WINDOW),
             mail_tests: RateLimit::new(MAIL_TESTS_PER_MINUTE, 60),
             slowed_password_checks: Turns::default(),

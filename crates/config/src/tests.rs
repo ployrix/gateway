@@ -147,7 +147,9 @@ fn https_listener_needs_a_certificate_and_absolute_paths() {
     let m = messages(&c);
     assert_eq!(
         m,
-        vec!["certificates[0].cert_path: must be an absolute path".to_string()]
+        vec![
+            "certificates[0].cert_path: must be an absolute path of at most 1024 bytes".to_string()
+        ]
     );
 }
 
@@ -299,6 +301,7 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
     verify.headers = vec![HeaderMatch {
         name: "X-Ployrix-Verify".into(),
         value: "abc".into(),
+        regex: None,
     }];
     c.routes.push(verify);
     c.normalize();
@@ -319,6 +322,7 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
         bad.routes[2].headers = vec![HeaderMatch {
             name: name.into(),
             value: value.into(),
+            regex: None,
         }];
         bad.normalize();
         let m = messages(&bad);
@@ -327,10 +331,65 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
             "{name}={value:?}: {m:?}"
         );
     }
+    for (value, regex, expect) in [
+        ("", "(?i)bot|crawler", None),
+        ("x", "bot", Some("either value or regex")),
+        ("", "", Some("must not be empty")),
+        ("", "(bot", Some("not a regular expression")),
+        ("", "[ab]*a[ab]{40}", Some("too much memory")),
+    ] {
+        let mut like = c.clone();
+        like.routes[2].headers = vec![HeaderMatch {
+            name: "user-agent".into(),
+            value: value.into(),
+            regex: Some(regex.into()),
+        }];
+        let m = messages(&like);
+        match expect {
+            None => assert_eq!(m, Vec::<String>::new()),
+            Some(e) => assert!(m.iter().any(|m| m.contains(e)), "{regex:?}: {m:?}"),
+        }
+    }
+    // Each of these takes long to refuse: a few are enough.
+    let mut huge = c.clone();
+    for r in 0..100 {
+        let mut route = c.routes[2].clone();
+        route.id = format!("huge-{r}");
+        route.headers = vec![HeaderMatch {
+            name: "user-agent".into(),
+            value: String::new(),
+            regex: Some(format!("[ab]*a[ab]{{40}}{r}")),
+        }];
+        huge.routes.push(route);
+    }
+    let m = messages(&huge);
+    assert_eq!(
+        m.iter().filter(|m| m.contains("too much memory")).count(),
+        8
+    );
+    // The tables of all expressions count together.
+    let mut many = c.clone();
+    let conditions = |r: usize| {
+        let one = |h: usize| HeaderMatch {
+            name: format!("x-{h}"),
+            value: String::new(),
+            regex: Some(format!("[ab]*a[ab]{{10}}{r}x{h}")),
+        };
+        (0..8).map(one).collect::<Vec<_>>()
+    };
+    for r in 0..40 {
+        let mut route = c.routes[2].clone();
+        route.id = format!("many-{r}");
+        route.headers = conditions(r);
+        many.routes.push(route);
+    }
+    let m = messages(&many);
+    assert!(m.iter().any(|m| m.contains("more than 32 MiB")), "{m:?}");
     let mut twice = c.clone();
     twice.routes[2].headers.push(HeaderMatch {
         name: "x-ployrix-verify".into(),
         value: "other".into(),
+        regex: None,
     });
     assert!(messages(&twice).iter().any(|m| m.contains("listed twice")));
 }
@@ -433,6 +492,25 @@ fn origin_redirect_status_is_one_of_four_and_agrees_with_permanent() {
             "{r}: {m:?}"
         );
     }
+    for (path, bad) in [
+        (serde_json::json!({"type": "replace", "path": "/new/"}), ""),
+        (
+            serde_json::json!({"type": "replace_prefix", "with": "/"}),
+            "",
+        ),
+        (
+            serde_json::json!({"type": "replace", "path": "/a?b=1"}),
+            "redirect.path.path",
+        ),
+        (
+            serde_json::json!({"type": "replace_prefix", "with": "x"}),
+            "redirect.path.with",
+        ),
+    ] {
+        let m = check(serde_json::json!({"to": "https://{host}", "path": path})).0;
+        assert_eq!(m.is_empty(), bad.is_empty(), "{path}: {m:?}");
+        assert!(m.iter().all(|m| m.contains(bad)), "{path}: {m:?}");
+    }
     // Older documents without `status` serialize unchanged.
     let r: OriginRedirect =
         serde_json::from_value(serde_json::json!({"to": "https://a.test"})).unwrap();
@@ -451,8 +529,8 @@ fn middlewares_are_validated() {
         "rate_limit": {"average": 10, "burst": 20},
         "redirect": {"to": "https://example.com:8443"},
         "basic_auth": [{"username": "ops", "hash": good_hash}],
-        "request_headers": {"X-A": "1", "X-B": ""},
-        "response_headers": {"Strict-Transport-Security": "max-age=31536000"}
+        "request_headers": {"X-A": "1", "X-B": "", "+x-a": "2", "Host": "app.internal:8080"},
+        "response_headers": {"Strict-Transport-Security": "max-age=31536000", "+Set-Cookie": "a=b"}
     }))
     .expect("parses");
     assert_eq!(messages(&c), Vec::<String>::new());
@@ -466,8 +544,8 @@ fn middlewares_are_validated() {
         "rate_limit": {"average": 0, "burst": 1, "period_seconds": 0},
         "redirect": {"to": "https://example.com/path"},
         "basic_auth": [{"username": "a:b", "hash": "plain"}, {"username": "a:b", "hash": good_hash}],
-        "request_headers": {"Host": "x", "X-Bad": "line\nbreak"},
-        "response_headers": {"bad name": "x"}
+        "request_headers": {"Host": "a/b", "X-Bad": "line\nbreak", "+Host": "a", "+": "a", "+x-n": ""},
+        "response_headers": {"bad name": "x", "Host": "a.test", "+Connection": "x"}
     });
     c.routes[0].middlewares = serde_json::from_value(bad).expect("parses");
     let m = messages(&c);
@@ -482,7 +560,12 @@ fn middlewares_are_validated() {
         "listed twice",
         "request_headers.Host",
         "request_headers.X-Bad",
+        "request_headers.+Host",
+        "request_headers.+:",
+        "request_headers.+x-n",
         "response_headers.bad name",
+        "response_headers.Host",
+        "response_headers.+Connection",
     ] {
         assert!(m.iter().any(|x| x.contains(expect)), "{expect}: {m:?}");
     }
@@ -507,6 +590,22 @@ fn origins_are_checked() {
         "https://[2001:db8::1]",
     ] {
         assert_eq!(check_origin(ok), Ok(()), "{ok}");
+    }
+    for ok in ["https://{host}", "http://{host}:8080", "https://a.b"] {
+        assert_eq!(check_redirect_origin(ok), Ok(()), "{ok}");
+        assert_eq!(check_origin(ok).is_ok(), !ok.contains('{'), "{ok}");
+    }
+    for bad in [
+        "{host}",
+        "https://{host}/x",
+        "https://{host}.evil.test",
+        "https://a.{host}",
+        "https://{host}:0",
+        "https://u@{host}",
+        "ftp://{host}",
+        "https://{host}{host}",
+    ] {
+        assert!(check_redirect_origin(bad).is_err(), "{bad}");
     }
     for bad in [
         "example.com",
@@ -1911,7 +2010,8 @@ fn with_countries(geoip: bool, countries: serde_json::Value) -> GatewayConfig {
     let mut c = base();
     if geoip {
         c.geoip = Some(GeoIp {
-            database: "/var/lib/ployrix/country.mmdb".into(),
+            database: Some("/var/lib/ployrix/country.mmdb".into()),
+            asn_database: None,
         });
     }
     c.routes[0].middlewares.countries = Some(serde_json::from_value(countries).expect("parses"));
@@ -1981,7 +2081,8 @@ fn countries_are_validated() {
 
     let mut relative = with_countries(true, serde_json::json!({"deny": ["IN"]}));
     relative.geoip = Some(GeoIp {
-        database: "country.mmdb".into(),
+        database: Some("country.mmdb".into()),
+        asn_database: None,
     });
     assert!(
         messages(&relative)
@@ -2266,6 +2367,37 @@ mod modules {
         let again = serde_json::to_vec(&c).expect("json");
         let mut c = GatewayConfig::from_json(&again).expect("an ordinary document");
         assert_eq!(c.remove_unbuilt(), vec![]);
+    }
+
+    #[test]
+    fn rules_that_ask_the_same_are_equal() {
+        let rules = |m: serde_json::Value, waf: serde_json::Value| {
+            let r: crate::Route = serde_json::from_value(serde_json::json!({
+                "id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["a.test"],
+                "middlewares": m, "waf": waf,
+                "action": {"type": "forward", "upstream": "u"}
+            }))
+            .expect("parses");
+            r.access_rules()
+        };
+        let none = serde_json::Value::Null;
+        let list = |l: [&str; 2]| serde_json::json!({"ip_allowlist": l, "countries": {"allow": ["DE", "AT"]}});
+        let a = rules(list(["10.0.0.0/8", "192.0.2.0/24"]), none.clone());
+        let mut other = list(["192.0.2.0/24", "10.0.0.0/8"]);
+        other["countries"]["allow"] = serde_json::json!(["AT", "DE"]);
+        assert_eq!((a.len(), &a), (2, &rules(other, none.clone())));
+        assert_ne!(a, rules(list(["192.0.2.0/24", "11.0.0.0/8"]), none));
+        // A stricter level holds every rule of a lower one.
+        let waf = |level: u8, mode: &str| {
+            rules(
+                serde_json::json!({}),
+                serde_json::json!({"mode": mode, "paranoia": level}),
+            )
+        };
+        let (low, high) = (waf(1, "block"), waf(3, "block"));
+        assert!(!low.is_empty() && low.iter().all(|r| high.contains(r)));
+        assert!(!high.iter().all(|r| low.contains(r)));
+        assert!(waf(3, "detect").is_empty());
     }
 
     /// Every middleware a `respond` route may carry stays; API
@@ -2840,7 +2972,7 @@ mod api_gateway {
             "api_gateway.jwt_providers[0].algorithms: must list at least one algorithm, each once",
             "api_gateway.consumers[0].api_keys[0].id: must be 16 lower-case hex characters",
             "api_gateway.consumers[0].api_keys[0].hash: must be 'sha256:' and 64 lower-case hex characters",
-            "api_gateway.consumers[0].jwt_subjects[0].provider: no jwt_providers, introspection_providers or oidc_clients entry 'other'",
+            "api_gateway.consumers[0].jwt_subjects[0].provider: no jwt_providers, introspection_providers, oidc_clients or ldap_directories entry 'other'",
             "routes[0].middlewares.jwt.provider: no jwt_providers entry 'nope'",
         ] {
             assert!(
@@ -2895,7 +3027,7 @@ mod api_gateway {
         ));
         assert!(
             m.iter()
-                .any(|x| x.contains("only one of api_key, jwt, introspection and oidc")),
+                .any(|x| x.contains("only one of api_key, jwt, introspection, oidc and ldap")),
             "{m:?}"
         );
         let mut c = with_api(api.clone(), serde_json::json!({"api_key": {}, "cache": {}}));
@@ -3315,6 +3447,8 @@ mod api_gateway {
             ("post_logout_path", "/\\evil.example.com"),
             ("issuer", "http://idp.example.com"),
             ("session_seconds", "10"),
+            ("groups_claim", "my groups"),
+            ("groups_claim", ""),
         ] {
             let mut d = https.clone();
             d["api_gateway"]["oidc_clients"][0][field] = match field {
@@ -3326,6 +3460,28 @@ mod api_gateway {
             assert!(
                 !at(&m, &format!("api_gateway.oidc_clients[0].{field}")).is_empty(),
                 "{field}: {m:?}"
+            );
+        }
+        assert!(c.provider_logout && c.groups_claim == "groups");
+        for (field, value, path) in [
+            ("groups", serde_json::json!([""]), "groups[0]"),
+            ("groups", serde_json::json!(["ok", "a\nb"]), "groups[1]"),
+            ("groups", serde_json::json!(["x".repeat(257)]), "groups[0]"),
+            ("groups", serde_json::json!(vec!["x"; 65]), "groups"),
+            (
+                "groups_header",
+                serde_json::json!("x-user"),
+                "groups_header",
+            ),
+            ("groups_header", serde_json::json!("Host"), "groups_header"),
+        ] {
+            let mut d = https.clone();
+            d["routes"][0]["middlewares"]["oidc"][field] = value.clone();
+            let c: GatewayConfig = serde_json::from_value(d).expect("doc");
+            let m = messages(&c);
+            assert!(
+                !at(&m, &format!("routes[0].middlewares.oidc.{path}")).is_empty(),
+                "{field} {value}: {m:?}"
             );
         }
         assert!(crate::api_gateway::is_local_path("/app/x?y=1"));
@@ -3830,4 +3986,158 @@ fn query_conditions_are_checked_and_part_of_what_a_route_matches() {
             "{bad}"
         );
     }
+}
+
+fn with_json(patch: serde_json::Value, asn: Option<serde_json::Value>) -> GatewayConfig {
+    let mut v = serde_json::to_value(base()).expect("serializes");
+    for (k, x) in patch.as_object().expect("an object") {
+        v[k] = x.clone();
+    }
+    if let Some(a) = asn {
+        v["routes"][0]["middlewares"]["asn"] = a;
+    }
+    serde_json::from_value(v).expect("parses")
+}
+
+/// AS numbers need their own database, not the country one.
+#[test]
+fn network_operators_are_validated() {
+    use serde_json::json;
+    let db = json!({"geoip": {"asn_database": "/var/lib/x/asn.mmdb"}});
+    let ok = with_json(db.clone(), Some(json!({"allow": [64496], "deny": [64497]})));
+    assert_eq!(messages(&ok), Vec::<String>::new());
+    assert!(ok.uses_asns());
+    for (patch, rule, want) in [
+        (json!({}), json!({"deny": [64496]}), "geoip.asn_database"),
+        (
+            json!({"geoip": {"database": "/var/lib/x/country.mmdb"}}),
+            json!({"deny": [64496]}),
+            "geoip.asn_database",
+        ),
+        (db.clone(), json!({}), "at least one AS number"),
+        (db.clone(), json!({"deny": [0]}), "must not be 0"),
+        (db.clone(), json!({"deny": [7, 7]}), "duplicate 7"),
+        (
+            db.clone(),
+            json!({"allow": [7], "deny": [7]}),
+            "in allow as well",
+        ),
+    ] {
+        let m = messages(&with_json(patch, Some(rule.clone())));
+        assert!(m.iter().any(|x| x.contains(want)), "{rule}: {m:?}");
+    }
+    let empty = messages(&with_json(json!({"geoip": {}}), None));
+    assert!(
+        empty.iter().any(|x| x.contains("database or asn_database")),
+        "{empty:?}"
+    );
+}
+
+/// A disabled rule does not cost the memory of the database.
+#[test]
+fn a_disabled_network_rule_does_not_ask_for_the_database() {
+    use serde_json::json;
+    let mut c = with_json(
+        json!({"geoip": {"asn_database": "/var/lib/x/asn.mmdb"}}),
+        Some(json!({"deny": [64496]})),
+    );
+    c.routes[0].middlewares.disabled = vec![MiddlewareKind::Asn];
+    assert!(!c.uses_asns());
+}
+
+#[test]
+fn the_blocklist_is_validated() {
+    use serde_json::json;
+    let ok = json!({"blocklist": {
+        "sources": ["spamhaus-drop", "https://lists.example.com/bad.txt", "/etc/gateway/bad.txt"],
+        "addresses": ["203.0.113.0/24", "2001:db8::/32"],
+        "except": ["203.0.113.7"],
+    }});
+    assert_eq!(messages(&with_json(ok, None)), Vec::<String>::new());
+    for (list, want) in [
+        (json!({}), "at least one of"),
+        (json!({"except": ["203.0.113.7"]}), "at least one of"),
+        (
+            json!({"sources": ["http://lists.example.com/bad.txt"]}),
+            "https://",
+        ),
+        (
+            json!({"sources": ["https://u:p@lists.example.com/x"]}),
+            "user information",
+        ),
+        (json!({"sources": ["bad.txt"]}), "absolute path"),
+        (json!({"sources": ["/a", "/a"]}), "duplicate"),
+        (json!({"addresses": ["203.0.113.0/33"]}), "prefix"),
+        (json!({"asns": [64496]}), "geoip.asn_database"),
+        (json!({"asns": [0]}), "must not be 0"),
+    ] {
+        let m = messages(&with_json(json!({"blocklist": list.clone()}), None));
+        assert!(m.iter().any(|x| x.contains(want)), "{list}: {m:?}");
+    }
+}
+
+/// The largest documents are checked in a time that grows with their size,
+/// and one that is refused takes no more: whoever may read can send one.
+#[test]
+fn large_documents_are_checked_soon() {
+    use serde_json::{Value, json};
+    let began = std::time::Instant::now();
+    let names = |what: &str, n: usize| -> Vec<String> {
+        (0..n).map(|i| format!("{what}{i}.example.com")).collect()
+    };
+    let doc = |routes: Vec<Value>, upstreams: usize| {
+        let ups = (0..upstreams).map(|i| {
+            json!({"id": format!("u{i}"), "tenant": "t", "sticky": {},
+                "targets": [{"address": "10.0.0.1:80"}]})
+        });
+        let doc = json!({"version": 1,
+            "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}],
+            "waf": {"address": "127.0.0.1:18080", "health_port": 18081},
+            "upstreams": ups.collect::<Vec<_>>(), "routes": routes});
+        GatewayConfig::from_json(doc.to_string().as_bytes())
+    };
+    let route = |i: usize, hosts: Value, listeners: Value| {
+        json!({"id": format!("r{i}"), "tenant": "t", "hosts": hosts, "listeners": listeners,
+            "action": {"type": "forward", "upstream": "u0"}})
+    };
+
+    // Each looks up applications.
+    let n = 20_000;
+    let every = (0..n).map(|i| {
+        let mut r = route(i, json!([format!("h{i}.example.com")]), json!(["web"]));
+        let other = format!("u{}", n - 1 - i);
+        r["action"]["upstream"] = json!(format!("u{i}"));
+        match i % 3 {
+            0 => r["mirror"] = json!({"upstream": other, "percent": 10}),
+            1 => r["middlewares"] = json!({"forward_auth": {"upstream": other, "path": "/a"}}),
+            _ => r["waf"] = json!({"mode": "block"}),
+        }
+        r
+    });
+    let cfg = doc(every.collect(), n).expect("valid");
+    assert_eq!(cfg.with_waf_hops().upstreams.len(), n + n / 3);
+    assert!(cfg.warnings().len() >= n / 3);
+
+    // Small, with a product that is not.
+    let (hosts, listeners) = (names("h", 8_000), names("l", 8_000));
+    let e = doc(vec![route(0, json!(hosts), json!(listeners))], 1).expect_err("too long");
+    let e = e.to_string();
+    assert!(
+        e.contains("routes[0].hosts") && e.contains("routes[0].listeners"),
+        "{e}"
+    );
+    let wide = |i| route(i, json!(&hosts[..256]), json!(&listeners[..64]));
+    let e = doc((0..62).map(wide).collect(), 1).expect_err("too many places");
+    assert!(e.to_string().contains("at most 1000000"), "{e}");
+
+    // The same mistake over and over, with a long text in each message.
+    let mut same = route(0, json!(vec!["a.example.com"; 256]), json!(["web"]));
+    same["path_prefix"] = json!(format!("/{}", "x".repeat(1 << 20)));
+    let ParseError::Invalid(e) = doc(vec![same; 8], 1).expect_err("the same") else {
+        panic!("not read");
+    };
+    assert_eq!(e.0.len(), MAX_ERRORS);
+    assert!(e.0.iter().all(|e| e.message.len() <= MAX_ERROR_LEN + 3));
+    let took = began.elapsed();
+    assert!(took < std::time::Duration::from_secs(40), "{took:?}");
 }

@@ -5,6 +5,8 @@
 
 use serde_json::{Map, Value};
 
+use std::collections::{BTreeSet, HashSet};
+
 use super::{Action, ForwardAuth, Group, Import, Location, Mw, Site, prefix_of};
 
 /// Most alternatives one rule may expand to.
@@ -91,8 +93,15 @@ pub fn read(text: &str) -> Result<Import, String> {
         }),
         ..Seen::default()
     };
+    // Counts on hosts that have a path expression only (`in_source_order`).
+    let mut place = i32::try_from(order.len()).unwrap_or(i32::MAX);
     for (_, _, name, router) in order {
+        let from = imp.sites.len();
         router_of(name, router, &r, &mut imp, &mut seen);
+        for s in &mut imp.sites[from..] {
+            s.locations.iter_mut().for_each(|l| l.priority = place);
+        }
+        place -= 1;
     }
     if seen.any_tls && refs_default_unseen(&r) {
         imp.skip(
@@ -200,6 +209,7 @@ struct Claim {
     host: String,
     prefix: String,
     exact: bool,
+    regex: Option<String>,
     methods: Vec<String>,
     protected: bool,
     /// The router's middlewares, as written.
@@ -208,15 +218,12 @@ struct Claim {
 
 impl Claim {
     /// Whether this router answers everything (`Some(true)`) or a part
-    /// (`Some(false)`) of what a route for `prefix` is for.
-    fn covers(
-        &self,
-        tls: bool,
-        host: &str,
-        prefix: &str,
-        exact: bool,
-        methods: &[String],
-    ) -> Option<bool> {
+    /// (`Some(false)`) of what a route for `alt` is for.
+    fn covers(&self, tls: bool, host: &str, alt: &Alt) -> Option<bool> {
+        let (prefix, exact, methods) = (alt.prefix.as_str(), alt.exact, &alt.methods);
+        if self.regex.is_some() && self.regex != alt.regex {
+            return None;
+        }
         let path = if self.exact {
             exact && self.prefix == prefix
         } else {
@@ -309,11 +316,12 @@ fn close(imp: &mut Import, seen: &Seen) {
     if !seen.all_closed && seen.closed.is_empty() {
         return;
     }
-    let mut reported = Vec::new();
+    let closed: HashSet<&String> = seen.closed.iter().collect();
+    let (mut reported, mut said) = (Vec::new(), HashSet::new());
     for mut site in std::mem::take(&mut imp.sites) {
         let (shut, open): (Vec<String>, Vec<String>) = std::mem::take(&mut site.hosts)
             .into_iter()
-            .partition(|h| seen.all_closed || seen.closed.contains(h));
+            .partition(|h| seen.all_closed || closed.contains(h));
         if !shut.is_empty() {
             let mut s = Site {
                 hosts: shut,
@@ -326,7 +334,7 @@ fn close(imp: &mut Import, seen: &Seen) {
                 }
             }
             for h in &s.hosts {
-                if !reported.contains(h) {
+                if said.insert(h.clone()) {
                     reported.push(h.clone());
                 }
             }
@@ -352,7 +360,7 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
         imp.skip(at, "rule", "has no rule");
         return;
     };
-    let alts = match parse_rule(rule).and_then(|e| alternatives(&e)) {
+    let alts = match parse_rule(rule).and_then(|e| alternatives(&e, imp)) {
         Ok(a) => a,
         Err(e) => {
             imp.skip(at, rule, &format!("rule not converted: {e}"));
@@ -366,7 +374,7 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
         imp.skip(
             at.clone(),
             "priority",
-            "the gateway orders routes itself (exact paths, then longest prefixes); a router another one with a higher priority hides is left out",
+            "the gateway orders routes itself (exact paths, then longest prefixes; hosts with a path expression keep this order); a router another one with a higher priority hides is left out",
         );
     }
     let entry: Vec<&str> = entry_points(r).collect();
@@ -503,16 +511,12 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
                     ("customRequestHeaders", &mut mw.request_headers),
                     ("customResponseHeaders", &mut mw.response_headers),
                 ] {
+                    let of_request = field == "customRequestHeaders";
                     for (k, v) in cfg[field].as_object().into_iter().flatten() {
-                        match v.as_str() {
-                            Some(v) if !v.is_empty() => {
-                                list.insert(k.clone(), v.to_owned());
-                            }
-                            _ => imp.skip(
-                                at.clone(),
-                                format!("{mat}: remove {k}"),
-                                "removing headers is not converted",
-                            ),
+                        // An empty value removes the header there too.
+                        let v = v.as_str().unwrap_or_default();
+                        if let Err(why) = super::put_header(list, k, v, of_request) {
+                            imp.skip(at.clone(), format!("{mat}: {field} {k}"), why);
                         }
                     }
                 }
@@ -582,12 +586,21 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
                 } else {
                     mw.allow = range;
                 }
-                if cfg.get("ipStrategy").is_some() {
+                // The list was about an address in a header; compared with
+                // the proxy's own it may let everybody in.
+                let own = |s: &Value| {
+                    s.as_object().is_some_and(|o| {
+                        o.iter()
+                            .all(|(k, v)| k == "depth" && (*v == 0 || *v == "0"))
+                    })
+                };
+                if cfg.get("ipStrategy").is_some_and(|s| !own(s)) {
                     imp.skip(
                         at.clone(),
                         format!("{mat}: ipStrategy"),
-                        "the gateway uses its trusted-proxy settings",
+                        "the address comes from a header there: the router answers 403 until you set the listener's trusted_proxies and the route's ip_allowlist by hand",
                     );
+                    ok = false;
                 }
             }
             "compress" => mw.compress = true,
@@ -624,7 +637,22 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
                     );
                     ok = false;
                 }
-                Ok(f) => mw.forward_auth = Some(f),
+                Ok(f) => {
+                    // It writes these headers after what came before it (and
+                    // never sees a visitor's).
+                    mw.request_headers.retain(|k, _| {
+                        let k = super::ruled_header(k);
+                        !f.response_headers.iter().any(|h| h.eq_ignore_ascii_case(k))
+                    });
+                    // The service is asked with what the visitor sent, and
+                    // may trust it.
+                    if !mw.request_headers.is_empty() {
+                        let why = "header rules come before it: Traefik's sign-in service sees what they write, here it would see what the visitor sent in those headers: the router answers 403 until you check that and add the sign-in by hand";
+                        imp.skip(at.clone(), format!("{mat} (forwardAuth)"), why);
+                        ok = false;
+                    }
+                    mw.forward_auth = Some(f);
+                }
                 Err(why) => {
                     imp.skip(at.clone(), mat, &why);
                     ok = false;
@@ -645,6 +673,7 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
                     );
                     ok = false;
                 }
+                let before = std::mem::take(&mut mw.basic_auth);
                 for u in &users {
                     match u.split_once(':') {
                         Some((name, hash))
@@ -670,6 +699,14 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
                         }
                     }
                 }
+                if !before.is_empty() && before != mw.basic_auth {
+                    imp.skip(
+                        at.clone(),
+                        format!("{mat}: a second basicAuth"),
+                        "Traefik asks for both, and a client sends one password: the router answers 403 until you choose one",
+                    );
+                    ok = false;
+                }
                 if cfg.get("usersFile").is_some() {
                     imp.skip(
                         at.clone(),
@@ -689,6 +726,23 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
             }
         }
     }
+    // Last: it wins over a `Host` of the middlewares.
+    if let Some((key, def)) = lookup(refs.services, svc_name, name)
+        && let Some(host) = own_host(&def["loadBalancer"])
+    {
+        let put = host.and_then(|h| super::put_header(&mut mw.request_headers, "Host", &h, true));
+        if let Err(why) = put {
+            imp.skip(format!("service {key}"), "passHostHeader: false", why);
+        }
+    }
+    if !mw.basic_auth.is_empty() && mw.forward_auth.take().is_some() {
+        imp.skip(
+            at.clone(),
+            "basicAuth and forwardAuth",
+            "Traefik asks for both; a route of the gateway has one sign-in",
+        );
+        ok = false;
+    }
     // Left out, the router's paths would be served by a broader one: it
     // answers 403 instead.
     if !ok {
@@ -702,7 +756,12 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
     let all = schemes
         .iter()
         .flat_map(|tls| alts.iter().map(|a| (*tls, a.clone())));
+    let listed = r["middlewares"].as_array().map_or(0, Vec::len);
     for (tls, mut alt) in all {
+        let steps = alt.hosts.len() * (seen.claims.len() / 256 + listed / 16);
+        if !(imp.charge(steps) && imp.charge_lists(&mw)) {
+            return;
+        }
         // A redirect to HTTPS has nothing to do on HTTPS.
         let redirect_https = redirect_https.filter(|_| !(both && tls));
         if alt.hosts.is_empty() {
@@ -716,7 +775,7 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
             }
             continue;
         }
-        if guarded && !alt.exact && alt.prefix != "/" {
+        if guarded && alt.inside && alt.regex.is_some() {
             imp.skip(
                 at.clone(),
                 format!("PathPrefix {}", alt.prefix),
@@ -726,10 +785,11 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
         // What a router with a higher priority answers never came here.
         let mut partly = false;
         let mut hidden = Vec::new();
-        alt.hosts.retain(|h| {
+        let mut hosts = std::mem::take(&mut alt.hosts);
+        hosts.retain(|h| {
             let mut whole = false;
             for c in &seen.claims {
-                match c.covers(tls, h, &alt.prefix, alt.exact, &alt.methods) {
+                match c.covers(tls, h, &alt) {
                     Some(true) => whole = true,
                     // On the same path the gateway, too, tries the route
                     // with methods first.
@@ -748,6 +808,7 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
             }
             !whole
         });
+        alt.hosts = hosts;
         if !hidden.is_empty() {
             imp.skip(
                 at.clone(),
@@ -763,6 +824,7 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
             host: h.clone(),
             prefix: alt.prefix.clone(),
             exact: alt.exact,
+            regex: alt.regex.clone(),
             methods: alt.methods.clone(),
             protected: guarded,
             middlewares: r["middlewares"].clone(),
@@ -776,7 +838,10 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
         }
         let ok = ok && !partly;
         if ok && let Some((w, code)) = &redirect_www {
-            for host in alt.hosts {
+            for host in std::mem::take(&mut alt.hosts) {
+                if !imp.charge_lists(&mw) {
+                    return;
+                }
                 let (action, mw) = match w.target(&host) {
                     Some(to) => (Action::Redirect { to, status: *code }, mw.clone()),
                     None => {
@@ -793,9 +858,13 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
                     hosts: vec![host],
                     tls,
                     locations: vec![Location {
+                        begins: None,
                         at: at.clone(),
                         prefix: alt.prefix.clone(),
                         exact: alt.exact,
+                        regex: alt.regex.clone(),
+                        taken: alt.taken(),
+                        priority: 0,
                         methods: alt.methods.clone(),
                         action,
                         mw,
@@ -831,14 +900,19 @@ fn router_of(name: &str, r: &Value, refs: &Refs<'_>, imp: &mut Import, seen: &mu
             }
             (None, None) => Action::Respond(503),
         };
+        let taken = alt.taken();
         imp.add_site(Site {
             at: at.clone(),
             hosts: alt.hosts,
             tls,
             locations: vec![Location {
+                begins: None,
                 at: at.clone(),
                 prefix: alt.prefix,
                 exact: alt.exact,
+                regex: alt.regex,
+                taken,
+                priority: 0,
                 methods: alt.methods,
                 action,
                 mw: mw.clone(),
@@ -1219,6 +1293,34 @@ fn service(svc: &str, router: &str, refs: &Refs<'_>, imp: &mut Import) -> Option
     Some(name)
 }
 
+/// The host the servers of a service are asked for when it does not pass on
+/// the visitor's (`passHostHeader: false`): their own.
+fn own_host(lb: &Value) -> Option<Result<String, &'static str>> {
+    let passes = &lb["passHostHeader"];
+    // Labels have it as text.
+    if passes.as_bool() != Some(false) && passes.as_str() != Some("false") {
+        return None;
+    }
+    let hosts: BTreeSet<String> = (lb["servers"].as_array().into_iter().flatten())
+        .filter_map(|s| s["url"].as_str())
+        .map(|u| {
+            let u = u.strip_prefix("h2c://").unwrap_or(u);
+            let u = u.strip_prefix("http://").unwrap_or(u);
+            let (scheme, rest) = match u.strip_prefix("https://") {
+                Some(rest) => ("https://", rest),
+                None => ("", u),
+            };
+            let host = rest.split('/').next().unwrap_or(rest);
+            super::host_of(&format!("{scheme}{host}"))
+        })
+        .collect();
+    let mut hosts = hosts.into_iter();
+    Some(match (hosts.next(), hosts.next()) {
+        (Some(h), None) => Ok(h),
+        _ => Err("its servers have different names: set the header Host of the route by hand"),
+    })
+}
+
 /// A service's `healthCheck`. What cannot be taken over is reported.
 fn health_check(
     h: &Value,
@@ -1522,13 +1624,23 @@ struct Alt {
     hosts: Vec<String>,
     prefix: String,
     exact: bool,
+    regex: Option<String>,
     methods: Vec<String>,
     path_set: bool,
+    /// The prefix goes on inside a name: `/admin` is `/administrator` too.
+    inside: bool,
+}
+
+impl Alt {
+    /// Every path it takes in Traefik, where the prefix takes less.
+    fn taken(&self) -> Option<String> {
+        (self.inside && self.regex.is_none()).then(|| format!("^{}", super::quoted(&self.prefix)))
+    }
 }
 
 /// The rule as alternatives (disjunctive form), each with hosts, one path
 /// and methods.
-fn alternatives(e: &Expr) -> Result<Vec<Alt>, String> {
+fn alternatives(e: &Expr, imp: &mut Import) -> Result<Vec<Alt>, String> {
     let terms = dnf(e)?;
     let mut out: Vec<Alt> = Vec::new();
     for term in terms {
@@ -1557,9 +1669,17 @@ fn alternatives(e: &Expr) -> Result<Vec<Alt>, String> {
                     } else {
                         prefix_of(&args[0])
                     };
+                    a.inside = !a.exact && !args[0].ends_with('/');
                     if !a.prefix.starts_with('/') || a.prefix.contains('{') {
                         return Err("path patterns are not converted".into());
                     }
+                }
+                "PathRegexp" if args.len() == 1 => {
+                    if a.regex.is_some() {
+                        return Err("two path expressions in one condition".into());
+                    }
+                    let x = imp.path_regex(&args[0]);
+                    a.regex = Some(x.map_err(|e| format!("PathRegexp: {e}"))?);
                 }
                 "Method" => a
                     .methods
@@ -1567,12 +1687,15 @@ fn alternatives(e: &Expr) -> Result<Vec<Alt>, String> {
                 other => return Err(format!("{other}() is not converted")),
             }
         }
+        if a.exact && a.regex.is_some() {
+            return Err("an exact path with an expression".into());
+        }
         a.hosts = hosts.unwrap_or_default();
         // Alternatives that differ only in hosts become one.
-        match out
-            .iter_mut()
-            .find(|o| o.prefix == a.prefix && o.exact == a.exact && o.methods == a.methods)
-        {
+        match out.iter_mut().find(|o| {
+            (&o.prefix, o.exact, &o.regex, &o.methods, o.inside)
+                == (&a.prefix, a.exact, &a.regex, &a.methods, a.inside)
+        }) {
             Some(o) => {
                 for h in a.hosts {
                     if !o.hosts.contains(&h) {
@@ -1630,6 +1753,55 @@ fn dnf(e: &Expr) -> Result<Vec<Term>, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn header_rules_do_here_what_they_do_there() {
+        let with = |lb: Value, host: Option<&str>| {
+            let mut headers = serde_json::json!({"customRequestHeaders": {"X-A": "1", "X-B": ""},
+                "customResponseHeaders": {"Server": "", "Connection": "x"}});
+            if let Some(h) = host {
+                headers["customRequestHeaders"]["Host"] = h.into();
+            }
+            let doc = serde_json::json!({"http": {
+                "routers": {"r": {"rule": "Host(`a.test`)", "service": "s", "middlewares": ["h"]}},
+                "middlewares": {"h": {"headers": headers}},
+                "services": {"s": {"loadBalancer": lb}}}});
+            let imp = read(&doc.to_string()).expect("reads");
+            let mw = &imp.sites[0].locations[0].mw;
+            assert_eq!(
+                mw.response_headers.get("Server").map(String::as_str),
+                Some("")
+            );
+            assert_eq!(mw.response_headers.len(), 1, "Connection is the gateway's");
+            assert_eq!(mw.request_headers.get("X-B").map(String::as_str), Some(""));
+            // (One of them for all of Traefik: entry points may have rules.)
+            let said = imp.skipped.iter().filter(|s| !s.harmless);
+            (mw.request_headers.get("Host").cloned(), said.count())
+        };
+        let of = |lb: Value| with(lb, None);
+        // The application's own host comes after the middlewares.
+        for (passes, want) in [(true, "other.test"), (false, "app.test")] {
+            let lb = serde_json::json!({"passHostHeader": passes, "servers": [{"url": "http://app.test"}]});
+            assert_eq!(with(lb, Some("other.test")).0.as_deref(), Some(want));
+        }
+        let servers = |urls: &[&str]| {
+            urls.iter()
+                .map(|u| serde_json::json!({"url": u}))
+                .collect::<Vec<_>>()
+        };
+        let passes = |p: Value, urls: &[&str]| {
+            of(serde_json::json!({"passHostHeader": p, "servers": servers(urls)}))
+        };
+        assert_eq!(passes(true.into(), &["http://app.test"]), (None, 2));
+        for no in [false.into(), "false".into()] {
+            let (host, said) = passes(no, &["http://app.test:80/", "http://app.test"]);
+            assert_eq!((host.as_deref(), said), (Some("app.test"), 2));
+        }
+        assert_eq!(
+            passes(false.into(), &["http://10.0.0.1:1", "http://10.0.0.2:1"]),
+            (None, 3)
+        );
+    }
 
     #[test]
     fn health_checks_and_strategies_are_taken_over_or_reported() {
@@ -1734,11 +1906,14 @@ mod tests {
 
     #[test]
     fn rules_become_alternatives() {
-        let a =
-            alternatives(&parse_rule("Host(`a.test`) || Host(`b.test`)").expect("p")).expect("a");
+        let a = alternatives(
+            &parse_rule("Host(`a.test`) || Host(`b.test`)").expect("p"),
+            &mut Import::default(),
+        )
+        .expect("a");
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].hosts, vec!["a.test", "b.test"]);
-        let a = alternatives(&parse_rule("(Host(`a.test`) || Host(`B.test`)) && PathPrefix(`/api/`) && Method(`GET`, `POST`)").expect("p")).expect("a");
+        let a = alternatives(&parse_rule("(Host(`a.test`) || Host(`B.test`)) && PathPrefix(`/api/`) && Method(`GET`, `POST`)").expect("p"), &mut Import::default()).expect("a");
         assert_eq!(a.len(), 1);
         assert_eq!(
             (
@@ -1750,6 +1925,7 @@ mod tests {
         );
         let a = alternatives(
             &parse_rule("Host(`a.test`) && (Path(`/x`) || PathPrefix(`/y`))").expect("p"),
+            &mut Import::default(),
         )
         .expect("a");
         assert_eq!(a.len(), 2);
@@ -1763,7 +1939,9 @@ mod tests {
             "Host(`a`) # x",
         ] {
             assert!(
-                parse_rule(bad).and_then(|e| alternatives(&e)).is_err(),
+                parse_rule(bad)
+                    .and_then(|e| alternatives(&e, &mut Import::default()))
+                    .is_err(),
                 "{bad}"
             );
         }
@@ -1826,6 +2004,10 @@ mod tests {
             l.mw.request_headers.get("X-Env").map(String::as_str),
             Some("prod")
         );
+        assert_eq!(
+            l.mw.request_headers.get("X-Drop").map(String::as_str),
+            Some("")
+        );
         let by_host = |h: &str| {
             imp.sites
                 .iter()
@@ -1842,7 +2024,7 @@ mod tests {
             .map(|s| format!("{} | {}", s.what, s.reason))
             .collect::<Vec<_>>()
             .join("\n");
-        for part in ["api@internal", "forwardAuth", "stsSeconds", "remove X-Drop"] {
+        for part in ["api@internal", "forwardAuth", "stsSeconds"] {
             assert!(report.contains(part), "{part} missing in {report}");
         }
         assert!(!report.contains("$2y$"), "hashes never in the report");
@@ -2027,6 +2209,90 @@ mod tests {
             let imp = read(&doc.to_string()).expect("read");
             let skipped = format!("{:?}", imp.skipped);
             assert_eq!(skipped.contains("default TLS options"), told, "{doc}");
+        }
+    }
+
+    #[test]
+    fn a_protected_prefix_keeps_the_names_it_begins() {
+        const HASH: &str = "$2a$14$CjXFunwXN/SspD8f9./7Wu4ZkZtJiXC.dCZUr9gWCmwIikkYh0iYq";
+        let ask = |rule: &str, mw: &str, path: &str| {
+            let doc = serde_json::json!({"http": {
+                "routers": {
+                    "all": {"rule": "Host(`a.test`)", "service": "s"},
+                    "own": {"rule": format!("Host(`a.test`) && {rule}"), "service": "s", "middlewares": [mw]}},
+                "middlewares": {
+                    "in": {"basicAuth": {"users": [format!("u:{HASH}")]}},
+                    "sso": {"plugin": {"x": {}}},
+                    "gone": {"stripPrefix": {"prefixes": ["/admin"]}},
+                    "both": {"chain": {"middlewares": ["in", "gone"]}}},
+                "services": {"s": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:9000"}]}}}}});
+            let source = super::super::Source::Traefik;
+            super::super::answer(source, &doc.to_string(), "a.test", path)
+        };
+        for (rule, mw, path, want) in [
+            ("PathPrefix(`/admin`)", "in", "/admin/x", "ask"),
+            ("PathPrefix(`/admin`)", "in", "/administrator", "ask"),
+            ("PathPrefix(`/admin`)", "in", "/admin.php", "ask"),
+            ("PathPrefix(`/admin`)", "in", "/x/admin", "open"),
+            ("PathPrefix(`/admin`)", "in", "/ADMIN", "open"),
+            ("PathPrefix(`/admin`)", "sso", "/administrator", "403"),
+            ("PathPrefix(`/admin`)", "both", "/admin/x", "ask"),
+            ("PathPrefix(`/admin`)", "both", "/administrator", "403"),
+            ("PathPrefix(`/admin/`)", "in", "/admin/x", "ask"),
+            ("PathPrefix(`/admin/`)", "in", "/administrator", "open"),
+            ("Path(`/admin`)", "in", "/administrator", "open"),
+        ] {
+            assert_eq!(ask(rule, mw, path), want, "{rule} {mw} {path}");
+        }
+    }
+
+    #[test]
+    fn an_allow_list_for_an_address_in_a_header_is_closed() {
+        for (strategy, closed) in [
+            (serde_json::json!(null), false),
+            (serde_json::json!({}), false),
+            (serde_json::json!({"depth": 0}), false),
+            (serde_json::json!({"depth": 1}), true),
+            (serde_json::json!({"excludedIPs": ["10.0.0.1"]}), true),
+        ] {
+            let mut list = serde_json::json!({"sourceRange": ["10.0.0.0/8"]});
+            if !strategy.is_null() {
+                list["ipStrategy"] = strategy;
+            }
+            let doc = serde_json::json!({"http": {
+                "routers": {"r": {"rule": "Host(`a.test`)", "service": "s", "middlewares": ["list"]}},
+                "middlewares": {"list": {"ipAllowList": list}},
+                "services": {"s": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:9000"}]}}}}});
+            let imp = read(&doc.to_string()).expect("read");
+            let got = &imp.sites[0].locations[0].action;
+            assert_eq!(*got == Action::Respond(403), closed, "{doc}");
+        }
+    }
+
+    #[test]
+    fn two_sign_ins_on_one_router_are_closed_and_the_plan_is_valid() {
+        let hash = "$2a$04$abcdefghijklmnopqrstuuK3p1Yx0rYb7y3m1q1o0s8o8m4d8m6e2";
+        let user = |n: &str| serde_json::json!({"basicAuth": {"users": [format!("{n}:{hash}")]}});
+        let ask = serde_json::json!({"forwardAuth": {"address": "http://127.0.0.1:9001/v"}});
+        for (names, closed) in [
+            (vec!["a", "b"], true),
+            (vec!["a", "a"], false),
+            (vec!["a", "same"], false),
+            (vec!["a", "ask"], true),
+            (vec!["ask", "a"], true),
+            (vec!["ask"], false),
+        ] {
+            let doc = serde_json::json!({"http": {
+                "routers": {"r": {"rule": "Host(`a.test`)", "service": "s", "middlewares": names}},
+                "middlewares": {"a": user("a"), "same": user("a"), "b": user("b"), "ask": ask},
+                "services": {"s": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:9000"}]}}}}});
+            let imp = read(&doc.to_string()).expect("read");
+            let l = &imp.sites[0].locations[0];
+            assert_eq!(l.action == Action::Respond(403), closed, "{names:?} {l:?}");
+            assert!(
+                l.mw.basic_auth.is_empty() || l.mw.forward_auth.is_none(),
+                "{names:?}"
+            );
         }
     }
 
@@ -2281,9 +2547,12 @@ mod tests {
         let plan = |address: &str| {
             let dynamic = serde_json::json!({"http": {
                 "routers": {"app": {"rule": "Host(`app.test`)", "service": "app",
-                                    "entryPoints": ["web"], "middlewares": ["sso"]}},
+                                    "entryPoints": ["web"], "middlewares": ["early", "sso"]}},
                 "services": {"app": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:8080"}]}}},
-                "middlewares": {"sso": {"forwardAuth": {"address": address,
+                // What the sign-in service writes is not written before it.
+                "middlewares": {"early": {"headers": {"customRequestHeaders":
+                                    {"remote-user": "x", "+Remote-User": "y"}}},
+                                "sso": {"forwardAuth": {"address": address,
                     "trustForwardHeader": true, "authResponseHeaders": ["Remote-User"]}}}
             }});
             let doc = serde_json::json!({"version": 1,
@@ -2305,6 +2574,7 @@ mod tests {
             serde_json::json!({"upstream": "import-forwardauth-sso", "path": "/api/authz/forward-auth",
                                "response_headers": ["Remote-User"]})
         );
+        assert!(r["middlewares"].get("request_headers").is_none(), "{r}");
         let config: ployrix_gateway_config::GatewayConfig =
             serde_json::from_value(p.document.clone()).expect("parses");
         config.validate().expect("valid");
@@ -2339,6 +2609,71 @@ mod tests {
         let report = format!("{:?}", imp.skipped);
         let p = super::super::build(&doc, imp, Some("t")).expect("plan");
         (p.document, report)
+    }
+
+    /// The gateway asks the sign-in service with the visitor's own headers.
+    #[test]
+    fn header_rules_before_a_sign_in_are_not_passed_over() {
+        let of = |before: Value| {
+            plan(serde_json::json!({
+                "routers": {"r": {"rule": "Host(`a.test`)", "service": "app", "entryPoints": ["web"],
+                                  "middlewares": ["h", "sso"]}},
+                "services": {"app": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}}},
+                "middlewares": {
+                    "h": {"headers": {"customRequestHeaders": before}},
+                    "sso": {"forwardAuth": {"address": "http://10.0.0.2:80/a",
+                                            "authResponseHeaders": ["Remote-User"]}}}}))
+        };
+        for (before, action) in [
+            // The sign-in service's own answer replaces it either way.
+            (serde_json::json!({"Remote-User": ""}), "forward"),
+            (serde_json::json!({"X-Api": "1"}), "respond"),
+            (serde_json::json!({"X-Skip-Auth": ""}), "respond"),
+        ] {
+            let (d, report) = of(before);
+            assert_eq!(d["routes"][0]["action"]["type"], action, "{d}");
+            let notes = report.matches("sign-in service sees what they write");
+            assert_eq!(notes.count(), usize::from(action == "respond"), "{report}");
+        }
+    }
+
+    #[test]
+    fn hosts_with_a_path_expression_keep_traefiks_order() {
+        let services = serde_json::json!({"app": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}}});
+        let router = |rule: &str, priority: i64| serde_json::json!({"rule": rule, "service": "app", "entryPoints": ["web"], "priority": priority});
+        let (d, _) = plan(serde_json::json!({"services": services, "routers": {
+            "all": router("Host(`a.test`) || Host(`b.test`)", 1),
+            "api": router("Host(`a.test`) && PathPrefix(`/api`)", 50),
+            "rx": router("Host(`a.test`) && PathRegexp(`/v[0-9]+$`)", 20),
+            "low": router("Host(`a.test`) && PathPrefix(`/other/long/path`)", 10),
+        }}));
+        let mut all: Vec<_> = d["routes"]
+            .as_array()
+            .expect("routes")
+            .iter()
+            .map(|r| {
+                (
+                    -r["priority"].as_i64().unwrap_or(0),
+                    r["hosts"][0].as_str().unwrap_or_default(),
+                    r["path_regex"]
+                        .as_str()
+                        .or(r["path_prefix"].as_str())
+                        .unwrap_or("/"),
+                )
+            })
+            .collect();
+        all.sort_unstable();
+        assert_eq!(
+            all,
+            [
+                (-4, "a.test", "/api"),
+                (-3, "a.test", "/v[0-9]+$"),
+                (-2, "a.test", "/other/long/path"),
+                (-1, "a.test", "/"),
+                (0, "b.test", "/"),
+            ],
+            "{d}"
+        );
     }
 
     /// Every way a guarded path could end up behind another, open router.
@@ -2380,7 +2715,7 @@ mod tests {
 
         // A rule that cannot be converted, with and without readable hosts.
         for rule in [
-            "Host(`a.test`) && PathRegexp(`^/admin`)",
+            "Host(`a.test`) && PathRegexp(`^/(admin|b\\sc)`)",
             "Host(`a.test`) && !Path(`/x`)",
             "HostRegexp(`.*`) && PathPrefix(`/admin`)",
             "PathPrefix(`/admin`)",
@@ -2393,12 +2728,17 @@ mod tests {
         // Another host stays open, and a router that guards nothing closes nothing.
         let (d, _) = run(serde_json::json!({
             "b": router("Host(`b.test`)", &[], 0),
-            "adm": router("Host(`a.test`) && PathRegexp(`^/admin`)", &["sso"], 0)}));
+            "adm": router("Host(`a.test`) && ClientIP(`10.0.0.0/8`)", &["sso"], 0)}));
         assert_eq!(open(&d), 1);
         let (d, _) = run(serde_json::json!({
             "a": router("Host(`a.test`)", &[], 0),
-            "z": router("Host(`a.test`) && PathRegexp(`^/z`)", &["gzip"], 0)}));
+            "z": router("Host(`a.test`) && ClientIP(`10.0.0.0/8`)", &["gzip"], 0)}));
         assert_eq!(open(&d), 1);
+        // An expression is converted, and stays before the broad router.
+        let (d, _) = run(serde_json::json!({
+            "site": router("Host(`a.test`)", &[], 0),
+            "adm": router("Host(`a.test`) && PathRegexp(`^/admin`)", &["sso"], 0)}));
+        assert_eq!((open(&d), guarded(&d)), (1, 1), "{d}");
         // The same rule twice, and a longer path below a higher priority.
         for rule in ["Host(`a.test`)", "Host(`a.test`) && PathPrefix(`/open`)"] {
             let (d, _) = run(serde_json::json!({
@@ -2448,7 +2788,8 @@ mod tests {
         assert!(
             d["routes"].as_array().is_some_and(|r| r
                 .iter()
-                .any(|r| { r["path_prefix"] == "/admin" && r["action"]["type"] == "respond" })),
+                // `/administrator` is refused with it.
+                .any(|r| r["path_regex"] == "^/admin" && r["action"]["type"] == "respond")),
             "{d}"
         );
         // Headers only a pattern names, and a path shortened before asking.

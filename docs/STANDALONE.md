@@ -3,7 +3,7 @@
 Ployrix Gateway is a reverse proxy, TLS terminator, ACME client and PHP/static host in one static binary. Ployrix drives it through its admin API; it runs just as well on its own from a JSON file. The configuration reference is [CONFIGURATION.md](CONFIGURATION.md); containers can also be routed by their Docker labels ([DOCKER.md](DOCKER.md)).
 
 ## What you get
-- `ployrix-gateway-linux-x86_64` and `ployrix-gateway-linux-aarch64`: static musl binaries with the default features (`acme`, `hosting`, `compression`, `cache`, `mimalloc`) and the Docker label provider (`docker`; `scripts/release.sh --features` changes the list, BUILDINFO records it). Kubernetes, OpenTelemetry, HTTP/3, the DNS propagation check and post-quantum TLS are build options (sizes in BENCHMARKS.md and the ADRs).
+- `ployrix-gateway-linux-x86_64` and `ployrix-gateway-linux-aarch64`: static musl binaries with the default features (`acme`, `post-quantum`, `hosting`, `compression`, `cache`, `geoip`, `api-gateway`, `mimalloc`) and the Docker label provider (`docker`; `scripts/release.sh --features` changes the list, BUILDINFO records it). Kubernetes, OpenTelemetry, HTTP/3 and the DNS propagation check are build options (sizes in BENCHMARKS.md and the ADRs).
 - `ployrix-gateway-admin-linux-<arch>` (the web admin panel, embedded) and `ployrix-gateway-installer-linux-<arch>` (interactive and unattended installer), same build, same signature. The admin SBOM also lists the npm packages in the panel bundle.
 - A CycloneDX SBOM per binary, the systemd unit, `BUILDINFO` (commit, toolchain image digest, flags), `manifest.json` signed with Ed25519, and `SHA256SUMS`.
 - An image built `FROM scratch` and a Kubernetes manifest (`deploy/kubernetes/`). Build the image with Docker alone, from the gateway's source folder:
@@ -30,10 +30,10 @@ To make the same folder yourself (`--bin-dir` takes binaries already built by `s
 ```bash
 (umask 077; openssl genpkey -algorithm ed25519 -out release-key.pem)
 scripts/release.sh --version 0.1.0-beta.2 --base-url https://downloads.example/gateway/0.1.0-beta.2 \
-  --key release-key.pem --out gateway-0.1.0-beta.2
+  --key release-key.pem --expect-public-key <base64> --out gateway-0.1.0-beta.2
 ```
 
-`--expect-public-key` refuses a key other than the one installers pin; a tree with uncommitted changes is refused unless `--allow-dirty` (a test release). The script ends by checking the folder with `verify-release.sh` and prints the public key to give installers (`--public-key`).
+`--expect-public-key` is the key installers pin (`openssl pkey -in release-key.pem -pubout -outform DER | tail -c 32 | base64` for a new one): a release with another key could be installed by nobody, so it is refused, and so is one that does not say the key. A tree with uncommitted changes is refused too. A test release (`--allow-dirty`) needs neither. The script ends by checking the folder with `verify-release.sh` and prints the public key to give installers (`--public-key`).
 
 ```bash
 scripts/verify-release.sh gateway-0.1.0-beta.2 --public-key <base64>   # a POSIX shell, OpenSSL 3 and coreutils only

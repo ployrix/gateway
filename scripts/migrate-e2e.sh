@@ -87,7 +87,7 @@ py() { python3 -I "$work/mig.py" "$@"; }
 
 # ----- the checker (requests, plan checks, comparisons) ----------------------
 cat >"$work/mig.py" <<'PY'
-import base64, gzip, http.client, json, os, socket, ssl, sys, time, zlib
+import base64, gzip, http.client, json, os, re, socket, ssl, sys, time, zlib
 
 WORK = os.environ["MIG_WORK"]
 
@@ -255,8 +255,6 @@ EXPECTED = {
         "host-spoof": "NGINX's default server redirects any Host to https://<that host>; the gateway has no route for an unknown host (404)",
     },
     "traefik": {
-        "open-redir-1": "Traefik merges the double slash before redirecting (https://app.mig.test/evil.example/); the gateway keeps the path as sent (https://app.mig.test//evil.example/): same host either way",
-        "open-redir-2": "the same on the www redirect: Traefik sends https://app.mig.test/evil.example/x, the gateway https://app.mig.test//evil.example/x",
         "auth-legacy": "an APR1 (MD5) basicAuth user is not converted (only bcrypt): the router answers 403 even with the right password",
     },
     "caddy": {
@@ -264,6 +262,9 @@ EXPECTED = {
         "host-spoof": "Caddy's HTTP to HTTPS redirect answers any Host on port 80 (https://evil.example/); the gateway has no route for an unknown host (404)",
     },
 }
+for differs in EXPECTED.values():
+    for rid in ("open-redir-1", "open-redir-2"):
+        differs[rid] = "the gateway refuses a path that starts with two slashes (400), which a browser reads as another host"
 
 def compare(source, proxy_file, gw_file):
     p, g = json.load(open(proxy_file)), json.load(open(gw_file))
@@ -344,9 +345,16 @@ def plan(source, text_file, out):
         json.dump(v, f, indent=1, sort_keys=True)
 
 def route(doc, host, prefix="/", listener=None):
+    # What a path prefix cannot say (/admin also covers /admin.php) is an
+    # expression that begins with the path.
+    def named(r):
+        x = r.get("path_regex")
+        if x is None or prefix == "/":
+            return x is None and r.get("path_prefix", "/") == prefix
+        return x.removeprefix("(?i)").startswith("^" + prefix) and re.search(x, prefix + "/x") is not None
     for r in doc.get("routes", []):
         if (r["id"].startswith("import-") and host in r.get("hosts", [])
-                and r.get("path_prefix", "/") == prefix
+                and named(r)
                 and (listener is None or listener in r.get("listeners", []))):
             return r
     return None

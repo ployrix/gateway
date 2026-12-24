@@ -1469,6 +1469,7 @@ mod kubernetes {
             state_dir,
             write_status,
             start_limit: k8s::START_LIMIT,
+            look_again: k8s::LOOK_AGAIN,
         };
         tokio::spawn(k8s::serve(client, settings, gw, RETRY));
         Ok(())

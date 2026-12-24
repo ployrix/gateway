@@ -27,6 +27,7 @@
     routesUsingCache,
     routesUsingCountries,
     SIZE_UNITS,
+    usingAsns,
     validateCache,
     validateCluster,
     validateGeoIp,
@@ -41,6 +42,7 @@
   import { SECURITY_PROFILE_TEXT, SECURITY_PROFILES, securityProfileOf, toSecurityHeaders, type SecurityProfile } from '../../lib/securityHeaders';
   import { hasErrors } from '../../lib/validation';
   import Blocked from './Blocked.svelte';
+  import BlocklistPanel from './BlocklistPanel.svelte';
 
   // Limits, the response cache and the cluster. Each block saves into the draft on its own;
   // an empty field means the gateway's default and is not written to the document.
@@ -96,16 +98,17 @@
   const le = $derived(limitsDirty ? limitErrors : {});
   const ce = $derived(cacheDirty ? cacheErrors : {});
   const ke = $derived(clusterDirty ? clusterErrors : {});
-  const geoipErrors = $derived(validateGeoIp(gf, { routesUsingCountries: routesUsingCountries(list(doc, 'routes')) }));
+  const geoipErrors = $derived(validateGeoIp(gf, { countries: routesUsingCountries(list(doc, 'routes')), asns: usingAsns(doc) }));
   const ge = $derived(geoipDirty ? geoipErrors : {});
 
-  // Automatic updates of the country database run in the panel's server, outside the draft: they are
+  // Automatic updates of the databases run in the panel's server, outside the draft: they are
   // saved at once, and an update changes the gateway's configuration on the server.
   const geo = new Loader<GeoipStatus>(() => api.geoipStatus());
   let geoBusy = $state<'' | 'toggle' | 'update'>('');
   onMount(() => void geo.run());
   const gs = $derived(geo.data);
   const gpath = $derived(pathField(gs, gf.database));
+  const apath = $derived(pathField(gs, gf.asn_database, 'asn_path'));
   const gerror = $derived(gs ? lastError(gs) : '');
   const attribution = $derived(attributionLink(gs));
 
@@ -325,7 +328,9 @@
       </form>
     </Panel>
 
-    <Panel title="Country database" description="The IP-to-country database that routes with a country filter (middlewares, Countries) look clients up in. MaxMind DB format: GeoLite2 Country, DB-IP Country Lite or IPinfo country.">
+    <BlocklistPanel section={section('blocklist')} asnDatabase={typeof geoip?.asn_database === 'string'} {canWrite} {owner} onsave={(v) => put('blocklist', v)} />
+
+    <Panel title="Country and network databases" description="Where the country and network filters look visitors up. MaxMind DB format: GeoLite2, DB-IP Lite or IPinfo.">
       <div class="flex flex-col gap-4">
         {#if gs?.available}
           <div class="flex flex-col gap-2" aria-label="Automatic updates">
@@ -333,7 +338,7 @@
               <input type="checkbox" checked={gs.enabled} disabled={!canWrite || geoBusy !== ''} onchange={(e) => void setAuto(e.currentTarget.checked)} />
               Update automatically every month (DB-IP Lite)
             </label>
-            <p class="text-xs text-muted">Source: {gs.source}. The panel fetches the new file when a month starts, checks it, and points the gateway at it through a normal configuration version. A failed download keeps the database in use.</p>
+            <p class="text-xs text-muted">Source: {gs.source}. The panel fetches the new files when a month starts, checks them, and points the gateway at them through a normal configuration version. A failed download keeps the databases in use.</p>
             <ul class="m-0 flex list-none flex-col gap-0.5 p-0 text-xs text-muted" aria-live="polite">
               {#each statusLines(gs) as line (line)}<li>{line}</li>{/each}
             </ul>
@@ -349,15 +354,22 @@
         {/if}
         <form class="flex flex-col gap-4" onsubmit={(e) => { e.preventDefault(); if (!hasErrors(geoipErrors)) put('geoip', nextGeoip); }} novalidate>
           <fieldset class="m-0 flex min-w-0 flex-col gap-4 border-0 p-0" disabled={!canWrite}>
-            <Field id="geo-db" label={gpath.readonly ? 'Database file (managed by automatic updates)' : 'Database file'} error={ge.database} hint={gpath.readonly ? 'Set by the panel at every update. Turn automatic updates off to use your own file.' : 'Absolute path of the .mmdb file on the gateway\u2019s host. Empty: no database.'}>
+            <Field id="geo-db" label={gpath.readonly ? 'Country database (managed by automatic updates)' : 'Country database'} error={ge.database} hint={gpath.readonly ? 'Set by the panel at every update. Turn automatic updates off to use your own file.' : 'Absolute path of the .mmdb file on the gateway\u2019s host. Empty: no database.'}>
               {#if gpath.readonly}
                 <input id="geo-db" class="input mono" value={gpath.value} readonly aria-readonly="true" />
               {:else}
                 <input id="geo-db" class="input mono" bind:value={gf.database} autocomplete="off" autocapitalize="off" spellcheck="false" aria-invalid={!!ge.database} placeholder="/var/lib/ployrix/GeoLite2-Country.mmdb" />
               {/if}
             </Field>
+            <Field id="asn-db" label={apath.readonly ? 'Network database (managed by automatic updates)' : 'Network database'} error={ge.asn_database} hint={apath.readonly ? 'Loaded only while a filter names an AS number.' : 'Absolute path of the .mmdb file with AS numbers. Loaded only while a filter names one.'}>
+              {#if apath.readonly}
+                <input id="asn-db" class="input mono" value={apath.value} readonly aria-readonly="true" />
+              {:else}
+                <input id="asn-db" class="input mono" bind:value={gf.asn_database} autocomplete="off" autocapitalize="off" spellcheck="false" aria-invalid={!!ge.asn_database} placeholder="/var/lib/ployrix/GeoLite2-ASN.mmdb" />
+              {/if}
+            </Field>
           </fieldset>
-          <p class="text-xs text-muted">The file is read again every time a configuration is applied, so replacing it and applying picks up the new data; a file that is not a readable country database refuses the apply. The gateway does not ship a database: GeoLite2 needs a free MaxMind account and licence, DB-IP Lite is CC BY 4.0 and needs an attribution link on your site. Country lookups are approximate.</p>
+          <p class="text-xs text-muted">The files are read again every time a configuration is applied, so replacing one and applying picks up the new data; a file that cannot be read or holds something else refuses the apply. The gateway does not ship a database: GeoLite2 needs a free MaxMind account and licence, DB-IP Lite is CC BY 4.0 and needs an attribution link on your site. Country lookups are approximate.</p>
           {#if attribution}
             <p class="text-xs text-muted">
               {#if attribution.url}<a class="link" href={attribution.url} target="_blank" rel="noopener noreferrer">{attribution.text}</a>{:else}{attribution.text}{/if}

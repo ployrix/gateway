@@ -60,6 +60,7 @@ async fn run(st: Shared, a: Actor, body: web::Json<Scan>) -> ApiResult<HttpRespo
         )])),
         ..Inputs::default()
     };
+    let admin_api = st.gateway.addr().to_string();
     let mut report = doctor::run(
         inputs,
         probe::Client::new(Default::default(), Default::default(), &[]),
@@ -67,14 +68,42 @@ async fn run(st: Shared, a: Actor, body: web::Json<Scan>) -> ApiResult<HttpRespo
         false,
     )
     .await;
+    if !a.is_owner() {
+        for source in &mut report.sources {
+            *source = without_places(source, &admin_api);
+        }
+    }
     for f in &mut report.findings {
         // Host topology is not part of the versioned document.
         if f.id == "CFG-006" {
             f.auto_fix = false;
         }
         f.changes.clear();
+        // Where the panel keeps its data and the gateway its files and its
+        // admin API is not for every account that can read.
+        if !a.is_owner() {
+            for text in [
+                &mut f.title,
+                &mut f.evidence,
+                &mut f.expected,
+                &mut f.explanation,
+                &mut f.fix,
+                &mut f.risk,
+            ] {
+                *text = without_places(text, &admin_api);
+            }
+            // The panel names a finding it can mend by this.
+            if !f.auto_fix {
+                f.subject = without_places(&f.subject, &admin_api);
+            }
+        }
     }
     Ok(HttpResponse::Ok().json(json!({"version":version,"domains":domains,"report":report})))
+}
+
+/// `text` without files of this machine and where the gateway's admin API is.
+fn without_places(text: &str, admin_api: &str) -> String {
+    super::hide_paths(&text.replace(admin_api, "(its address)")).into_owned()
 }
 
 #[derive(Deserialize)]
@@ -120,6 +149,7 @@ async fn change(st: Shared, a: Actor, s: Selection, commit: bool) -> ApiResult<H
     let doc: Value = serde_json::from_str(&text).map_err(|_| stale())?;
     let (plan, candidate) =
         doctor::remediation::prepare(&doc, &s.id, &s.subject).map_err(|e| ApiError::new(422, e))?;
+    let candidate = std::sync::Arc::new(candidate);
     guarded(&st, &a, &candidate).await?;
     let digest = preview_digest(&s, generation, &plan)?;
     if !commit {
@@ -128,7 +158,7 @@ async fn change(st: Shared, a: Actor, s: Selection, commit: bool) -> ApiResult<H
     if s.digest.as_ref() != Some(&digest) {
         return Err(stale());
     }
-    let document = serde_json::to_string_pretty(&candidate)
+    let document = serde_json::to_string_pretty(&*candidate)
         .map_err(|_| ApiError::new(500, "Cannot encode configuration."))?;
     let note = format!("Doctor {} from version {}", s.id, s.base);
     let version = versions::apply_at_locked(
@@ -157,6 +187,21 @@ fn preview_digest(s: &Selection, generation: u64, plan: &doctor::fix::Plan) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_are_left_out() {
+        for (text, left) in [
+            ("admin API 127.0.0.1:8081", "admin API (its address)"),
+            ("upstream u", "upstream u"),
+        ] {
+            assert_eq!(without_places(text, "127.0.0.1:8081"), left);
+        }
+        let disk = "panel state (/var/lib/ployrix/admin): 3 % free";
+        assert!(!without_places(disk, "unix:/run/x/admin.sock").contains("/var"));
+        let api = "admin API unix:/run/x/admin.sock";
+        assert!(!without_places(api, "unix:/run/x/admin.sock").contains("/run"));
+    }
+
     #[test]
     fn preview_is_bound_to_subject_version_generation_and_exact_diff() {
         let mut s: Selection =
@@ -238,6 +283,7 @@ async fn doctor_routes_enforce_scopes_before_gateway_access() {
             sites: None,
             root_socket: None,
             tcp: true,
+            own_ports: vec![],
             web: true,
         },
         assets: None,
@@ -247,6 +293,7 @@ async fn doctor_routes_enforce_scopes_before_gateway_access() {
         previews: Default::default(),
         geoip: crate::geoip::Updater::off(),
         resolver: Default::default(),
+        watching: Default::default(),
     }));
     let app = test::init_service(App::new().app_data(state).configure(routes)).await;
     for path in ["run", "preview", "apply"] {

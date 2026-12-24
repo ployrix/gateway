@@ -33,6 +33,10 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_json = { version = "1", default-features = false, features = ["std"] }
 # The per-route WAF policy and its validation (serde only, ADR G0009).
 ployrix-gateway-waf = { path = "../waf" }
+# `path_regex`: the tables tracing-subscriber's filter is built of, so no
+# further engine comes into the programs.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "dfa-build", "dfa-search"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 # JSON Schema of the document for editors (admin panel); off in the gateway.
 schemars = { version = "=1.2.3", optional = true }
 

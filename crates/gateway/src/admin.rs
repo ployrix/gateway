@@ -14,6 +14,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use ployrix_gateway_config::shared_usage as usage;
 use ployrix_gateway_config::{GatewayConfig, ModuleId};
 use std::convert::Infallible;
 use std::net::IpAddr;
@@ -332,13 +333,22 @@ async fn route(
             r
         }
         (&Method::GET, "/status") => json(StatusCode::OK, &gw.status().await),
+        (&Method::GET, "/blocklist") => json(
+            StatusCode::OK,
+            &serde_json::json!({"sources": gw.blocklist()}),
+        ),
         (&Method::GET, "/config") => json(StatusCode::OK, &*gw.snapshot().config),
         (&Method::PUT, "/config") => match gw.config_owner() {
             Some(owner) => json(StatusCode::CONFLICT, &error_body(owner)),
             None => put_config(req, &gw).await,
         },
+        (&Method::POST, usage::PATH) if !gw.module_enabled(ModuleId::Cluster) => {
+            module_disabled(ModuleId::Cluster)
+        }
+        (&Method::POST, usage::PATH) => shared_usage(req, gw).await,
         (&Method::GET, "/providers") => json(StatusCode::OK, &gw.provider_reports()),
         (&Method::POST, "/explain") => explain(req, &gw).await,
+        (&Method::POST, "/requests") => requests(req, &gw).await,
         (&Method::GET, "/modules") => json(StatusCode::OK, &gw.modules().await),
         (_, "/cache/purge" | "/cache/stats" | "/cache/paths")
             if !gw.module_enabled(ModuleId::HttpCache) =>
@@ -487,7 +497,9 @@ async fn route(
             | "/cache/stats"
             | "/cache/paths"
             | "/providers"
+            | usage::PATH
             | "/explain"
+            | "/requests"
             | "/modules"
             | "/api-gateway/consumers"
             | "/api-gateway/jwt-providers"
@@ -499,6 +511,44 @@ async fn route(
         _ => text(StatusCode::NOT_FOUND, "not found\n"),
     };
     Ok(resp)
+}
+
+/// `POST /shared-usage`: the panel tells what the other gateways it manages
+/// counted for rate limits and quotas, and is told what this one did (ADR
+/// G0020).
+async fn shared_usage(req: Request<Incoming>, gw: Arc<Gateway>) -> Response<Body> {
+    let bytes = match Limited::new(req.into_body(), usage::MAX_BYTES)
+        .collect()
+        .await
+    {
+        Ok(b) => b.to_bytes(),
+        Err(_) => {
+            return json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &error_body("message too large or unreadable"),
+            );
+        }
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        let ask: usage::Ask = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("line {}, column {}", e.line(), e.column()))?;
+        if ask.panel.is_empty() || ask.panel.len() > 64 {
+            return Err("panel: 1 to 64 characters".to_owned());
+        }
+        Ok(gw.exchange_usage(&ask))
+    })
+    .await;
+    match done {
+        Ok(Ok(answer)) => json(StatusCode::OK, &answer),
+        Ok(Err(e)) => json(
+            StatusCode::BAD_REQUEST,
+            &error_body(&format!("not a usage message ({e})")),
+        ),
+        Err(_) => json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &error_body("the counts could not be exchanged"),
+        ),
+    }
 }
 
 /// Header naming the generation (`GET /status`) the caller based its
@@ -623,6 +673,36 @@ async fn explain(req: Request<Incoming>, gw: &Gateway) -> Response<Body> {
     match crate::explain::explain(&gw.snapshot(), &q) {
         Ok(v) => json(StatusCode::OK, &v),
         Err(e) => json(StatusCode::BAD_REQUEST, &error_body(&e)),
+    }
+}
+
+/// `POST /requests`: the requests answered since the last question
+/// ([`crate::recent`]). Asking is what makes the gateway keep them.
+async fn requests(req: Request<Incoming>, gw: &Gateway) -> Response<Body> {
+    let bytes = match Limited::new(req.into_body(), MAX_EXPLAIN_BYTES)
+        .collect()
+        .await
+    {
+        Ok(b) => b.to_bytes(),
+        Err(_) => {
+            return json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &error_body("question too large or unreadable"),
+            );
+        }
+    };
+    let q: crate::recent::Question = match serde_json::from_slice(&bytes) {
+        Ok(q) => q,
+        Err(e) => return json(StatusCode::BAD_REQUEST, &error_body(&e.to_string())),
+    };
+    match gw.recent().look(&q) {
+        Ok(a) => json(StatusCode::OK, &a),
+        Err(e @ crate::recent::LookError::Question(_)) => {
+            json(StatusCode::BAD_REQUEST, &error_body(&e.to_string()))
+        }
+        Err(e @ crate::recent::LookError::Full) => {
+            json(StatusCode::TOO_MANY_REQUESTS, &error_body(&e.to_string()))
+        }
     }
 }
 

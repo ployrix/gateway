@@ -144,7 +144,10 @@ impl Provider {
             .await
             .map_err(|e| format!("API key file: {e}"))?;
         let (name, value) = match self.dialect() {
-            Dialect::OpenAi => (http::header::AUTHORIZATION, format!("Bearer {key}")),
+            Dialect::OpenAi => (
+                http::header::AUTHORIZATION,
+                format!("Bearer {}", key.as_str()),
+            ),
             Dialect::Anthropic => (HeaderName::from_static("x-api-key"), key.to_string()),
             Dialect::Gemini => (HeaderName::from_static("x-goog-api-key"), key.to_string()),
         };

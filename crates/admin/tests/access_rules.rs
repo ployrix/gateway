@@ -103,6 +103,7 @@ async fn start_full(
         sites: None,
         root_socket: None,
         tcp: true,
+        own_ports: vec![],
         web: true,
     };
     let state = Arc::new(State {
@@ -118,6 +119,7 @@ async fn start_full(
         previews: Default::default(),
         geoip: ployrix_gateway_admin::geoip::Updater::off(),
         resolver,
+        watching: Default::default(),
     });
     // The listener that chose the port is the one the server accepts on:
     // let go and bound again, another test's listener could be given it.
@@ -358,6 +360,7 @@ async fn start_behind_socket(tag: &str) -> (Env, PathBuf, PathBuf) {
         sites: None,
         root_socket: None,
         tcp: true,
+        own_ports: vec![],
         web: true,
     };
     let state = Arc::new(State {
@@ -373,6 +376,7 @@ async fn start_behind_socket(tag: &str) -> (Env, PathBuf, PathBuf) {
         previews: Default::default(),
         geoip: ployrix_gateway_admin::geoip::Updater::off(),
         resolver: Default::default(),
+        watching: Default::default(),
     });
     // The listener that chose the port is the one the server accepts on:
     // let go and bound again, another test's listener could be given it.

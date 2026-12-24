@@ -28,14 +28,15 @@ Paneli kendiniz başlatırsanız ve hiç hesap yoksa, panel veri klasöründe (v
 | Bölüm | Orada ne yaparsınız |
 |---|---|
 | Overview | Gateway'in durumunu ve sağlığını, bu panelden beslenen düğümleri görürsünüz ([Birden çok gateway](/tr/manage/nodes/)). |
-| Traffic | Rota başına canlı istekler. |
+| Traffic | Her rotanın saniyedeki istek sayısı ve bir isteğin hangi rotayı izleyeceği. |
+| Live requests | Cevaplandıkça istekler ve birinin neden reddedildiği ([Canlı istek izleme](/tr/operate/observability/#canlı-istek-izleme)). |
 | Cache | İsabet oranlarına bakar ve temizlersiniz. |
 | Doctor | Denetimleri çalıştırır ve gözden geçirilmiş bir düzeltmeyi uygularsınız ([Doctor](/tr/operate/doctor/)). |
 | Configuration | Rotalar, upstream'ler, listener'lar, sertifikalar, middleware kümeleri, alan adları, uygulama hazır ayarları, diğer vekil sunuculardan içe aktarma yardımcısı ve karşılaştırma ile geri almalı sürüm geçmişi. |
 | Containers | Docker sağlayıcısının okuduğu kapsayıcıları görür ve onlar için etiket yazarsınız. |
 | Static sites | Site sürümleri yükler ve bir rotanın hangisini sunacağını seçersiniz. |
 | Security | Hesaplar, API belirteçleri, oturumlar, denetim kaydı ve güvenlik duruşu (posture) denetimleri. |
-| Settings | Sekmeler: Email (SMTP), Backups, Modules, System (güncellemeler ve ülke veritabanı) ve My account. |
+| Settings | Sekmeler: Email (SMTP), Alerts ([Uyarılar](/tr/manage/alerts/)), Backups, Modules, System (güncellemeler ve ülke veritabanı) ve My account. |
 | API Gateway | Tüketiciler (consumer), analizler ve kimlik sağlayıcıları (modül açıkken). |
 | AI Gateway | Sağlayıcılar, modeller, fiyatlandırma, bütçeler, kullanım ve maliyet (önizleme: yalnızca `ai-gateway` özelliğiyle yapılan bir derlemede, yani beta derlemelerinde yok). |
 | Web application firewall | Genel bakış, politikalar, olaylar ve WAF uç noktası (modül açıkken). |
@@ -51,13 +52,15 @@ Her istek sunucuda hesabın rolüne göre denetlenir. Tarayıcıda bir düğmeyi
 | Rol | Yapabilecekleri |
 |---|---|
 | Viewer | Durumu, rotaları, sertifikaları ve yapılandırmayı okumak. |
-| Operator | Viewer'ın yapabildiği her şey; ayrıca rotaları, upstream'leri ve middleware'leri değiştirmek ve sertifikaları yönetmek. |
+| Operator | Viewer'ın yapabildiği her şey; ayrıca rotaları, upstream'leri ve middleware'leri değiştirmek, sertifikaları yönetmek ve canlı istekleri izlemek. |
 | Administrator | Operator'ün yapabildiği her şey; ayrıca hesapları, panel ayarlarını ve güvenlik ayarlarını yönetmek ve denetim kaydını okumak. Yedekler hariç. |
 | Owner | Yedekler ve diğer sahipleri yönetmek dahil her şey. |
 
 Bir Administrator yalnızca kendi rolünün altındaki rolleri yönetebilir; bu yüzden Administrator'lar birbirleri üzerinde işlem yapamaz. Kişilere işlerini yapmalarını sağlayan en düşük rolü verin.
 
 Bazı değişiklikler, bir rol yapılandırmayı yazabilse bile sahiplere ayrılmıştır. Bunlar makineye ya da diğer güven sınırlarına dokunanlardır: makine yolları ve sertifika dosyaları, soketler, aynı makinedeki target'lar, dışa giden uç noktalar ve sır dosyaları, bir listener'ın `trusted_proxies`, `trust_all_peers` ve `proxy_protocol` ayarları ve `cluster` eşleri.
+
+Panele gateway üzerinden ulaşılıyorsa, orada kimin cevap vereceğini belirleyen her şey de sahibindir: panelin rotaları, bağlı oldukları listener'lar ve aynı porttaki başka her listener ve host adının sertifikaları. Gateway, panelin host adını hiçbir portta başkasının her host için (`*`) olan rotasına vermez, çünkü tarayıcılar panelin çerezini host'un bütün portlarına gönderir: böyle bir istek 404 alır. Bir Operator yine de paneli ulaşılamaz hale getirebilir, örneğin adres engelleyerek. Sunucunun terminali ve SSH tüneli çalışmaya devam eder.
 
 ### Hesapları sunucudan yönetme
 
@@ -95,6 +98,7 @@ Belirteçleri panelde Security, API tokens altında oluşturun. Bir belirteç, s
 | `settings` | SMTP, panel ayarları, güvenlik ayarları. |
 | `backups` | Yedek oluşturmak ve geri yüklemek. |
 | `audit` | Denetim kaydını okumak. |
+| `requests` | İstekleri cevaplandıkça, ziyaretçi adresleriyle birlikte izlemek. |
 
 Bir belirtece yalnızca ihtiyaç duyduğu kapsamları ve bir bitiş tarihi verin. Belirteçler yalnızca özet (hash) olarak saklanır: belirteç bir kez gösterilir. Adım adım: [CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/).
 
@@ -129,7 +133,7 @@ WAF, statik siteler, seçicilerin listeleyebileceği klasörler ve ülke veritab
 
 ## Panelin kendi güvenlik denetimleri
 
-Security, Posture panelin denetimlerini listeler; örneğin `PNL-001` (panel HTTPS ile mi sunuluyor?), `ACC-001` (ikinci adımı olmayan hesaplar), `TOK-001` (30 gündür kullanılmayan yazma belirteçleri), `TOK-002` (süresi dolmak üzere olan belirteçler) ve `SGN-001` (çok sayıda başarısız giriş). Komut satırında `ployrix-gateway security posture` bunları yazdırır ve biri kritikse `7` ile çıkar. Users iznini gerektirir (belirteç için `users` kapsamı); yoksa komut `6` ile çıkar.
+Security, Posture panelin denetimlerini listeler; örneğin `PNL-001` (panel HTTPS ile mi sunuluyor?), `ACC-001` (ikinci adımı olmayan hesaplar), `PNL-005` (panelin alan adında uygulamalar da yanıt veriyor), `TOK-001` (30 gündür kullanılmayan yazma belirteçleri), `TOK-002` (süresi dolmak üzere olan belirteçler) ve `SGN-001` (çok sayıda başarısız giriş). Komut satırında `ployrix-gateway security posture` bunları yazdırır ve biri kritikse `7` ile çıkar. Users iznini gerektirir (belirteç için `users` kapsamı); yoksa komut `6` ile çıkar.
 
 ## Çalışmazsa
 

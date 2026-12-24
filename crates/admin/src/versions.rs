@@ -160,6 +160,19 @@ pub async fn apply_at_locked(
     apply_inner(store, gw, document, base, author, note, Some(generation)).await
 }
 
+/// [`GatewayConfig::from_json`], which takes seconds for the largest
+/// documents: not on a worker that answers everybody else's requests.
+pub async fn read(
+    document: &str,
+) -> std::result::Result<GatewayConfig, ployrix_gateway_config::ParseError> {
+    use serde::de::Error as _;
+    let custom = serde_json::Error::custom::<tokio::task::JoinError>;
+    let document = document.to_owned();
+    let read = move || GatewayConfig::from_json(document.as_bytes());
+    let read = tokio::task::spawn_blocking(read).await;
+    read.unwrap_or_else(|e| Err(ployrix_gateway_config::ParseError::Json(custom(e))))
+}
+
 async fn apply_inner(
     store: &Store,
     gw: &GatewayApi,
@@ -169,8 +182,7 @@ async fn apply_inner(
     note: &str,
     pinned: Option<u64>,
 ) -> std::result::Result<i64, ApplyError> {
-    let mut cfg = GatewayConfig::from_json(document.as_bytes())
-        .map_err(|e| ApplyError::Invalid(e.to_string()))?;
+    let mut cfg = (read(document).await).map_err(|e| ApplyError::Invalid(e.to_string()))?;
     let current = store.current_version().await?;
     let stale = match pinned {
         Some(g) if current == base => generation(gw).await? != g,
@@ -223,11 +235,7 @@ async fn apply_inner(
     if let Some(sites) = store.sites()
         && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&body)
     {
-        for (site, id) in sites.needed_releases(&doc) {
-            if let Err(e) = sites.manifest(&site, &id).await {
-                tracing::warn!(site, id, error = %e, "no content manifest for a served release");
-            }
-        }
+        sites.make_manifests(sites.needed_releases(&doc)).await;
     }
     // The WAF learns the new routes before the gateway sends them (ADR
     // G0009); a WAF that refuses its configuration stops the apply.
@@ -239,7 +247,7 @@ async fn apply_inner(
     let outcome = match prepared {
         Err(e @ crate::waf::LoadError::Stale(_)) => Err(ApplyError::WafStale(e.to_string())),
         Err(e) => Err(ApplyError::Waf(e.to_string())),
-        Ok(()) => match &push(gw, body.clone(), pinned, id).await {
+        Ok(()) => match &push(gw, body, pinned, id).await {
             // A 409 is either a newer generation (someone applied) or a
             // gateway that refuses every apply; the generation tells which.
             Ok((a, expected)) if a.status == http::StatusCode::CONFLICT => {
@@ -253,7 +261,12 @@ async fn apply_inner(
                 }
             }
             Ok((a, _)) if a.status.is_success() => Ok(()),
-            Ok((a, _)) => Err(ApplyError::Refused(refusal(&a.json(), || a.text()))),
+            Ok((a, _)) => {
+                let why = refusal(&a.json(), || a.text());
+                let doc = serde_json::from_str(document).unwrap_or_default();
+                let why = crate::guard::without_secret_paths(why, &doc);
+                Err(ApplyError::Refused(why))
+            }
             Err(e) => Err(ApplyError::Gateway(e.clone())),
         },
     };
@@ -276,7 +289,9 @@ async fn apply_inner(
     // it is recorded, one at a time, under the same lock (ADR G0010); a
     // crash midway leaves drift, which the reconcile repairs.
     let nodes = if outcome.is_ok() {
-        crate::nodes::roll(store, &crate::nodes::Want::new(body.clone(), id)).await
+        let want =
+            crate::nodes::Want::of(&cfg, id).map_err(|e| ApplyError::Invalid(e.to_string()))?;
+        crate::nodes::roll(store, &want).await
     } else {
         Vec::new()
     };
@@ -337,8 +352,7 @@ pub async fn dry_run(
     gw: &GatewayApi,
     document: &str,
 ) -> std::result::Result<DryRun, ApplyError> {
-    let cfg = GatewayConfig::from_json(document.as_bytes())
-        .map_err(|e| ApplyError::Invalid(e.to_string()))?;
+    let cfg = (read(document).await).map_err(|e| ApplyError::Invalid(e.to_string()))?;
     let mut out = DryRun {
         not_checked: vec!["gateway_activation"],
         warnings: Vec::new(),
@@ -347,10 +361,17 @@ pub async fn dry_run(
         && let Ok(doc) = serde_json::to_value(&cfg)
     {
         for (site, id) in sites.needed_releases(&doc) {
-            if let Err(e) = sites.check_manifest(&site, &id).await {
-                out.warnings.push(format!(
+            match sites.check_manifest(&site, &id).await {
+                Ok(()) => {}
+                // An upload is being unpacked; everybody who changes the
+                // configuration waits for this.
+                Err(crate::sites::SiteError::Conflict(_)) => {
+                    out.not_checked.push("content_manifests");
+                    break;
+                }
+                Err(e) => out.warnings.push(format!(
                     "release {site}/{id} cannot get a content manifest: {e}"
-                ));
+                )),
             }
         }
     }
@@ -370,10 +391,15 @@ pub async fn dry_run(
 
 /// Refuse to write without an authoritative generation.
 pub async fn generation(gw: &GatewayApi) -> std::result::Result<u64, ApplyError> {
+    #[derive(serde::Deserialize)]
+    struct Status {
+        generation: u64,
+    }
     let status = gw.get("/status").await.map_err(ApplyError::Gateway)?;
-    status.json()["generation"]
-        .as_u64()
+    status
+        .read::<Status>()
         .filter(|_| status.status.is_success())
+        .map(|s| s.generation)
         .ok_or_else(|| ApplyError::Gateway("could not read the gateway generation".into()))
 }
 
@@ -400,6 +426,26 @@ async fn push(
         .call_with(http::Method::PUT, "/config", Some(body), &headers)
         .await?;
     Ok((a, expected))
+}
+
+/// A current version stored by a release that did not refuse values written
+/// by position (`guard::check_shape`): its number and where. The rules for
+/// non-owners did not see such a value, so an owner should look at it.
+pub async fn stored_by_position(
+    store: &Store,
+) -> crate::store::Result<Option<(i64, String, String)>> {
+    let Some(id) = store.current_version().await? else {
+        return Ok(None);
+    };
+    let author: String = sqlx::query_scalar("SELECT author FROM config_versions WHERE id = ?")
+        .bind(id)
+        .fetch_one(&store.pool)
+        .await?;
+    let doc = store.version_document(id).await?;
+    Ok(doc
+        .and_then(|d| serde_json::from_str(&d).ok())
+        .and_then(|d| crate::guard::check_shape(&d).err())
+        .map(|m| (id, author, m)))
 }
 
 /// The gateway's running document, recorded as a version when the history

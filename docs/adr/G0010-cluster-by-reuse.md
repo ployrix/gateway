@@ -42,7 +42,7 @@ Option 4.
 
 - No new consensus code, store or dependency in the gateway binary; standalone single-node installs are unchanged.
 - Drift is visible as a revision mismatch per node; rolling updates are a control-plane loop (apply to one node, check `/status` and `/readyz`, continue), in Ployrix or in the admin process.
-- Cluster-wide rate limiting has no shared state under this decision; local limits stay. If built, it is an optional backend (fail open, fail closed or local fallback chosen per policy), documented with its accuracy limits.
+- *(Since ADR-G0020: rate limits and quotas are counted over all gateways of a panel, through the panel.)* Cluster-wide rate limiting has no shared state under this decision; local limits stay. If built, it is an optional backend (fail open, fail closed or local fallback chosen per policy), documented with its accuracy limits.
 - Standalone multi-node waits for the admin process's node list; until then several standalone nodes are fed by an operator's tooling through the admin API, as today.
 
 ## Security notes

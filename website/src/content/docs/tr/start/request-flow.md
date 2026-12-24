@@ -86,13 +86,15 @@ Hiçbir rota uymazsa ziyaretçi gateway'in yerleşik sayfasıyla `404` alır. Ga
 
 ## 5. Middleware'ler: denetimler ve değişiklikler
 
+Önce, varsa, [engelleme listesine](/tr/configure/security/#ziyaretçileri-her-yerde-engelleme) bakılır: listedeki bir istemci her rotada `403` alır.
+
 Rotanın middleware'leri sabit bir sırayla çalışır. İsteği reddeden bir denetim isteği burada bitirir ve arka uç onu hiç görmez.
 
 | Aşama | Ne çalışır | Tipik ret |
 |---|---|---|
 | Bağlantı | Başlık ve gövde sınırları, yalnızca güvenilen vekillerden gelen `X-Forwarded-*`. | `431`, `413`, `408` |
-| Erişim | `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, yönlendirme |
-| Kimlik doğrulama | `client_certificate`, sonra `basic_auth`, sonra `api_key`, `jwt`, `introspection`, `oidc`'den biri; ya da tek başına `forward_auth` | `403` ya da `401`, giriş sayfasına yönlendirme |
+| Erişim | `ip_denylist`, `ip_allowlist`, `countries`, `asn`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, yönlendirme |
+| Kimlik doğrulama | `client_certificate`, sonra `basic_auth`, sonra `api_key`, `jwt`, `introspection`, `oidc`, `ldap`'tan biri; ya da tek başına `forward_auth` | `403` ya da `401`, giriş sayfasına yönlendirme |
 | Yetkilendirme | Kapsamlar, kotalar, tüketiciye göre hız sınırları | `403`, `429` |
 | Sınırlar | Rotanın ve tenant'ın eşzamanlı istek sınırları | `503` |
 | Önbellek | Cevap önbellekte aranır. İsabet olursa yolculuk burada biter. | |

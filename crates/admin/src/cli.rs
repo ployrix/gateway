@@ -8,7 +8,7 @@
 //! Output is plain text, or JSON with `--json`. Exit statuses are stable
 //! (see [`exit`]) so scripts and GitOps pipelines can rely on them.
 
-use crate::client::{Client, ClientError, Target, sanitize};
+use crate::client::{Client, ClientError, Target, json_line, json_shown, sanitize};
 use http::Method;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -122,6 +122,8 @@ Management commands (over the management API, with an API token):
                                           Caddy as JSON); lists what was not converted
   security posture                        the panel's own security posture (accounts,
                                           tokens, sign-ins); exit 7 when something is critical
+  alert list                              problems the panel found, open ones first; exit 7
+                                          when a critical one is open
   security audit [--limit <n>]            the audit log, newest first (default 100, up to 500)
   security users                          the panel's accounts (role, second factor, state)
   security tokens                         API tokens: owner, scopes, expiry, last use
@@ -137,6 +139,12 @@ Management commands (over the management API, with an API token):
                                           by class, p50 and p95 latency
   traffic rates [--interval <s>]          requests and 5xx per second per route, from two
                                           readings <s> seconds apart (default 5)
+  traffic requests [--node <name>] [--route <id> | --unmatched] [--host <part>]
+                   [--path <part>] [--client <ip or network>] [--method <m>]
+                   [--status 404|5xx] [--slow <ms>] [--refused] [--limit <n>]
+                                          requests as they are answered, until Ctrl-C or
+                                          <n> of them; with the reason of every refusal
+                                          (scope `requests`; --json: one object per line)
   container labels <host>… [--port <n>] [--path <prefix>] [--strip-path]
                    [--tls auto|acme|file|off] [--network <name>] [--compress]
                    [--cache none|static|wordpress] [--format labels|compose|docker-run]
@@ -152,7 +160,8 @@ Options:
 
 Exit status: 0 ok, 1 error, 2 usage, 3 invalid configuration, 4 conflict
 (stale version), 5 drift found by `config diff`, 6 permission denied,
-7 a critical finding from `security posture` or `diagnostics run`.";
+7 a critical finding from `security posture`, `diagnostics run` or
+`alert list`.";
 
 /// Commands this module handles (dispatched before the panel's parser).
 pub const COMMANDS: &[&str] = &[
@@ -175,6 +184,7 @@ pub const COMMANDS: &[&str] = &[
     "upstream",
     "topology",
     "settings",
+    "alert",
 ];
 
 #[derive(Debug, Default)]
@@ -197,6 +207,14 @@ struct Opts {
     canonical: Option<String>,
     no_https: bool,
     status: Option<u16>,
+    /// `--status 5xx` (`traffic requests`).
+    status_class: Option<String>,
+    node: Option<String>,
+    route: Option<String>,
+    client: Option<String>,
+    slow: Option<u32>,
+    refused: bool,
+    unmatched: bool,
     upstream: Option<String>,
     target: Option<String>,
     root: Option<String>,
@@ -278,12 +296,21 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--canonical" => o.canonical = Some(val("--canonical")?),
             "--no-https" => o.no_https = true,
             "--status" => {
-                o.status = Some(
-                    val("--status")?
-                        .parse()
-                        .map_err(|_| "--status: 301, 302, 307 or 308".to_owned())?,
-                )
+                let v = val("--status")?;
+                match v.parse() {
+                    Ok(n) => o.status = Some(n),
+                    Err(_) if v.len() == 3 && v.as_bytes()[1..].eq_ignore_ascii_case(b"xx") => {
+                        o.status_class = Some(v);
+                    }
+                    Err(_) => return Err("--status: a status, such as 301 or 404".to_owned()),
+                }
             }
+            "--node" => o.node = Some(val("--node")?),
+            "--route" => o.route = Some(val("--route")?),
+            "--client" => o.client = Some(val("--client")?),
+            "--slow" => o.slow = Some(number(&val(a)?, a)?),
+            "--refused" => o.refused = true,
+            "--unmatched" => o.unmatched = true,
             "--upstream" => o.upstream = Some(val("--upstream")?),
             "--target" => o.target = Some(val("--target")?),
             "--root" => o.root = Some(val("--root")?),
@@ -408,7 +435,10 @@ pub fn main(args: &[String]) -> u8 {
         Ok(code) => code,
         Err(Failure(code, msg)) => {
             if json {
-                println!("{}", json!({"ok": false, "error": msg, "exit": code}));
+                println!(
+                    "{}",
+                    json_line(&json!({"ok": false, "error": msg, "exit": code}))
+                );
             } else {
                 eprintln!("error: {msg}");
             }
@@ -503,10 +533,12 @@ async fn run(o: Opts) -> Result<u8, Failure> {
         ["security", "tokens"] => views::tokens(&c, &o).await,
         ["security", "posture"] => posture(&c, &o).await,
         ["security", "audit"] => audit(&c, &o).await,
+        ["alert", "list"] => alerts(&c, &o).await,
         ["diagnostics", "run"] => diagnostics(&c, &o).await,
         ["diagnostics", "fix", check, subject] => diagnostics_fix(&c, &o, check, subject).await,
         ["traffic", "routes"] => traffic_routes(&c, &o).await,
         ["traffic", "rates"] => traffic_rates(&c, &o).await,
+        ["traffic", "requests"] => traffic_requests(&c, &o).await,
         ["container", "labels", hosts @ ..] if !hosts.is_empty() => {
             container_labels(&c, &o, hosts).await
         }
@@ -596,7 +628,7 @@ async fn run(o: Opts) -> Result<u8, Failure> {
                 )
                 .await?;
             if o.json {
-                println!("{r}");
+                println!("{}", json_line(&r));
             } else {
                 println!("saved middleware set {set}");
             }
@@ -646,7 +678,7 @@ async fn run(o: Opts) -> Result<u8, Failure> {
                 .ok(Method::POST, "/api/v1/certificates/prune", Some(&json!({})))
                 .await?;
             if o.json {
-                println!("{v}");
+                println!("{}", json_line(&v));
             } else {
                 println!(
                     "removed {} unused imported pair(s) and {} interrupted import(s); kept {}",
@@ -732,7 +764,7 @@ fn validation_text(r: &Value) -> String {
 async fn status(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let s = c.ok(Method::GET, "/api/v1/gateway/status", None).await?;
     if o.json {
-        println!("{s}");
+        println!("{}", json_line(&s));
         return Ok(exit::OK);
     }
     let mut out = String::new();
@@ -758,7 +790,10 @@ async fn validate(c: &Client, o: &Opts, file: &Path) -> Result<u8, Failure> {
     let doc = read_doc(file)?;
     let err = server_validate(c, &doc).await?;
     if o.json {
-        println!("{}", json!({"valid": err.is_none(), "error": err}));
+        println!(
+            "{}",
+            json_line(&json!({"valid": err.is_none(), "error": err}))
+        );
     } else if let Some(e) = &err {
         eprintln!("{}: invalid: {e}", file.display());
     } else {
@@ -788,6 +823,9 @@ fn domain_request(o: &Opts, name: &str) -> Result<Value, Failure> {
     let canonical = o.canonical.as_deref().unwrap_or("www");
     if !matches!(canonical, "www" | "apex" | "none") {
         return Err(usage("--canonical: www, apex or none"));
+    }
+    if o.status_class.is_some() {
+        return Err(usage("--status: 301, 302, 307 or 308"));
     }
     let mut r = json!({"domain": name, "canonical": canonical, "https": !o.no_https,
                        "redirect_status": o.status.unwrap_or(308)});
@@ -1051,7 +1089,7 @@ async fn export(c: &Client, o: &Opts) -> Result<u8, Failure> {
     text.push('\n');
     match &o.output {
         Some(p) => write_new(p, text.as_bytes())?,
-        None => print!("{text}"),
+        None => print!("{}", json_shown(&text)),
     }
     Ok(exit::OK)
 }
@@ -1095,7 +1133,7 @@ fn write_new(p: &Path, bytes: &[u8]) -> Result<(), Failure> {
 async fn history(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let r = c.ok(Method::GET, "/api/v1/config/versions", None).await?;
     if o.json {
-        println!("{r}");
+        println!("{}", json_line(&r));
         return Ok(exit::OK);
     }
     let current = r["current"].as_i64();
@@ -1261,7 +1299,10 @@ async fn rollback(c: &Client, o: &Opts, version: i64) -> Result<u8, Failure> {
         )
         .await?;
     if o.json {
-        println!("{}", json!({"ok": true, "version": r["version"]}));
+        println!(
+            "{}",
+            json_line(&json!({"ok": true, "version": r["version"]}))
+        );
     } else {
         println!(
             "rolled back to version {version} as new version {}",
@@ -1275,7 +1316,7 @@ async fn routes(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let (_, doc) = current(c).await?;
     let list: Vec<Value> = doc["routes"].as_array().cloned().unwrap_or_default();
     if o.json {
-        println!("{}", Value::Array(list));
+        println!("{}", json_line(&Value::Array(list)));
         return Ok(exit::OK);
     }
     println!("{:<24} {:<36} {:<16} ACTION", "ID", "HOSTS", "PATH");
@@ -1313,7 +1354,7 @@ async fn routes(c: &Client, o: &Opts) -> Result<u8, Failure> {
 async fn certificates(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let inv = c.ok(Method::GET, "/api/v1/certificates", None).await?;
     if o.json {
-        println!("{inv}");
+        println!("{}", json_line(&inv));
         return Ok(exit::OK);
     }
     let now = std::time::SystemTime::now()
@@ -1373,7 +1414,7 @@ async fn node_list(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let v = c.ok(Method::GET, "/api/v1/nodes", None).await?;
     let nodes = v["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
     } else if nodes.is_empty() {
         println!("no further nodes (add one on the panel's host: node add)");
     } else {
@@ -1391,8 +1432,16 @@ async fn node_list(c: &Client, o: &Opts) -> Result<u8, Failure> {
                     sanitize(n["error"].as_str().unwrap_or(""))
                 )
             };
+            let limits = if n["limits"]["shared"] == false {
+                format!(
+                    "; limits counted on its own: {}",
+                    sanitize(n["limits"]["problem"].as_str().unwrap_or(""))
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "{:<20} {:<28} {}{}",
+                "{:<20} {:<28} {}{}{limits}",
                 sanitize(n["name"].as_str().unwrap_or("")),
                 sanitize(n["address"].as_str().unwrap_or("")),
                 state,
@@ -1451,7 +1500,7 @@ async fn node_sync(c: &Client, o: &Opts) -> Result<u8, Failure> {
         .await?;
     let steps = v["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
     } else {
         for s in steps {
             println!(
@@ -1475,7 +1524,7 @@ async fn node_sync(c: &Client, o: &Opts) -> Result<u8, Failure> {
 async fn posture(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let v = c.ok(Method::GET, "/api/v1/security/posture", None).await?;
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
     } else {
         for ch in v["checks"].as_array().into_iter().flatten() {
             println!(
@@ -1513,7 +1562,7 @@ async fn explain(c: &Client, o: &Opts, host: &str, path: &str) -> Result<u8, Fai
     let req = explain_request(o, host, path)?;
     let v = c.ok(Method::POST, "/api/v1/inspect", Some(&req)).await?;
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
         return Ok(exit::OK);
     }
     println!(
@@ -1567,10 +1616,10 @@ async fn explain(c: &Client, o: &Opts, host: &str, path: &str) -> Result<u8, Fai
                 "      not {}: prefix {}{}{}{}{}, priority {}",
                 sanitize(r["id"].as_str().unwrap_or("")),
                 sanitize(r["path_prefix"].as_str().unwrap_or("/")),
-                if r["path_exact"] == true {
-                    " (exact)"
-                } else {
-                    ""
+                match r["path_regex"].as_str() {
+                    Some(x) => format!(" matching {}", sanitize(x)),
+                    None if r["path_exact"] == true => " (exact)".to_owned(),
+                    None => String::new(),
                 },
                 match r["methods"].as_array() {
                     Some(m) if !m.is_empty() => format!(
@@ -1615,7 +1664,7 @@ fn set_name(s: &str) -> Result<&str, Failure> {
 async fn middleware_sets(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let d = c.ok(Method::GET, "/api/v1/middleware-sets", None).await?;
     if o.json {
-        println!("{d}");
+        println!("{}", json_line(&d));
         return Ok(exit::OK);
     }
     println!("{:<24} {:<48} USED BY", "SET", "MIDDLEWARES");
@@ -1646,7 +1695,7 @@ async fn middleware_sets(c: &Client, o: &Opts) -> Result<u8, Failure> {
 async fn containers(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let d = c.ok(Method::GET, "/api/v1/containers", None).await?;
     if o.json {
-        println!("{d}");
+        println!("{}", json_line(&d));
         return Ok(exit::OK);
     }
     if d["enabled"] != true {
@@ -1707,7 +1756,7 @@ async fn renew(c: &Client, o: &Opts, name: &str) -> Result<u8, Failure> {
     )
     .await?;
     if o.json {
-        println!("{}", json!({"ok": true, "queued": name}));
+        println!("{}", json_line(&json!({"ok": true, "queued": name})));
     } else {
         println!(
             "renewal of {} queued; `certificate list` shows the result",
@@ -1831,7 +1880,7 @@ async fn site_list(c: &Client, o: &Opts) -> Result<u8, Failure> {
         }
     }
     if o.json {
-        println!("{}", Value::Array(out));
+        println!("{}", json_line(&Value::Array(out)));
         return Ok(exit::OK);
     }
     if out.is_empty() {
@@ -1887,7 +1936,7 @@ async fn site_upload(c: &Client, o: &Opts, site: &str, archive: &Path) -> Result
         return Err(Failure(code, format!("site upload: {}", sanitize(msg))));
     }
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
     } else {
         println!(
             "release {} of {}: {} file(s), {} bytes{}; serve it with: site serve {} {} <route>",
@@ -2023,7 +2072,7 @@ async fn site_delete(
     };
     c.ok(Method::DELETE, &path, None).await?;
     if o.json {
-        println!("{}", json!({"ok": true}));
+        println!("{}", json_line(&json!({"ok": true})));
     } else {
         match release {
             Some(r) => println!("deleted release {} of {}", sanitize(r), sanitize(site)),
@@ -2077,7 +2126,7 @@ async fn purge(c: &Client, o: &Opts) -> Result<u8, Failure> {
         .ok(Method::POST, "/api/v1/cache/purge", Some(&body))
         .await?;
     if o.json {
-        println!("{r}");
+        println!("{}", json_line(&r));
     } else {
         println!("purge requested: {}", plain(&r));
     }
@@ -2110,13 +2159,57 @@ fn utc(t: i64) -> String {
 }
 
 /// `security audit`: the audit log, newest first.
+/// `alert list`: what is wrong now, then what was.
+async fn alerts(c: &Client, o: &Opts) -> Result<u8, Failure> {
+    let v = c.ok(Method::GET, "/api/v1/alerts", None).await?;
+    let open = v["open"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let critical = open.iter().any(|a| a["critical"] == true);
+    let code = if critical { exit::CRITICAL } else { exit::OK };
+    if o.json {
+        println!("{}", json_line(&v));
+        return Ok(code);
+    }
+    if open.is_empty() {
+        println!("No open alerts.");
+    }
+    let when = |t: &Value| t.as_i64().map_or_else(|| "-".into(), utc);
+    for a in open {
+        println!(
+            "{:<8} since {:<17} {}\n{:<8} {}",
+            if a["critical"] == true {
+                "critical"
+            } else {
+                "warning"
+            },
+            when(&a["opened_at"]),
+            plain(&a["title"]),
+            "",
+            plain(&a["detail"]),
+        );
+    }
+    for a in v["ended"].as_array().into_iter().flatten().take(20) {
+        println!(
+            "{:<8} until {:<17} {}",
+            "solved",
+            when(&a["ended_at"]),
+            plain(&a["title"])
+        );
+    }
+    if v["enabled"] != true {
+        println!("Alerts are switched off in the panel (Settings, Alerts).");
+    } else if v["told"] != true {
+        println!("Nobody is told: set up email or a webhook in the panel (Settings).");
+    }
+    Ok(code)
+}
+
 async fn audit(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let limit = o.limit.unwrap_or(100);
     let v = c
         .ok(Method::GET, &format!("/api/v1/audit?limit={limit}"), None)
         .await?;
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
         return Ok(exit::OK);
     }
     println!(
@@ -2161,7 +2254,7 @@ async fn diagnostics(c: &Client, o: &Opts) -> Result<u8, Failure> {
         .collect();
     let critical = findings.iter().any(|f| f["severity"] == "critical");
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
     } else {
         let mut shown: Vec<&&Value> = findings
             .iter()
@@ -2217,7 +2310,7 @@ async fn diagnostics_fix(c: &Client, o: &Opts, check: &str, subject: &str) -> Re
     let plan = &p["plan"];
     if !o.json || !o.yes || o.dry_run {
         if o.json {
-            println!("{p}");
+            println!("{}", json_line(&p));
         } else {
             println!("{check} on {} (version {base}):", sanitize(subject));
             for e in plan["edits"].as_array().into_iter().flatten() {
@@ -2249,7 +2342,7 @@ async fn diagnostics_fix(c: &Client, o: &Opts, check: &str, subject: &str) -> Re
         .ok(Method::POST, "/api/v1/doctor/apply", Some(&body))
         .await?;
     if o.json {
-        println!("{r}");
+        println!("{}", json_line(&r));
     } else {
         println!("applied as version {}", plain(&r["version"]));
     }
@@ -2264,7 +2357,7 @@ fn count(v: &Value, class: &str) -> u64 {
 async fn traffic_routes(c: &Client, o: &Opts) -> Result<u8, Failure> {
     let v = c.ok(Method::GET, "/api/v1/traffic/routes", None).await?;
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
         return Ok(exit::OK);
     }
     println!(
@@ -2337,7 +2430,10 @@ async fn traffic_rates(c: &Client, o: &Opts) -> Result<u8, Failure> {
             .iter()
             .map(|(n, rps, fps)| json!({"route": n, "requests_per_second": rps, "errors_5xx_per_second": fps}))
             .collect();
-        println!("{}", json!({"interval_seconds": wait, "routes": list}));
+        println!(
+            "{}",
+            json_line(&json!({"interval_seconds": wait, "routes": list}))
+        );
         return Ok(exit::OK);
     }
     println!("{:<28} {:>10} {:>10}", "ROUTE", "REQ/S", "5XX/S");
@@ -2345,6 +2441,96 @@ async fn traffic_rates(c: &Client, o: &Opts) -> Result<u8, Failure> {
         println!("{n:<28} {rps:>10.2} {fps:>10.2}");
     }
     Ok(exit::OK)
+}
+
+/// The question of `traffic requests`, before anything was answered.
+fn requests_question(o: &Opts) -> Value {
+    let mut filter = serde_json::Map::new();
+    let status = o
+        .status_class
+        .clone()
+        .or_else(|| o.status.map(|s| s.to_string()));
+    for (name, v) in [
+        ("route", &o.route),
+        ("host", &o.host),
+        ("path", &o.path),
+        ("client", &o.client),
+        ("method", &o.method),
+        ("status", &status),
+    ] {
+        if let Some(v) = v {
+            filter.insert(name.into(), json!(v));
+        }
+    }
+    if let Some(ms) = o.slow {
+        filter.insert("min_ms".into(), json!(ms));
+    }
+    for (name, on) in [("refused", o.refused), ("unmatched", o.unmatched)] {
+        if on {
+            filter.insert(name.into(), json!(true));
+        }
+    }
+    json!({"node": o.node, "filter": filter})
+}
+
+/// One request in a line: when, status, how long, from whom, what, where
+/// to, and why the gateway refused it.
+fn request_line(r: &Value) -> String {
+    let secs = r["at_ms"].as_u64().unwrap_or(0) / 1000 % 86_400;
+    let went = match (r["reason"].as_str(), r["upstream"].as_str()) {
+        (Some(why), _) => format!("refused: {}", sanitize(why)),
+        (None, Some(_)) => format!("{} -> {}", plain(&r["upstream"]), plain(&r["target"])),
+        (None, None) => "answered by the gateway".into(),
+    };
+    let cache = r["cache"]
+        .as_str()
+        .map_or_else(String::new, |c| format!(" [cache {}]", sanitize(c)));
+    format!(
+        "{:02}:{:02}:{:02} {:>3} {:>8} {:<15} {} {}{}  ({}; {went}){cache}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60,
+        r["status"].as_u64().unwrap_or(0),
+        format!("{:.1}ms", r["ms"].as_f64().unwrap_or(0.0)),
+        plain(&r["client"]),
+        plain(&r["method"]),
+        plain(&r["host"]),
+        plain(&r["path"]),
+        r["route"]
+            .as_str()
+            .map_or_else(|| crate::traffic::NO_ROUTE.to_owned(), sanitize),
+    )
+}
+
+/// `traffic requests`: asks every two seconds, which keeps the gateway
+/// keeping them, until Ctrl-C or `--limit`.
+async fn traffic_requests(c: &Client, o: &Opts) -> Result<u8, Failure> {
+    let mut q = requests_question(o);
+    let mut left = o.limit.map(u64::from);
+    if !o.json {
+        eprintln!("Watching (times in UTC). Ctrl-C ends it.");
+    }
+    loop {
+        let v = c.ok(Method::POST, "/api/v1/requests", Some(&q)).await?;
+        for r in v["requests"].as_array().into_iter().flatten() {
+            if o.json {
+                println!("{}", json_line(r));
+            } else {
+                println!("{}", request_line(r));
+            }
+            if let Some(n) = left.as_mut() {
+                *n -= 1;
+                if *n == 0 {
+                    return Ok(exit::OK);
+                }
+            }
+        }
+        if let Some(n) = v["missed"].as_u64().filter(|n| *n > 0) {
+            eprintln!("({n} more not shown; a filter shows fewer requests completely)");
+        }
+        q["after"] = v["last"].clone();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 /// `container labels`: the Docker labels for a container, built by the
@@ -2380,7 +2566,7 @@ async fn container_labels(c: &Client, o: &Opts, hosts: &[&str]) -> Result<u8, Fa
         .ok(Method::POST, "/api/v1/containers/labels", Some(&body))
         .await?;
     if o.json {
-        println!("{v}");
+        println!("{}", json_line(&v));
         return Ok(exit::OK);
     }
     match format.as_deref() {
@@ -2548,7 +2734,9 @@ fn print_changes(o: &Opts, version: Option<i64>, changes: &[Change]) {
     if o.json {
         println!(
             "{}",
-            json!({"running_version": version, "changes": changes, "drift": !changes.is_empty()})
+            json_line(
+                &json!({"running_version": version, "changes": changes, "drift": !changes.is_empty()})
+            )
         );
         return;
     }
@@ -2675,6 +2863,9 @@ mod tests {
             .is_err()
         );
         assert!(args(&["--status", "x"]).is_err());
+        assert!(args(&["--status", "5é"]).is_err());
+        let o = args(&["domain", "add", "a.test", "--status", "5xx"]).unwrap();
+        assert!(domain_request(&o, "a.test").is_err());
     }
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -2833,5 +3024,48 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watched_requests_are_asked_for_and_shown_in_a_line() {
+        let args = |v: &[&str]| parse(&v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>());
+        let o = args(&[
+            "traffic",
+            "requests",
+            "--host",
+            "shop",
+            "--status",
+            "5xx",
+            "--slow",
+            "250",
+            "--refused",
+            "--node",
+            "eu-2",
+        ])
+        .unwrap();
+        assert_eq!(
+            requests_question(&o),
+            json!({"node": "eu-2", "filter": {"host": "shop", "status": "5xx",
+                   "min_ms": 250, "refused": true}})
+        );
+        let o = args(&["traffic", "requests", "--status", "404", "--unmatched"]).unwrap();
+        assert_eq!(
+            requests_question(&o)["filter"],
+            json!({"status": "404", "unmatched": true})
+        );
+        let mut r = json!({"at_ms": 3_723_000, "status": 200, "ms": 4.25, "client": "203.0.113.7",
+            "method": "GET", "host": "shop.test", "path": "/a\u{1b}[31m", "route": "shop",
+            "upstream": "app", "target": "10.0.0.5:80", "cache": "MISS"});
+        let line = request_line(&r);
+        assert_eq!(
+            line,
+            format!(
+                "01:02:03 200    4.2ms 203.0.113.7     GET shop.test{}  (shop; app -> 10.0.0.5:80) [cache MISS]",
+                sanitize("/a\u{1b}[31m")
+            )
+        );
+        assert!(!line.contains('\u{1b}'));
+        r["reason"] = json!("over the route's rate limit");
+        assert!(request_line(&r).contains("refused: over the route's rate limit"));
     }
 }

@@ -171,6 +171,7 @@ async fn start_all_in(
         sites: None,
         root_socket: None,
         tcp: true,
+        own_ports: vec![],
         web: true,
     };
     tweak(&mut panel);
@@ -190,6 +191,7 @@ async fn start_all_in(
         previews: Default::default(),
         geoip,
         resolver: Default::default(),
+        watching: Default::default(),
     });
     // The listener that chose the port is the one the server accepts on.
     let srv = web::server_listening(state.clone(), held, None).expect("server");
@@ -2425,6 +2427,7 @@ async fn the_proxy_socket_never_replaces_a_file() {
             sites: None,
             root_socket: None,
             tcp: true,
+            own_ports: vec![],
             web: true,
         },
         assets: None,
@@ -2434,6 +2437,7 @@ async fn the_proxy_socket_never_replaces_a_file() {
         previews: Default::default(),
         geoip: ployrix_gateway_admin::geoip::Updater::off(),
         resolver: Default::default(),
+        watching: Default::default(),
     });
     let e = web::server(state, "127.0.0.1:0".parse().expect("addr"), None)
         .err()
@@ -3423,9 +3427,18 @@ impl Dbip {
         Self { base, files, hits }
     }
 
+    /// The month's country database; the other one is sound.
     fn put(&self, month: Month, status: u16, body: Vec<u8>) {
         self.files.lock().expect("files").insert(
             format!("/free/dbip-country-lite-{month}.mmdb.gz"),
+            (status, None, body),
+        );
+        self.put_asn(month, 200, gz(&asn_db()));
+    }
+
+    fn put_asn(&self, month: Month, status: u16, body: Vec<u8>) {
+        self.files.lock().expect("files").insert(
+            format!("/free/dbip-asn-lite-{month}.mmdb.gz"),
             (status, None, body),
         );
     }
@@ -3453,6 +3466,14 @@ fn country_db() -> Vec<u8> {
     mmdb::Builder::v6()
         .network("8.8.8.0/24", "US")
         .network("198.51.100.0/24", "TR")
+        .build()
+}
+
+fn asn_db() -> Vec<u8> {
+    mmdb::Builder::v6()
+        .layout(mmdb::Layout::Asn)
+        .network("8.8.8.0/24", "15169")
+        .network("198.51.100.0/24", "64496")
         .build()
 }
 
@@ -3545,8 +3566,8 @@ async fn a_countries_rule_is_saved_with_the_panels_own_country_database() {
     assert!(out.applied, "{out:?}");
     let file = dir.join(format!("dbip-country-lite-{cur}.mmdb"));
     assert_eq!(
-        running_geoip(&mut o).await,
-        json!({"database": file.to_str().expect("utf8")})
+        running_geoip(&mut o).await["database"],
+        json!(file.to_str().expect("utf8"))
     );
 
     // The panel's settings page saves a countries rule on a route.
@@ -3628,7 +3649,10 @@ async fn automatic_updates_download_check_apply_and_audit() {
     let file = dir.join(format!("dbip-country-lite-{cur}.mmdb"));
     assert_eq!(
         files_in(&dir),
-        vec![format!("dbip-country-lite-{cur}.mmdb")]
+        [
+            format!("dbip-asn-lite-{cur}.mmdb"),
+            format!("dbip-country-lite-{cur}.mmdb")
+        ]
     );
     #[cfg(unix)]
     {
@@ -3638,9 +3662,11 @@ async fn automatic_updates_download_check_apply_and_audit() {
     }
     // The configuration names it (created: there was no geoip section), the
     // gateway really runs with it, and the history and audit say why.
+    let asn = dir.join(format!("dbip-asn-lite-{cur}.mmdb"));
     assert_eq!(
         running_geoip(&mut o).await,
-        json!({"database": file.to_str().expect("utf8")})
+        json!({"database": file.to_str().expect("utf8"),
+               "asn_database": asn.to_str().expect("utf8")})
     );
     assert!(env.gw.snapshot().config.geoip.is_some());
     let (_, vs) = o.get("/api/v1/config/versions").await;
@@ -3697,6 +3723,8 @@ async fn a_missing_month_falls_back_to_the_previous_one() {
         vec![
             format!("/free/dbip-country-lite-{cur}.mmdb.gz"),
             format!("/free/dbip-country-lite-{prev}.mmdb.gz"),
+            format!("/free/dbip-asn-lite-{cur}.mmdb.gz"),
+            format!("/free/dbip-asn-lite-{prev}.mmdb.gz"),
         ]
     );
     // The next day: still nothing for this month, and the previous month
@@ -3710,7 +3738,10 @@ async fn a_missing_month_falls_back_to_the_previous_one() {
     );
     assert_eq!(
         files_in(&dir),
-        vec![format!("dbip-country-lite-{prev}.mmdb")]
+        [
+            format!("dbip-asn-lite-{prev}.mmdb"),
+            format!("dbip-country-lite-{prev}.mmdb")
+        ]
     );
     // Both months missing is an error that names them.
     let dbip2 = Dbip::start().await;
@@ -3804,6 +3835,59 @@ async fn bad_downloads_keep_the_old_database_and_the_configuration() {
     assert!(files_in(&dir).is_empty());
 }
 
+/// A network database that cannot be had does not hold back the country
+/// one; the panel says so, and the next run completes the pair.
+#[actix_web::test]
+async fn a_bad_network_database_leaves_the_country_one_in_use() {
+    let dbip = Dbip::start().await;
+    let (env, dir) = geo_env(&dbip).await;
+    let (mut o, _, _) = owner(&env).await;
+    let cur = this_month();
+    dbip.put(cur, 200, gz(&country_db()));
+    dbip.put_asn(cur, 200, gz(&country_db()));
+    o.put("/api/v1/settings/geoip", json!({"enabled": true}))
+        .await;
+    let e = geoip::run(&env.state, "t", "", false)
+        .await
+        .expect_err("no AS numbers")
+        .to_string();
+    assert!(
+        e.contains("network (ASN) database") && e.contains("no AS numbers"),
+        "{e}"
+    );
+    let g = running_geoip(&mut o).await;
+    assert!(
+        g["database"].is_string() && g["asn_database"].is_null(),
+        "{g}"
+    );
+    let (_, v) = o.get("/api/v1/geoip/status").await;
+    assert!(
+        v["last_error"].is_string() && v["installed_asn_month"].is_null(),
+        "{v}"
+    );
+
+    dbip.put_asn(cur, 200, gz(&asn_db()));
+    let out = geoip::run(&env.state, "t", "", false).await.expect("run");
+    assert!(out.downloaded && out.applied, "{out:?}");
+    let asn = dir.join(format!("dbip-asn-lite-{cur}.mmdb"));
+    let g = running_geoip(&mut o).await;
+    assert_eq!(g["asn_database"], json!(asn.to_str().expect("utf8")));
+
+    // Ready for a rule: it is saved, and the panel shows the lists' state.
+    let (_, v) = o.get("/api/v1/config").await;
+    let mut document = v["document"].clone();
+    document["blocklist"] = json!({"asns": [64496], "addresses": ["203.0.113.9"]});
+    let (s, v2) = o
+        .put(
+            "/api/v1/config",
+            json!({"document": document, "base": v["version"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v2}");
+    let (s, v) = o.get("/api/v1/blocklist/status").await;
+    assert_eq!((s, &v), (StatusCode::OK, &json!({"sources": []})));
+}
+
 #[actix_web::test]
 async fn a_database_the_operator_set_up_is_not_replaced_unless_updates_are_on() {
     let dbip = Dbip::start().await;
@@ -3880,6 +3964,7 @@ async fn old_files_go_after_the_new_one_is_in_use() {
     assert_eq!(
         files_in(&dir),
         vec![
+            format!("dbip-asn-lite-{cur}.mmdb"),
             format!("dbip-country-lite-{prev2}.mmdb"),
             format!("dbip-country-lite-{cur}.mmdb"),
             "notes.txt".to_owned()
@@ -3894,7 +3979,7 @@ async fn old_files_go_after_the_new_one_is_in_use() {
 #[actix_web::test]
 async fn geoip_endpoints_check_roles_csrf_and_rate_limits() {
     let dbip = Dbip::start().await;
-    let (env, _dir) = geo_env(&dbip).await;
+    let (env, dir) = geo_env(&dbip).await;
     let (mut o, _, _) = owner(&env).await;
     dbip.put(this_month(), 200, gz(&country_db()));
 
@@ -3922,7 +4007,9 @@ async fn geoip_endpoints_check_roles_csrf_and_rate_limits() {
     )
     .await;
     viewer.me().await;
-    assert_eq!(viewer.get("/api/v1/geoip/status").await.0, StatusCode::OK);
+    let (s, v) = viewer.get("/api/v1/geoip/status").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!v.to_string().contains(&*dir.to_string_lossy()), "{v}");
     assert_eq!(viewer.get("/api/v1/settings/geoip").await.0, StatusCode::OK);
     assert_eq!(
         viewer
@@ -5598,7 +5685,12 @@ async fn waf_policies_are_settings_changes_loaded_into_the_waf_around_each_apply
     let e = &events[0];
     assert_eq!(e["reference"], "tx2", "{v}");
     assert_eq!(e["route"], "r");
-    assert_eq!(e["path"], "/a");
+    // Who asked for what is for those who may watch requests.
+    assert_eq!((&e["path"], &e["client_ip"]), (&Value::Null, &Value::Null));
+    let (_, whole) = o.get("/api/v1/waf/events?limit=1").await;
+    assert_eq!(whole["events"][0]["path"], "/a", "{whole}");
+    assert_eq!(whole["events"][0]["client_ip"], "203.0.113.9");
+    assert!(!whole.to_string().contains("s3cret"), "{whole}");
     assert_eq!(e["rules"][0]["id"], 942100, "{v}");
     assert_eq!(e["rules"][0]["target"], "ARGS:id", "{v}");
     let text = v.to_string();
@@ -5709,6 +5801,24 @@ async fn an_apply_never_succeeds_while_the_waf_keeps_an_old_configuration() {
         .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["waf_sync"]["state"], "unreachable", "{v}");
+    assert!(v.to_string().contains("admin.sock"), "{v}");
+
+    // Where its socket is, is an owner's to know.
+    let mut op = member(
+        &env,
+        "waf-op@example.com",
+        ployrix_gateway_admin::rbac::Role::Operator,
+    )
+    .await;
+    op.me().await;
+    let (_, cur) = op.get("/api/v1/config").await;
+    let mut d = cur["document"].clone();
+    d["routes"][0]["hosts"] = json!(["changed.test"]);
+    let sent = json!({"document": d, "base": cur["version"]});
+    let (s, v) = op.put("/api/v1/config", sent).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["waf_sync"]["state"], "unreachable", "{v}");
+    assert!(!v.to_string().contains("admin.sock"), "{v}");
 
     // Its data plane up, its admin API silent: refused, nothing applied.
     up.store(true, Ordering::SeqCst);
@@ -6038,6 +6148,24 @@ async fn doctor_preview_apply_conflict_and_rollback() {
             .0,
         StatusCode::BAD_REQUEST
     );
+    // Where files and the admin API are is for owners.
+    let data = env.state.store.dir().display().to_string();
+    let admin_api = env.state.gateway.addr().to_string();
+    let (_, whole) = owner.post("/api/v1/doctor/run", json!({})).await;
+    for (who, v, shown) in [("owner", &whole, true), ("viewer", &res, false)] {
+        let all = v["report"]["findings"].as_array().expect("findings");
+        for place in [&data, &admin_api] {
+            let with = all.iter().filter(|f| f.to_string().contains(place));
+            let with: Vec<_> = with.collect();
+            assert_eq!(!with.is_empty(), shown, "{who}: {place}: {with:?}");
+            let anywhere = v["report"].to_string().contains(place);
+            assert_eq!(
+                anywhere, shown,
+                "{who}: {place}: {}",
+                v["report"]["sources"]
+            );
+        }
+    }
     let finding = res["report"]["findings"]
         .as_array()
         .expect("findings")
@@ -6101,6 +6229,8 @@ async fn doctor_preview_apply_conflict_and_rollback() {
 #[path = "api/health.rs"]
 mod health;
 
+#[path = "api/alerts.rs"]
+mod alerts_e2e;
 #[path = "api/certs.rs"]
 mod certs_e2e;
 #[path = "api/cli.rs"]
@@ -6127,6 +6257,8 @@ mod posture_e2e;
 mod presets_e2e;
 #[path = "api/rollout.rs"]
 mod rollout_e2e;
+#[path = "api/shared_usage.rs"]
+mod shared_usage_e2e;
 #[path = "api/sites.rs"]
 mod sites_e2e;
 #[path = "api/traffic.rs"]

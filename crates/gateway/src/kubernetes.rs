@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub use ployrix_gateway_kubernetes::controller::kube::Client;
 pub use ployrix_gateway_kubernetes::{
-    controller::{START_LIMIT, Settings as ControllerSettings},
+    controller::{LOOK_AGAIN, START_LIMIT, Settings as ControllerSettings},
     translate::Options,
 };
 
@@ -23,6 +23,9 @@ impl Applier for Target {
             Err(ApplyError::Certificate(
                 CertError::Read { name, .. } | CertError::Invalid { name, .. },
             )) => Err(ApplyFailure::Certificate(name)),
+            Err(e @ ApplyError::Bind { address, .. }) => {
+                Err(ApplyFailure::Port(address.port(), e.to_string()))
+            }
             Err(e) => Err(ApplyFailure::Other(e.to_string())),
         }
     }
@@ -36,6 +39,17 @@ impl Applier for Target {
             default: false,
         };
         crate::tls::check(&c, &self.1).is_ok()
+    }
+
+    fn not_valid_for(&self, files: &CertFiles, hosts: &[String]) -> Vec<String> {
+        match crate::tls::read_pem_file(&files.cert_path, false) {
+            Ok((pem, _)) => crate::tls::not_valid_for(&pem, hosts),
+            Err(_) => hosts.to_vec(),
+        }
+    }
+
+    fn authority_ok(&self, pem: &str) -> bool {
+        crate::upstream_tls::authority_ok(pem, &self.1)
     }
 }
 
@@ -152,6 +166,7 @@ mod tests {
                 state_dir: state.clone(),
                 write_status: false,
                 start_limit: Duration::from_secs(3),
+                look_again: ployrix_gateway_kubernetes::controller::LOOK_AGAIN,
             };
             let client = api_server(answers.clone()).await;
             let task = tokio::spawn(serve(

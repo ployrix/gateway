@@ -2,7 +2,7 @@
 // policy form and its checks (mirroring crates/waf, the server stays the authority), and the
 // words the screens use for sync states, health and failures.
 import { ApiError, errorMessage } from './api';
-import { configProblems, type ConfigProblem } from './apigw';
+import { configProblems, refusedValue, type ConfigProblem } from './apigw';
 import type { Tone } from './modules';
 
 // ---- shapes --------------------------------------------------------------------------------
@@ -86,9 +86,10 @@ export interface WafEvent {
   reference: string;
   time: number;
   route: string;
-  client_ip: string;
+  /** Who asked, and for which page: absent for accounts that may not watch requests. */
+  client_ip: string | null;
   method: string | null;
-  path: string;
+  path: string | null;
   action: 'blocked' | 'detected';
   score: number | null;
   rules: WafRuleHit[];
@@ -461,6 +462,7 @@ export type WafFailure =
 export function wafFailure(e: unknown): WafFailure {
   if (e instanceof ApiError) {
     if (e.status === 403) {
+      if (refusedValue(e.message)) return { kind: 'invalid', message: e.message };
       return { kind: 'denied', message: `Your account cannot change the WAF: that needs the settings permission (owners and administrators). ${e.message ? `The server said: ${e.message}.` : ''}`.trim() };
     }
     if (e.status === 409 && /changed since you opened it/.test(e.message)) {

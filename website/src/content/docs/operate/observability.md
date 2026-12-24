@@ -64,6 +64,32 @@ The per-request lines in the process log are then off unless `RUST_LOG` turns th
 
 The directory must exist and be writable by the gateway's account. Rotate the file with your usual tool, and check afterwards that the gateway writes to the new file and not to a deleted one. The query string is not logged, so tokens in URLs stay out of the log. If a tool needs it, for example to look for attacks, add `--access-log-query` and treat the file as a secret.
 
+## Watch requests
+
+When somebody says "I get an error", look at their request as it happens. Open **Live requests** in the panel, or in a terminal:
+
+```bash
+sudo ployrix-gateway traffic requests --host shop.example.com
+```
+
+Each line shows the time, the status, how long the application took to begin its answer, the visitor's address, the request and the route. For a request the gateway refused, it says which rule did it, for example `over the route's rate limit` or `on the route's deny list`.
+
+| Show only | Option |
+|---|---|
+| What the gateway refused or could not deliver | `--refused` |
+| One status, or a class | `--status 404`, `--status 5xx` |
+| Slow answers | `--slow 500` (milliseconds) |
+| One visitor, or a network | `--client 203.0.113.7`, `--client 203.0.113.0/24` |
+| One route, or requests without a route | `--route shop`, `--unmatched` |
+| Part of the path | `--path /api/` |
+| Another gateway of this panel | `--node eu-2` |
+
+Stop with Ctrl-C.
+
+- You see requests from now on, not earlier ones. For those, use the access log.
+- The gateway keeps nothing while nobody looks, and it never shows query strings, headers or bodies.
+- The list has visitors' addresses. It needs the role Operator or higher, or a token with the scope `requests`, and the audit log says who watched.
+
 ## Status
 
 `GET /status` on the admin API, or `ployrix-gateway status`, shows what is live. Set a name for the node with `--node-id`.
@@ -107,7 +133,7 @@ gateway_requests_total{listener="web",route="site",code="5xx"} 1
 gateway_request_duration_seconds_bucket{le="0.0005",listener="web",route="none"} 0
 ```
 
-The base metrics are `gateway_requests` (by listener, route and status class), `gateway_request_duration_seconds` (a histogram), `gateway_upstream_errors`, `gateway_upstream_target_healthy`, `gateway_connections_active`, `gateway_config_reloads`, `gateway_config_generation` and the memory gauges. More appear when a feature is used (ACME, WAF, cache, countries). Label values come only from your configuration, never from request data, so an attacker cannot make the number of series grow. `route="none"` counts requests that matched no route.
+The base metrics are `gateway_requests` (by listener, route and status class), `gateway_request_duration_seconds` (a histogram), `gateway_upstream_errors`, `gateway_upstream_target_healthy`, `gateway_connections_active`, `gateway_config_reloads`, `gateway_config_generation` and the memory gauges. More appear when a feature is used (ACME, WAF, cache, countries, networks, blocklist). Label values come only from your configuration, never from request data, so an attacker cannot make the number of series grow. `route="none"` counts requests that matched no route.
 
 Counters worth alerting on:
 

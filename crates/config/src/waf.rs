@@ -122,6 +122,12 @@ pub fn hop_upstream_id(upstream: &str, fails_open: bool) -> String {
     }
 }
 
+/// The upstream an id of [`hop_upstream_id`] was made for.
+pub fn behind_hop(id: &str) -> Option<&str> {
+    id.strip_suffix("~waf-open")
+        .or_else(|| id.strip_suffix("~waf"))
+}
+
 impl GatewayConfig {
     /// The routes whose requests go through the WAF: a policy with the mode
     /// on, while the module is enabled and the document says where the WAF
@@ -149,6 +155,7 @@ impl GatewayConfig {
         let header = hop.site_header.to_ascii_lowercase();
         let mut doc = self.clone();
         let mut added: BTreeMap<String, Upstream> = BTreeMap::new();
+        let upstreams = self.upstreams_by_id();
         for r in &mut doc.routes {
             let Some(policy) = r.waf.as_ref().filter(|p| p.is_on()) else {
                 continue;
@@ -156,7 +163,7 @@ impl GatewayConfig {
             let RouteAction::Forward { upstream, .. } = &mut r.action else {
                 continue;
             };
-            let Some(app) = self.upstreams.iter().find(|u| &u.id == upstream) else {
+            let Some(app) = upstreams.get(upstream.as_str()) else {
                 continue;
             };
             let open = policy.fails_open(hop.fail_mode);
@@ -264,6 +271,7 @@ impl crate::Validator {
             || SITE_HEADER.to_ascii_lowercase(),
             |w| w.site_header.to_ascii_lowercase(),
         );
+        let upstreams = c.upstreams_by_id();
         for (i, r) in c.routes.iter().enumerate() {
             let Some(policy) = &r.waf else { continue };
             let p = format!("routes[{i}].waf");
@@ -291,14 +299,14 @@ impl crate::Validator {
                 .middlewares
                 .request_headers
                 .keys()
-                .find(|k| site_header_spelling(k, &header))
+                .find(|k| site_header_spelling(crate::ruled_header(k), &header))
             {
                 self.err(
                     format!("routes[{i}].middlewares.request_headers.{k}"),
                     "the gateway sets the WAF's site header on this route itself",
                 );
             }
-            let Some(u) = c.upstreams.iter().find(|u| &u.id == upstream) else {
+            let Some(u) = upstreams.get(upstream.as_str()) else {
                 // Reported with the action.
                 continue;
             };

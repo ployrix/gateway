@@ -3,7 +3,7 @@
 // (crates/config/src/ai_gateway.rs), money arithmetic on the decimal strings the API uses,
 // and the figures the screens derive from usage, budgets and provider state. Pure, unit-tested.
 import { ApiError, errorMessage } from './api';
-import { failureOf, type ConfigProblem, type Failure } from './apigw';
+import { failureOf, refusedValue, type ConfigProblem, type Failure } from './apigw';
 import { isObject, str, type Item } from './gwconfig';
 import { filePathProblem } from './idproviders';
 import { idProblem } from './validation';
@@ -289,7 +289,7 @@ export const currencyOf = (s: AiSection) => (typeof s.currency === 'string' && s
 
 /** How a change failed, with words for the AI Gateway (a 403 is not about consumers here). */
 export function aiFailure(e: unknown): Failure {
-  if (e instanceof ApiError && e.status === 403) {
+  if (e instanceof ApiError && e.status === 403 && !refusedValue(e.message)) {
     return {
       kind: 'denied',
       message: /owner/i.test(e.message)
@@ -313,7 +313,10 @@ export function entryErrors(problems: readonly ConfigProblem[], list: 'providers
   const errors: Record<string, string> = {};
   const rest: ConfigProblem[] = [];
   for (const p of problems) {
-    if (p.path === prefix || p.path.startsWith(`${prefix}.`)) {
+    // A refused value (`refusedValue`): one entry changes at a time, so it is this one.
+    const refused = p.path.startsWith(`/ai_gateway/${list}/[`) ? /\]\/(.+)$/.exec(p.path)?.[1] : undefined;
+    if (refused) errors[refused.replaceAll('/', '.')] ??= p.message;
+    else if (p.path === prefix || p.path.startsWith(`${prefix}.`)) {
       const key = p.path.slice(prefix.length).replace(/^\./, '').replace(/\[(\d+)\]/g, '.$1');
       errors[key] ??= p.message;
     } else rest.push(p);
@@ -906,7 +909,7 @@ export function routeModelChoices(s: AiSection, tenant: string): string[] {
 export function aiRouteErrors(p: { models: readonly string[]; tenant: string; authKind: string; cache: boolean; compress: boolean; section: AiSection | null }): Record<string, string> {
   const e: Record<string, string> = {};
   if (!p.section) e.action = 'The AI action needs the top-level ai_gateway section: add a provider and a model under AI Gateway first.';
-  if (p.authKind === 'none') e.auth = 'AI routes need API key, JWT, token introspection or browser-login authentication: an open endpoint would spend your money for anyone.';
+  if (p.authKind === 'none') e.auth = 'AI routes need API key, JWT, token introspection, browser-login or LDAP authentication: an open endpoint would spend your money for anyone.';
   if (p.cache) e.cache = 'AI answers are never cached. Turn caching off for this route.';
   if (p.compress) e.compress = 'Compression would hold back streamed answers; it is not allowed on AI routes.';
   const ms = p.section ? modelsOf(p.section) : [];

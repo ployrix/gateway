@@ -37,6 +37,17 @@
         }
       ]
     },
+    "blocklist": {
+      "description": "Clients no route answers.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Blocklist"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "cache": {
       "description": "The response cache; routes opt in with `middlewares.cache`.",
       "anyOf": [
@@ -80,8 +91,12 @@
         }
       ]
     },
+    "exclusive_hosts": {
+      "description": "A host name is its tenant's on every HTTP and HTTPS listener: routes\nof other tenants for every host (`*`) do not answer for it where it\nhas no route, but for `redirect_https` on an HTTP listener. Always so\nfor the names of the installation's own tenant, `system`.",
+      "type": "boolean"
+    },
     "geoip": {
-      "description": "The country database routes with `middlewares.countries` use.",
+      "description": "The databases of `middlewares.countries` and `middlewares.asn`.",
       "anyOf": [
         {
           "$ref": "#/definitions/GeoIp"
@@ -207,6 +222,7 @@
         "ip_denylist",
         "ip_allowlist",
         "countries",
+        "asn",
         "rate_limit",
         "login_guard",
         "redirect"
@@ -680,6 +696,13 @@
             "$ref": "#/definitions/JwtProvider"
           }
         },
+        "ldap_directories": {
+          "description": "LDAP directories (Active Directory, OpenLDAP) that check a name and\na password, for routes with `middlewares.ldap`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/LdapDirectory"
+          }
+        },
         "oidc_clients": {
           "description": "OpenID Connect clients for browser logins (`middlewares.oidc`).",
           "type": "array",
@@ -797,6 +820,41 @@
       },
       "additionalProperties": false
     },
+    "AsnRule": {
+      "description": "Network filter of a route: like [`Countries`], by the number of the\nautonomous system (the operator: a provider, a hosting company) an\naddress belongs to.",
+      "type": "object",
+      "properties": {
+        "allow": {
+          "description": "AS numbers (`64496`).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "deny": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "unknown": {
+          "description": "What to do with an address no operator is known for. Default:\n`deny` when `allow` is set, `allow` otherwise.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UnknownCountry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "AssetClass": {
       "description": "A static asset class, decided by extension and `Content-Type` together.",
       "oneOf": [
@@ -872,6 +930,43 @@
         "username",
         "hash"
       ]
+    },
+    "Blocklist": {
+      "description": "Clients every route refuses with 403, and every `tcp` route by closing\nthe connection. The client is the one the routes' own address rules see.",
+      "type": "object",
+      "properties": {
+        "addresses": {
+          "description": "Addresses and networks of your own.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "asns": {
+          "description": "Numbers of autonomous systems, the networks of one operator (needs\n`geoip.asn_database`).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "except": {
+          "description": "Addresses and networks let through whatever the rest says.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sources": {
+          "description": "Lists of addresses kept up to date by the gateway: `spamhaus-drop`,\nan `https://` address (fetched once a day) or the absolute path of a\nfile (read again when it changes). One address or network a line.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "BrowserCache": {
       "description": "A browser cache policy (route `middlewares.browser_cache`): the\n`Cache-Control` and `Expires` a static asset gets when its response has\nno caching policy of its own. See CONFIGURATION.md for the exact rules;\nin short:\n\n- only `GET`/`HEAD` answered with 200 or 206 (and the gateway's own 304s\n  for files and cached pages) are considered;\n- the asset class must agree twice: the path's extension *and* the\n  response's `Content-Type` (HTML, JSON and anything else unlisted is\n  never touched);\n- versioned assets (a content hash in the file name, or a listed\n  version query parameter) get `max-age` of `versioned_ttl_seconds` and\n  `immutable`; others get `ttl_seconds` (or the class's own);\n- a response that sets a cookie or varies by cookie or authorization is\n  never touched; a request with credentials (or a cookie listed in\n  `private_cookies`) gets `private` instead of `public`.",
@@ -1784,18 +1879,25 @@
       ]
     },
     "GeoIp": {
-      "description": "The IP-to-country database (MaxMind DB format: GeoLite2-Country,\nDB-IP Country Lite, IPinfo country). The gateway does not ship one;\nthe operator downloads it under the provider's licence.",
+      "description": "Databases that say where an address belongs (MaxMind DB format). The\ngateway does not ship one; the operator downloads them under the\nprovider's licence. At least one is needed.",
       "type": "object",
       "properties": {
+        "asn_database": {
+          "description": "Absolute path of an `.mmdb` file with the network operator (AS\nnumber) of each address (GeoLite2-ASN, DB-IP ASN Lite, IPinfo ASN).\nRead like `database`, but only while a rule names an AS number.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "database": {
-          "description": "Absolute path of the `.mmdb` file. It is read again on every\nconfiguration apply, so replacing the file and applying the same\ndocument loads the new data.",
-          "type": "string"
+          "description": "Absolute path of a country `.mmdb` file (GeoLite2-Country, DB-IP\nCountry Lite, IPinfo country). It is read again on every\nconfiguration apply, so replacing the file and applying the same\ndocument loads the new data.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "database"
-      ]
+      "additionalProperties": false
     },
     "HashBy": {
       "description": "What `consistent_hash` keeps on one target. A request without it goes by\nits client's address.",
@@ -1857,11 +1959,18 @@
       ]
     },
     "HeaderMatch": {
-      "description": "A request header condition: the name (case-insensitive) must carry\nexactly `value` (case-sensitive).",
+      "description": "A request header condition: the name (case-insensitive) must carry\nexactly `value` (case-sensitive), or a value in which `regex` is found.\nExactly one of the two is given. A header sent more than once matches\nwith any of its values.",
       "type": "object",
       "properties": {
         "name": {
           "type": "string"
+        },
+        "regex": {
+          "description": "A regular expression ([`path_regex`]), for example\n`(?i)googlebot|bingbot`. Without `^` and `$` it may match anywhere\nin the value. Values over [`path_regex::MAX_VALUE`] bytes never\nmatch.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "value": {
           "type": "string"
@@ -1869,8 +1978,7 @@
       },
       "additionalProperties": false,
       "required": [
-        "name",
-        "value"
+        "name"
       ]
     },
     "HealthCheck": {
@@ -2241,6 +2349,159 @@
         "subject"
       ]
     },
+    "LdapAuth": {
+      "description": "`middlewares.ldap`: the browser's own prompt asks for a name and a\npassword, and `directory` (an `ldap_directories` id) says whether they\nare right.",
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string"
+        },
+        "email_header": {
+          "description": "The same for the user's e-mail address.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "groups": {
+          "description": "Groups that may pass (at most 64): a user in none of them gets 403.\nEmpty: everybody in the directory. A name (`ops`) or a whole entry\n(`cn=ops,ou=groups,dc=example,dc=com`), capital letters or not.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "groups_header": {
+          "description": "The same for the names of the user's groups, separated by commas\n(`%`, commas and anything but printable ASCII in a name are\npercent-encoded).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_header": {
+          "description": "Send the user's name upstream in this header; any copy the client\nsent is removed first.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "directory"
+      ]
+    },
+    "LdapDirectory": {
+      "description": "One LDAP directory (Active Directory, OpenLDAP, FreeIPA, lldap).\n\nWith `user_dn`, the visitor's name and password are tried at once under\nthat name. Without it, the entry is looked up first (`base_dn`,\n`user_filter`) as `bind_dn`, and the password is tried on what was found.",
+      "type": "object",
+      "properties": {
+        "base_dn": {
+          "description": "Where users are looked up, with everything below it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bind_dn": {
+          "description": "The account that looks users up; absent: the directory is asked\nwithout signing in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bind_password_file": {
+          "description": "Its password: a regular file with mode 0600 or 0400.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ca_bundle": {
+          "description": "PEM roots that alone are trusted (a private CA); without it, the\nsystem's roots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cache_seconds": {
+          "description": "How long a sign-in is remembered (0-3600): the time a changed\npassword or a disabled account may still get in.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 60,
+          "minimum": 0
+        },
+        "email_attribute": {
+          "type": "string",
+          "default": "mail"
+        },
+        "group_attribute": {
+          "description": "The attribute of the user's entry that lists their groups.",
+          "type": "string",
+          "default": "memberOf"
+        },
+        "group_base_dn": {
+          "description": "For directories that keep no list of groups with the user: look the\ngroups up below this name instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group_filter": {
+          "description": "Which groups are the user's: `{dn}` is their entry, `{user}` their\nname.",
+          "type": "string",
+          "default": "(|(member={dn})(uniqueMember={dn})(memberUid={user}))"
+        },
+        "id": {
+          "type": "string"
+        },
+        "start_tls": {
+          "description": "`false`: talk to `ldap://` servers without encryption. Works only\nwhile their addresses are private: passwords cross that network\nreadable.",
+          "type": "boolean"
+        },
+        "tenant": {
+          "description": "Only this tenant's routes may use it; absent: every route may.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "description": "Longest wait for the directory's answer (100-30000).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 5000,
+          "minimum": 0
+        },
+        "urls": {
+          "description": "Its servers (at most 4): `ldaps://host[:636]`, or\n`ldap://host[:389]`, which is encrypted with StartTLS before anything\nis sent. The next one is asked when one cannot be reached.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "user_attribute": {
+          "description": "The attribute that names the user to the application and in quotas:\n`uid`, or `sAMAccountName` for Active Directory.",
+          "type": "string",
+          "default": "uid"
+        },
+        "user_dn": {
+          "description": "Try the visitor's password under this name, `{user}` being what they\ntyped: `uid={user},ou=people,dc=example,dc=com`, or\n`{user}@corp.example.com` for Active Directory.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_filter": {
+          "description": "Which entry is the visitor's, `{user}` being what they typed. Must\nmatch one entry at most.",
+          "type": "string",
+          "default": "(uid={user})"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "urls"
+      ]
+    },
     "Limits": {
       "description": "Resource limits of the data plane. Connection limits apply to running\nlisteners when a configuration is applied (a lowered one admits nobody\nnew until enough connections closed); the others apply to new\nconnections and requests.",
       "type": "object",
@@ -2564,6 +2825,7 @@
         "ip_denylist",
         "ip_allowlist",
         "countries",
+        "asn",
         "rate_limit",
         "login_guard",
         "redirect",
@@ -2573,6 +2835,7 @@
         "jwt",
         "introspection",
         "oidc",
+        "ldap",
         "forward_auth",
         "quota",
         "cache",
@@ -2594,6 +2857,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/ApiKeyAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "asn": {
+          "description": "Allow or block clients by the operator of their network (needs\n`geoip.asn_database`); refused clients get 403.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AsnRule"
             },
             {
               "type": "null"
@@ -2730,6 +3004,17 @@
             }
           ]
         },
+        "ldap": {
+          "description": "Ask for a name and a password that an\n`api_gateway.ldap_directories` directory (Active Directory,\nOpenLDAP) says are right.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LdapAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "login_guard": {
           "description": "Refuse clients that try to log in too often (429 on the login\npaths and basic auth for a while).",
           "anyOf": [
@@ -2753,7 +3038,7 @@
           ]
         },
         "order": {
-          "description": "The order of the route's access checks, which answer from the\nclient's address and the request line before anything else runs.\nListed checks run first, in this order; the others follow in the\ncanonical order (`ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`,\n`login_guard`, `redirect`). Authentication, authorization, quotas,\nlimits, the cache, the WAF and the upstream always follow, in a\nfixed order no setting changes.",
+          "description": "The order of the route's access checks, which answer from the\nclient's address and the request line before anything else runs.\nListed checks run first, in this order; the others follow in the\ncanonical order (`ip_denylist`, `ip_allowlist`, `countries`, `asn`, `rate_limit`,\n`login_guard`, `redirect`). Authentication, authorization, quotas,\nlimits, the cache, the WAF and the upstream always follow, in a\nfixed order no setting changes.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/AccessStep"
@@ -2791,14 +3076,14 @@
           ]
         },
         "request_headers": {
-          "description": "Set on the request sent upstream; an empty value removes the header.",
+          "description": "Set on the request sent upstream; an empty value removes the header,\n`+` before the name adds the value to those there. `host` is what the\napplication is asked for, `host[:port]`.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
           }
         },
         "response_headers": {
-          "description": "Set on the response sent to the client; an empty value removes it.",
+          "description": "Set on the response sent to the client; an empty value removes it,\n`+` before the name adds the value to those there.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -2986,6 +3271,20 @@
             "string",
             "null"
           ]
+        },
+        "groups": {
+          "description": "Groups that may pass (at most 64): a user in none of them gets 403.\nEmpty: everybody who can log in. Compared exactly with the names in\nthe client's `groups_claim`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "groups_header": {
+          "description": "Send the user's groups upstream in this header, separated by commas\n(`%`, commas and anything but printable ASCII in a name are\npercent-encoded); removed from the client's request in any case.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
@@ -2994,7 +3293,7 @@
       ]
     },
     "OidcClient": {
-      "description": "An OpenID Connect client for browser logins: the provider is found\nthrough `issuer`'s discovery document; the login is the authorization\ncode flow with PKCE (S256), `state` and `nonce`; the session is a\ncookie signed by the gateway that names a session kept in memory.",
+      "description": "An OpenID Connect client for browser logins: the provider is found\nthrough `issuer`'s discovery document; the login is the authorization\ncode flow with PKCE (S256), `state` and `nonce`; the session is a\ncookie signed by the gateway that names a session kept in memory. When\nthe provider gives a refresh token, the session is confirmed with it as\noften as the access token runs out (at most an hour apart).",
       "type": "object",
       "properties": {
         "algorithms": {
@@ -3034,6 +3333,11 @@
             "string",
             "null"
           ]
+        },
+        "groups_claim": {
+          "description": "Where the ID token names the user's groups: a claim, or a path into\none with dots (`realm_access.roles`). A list of texts or one text.",
+          "type": "string",
+          "default": "groups"
         },
         "id": {
           "type": "string"
@@ -3075,11 +3379,15 @@
           "minimum": 0
         },
         "post_logout_path": {
-          "description": "Where the browser goes after logout: a path on the same host.\nWithout one, `/`.",
+          "description": "Where the browser goes after logout: a path on the same host.\nWithout one, `/`. It is also where the provider sends the browser\nback to after its own logout (`post_logout_redirect_uri`, to be\nregistered there as `https://<host><post_logout_path>`).",
           "type": [
             "string",
             "null"
           ]
+        },
+        "provider_logout": {
+          "description": "After a logout, send the browser to the provider's\n`end_session_endpoint` (when its discovery document names one), so\nthat the user is logged out there too.",
+          "type": "boolean"
         },
         "redirect_path": {
           "description": "The path the provider sends the browser back to (registered there\nas `https://<host><redirect_path>`).",
@@ -3097,7 +3405,7 @@
           }
         },
         "session_seconds": {
-          "description": "How long a session lasts after login (300-604800 seconds). The ID\ntoken is only checked at login; it is not refreshed, so a user the\nprovider disables keeps the session until it ends or they log out.",
+          "description": "How long a session lasts after login (300-604800 seconds). Without a\nrefresh token from the provider (many give one for the scope\n`offline_access`), a user it disables keeps the session until it\nends or they log out.",
           "type": "integer",
           "format": "uint32",
           "default": 28800,
@@ -3127,9 +3435,20 @@
       ]
     },
     "OriginRedirect": {
-      "description": "Sends every request to another origin, keeping path and query.",
+      "description": "Sends every request to another origin, keeping the query, and the path\nunless `path` changes it.",
       "type": "object",
       "properties": {
+        "path": {
+          "description": "Changes the path, as the `rewrite` of a `forward` action does.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PathRewrite"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "permanent": {
           "description": "301 when true, 302 otherwise (when `status` is not set).",
           "type": "boolean",
@@ -3146,7 +3465,7 @@
           "minimum": 0
         },
         "to": {
-          "description": "`https://host[:port]` or `http://host[:port]`, no path.",
+          "description": "`https://host[:port]` or `http://host[:port]`, no path. `{host}` as\nthe host is the one the request asks for (`https://{host}:8443`).",
           "type": "string"
         }
       },
@@ -3442,7 +3761,7 @@
           "const": "api_key"
         },
         {
-          "description": "The token's subject (`jwt`, `introspection` and `oidc` routes).",
+          "description": "The token's subject (`jwt`, `introspection`, `oidc` and `ldap`\nroutes).",
           "type": "string",
           "const": "subject"
         }
@@ -3577,7 +3896,7 @@
           "$ref": "#/definitions/RouteAction"
         },
         "headers": {
-          "description": "Request headers that must all be present with exactly these values.\nAmong routes with the same host, priority and prefix, one with more\nheader conditions is tried first.",
+          "description": "Request headers that must all be present with these values. Among\nroutes with the same host, priority and prefix, one with more header\nconditions is tried first; with as many, the one with fewer\nexpressions among them.",
           "type": "array",
           "items": {
             "$ref": "#/definitions/HeaderMatch"
@@ -3645,6 +3964,13 @@
           "description": "Path prefix on segment boundaries: `/api` matches `/api` and\n`/api/x`, not `/apix`. Defaults to `/`.",
           "type": "string",
           "default": "/"
+        },
+        "path_regex": {
+          "description": "A regular expression that must also be found in the path, for\nexample `^/users/[0-9]+/orders$` ([`path_regex`]). Without `^` and\n`$` it may match anywhere in it. Among routes of the same priority\nit is as specific as the plain text it begins with after `^`.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "priority": {
           "description": "Higher wins among routes for the same host kind (see the routing\norder in the gateway's ARCHITECTURE.md).",

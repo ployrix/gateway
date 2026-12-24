@@ -114,6 +114,7 @@ All labels start with `ployrix.gateway.`. Names are lower case with underscores.
 | `hosts` | Comma-separated host names. Required. |
 | `port` | The container port. Default: the only exposed TCP port. |
 | `path` | A path prefix. Default: the whole host. |
+| `path_regex` | A regular expression the path must match too, for example `^/users/[0-9]+$`. |
 | `strip_path` | `true` removes the prefix before forwarding. |
 | `tls` | `auto` (default), `acme`, `file` or `off`. |
 | `scheme` | `https` if the container itself speaks TLS. It also needs `server_name` or `pins`. Default: `http`. |

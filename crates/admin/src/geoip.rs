@@ -1,10 +1,12 @@
-//! Automatic updates of the country database (DB-IP Lite Country, CC BY 4.0).
+//! Automatic updates of the country and network databases (DB-IP Lite
+//! Country and DB-IP Lite ASN, CC BY 4.0).
 //!
 //! When the setting is on, the panel keeps `dbip-country-lite-YYYY-MM.mmdb`
-//! in its geoip directory (one the gateway's account can read) and points
-//! the gateway's `geoip.database` at the newest one through the same
+//! and `dbip-asn-lite-YYYY-MM.mmdb` in its geoip directory (one the
+//! gateway's account can read) and points the gateway's `geoip.database` and
+//! `geoip.asn_database` at the newest ones through the same
 //! versioned path as any other change: record, validate, apply, audit. The
-//! file is fetched on start and then daily, only when the installed one is
+//! files are fetched on start and then daily, only when the installed one is
 //! older than the current UTC month; DB-IP publishes a month's file on
 //! its first day, so a 404 falls back to the previous month.
 //!
@@ -12,7 +14,7 @@
 //! compressed answer, the decompressed file, a deadline, TLS with the
 //! bundled roots, no redirects at all (a redirect to another host is just
 //! an answer other than 200). A file is written beside its place, flushed,
-//! checked (a MaxMind DB with country records that answers 8.8.8.8) and
+//! checked (a MaxMind DB with the right records that answers 8.8.8.8) and
 //! only then renamed; the previous file stays until the gateway has
 //! accepted the new one. Any failure keeps the running database and is
 //! recorded for the panel; the next try is a day later.
@@ -28,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// What the data is and under which licence (shown in the panel).
-pub const SOURCE: &str = "DB-IP Lite Country (CC BY 4.0)";
+pub const SOURCE: &str = "DB-IP Lite Country and ASN (CC BY 4.0)";
 /// The attribution DB-IP asks for where its data is used.
 pub const ATTRIBUTION_TEXT: &str = "IP geolocation by DB-IP";
 pub const ATTRIBUTION_URL: &str = "https://db-ip.com";
@@ -49,8 +51,44 @@ const TICK: Duration = Duration::from_secs(3600);
 /// Seconds between two "Update now" requests.
 pub const UPDATE_NOW_WINDOW: i64 = 300;
 
-const FILE_PREFIX: &str = "dbip-country-lite-";
 const FILE_SUFFIX: &str = ".mmdb";
+
+/// The databases the panel keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Country,
+    /// The operator (AS number) of each network. The gateway reads it only
+    /// while a rule names one.
+    Asn,
+}
+
+impl Kind {
+    pub const ALL: [Self; 2] = [Self::Country, Self::Asn];
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Country => "dbip-country-lite-",
+            Self::Asn => "dbip-asn-lite-",
+        }
+    }
+
+    /// The field of the document's `geoip` that names it.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Country => "database",
+            Self::Asn => "asn_database",
+        }
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Country => "country database",
+            Self::Asn => "network (ASN) database",
+        })
+    }
+}
 
 pub const KEY_ENABLED: &str = "geoip_auto_update";
 const KEY_LAST_CHECK: &str = "geoip_last_check";
@@ -110,12 +148,12 @@ impl Month {
     }
 
     /// The download's name, built from the date only.
-    fn download_name(self) -> String {
-        format!("{FILE_PREFIX}{self}{FILE_SUFFIX}.gz")
+    fn download_name(self, kind: Kind) -> String {
+        format!("{}{self}{FILE_SUFFIX}.gz", kind.prefix())
     }
 
-    fn file_name(self) -> String {
-        format!("{FILE_PREFIX}{self}{FILE_SUFFIX}")
+    fn file_name(self, kind: Kind) -> String {
+        format!("{}{self}{FILE_SUFFIX}", kind.prefix())
     }
 }
 
@@ -126,14 +164,19 @@ impl std::fmt::Display for Month {
 }
 
 /// The month a file name (not a path) holds, if it is one of ours.
-fn month_of_file(name: &str) -> Option<Month> {
-    Month::parse(name.strip_prefix(FILE_PREFIX)?.strip_suffix(FILE_SUFFIX)?)
+fn month_of_file(name: &str, kind: Kind) -> Option<Month> {
+    Month::parse(
+        name.strip_prefix(kind.prefix())?
+            .strip_suffix(FILE_SUFFIX)?,
+    )
 }
 
 /// Whether `name` is a file name the panel gives the databases it
-/// downloads (`dbip-country-lite-YYYY-MM.mmdb`).
+/// downloads (`dbip-country-lite-YYYY-MM.mmdb`, `dbip-asn-lite-…`).
 pub fn is_database_name(name: &str) -> bool {
-    month_of_file(name).is_some()
+    Kind::ALL
+        .into_iter()
+        .any(|k| month_of_file(name, k).is_some())
 }
 
 /// The panel's updater: where files go, where they come from, and the lock
@@ -222,7 +265,7 @@ fn default_endpoint() -> Endpoint {
 /// What a run did.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Outcome {
-    /// The month now installed.
+    /// The month of the country database now installed.
     pub month: String,
     /// A file was downloaded and put in place.
     pub downloaded: bool,
@@ -285,16 +328,27 @@ pub async fn status(st: &State) -> serde_json::Value {
         .ok()
         .flatten()
         .filter(|e| !e.is_empty());
-    let installed = st.geoip.dir().and_then(|d| installed(d).first().copied());
-    let configured = configured_path(store).await;
-    let path = configured.clone().or_else(|| {
-        let d = st.geoip.dir()?;
-        installed.map(|m| d.join(m.file_name()).display().to_string())
+    let newest = |k: Kind| {
+        st.geoip
+            .dir()
+            .and_then(|d| Some((d, *installed(d, k).first()?)))
+    };
+    let geoip = configured(store).await;
+    let set = |k: Kind| {
+        geoip
+            .as_ref()
+            .and_then(|g| g.get(k.key())?.as_str().map(str::to_owned))
+    };
+    let shown = |k: Kind| {
+        set(k).or_else(|| newest(k).map(|(d, m)| d.join(m.file_name(k)).display().to_string()))
+    };
+    let installed = newest(Kind::Country).map(|(_, m)| m);
+    let dbip = Kind::ALL.into_iter().filter_map(set).any(|p| {
+        Path::new(&p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_database_name)
     });
-    let dbip = configured
-        .as_deref()
-        .and_then(|p| Path::new(p).file_name()?.to_str().map(str::to_owned))
-        .is_some_and(|n| month_of_file(&n).is_some());
     let managed = on && st.geoip.available();
     let next_check = on.then(|| last_check.map_or_else(now, |t| t + INTERVAL_SECS));
     serde_json::json!({
@@ -302,7 +356,9 @@ pub async fn status(st: &State) -> serde_json::Value {
         "available": st.geoip.available(),
         "source": SOURCE,
         "installed_month": installed.map(|m| m.to_string()),
-        "path": path,
+        "installed_asn_month": newest(Kind::Asn).map(|(_, m)| m.to_string()),
+        "path": shown(Kind::Country),
+        "asn_path": shown(Kind::Asn),
         "managed": managed,
         "last_check": last_check,
         "last_error": last_error,
@@ -315,18 +371,18 @@ pub async fn status(st: &State) -> serde_json::Value {
     })
 }
 
-/// `geoip.database` of the version the panel last applied or adopted.
-async fn configured_path(store: &Store) -> Option<String> {
+/// `geoip` of the version the panel last applied or adopted.
+async fn configured(store: &Store) -> Option<serde_json::Value> {
     let id = store.current_version().await.ok().flatten()?;
     let doc = store.version_document(id).await.ok().flatten()?;
-    let v: serde_json::Value = serde_json::from_str(&doc).ok()?;
-    v.get("geoip")?.get("database")?.as_str().map(str::to_owned)
+    let mut v: serde_json::Value = serde_json::from_str(&doc).ok()?;
+    v.get_mut("geoip").map(serde_json::Value::take)
 }
 
 // ---- Files ----
 
 /// The months installed in `dir`, newest first.
-fn installed(dir: &Path) -> Vec<Month> {
+fn installed(dir: &Path, kind: Kind) -> Vec<Month> {
     let mut found: Vec<Month> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -335,17 +391,19 @@ fn installed(dir: &Path) -> Vec<Month> {
             // Regular, non-empty files only (never a link someone left).
             std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file() && m.len() > 0)
         })
-        .filter_map(|e| month_of_file(e.file_name().to_str()?))
+        .filter_map(|e| month_of_file(e.file_name().to_str()?, kind))
         .collect();
     found.sort_unstable_by(|a, b| b.cmp(a));
     found
 }
 
-/// Keeps the two newest of our files (the new one and the one before);
+/// Keeps the two newest of each database (the new one and the one before);
 /// older ones and leftover temporary files go.
 fn prune(dir: &Path) {
-    for m in installed(dir).into_iter().skip(2) {
-        let _ = std::fs::remove_file(dir.join(m.file_name()));
+    for k in Kind::ALL {
+        for m in installed(dir, k).into_iter().skip(2) {
+            let _ = std::fs::remove_file(dir.join(m.file_name(k)));
+        }
     }
     clean_temporary(dir);
 }
@@ -362,9 +420,9 @@ fn clean_temporary(dir: &Path) {
 }
 
 /// Checks a database the way the gateway will use it: a MaxMind DB that
-/// verifies, with country records, answering 8.8.8.8 with a two-letter code.
-/// Blocking.
-pub fn validate(path: &Path) -> Result<(), String> {
+/// verifies and answers 8.8.8.8 with a two-letter country code, or with an
+/// AS number. Blocking.
+pub fn validate(path: &Path, kind: Kind) -> Result<(), String> {
     use maxminddb::PathElement;
     let file = std::fs::File::open(path).map_err(|e| format!("cannot open the download: {e}"))?;
     let len = file
@@ -395,6 +453,18 @@ pub fn validate(path: &Path) -> Result<(), String> {
     let found = reader
         .lookup(probe)
         .map_err(|e| format!("the downloaded database cannot be searched: {e}"))?;
+    if kind == Kind::Asn {
+        let number = found
+            .decode_path::<u32>(&[PathElement::Key("autonomous_system_number")])
+            .ok()
+            .flatten();
+        return number.map(|_| ()).ok_or_else(|| {
+            format!(
+                "the downloaded database has no AS numbers (type {})",
+                reader.metadata().database_type
+            )
+        });
+    }
     let code = found.has_data().then_some(()).and_then(|()| {
         PATHS
             .iter()
@@ -416,12 +486,18 @@ pub const DATABASE_MODE: u32 = 0o644;
 
 /// Unpacks `gz` next to its final place, checks it and renames it. The old
 /// file is untouched unless the new one is sound. Blocking.
-fn install_file(dir: &Path, month: Month, gz: &[u8], max_unpacked: u64) -> Result<PathBuf, String> {
+fn install_file(
+    dir: &Path,
+    kind: Kind,
+    month: Month,
+    gz: &[u8],
+    max_unpacked: u64,
+) -> Result<PathBuf, String> {
     let mut rnd = [0u8; 8];
     getrandom::fill(&mut rnd).map_err(|e| format!("no randomness: {e}"))?;
     let tmp = dir.join(format!(".tmp-{}", hex::encode(rnd)));
-    let result = write_checked(&tmp, gz, max_unpacked).and_then(|()| {
-        let target = dir.join(month.file_name());
+    let result = write_checked(&tmp, kind, gz, max_unpacked).and_then(|()| {
+        let target = dir.join(month.file_name(kind));
         std::fs::rename(&tmp, &target)
             .map_err(|e| format!("cannot put {} in place: {e}", target.display()))?;
         // Make the rename durable.
@@ -436,7 +512,7 @@ fn install_file(dir: &Path, month: Month, gz: &[u8], max_unpacked: u64) -> Resul
     result
 }
 
-fn write_checked(tmp: &Path, gz: &[u8], max_unpacked: u64) -> Result<(), String> {
+fn write_checked(tmp: &Path, kind: Kind, gz: &[u8], max_unpacked: u64) -> Result<(), String> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -473,7 +549,7 @@ fn write_checked(tmp: &Path, gz: &[u8], max_unpacked: u64) -> Result<(), String>
     out.sync_all()
         .map_err(|e| format!("cannot write the database: {e}"))?;
     drop(out);
-    validate(tmp)?;
+    validate(tmp, kind)?;
     // The service's umask may have narrowed the creation mode; the gateway
     // runs as another account and must read the file.
     #[cfg(unix)]
@@ -485,11 +561,11 @@ fn write_checked(tmp: &Path, gz: &[u8], max_unpacked: u64) -> Result<(), String>
     Ok(())
 }
 
-async fn download(u: &Updater, month: Month) -> Result<bytes::Bytes, GetError> {
+async fn download(u: &Updater, kind: Kind, month: Month) -> Result<bytes::Bytes, GetError> {
     outbound::get_typed(
         &u.endpoint,
         &u.tls,
-        &month.download_name(),
+        &month.download_name(kind),
         &[],
         u.max_compressed,
         DOWNLOAD_TIMEOUT,
@@ -500,12 +576,13 @@ async fn download(u: &Updater, month: Month) -> Result<bytes::Bytes, GetError> {
 async fn put_in_place(
     u: &Updater,
     dir: &Path,
+    kind: Kind,
     month: Month,
     gz: bytes::Bytes,
 ) -> Result<PathBuf, String> {
     let dir = dir.to_owned();
     let max = u.max_unpacked;
-    tokio::task::spawn_blocking(move || install_file(&dir, month, &gz, max))
+    tokio::task::spawn_blocking(move || install_file(&dir, kind, month, &gz, max))
         .await
         .map_err(|e| format!("the install task failed: {e}"))?
 }
@@ -547,6 +624,55 @@ pub async fn run(st: &State, who: &str, ip: &str, wait: bool) -> Result<Outcome,
     result.map_err(Failure::Failed)
 }
 
+/// The newest file of one database.
+struct Newest {
+    kind: Kind,
+    month: Month,
+    path: PathBuf,
+    downloaded: bool,
+}
+
+/// Fetches the month's file when the installed one is older.
+async fn newest(st: &State, dir: &Path, kind: Kind, current: Month) -> Result<Newest, String> {
+    let dir_owned = dir.to_owned();
+    let have = tokio::task::spawn_blocking(move || installed(&dir_owned, kind))
+        .await
+        .map_err(|e| e.to_string())?
+        .first()
+        .copied();
+    let of = |month: Month, path: PathBuf, downloaded| Newest {
+        kind,
+        month,
+        path,
+        downloaded,
+    };
+    let mut error = None;
+    for m in [current, current.previous()] {
+        // Nothing newer than what is there.
+        if let Some(have) = have.filter(|h| *h >= m) {
+            return Ok(of(have, dir.join(have.file_name(kind)), false));
+        }
+        match download(&st.geoip, kind, m).await {
+            Ok(gz) => {
+                let path = put_in_place(&st.geoip, dir, kind, m, gz).await?;
+                return Ok(of(m, path, true));
+            }
+            // The month's file is published on its first day.
+            Err(GetError::Status(404, _)) => {}
+            Err(e) => {
+                error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    Err(error.unwrap_or_else(|| {
+        format!(
+            "DB-IP has no {kind} for {current} or {} (404)",
+            current.previous()
+        )
+    }))
+}
+
 async fn run_locked(
     st: &State,
     dir: &Path,
@@ -555,98 +681,67 @@ async fn run_locked(
     current: Month,
 ) -> Result<Outcome, String> {
     let dir_owned = dir.to_owned();
-    let have = tokio::task::spawn_blocking(move || {
-        clean_temporary(&dir_owned);
-        installed(&dir_owned)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let newest = have.first().copied();
-
-    // Which month to fetch, if any.
-    let mut downloaded: Option<(Month, PathBuf)> = None;
-    if newest != Some(current) {
-        let attempt = async |m: Month| -> Result<Result<PathBuf, ()>, String> {
-            match download(&st.geoip, m).await {
-                Ok(gz) => put_in_place(&st.geoip, dir, m, gz).await.map(Ok),
-                // The month's file is published on its first day.
-                Err(GetError::Status(404, _)) => Ok(Err(())),
-                Err(e) => Err(e.to_string()),
-            }
-        };
-        match attempt(current).await? {
-            Ok(p) => downloaded = Some((current, p)),
-            Err(()) => {
-                let prev = current.previous();
-                if newest >= Some(prev) {
-                    // Nothing newer is published yet.
-                } else {
-                    match attempt(prev).await? {
-                        Ok(p) => downloaded = Some((prev, p)),
-                        Err(()) => {
-                            return Err(format!(
-                                "DB-IP has no database for {current} or {prev} (404)"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let month = downloaded
-        .as_ref()
-        .map(|d| d.0)
-        .or(newest)
-        .ok_or_else(|| "no database is installed and none could be fetched".to_owned())?;
-    let path = dir.join(month.file_name());
-    let applied = match point_config(st, dir, &path, month, who, ip).await {
+    tokio::task::spawn_blocking(move || clean_temporary(&dir_owned))
+        .await
+        .map_err(|e| e.to_string())?;
+    let country = newest(st, dir, Kind::Country, current).await?;
+    // The country database is put to use whatever happens to the other.
+    let (asn, failed) = match newest(st, dir, Kind::Asn, current).await {
+        Ok(n) => (Some(n), None),
+        Err(e) => (None, Some(format!("{}: {e}", Kind::Asn))),
+    };
+    let month = country.month;
+    let files: Vec<Newest> = std::iter::once(country).chain(asn).collect();
+    let applied = match point_config(st, dir, &files, who, ip).await {
         Ok(a) => a,
         Err(e) => {
-            // The gateway did not take the new file: remove it so the old
-            // database stays the only one, and try again tomorrow.
-            if downloaded.is_some() {
-                let _ = std::fs::remove_file(&path);
+            // The gateway did not take the new files: remove them so the
+            // old databases stay the only ones, and try again tomorrow.
+            for f in files.iter().filter(|f| f.downloaded) {
+                let _ = std::fs::remove_file(&f.path);
             }
             return Err(e);
         }
     };
     let dir2 = dir.to_owned();
     let _ = tokio::task::spawn_blocking(move || prune(&dir2)).await;
-    if downloaded.is_some() {
+    for f in files.iter().filter(|f| f.downloaded) {
         st.store
             .audit(
                 who,
                 "geoip.downloaded",
-                &month.to_string(),
-                serde_json::json!({"source": SOURCE, "applied": applied}),
+                &f.month.to_string(),
+                serde_json::json!({
+                    "source": SOURCE,
+                    "database": f.kind.to_string(),
+                    "applied": applied,
+                }),
                 ip,
             )
             .await
             .map_err(|e| e.to_string())?;
     }
-    Ok(Outcome {
-        month: month.to_string(),
-        downloaded: downloaded.is_some(),
-        applied,
-    })
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(Outcome {
+            month: month.to_string(),
+            downloaded: files.iter().any(|f| f.downloaded),
+            applied,
+        }),
+    }
 }
 
-/// Makes the gateway's configuration name `path`, when that is wanted:
+/// Makes the gateway's configuration name `files`, where that is wanted:
 /// automatic updates are on, or the configuration already names one of our
 /// files (so a database the operator set up themselves is never replaced
 /// behind their back). `Ok(false)`: nothing to change.
 async fn point_config(
     st: &State,
     dir: &Path,
-    path: &Path,
-    month: Month,
+    files: &[Newest],
     who: &str,
     ip: &str,
 ) -> Result<bool, String> {
-    let want = path
-        .to_str()
-        .ok_or_else(|| "the geoip directory is not valid UTF-8".to_owned())?;
     let on = enabled(&st.store).await;
     for _ in 0..2 {
         versions::adopt_running(&st.store, &st.gateway)
@@ -669,28 +764,36 @@ async fn point_config(
             .as_deref()
             .and_then(|d| serde_json::from_str(d).ok())
             .ok_or_else(|| "the gateway has no configuration to update yet".to_owned())?;
-        let existing = doc
+        let mut geoip = doc
             .get("geoip")
-            .and_then(|g| g.get("database"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        if existing.as_deref() == Some(want) {
-            return Ok(false);
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut month = None;
+        for f in files {
+            let want = f
+                .path
+                .to_str()
+                .ok_or_else(|| "the geoip directory is not valid UTF-8".to_owned())?;
+            let existing = geoip.get(f.kind.key()).and_then(serde_json::Value::as_str);
+            let ours = existing.map(Path::new).is_some_and(|p| {
+                p.parent() == Some(dir)
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| month_of_file(n, f.kind).is_some())
+            });
+            if existing != Some(want) && (on || ours) {
+                geoip.insert(f.kind.key().to_owned(), want.into());
+                month = month.max(Some(f.month));
+            }
         }
-        let ours = existing.as_deref().is_some_and(|p| {
-            Path::new(p).parent() == Some(dir)
-                && Path::new(p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| month_of_file(n).is_some())
-        });
-        if !on && !ours {
+        let Some(month) = month else {
             return Ok(false);
-        }
+        };
         let Some(o) = doc.as_object_mut() else {
             return Err("the gateway's configuration is not an object".into());
         };
-        o.insert("geoip".into(), serde_json::json!({"database": want}));
+        o.insert("geoip".into(), geoip.into());
         let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
         let note = format!("geoip database updated to {month}");
         match versions::apply(&st.store, &st.gateway, &text, base, who, &note).await {
@@ -771,14 +874,17 @@ mod tests {
     #[test]
     fn download_names_are_built_from_the_date_only() {
         let m = Month::parse("2026-12").unwrap();
-        assert_eq!(m.download_name(), "dbip-country-lite-2026-12.mmdb.gz");
-        assert_eq!(m.file_name(), "dbip-country-lite-2026-12.mmdb");
+        assert_eq!(
+            m.download_name(Kind::Country),
+            "dbip-country-lite-2026-12.mmdb.gz"
+        );
+        assert_eq!(m.file_name(Kind::Country), "dbip-country-lite-2026-12.mmdb");
     }
 
     #[test]
     fn only_our_file_names_are_recognized() {
         assert_eq!(
-            month_of_file("dbip-country-lite-2026-12.mmdb"),
+            month_of_file("dbip-country-lite-2026-12.mmdb", Kind::Country),
             Month::parse("2026-12")
         );
         for bad in [
@@ -791,20 +897,28 @@ mod tests {
             ".tmp-abc",
             "",
         ] {
-            assert_eq!(month_of_file(bad), None, "{bad}");
+            assert!(!is_database_name(bad), "{bad}");
         }
+        let asn = "dbip-asn-lite-2026-12.mmdb";
+        assert!(is_database_name(asn) && month_of_file(asn, Kind::Country).is_none());
     }
 }
 
 #[cfg(test)]
 mod real_database {
-    /// With `PLOYRIX_TEST_DBIP=/path/to/dbip-country-lite-YYYY-MM.mmdb` set,
-    /// the real file passes the same check a download passes.
+    /// With `PLOYRIX_TEST_DBIP=/path/to/dbip-country-lite-YYYY-MM.mmdb` or
+    /// `PLOYRIX_TEST_DBIP_ASN=/path/to/dbip-asn-lite-YYYY-MM.mmdb` set, the
+    /// real file passes the same check a download passes.
     #[test]
     fn a_real_dbip_file_validates_when_one_is_given() {
-        let Ok(p) = std::env::var("PLOYRIX_TEST_DBIP") else {
-            return;
-        };
-        super::validate(std::path::Path::new(&p)).expect("a real DB-IP file");
+        use super::Kind;
+        for (var, kind) in [
+            ("PLOYRIX_TEST_DBIP", Kind::Country),
+            ("PLOYRIX_TEST_DBIP_ASN", Kind::Asn),
+        ] {
+            if let Ok(p) = std::env::var(var) {
+                super::validate(std::path::Path::new(&p), kind).expect("a real DB-IP file");
+            }
+        }
     }
 }

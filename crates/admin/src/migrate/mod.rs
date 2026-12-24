@@ -7,8 +7,11 @@
 //! nothing it names (included files, certificate files, password files) is
 //! read.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
+use ployrix_gateway_config::path_regex::PathRegex;
+use ployrix_gateway_config::ruled_header;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -20,6 +23,10 @@ pub mod traefik;
 pub const MAX_TEXT: usize = 256 * 1024;
 /// Most sites, upstreams and report lines one import may produce.
 const MAX_ITEMS: usize = 2_000;
+/// Most memory for compiled expressions that are kept, in bytes.
+const MAX_TABLES: usize = 16 * 1024 * 1024;
+/// Most parts of hosts; Caddy and Traefik have one for each route.
+const MAX_SITES: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,11 +59,17 @@ pub struct Import {
     work: usize,
     /// Group names in use, and the next suffix to try for each base name,
     /// so naming a group never scans the list.
-    names: std::collections::HashSet<String>,
-    suffixes: std::collections::HashMap<String, usize>,
+    names: HashSet<String>,
+    suffixes: HashMap<String, usize>,
     /// The group of each service already converted, by its full name in
     /// the source.
-    services: std::collections::HashMap<String, String>,
+    services: HashMap<String, String>,
+    /// Compiled expressions; see [`Import::compiled`].
+    expressions: HashMap<String, Result<Rc<PathRegex>, String>>,
+    /// Bytes their tables take.
+    tables: usize,
+    /// What [`Import::takes_folders`] found.
+    folders: HashMap<String, bool>,
 }
 
 /// Most chain or subroute steps one import may take: a source whose
@@ -102,6 +115,16 @@ impl Group {
     }
 }
 
+/// What a server of a source listens on; the least is the one most
+/// visitors reached.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Listener {
+    /// A port other than 80 and 443.
+    other_port: bool,
+    /// Some addresses of the machine only.
+    some_addresses: bool,
+}
+
 /// Host names served together, with their paths.
 #[derive(Debug, Clone)]
 pub struct Site {
@@ -119,10 +142,59 @@ pub struct Location {
     /// match on segment boundaries).
     pub prefix: String,
     pub exact: bool,
+    /// An expression the path must also match, and where the route stands
+    /// among the host's: sources that have expressions order by hand.
+    pub regex: Option<String>,
+    /// What it takes in the source, as one expression, where the path here
+    /// takes less: other letter case, or `/administrator` for `/admin`.
+    pub taken: Option<String>,
+    /// The path of the location `regex` was made for, where it stands for
+    /// names that begin with it. In the source, locations for longer paths
+    /// come before it; before any other expression they may not.
+    pub begins: Option<String>,
+    pub priority: i32,
     /// Upper-case methods; empty matches every method.
     pub methods: Vec<String>,
     pub action: Action,
     pub mw: Mw,
+}
+
+impl Location {
+    /// `/` with this action and nothing else.
+    fn whole(at: String, action: Action) -> Self {
+        Self {
+            at,
+            prefix: "/".into(),
+            exact: false,
+            regex: None,
+            taken: None,
+            begins: None,
+            priority: 0,
+            methods: Vec::new(),
+            action,
+            mw: Mw::default(),
+        }
+    }
+
+    /// It serves every path of its host.
+    fn is_whole(&self) -> bool {
+        self.prefix == "/" && !self.exact && self.regex.is_none() && self.methods.is_empty()
+    }
+
+    /// It turns some visitors away, or all.
+    fn restricts(&self) -> bool {
+        matches!(self.action, Action::Respond(s) if s >= 400) || self.guarded()
+    }
+
+    /// The same, apart from what it answers.
+    fn guarded(&self) -> bool {
+        let mw = &self.mw;
+        !mw.allow.is_empty()
+            || !mw.deny.is_empty()
+            || !mw.basic_auth.is_empty()
+            || mw.forward_auth.is_some()
+            || mw.rate_limit.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -142,7 +214,7 @@ pub struct Mw {
 
 /// An external sign-in service: the group it runs in, the path asked and
 /// the headers taken from its answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ForwardAuth {
     pub group: String,
     pub path: String,
@@ -249,11 +321,211 @@ pub(super) fn check_host(host: &str) -> Option<String> {
         .then_some(host)
 }
 
+/// Puts what a configuration does to the header `name` into `list`; a `+`
+/// before the name adds the value, an empty value removes the header.
+/// What the gateway would refuse is not put there, and why is returned.
+pub(super) fn put_header(
+    list: &mut BTreeMap<String, String>,
+    name: &str,
+    value: &str,
+    of_request: bool,
+) -> Result<(), &'static str> {
+    let of = ruled_header(name).to_ascii_lowercase();
+    let mut value = value.to_owned();
+    if of == "host" && of_request {
+        value = value.trim_end_matches('.').to_ascii_lowercase();
+        if of.len() < name.len()
+            || ployrix_gateway_config::check_origin(&format!("http://{value}")).is_err()
+        {
+            return Err("not a host name the gateway can ask the application for");
+        }
+    } else if ployrix_gateway_config::RESERVED_HEADERS.contains(&of.as_str()) {
+        return Err("the gateway writes this header itself");
+    }
+    if of.len() < name.len() && value.is_empty() {
+        return Err("no value to add");
+    }
+    let same = |k: &String| k.eq_ignore_ascii_case(name);
+    let had = (list.iter().find(|(k, _)| same(k))).map(|(_, v)| v.clone());
+    list.retain(|k, _| !same(k));
+    let mut lost = false;
+    if let Some(had) = had.filter(|_| name.starts_with('+')) {
+        match both_values(&of, &had, &value) {
+            Some(both) => value = both,
+            None => lost = true,
+        }
+    }
+    list.insert(name.to_owned(), value);
+    if lost {
+        return Err(LAST_VALUE);
+    }
+    Ok(())
+}
+
+/// Said where [`both_values`] has no answer.
+pub(super) const LAST_VALUE: &str = "one value of this header is converted: the last one counts";
+
+/// Headers the gateway tells applications itself.
+pub(super) const OWN_HEADERS: &[&str] = &[
+    "host",
+    "x-real-ip",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "upgrade",
+    "connection",
+];
+
+/// Two lines of a header as one that says the same (RFC 9110, 5.3); `None`
+/// where whoever reads it takes one line for one value.
+pub(super) fn both_values(name: &str, first: &str, second: &str) -> Option<String> {
+    let single = [
+        "authorization",
+        "content-type",
+        "cookie",
+        "expires",
+        "host",
+        "location",
+        "set-cookie",
+        "strict-transport-security",
+    ]
+    .iter()
+    .any(|n| name.eq_ignore_ascii_case(n));
+    let both = format!("{first}, {second}");
+    let fits = both.len() <= ployrix_gateway_config::bounds::MAX_SET_HEADER_VALUE_LEN;
+    (!single && fits && !first.is_empty() && !second.is_empty()).then_some(both)
+}
+
+/// Response headers whose values hold together, so that an application's own
+/// must stay beside another: lists, and those where the strictest one counts
+/// (`Content-Security-Policy`, `Cache-Control`).
+pub(super) fn has_many_values(name: &str) -> bool {
+    [
+        "set-cookie",
+        "link",
+        "vary",
+        "server-timing",
+        "cache-control",
+        "content-security-policy",
+        "content-security-policy-report-only",
+    ]
+    .iter()
+    .any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// `host:port` of a backend as a `Host` header names it: without the port
+/// everybody expects.
+pub(super) fn host_of(address: &str) -> String {
+    let (rest, usual) = match address.strip_prefix("https://") {
+        Some(rest) => (rest, ":443"),
+        None => (address, ":80"),
+    };
+    rest.strip_suffix(usual).unwrap_or(rest).to_owned()
+}
+
 impl Import {
     /// Counts one step; `false` once [`MAX_WORK`] is used up.
     pub fn spend(&mut self) -> bool {
-        self.work = self.work.saturating_add(1);
+        self.charge(1)
+    }
+
+    /// Counts `steps`, for what takes longer than one.
+    fn charge(&mut self, steps: usize) -> bool {
+        self.work = self.work.saturating_add(steps);
         self.work <= MAX_WORK
+    }
+
+    /// Counts what one more route with `mw` and `action` takes.
+    fn charge_route(&mut self, mw: &Mw, action: &Action) -> bool {
+        let bytes = match action {
+            Action::Static {
+                root,
+                index,
+                fallback,
+            } => (index.iter().chain(fallback).chain([root]))
+                .map(String::len)
+                .sum(),
+            Action::Redirect { to, .. } => to.len(),
+            _ => 0,
+        };
+        self.charge(bytes / 128) && self.charge_lists(mw)
+    }
+
+    /// Counts what one more route with the lists and headers of `mw` takes:
+    /// each is there several times, as a document and as the answer.
+    fn charge_lists(&mut self, mw: &Mw) -> bool {
+        let entries = mw.allow.len()
+            + mw.deny.len()
+            + mw.basic_auth.len()
+            + mw.request_headers.len()
+            + mw.response_headers.len();
+        let headers = mw.request_headers.iter().chain(&mw.response_headers);
+        let users = mw.basic_auth.iter().map(|(n, h)| n.len() + h.len());
+        let bytes: usize = headers.map(|(k, v)| k.len() + v.len()).chain(users).sum();
+        self.charge(entries / 2 + bytes / 128)
+    }
+
+    /// Compiles an expression, which counts by what that takes.
+    fn compile(&mut self, pattern: &str) -> Result<PathRegex, String> {
+        if self.exhausted() {
+            return Err(too_much_work());
+        }
+        let x = PathRegex::new(pattern);
+        self.charge(x.as_ref().map_or(200, |x| {
+            let size = x.size();
+            size.steps / 50_000 + size.memory / 1024
+        }));
+        x
+    }
+
+    /// The same, kept for the next time it is asked for.
+    fn compiled(&mut self, pattern: &str) -> Result<Rc<PathRegex>, String> {
+        if let Some(x) = self.expressions.get(pattern) {
+            return x.clone();
+        }
+        let x = self.compile(pattern).map(Rc::new);
+        self.tables += x.as_ref().map_or(0, |x| x.memory());
+        if self.tables > MAX_TABLES {
+            self.tables = 0;
+            self.expressions.clear();
+        }
+        self.expressions.insert(pattern.to_owned(), x.clone());
+        x
+    }
+
+    /// Whether an expression matches some path with a slash at its end,
+    /// which a folder is asked for by.
+    fn takes_folders(&mut self, pattern: &str) -> bool {
+        if let Some(known) = self.folders.get(pattern) {
+            return *known;
+        }
+        let Ok(x) = self.compiled(pattern) else {
+            return false;
+        };
+        // As much is looked at as was to build it.
+        if !self.charge(10 + x.memory() / 1024) {
+            return false;
+        }
+        let takes = x.matches_ending(b'/');
+        self.folders.insert(pattern.to_owned(), takes);
+        takes
+    }
+
+    /// An expression of another proxy as a `path_regex`; an error when it
+    /// cannot be one.
+    fn path_regex(&mut self, pattern: &str) -> Result<String, String> {
+        means_the_same(pattern)?;
+        self.compiled(pattern)?;
+        Ok(pattern.to_owned())
+    }
+
+    /// Runs `f` without its reports, which were made elsewhere.
+    fn unsaid<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let said = std::mem::take(&mut self.skipped);
+        let out = f(self);
+        self.skipped = said;
+        out
     }
 
     /// Whether [`MAX_WORK`] was used up: the import is then refused, not
@@ -280,6 +552,13 @@ impl Import {
                 what: clip(&what),
                 reason: reason.to_owned(),
                 harmless,
+            });
+        } else if self.skipped.len() == MAX_ITEMS {
+            self.skipped.push(Skip {
+                at: "the rest".into(),
+                what: "more that was not converted".into(),
+                reason: "this list is full: import the source in parts to see all of it".into(),
+                harmless: false,
             });
         }
     }
@@ -335,9 +614,123 @@ impl Import {
         }
     }
 
+    /// Adds what several servers of a source serve. A host two of them have
+    /// is served by one there, by the address and port asked; here all are
+    /// on the same ports. One of each host is taken as a whole: joined,
+    /// the paths of a server for few would be open on the one for all.
+    ///
+    /// The same goes for a name beside a wildcard that covers it (`deep`: at
+    /// any depth): the wildcard's server has it when it alone is on the
+    /// usual port. Otherwise the name's own has all its paths; here, those
+    /// it says nothing about would go on to the wildcard's routes, so they
+    /// get an answer of their own.
+    fn add_servers(&mut self, sites: Vec<(usize, Listener, Site)>, deep: bool) {
+        let mut best: HashMap<(bool, String), (Listener, usize)> = HashMap::new();
+        for (n, on, s) in &sites {
+            for h in &s.hosts {
+                let e = best
+                    .entry((s.tls, plain_host(h)))
+                    .or_insert_with(|| (*on, *n));
+                *e = (*e).min((*on, *n));
+            }
+        }
+        let nearer = |tls: bool, h: &str, on: Listener| {
+            let mut rest = match h.strip_prefix("*.") {
+                Some(_) if !deep => return false,
+                Some(rest) => rest,
+                None => h,
+            };
+            while let Some((_, parent)) = rest.split_once('.') {
+                if best
+                    .get(&(tls, format!("*.{parent}")))
+                    .is_some_and(|b| b.0 < on)
+                {
+                    return true;
+                }
+                if !deep {
+                    break;
+                }
+                rest = parent;
+            }
+            false
+        };
+        let mut kept = Vec::with_capacity(sites.len());
+        for (n, on, mut s) in sites {
+            let (mut own, mut other, mut covered) = (Vec::new(), Vec::new(), Vec::new());
+            for h in std::mem::take(&mut s.hosts) {
+                let name = plain_host(&h);
+                if nearer(s.tls, &name, on) {
+                    covered.push(h);
+                } else if best.get(&(s.tls, name)).is_some_and(|b| b.1 == n) {
+                    own.push(h);
+                } else {
+                    other.push(h);
+                }
+            }
+            for (hosts, why) in [
+                (
+                    other,
+                    "another server of the source has this name too: only one is converted, the first that listens on every address of port 80 or 443",
+                ),
+                (
+                    covered,
+                    "a server with a wildcard name answers for this name on the usual port, and this one elsewhere only: not converted",
+                ),
+            ] {
+                if !hosts.is_empty() {
+                    self.skip(s.at.clone(), hosts.join(", "), why);
+                }
+            }
+            if !own.is_empty() {
+                s.hosts = own;
+                kept.push(s);
+            }
+        }
+        let (mut whole, mut wild) = (HashSet::new(), HashSet::new());
+        for s in &kept {
+            let all = s.locations.iter().any(Location::is_whole);
+            for h in &s.hosts {
+                let h = plain_host(h);
+                if h.starts_with("*.") && !s.locations.is_empty() {
+                    wild.insert((s.tls, h.clone()));
+                }
+                if all {
+                    whole.insert((s.tls, h));
+                }
+            }
+        }
+        let mut rest = Vec::new();
+        for s in &kept {
+            let mut hosts = s.hosts.clone();
+            hosts.retain(|h| {
+                let h = plain_host(h);
+                let Some((_, parent)) = h.split_once('.') else {
+                    return false;
+                };
+                wild.contains(&(s.tls, format!("*.{parent}"))) && whole.insert((s.tls, h.clone()))
+            });
+            if !hosts.is_empty() {
+                rest.push(Site {
+                    at: s.at.clone(),
+                    hosts,
+                    tls: s.tls,
+                    locations: vec![Location::whole(s.at.clone(), Action::Respond(404))],
+                });
+            }
+        }
+        for s in kept.into_iter().chain(rest) {
+            if !s.locations.is_empty() {
+                self.add_site(s);
+            }
+        }
+    }
+
     pub fn add_site(&mut self, s: Site) {
-        if self.sites.len() < MAX_ITEMS {
+        if self.sites.len() < MAX_SITES {
             self.sites.push(s);
+        } else {
+            // One left out may be what protects something.
+            self.work = usize::MAX;
         }
     }
 }
@@ -408,7 +801,9 @@ pub fn plan(doc: &Value, r: &Request) -> Result<Plan, String> {
 /// wild.
 pub fn valid_host(h: &str) -> bool {
     let name = h.strip_prefix("*.").unwrap_or(h);
-    !name.is_empty()
+    // `*.com` is no name a document may have.
+    ployrix_gateway_config::check_host_pattern(h).is_ok()
+        && !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|l| {
             !l.is_empty()
@@ -513,6 +908,413 @@ fn put(doc: &mut Value, key: &str, obj: Value) {
     }
 }
 
+/// Whether every path the gateway matches for `inner` is also matched by
+/// `outer` (prefixes match whole segments).
+fn within(outer: (&str, bool), inner: (&str, bool)) -> bool {
+    match outer {
+        (o, true) => inner.1 && inner.0 == o,
+        ("/", false) => true,
+        (o, false) => inner.0 == o || inner.0.strip_prefix(o).is_some_and(|r| r.starts_with('/')),
+    }
+}
+
+fn plain_host(h: &str) -> String {
+    h.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether an expression of another proxy is about the same paths here. Both
+/// match the path with its escapes read, but control characters stay escaped
+/// here: what may be about them does not mean the same.
+fn means_the_same(pattern: &str) -> Result<(), String> {
+    // The names of groups are not text to match.
+    let mut text = pattern.replace("(?P<", "(?<");
+    while let Some(i) = text.find("(?<") {
+        match text[i..].find('>') {
+            Some(n) => text.replace_range(i..=i + n, "("),
+            None => break,
+        }
+    }
+    let classes = [
+        "\\s",
+        "\\x",
+        "\\p",
+        "\\P",
+        "\\h",
+        "\\Q",
+        "\\n",
+        "\\r",
+        "\\t",
+        "\\v",
+        "\\f",
+        "\\a",
+        "\\0",
+        "[:space:]",
+        "[:cntrl:]",
+        "[:^",
+    ];
+    if text.contains(';') {
+        return Err("it is about ; and the gateway matches paths without their parameters".into());
+    }
+    if text.contains(char::is_control) || classes.iter().any(|c| text.contains(c)) {
+        return Err("it matches control characters".into());
+    }
+    Ok(())
+}
+
+/// `text` as an expression that matches it.
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Answers no document may hold (a redirect that names no target, or with a
+/// status the gateway does not send) keep their paths closed instead, and
+/// are reported.
+fn closed_where_unsaid(imp: &mut Import) {
+    let mut sites = std::mem::take(&mut imp.sites);
+    for l in sites.iter_mut().flat_map(|s| &mut s.locations) {
+        let (sent, fits) = match l.action {
+            Action::Respond(s) => (
+                s,
+                (200..=599).contains(&s) && !ployrix_gateway_config::is_redirect_status(s),
+            ),
+            Action::RedirectHttps(s) | Action::Redirect { status: s, .. } => {
+                (s, matches!(s, 301 | 302 | 307 | 308))
+            }
+            _ => continue,
+        };
+        // Redirects have their target; no other answer here has one.
+        let target = |k: &String| ruled_header(k).eq_ignore_ascii_case("location");
+        let named = l.mw.response_headers.keys().any(target);
+        l.mw.response_headers.retain(|k, _| !target(k));
+        if !fits {
+            // One to a sign-in page, perhaps, keeps visitors out.
+            let status = if matches!(sent, 302 | 303 | 307) {
+                403
+            } else {
+                503
+            };
+            l.action = Action::Respond(status);
+            imp.skip(
+                l.at.clone(),
+                format!("the answer {sent} for {}", l.prefix),
+                &format!("not one the gateway gives by itself (a redirect needs its target in the same line): it answers {status} until you add it by hand"),
+            );
+        } else if named {
+            imp.skip(
+                l.at.clone(),
+                format!("the header Location for {}", l.prefix),
+                "only redirects have one: it is left out",
+            );
+        }
+    }
+    imp.sites = sites;
+}
+
+/// Paths a document cannot name (`/ürün`, `/a b`, `/.`) become expressions,
+/// which see the path with percent-encoding read.
+fn as_expressions(imp: &mut Import) {
+    use ployrix_gateway_config::check_path_prefix;
+    let mut sites = std::mem::take(&mut imp.sites);
+    for s in &mut sites {
+        let mut lost = false;
+        s.locations.retain_mut(|l| {
+            if check_path_prefix(&l.prefix).is_ok() {
+                return true;
+            }
+            let (folder, last) = l.prefix.rsplit_once('/').unwrap_or(("", &l.prefix));
+            let dots = |seg: &str| matches!(seg, "." | "..");
+            // The first names of such a path are all there is of it.
+            let open = dots(last) && !l.exact;
+            if folder.split('/').any(dots) || (dots(last) && l.exact) || l.prefix.contains("//") || l.prefix.contains(';') {
+                imp.skip(
+                    l.at.clone(),
+                    l.prefix.clone(),
+                    "no request has such a path once it is cleaned up: not converted",
+                );
+                return false;
+            }
+            let end = match (l.exact, open) {
+                (true, _) => "$",
+                (_, true) => "",
+                _ => "(?:/|$)",
+            };
+            let all = (l.taken.take()).or_else(|| l.regex.is_none().then(|| format!("^{}{end}", quoted(&l.prefix))));
+            let Some(x) = all.filter(|x| imp.path_regex(x).is_ok()) else {
+                imp.skip(
+                    l.at.clone(),
+                    l.prefix.clone(),
+                    "the gateway cannot name this path: every route of the site answers 403 until you add it by hand",
+                );
+                lost = true;
+                return false;
+            };
+            if matches!(l.action, Action::Proxy { rewrite: Some(_), .. }) {
+                imp.skip(
+                    l.at.clone(),
+                    l.prefix.clone(),
+                    "a rewrite of this path is not converted: it answers 503 until you add it by hand",
+                );
+                l.action = Action::Respond(503);
+            }
+            l.prefix = "/".into();
+            l.exact = false;
+            l.regex = Some(x);
+            true
+        });
+        if lost {
+            s.locations = vec![Location::whole(s.at.clone(), Action::Respond(403))];
+        }
+    }
+    imp.sites = sites;
+}
+
+/// A source that refuses `/admin` may refuse `/ADMIN` or `/administrator`
+/// with it. Where another route here would serve those, the one that
+/// refuses becomes an expression for all of them. Not next to routes of the
+/// operator's own (`own`), where an expression has no place in the order.
+fn widen(imp: &mut Import, own: impl Fn(&str, bool) -> bool) {
+    type Guards<'a> = (
+        &'a [(String, String)],
+        &'a [String],
+        &'a [String],
+        Option<&'a ForwardAuth>,
+    );
+    let refuses = |l: &Location| {
+        l.guarded()
+            || match l.action {
+                Action::Respond(s) => s >= 400,
+                // To a sign-in page, perhaps.
+                Action::Redirect { status, .. } => matches!(status, 302 | 303 | 307),
+                _ => false,
+            }
+    };
+    let rewrites = |l: &Location| {
+        matches!(
+            l.action,
+            Action::Proxy {
+                rewrite: Some(_),
+                ..
+            }
+        )
+    };
+    // Whom each lets in, as a number; `None` when nobody gets anything.
+    let mut numbers: HashMap<Guards<'_>, usize> = HashMap::new();
+    let mut guards = Vec::with_capacity(imp.sites.len());
+    for s in &imp.sites {
+        let of = |l: &'_ Location| match l.action {
+            Action::Respond(s) if s >= 400 => false,
+            Action::RedirectHttps(_) | Action::Redirect { .. } => false,
+            _ => true,
+        };
+        let mut here = Vec::with_capacity(s.locations.len());
+        for l in &s.locations {
+            let next = numbers.len();
+            here.push(of(l).then(|| {
+                let mw = &l.mw;
+                *numbers
+                    .entry((
+                        &mw.basic_auth,
+                        &mw.allow,
+                        &mw.deny,
+                        mw.forward_auth.as_ref(),
+                    ))
+                    .or_insert(next)
+            }));
+        }
+        guards.push(here);
+    }
+    // Of those on a host two that differ say as much as all.
+    let mut on: HashMap<(String, bool), (usize, Option<usize>)> = HashMap::new();
+    for (s, guards) in imp.sites.iter().zip(&guards) {
+        for h in &s.hosts {
+            for n in guards.iter().flatten() {
+                let (first, second) = on.entry((plain_host(h), s.tls)).or_insert((*n, None));
+                if first != n {
+                    second.get_or_insert(*n);
+                }
+            }
+        }
+    }
+    // One that becomes two needs a number between it and the next.
+    let pairs = (imp.sites.iter().flat_map(|s| &s.locations))
+        .any(|l| l.taken.is_some() && l.restricts() && rewrites(l));
+    let mut out = Vec::with_capacity(imp.sites.len());
+    for (mut s, guards) in std::mem::take(&mut imp.sites).into_iter().zip(guards) {
+        // Whether another route of a host lets in whom this one does not.
+        let asks = |l: &Location, n: Option<usize>, hosts: &[String]| {
+            l.taken.is_some()
+                && refuses(l)
+                && hosts.iter().any(|h| {
+                    on.get(&(plain_host(h), s.tls)).is_some_and(|o| {
+                        matches!(l.action, Action::Respond(_) | Action::Redirect { .. })
+                            || o.1.is_some()
+                            || Some(o.0) != n
+                    })
+                })
+        };
+        let wide = |hosts: &[String]| -> Vec<bool> {
+            let each = s.locations.iter().zip(&guards);
+            each.map(|(l, n)| asks(l, *n, hosts)).collect()
+        };
+        let (theirs, free): (Vec<_>, Vec<_>) = if wide(&s.hosts).contains(&true) {
+            (s.hosts.iter().cloned()).partition(|h| own(&plain_host(h), s.tls))
+        } else {
+            (Vec::new(), s.hosts.clone())
+        };
+        let (left, wide) = (wide(&theirs), wide(&free));
+        if pairs {
+            for l in &mut s.locations {
+                l.priority = l.priority.saturating_mul(2);
+            }
+        }
+        if !theirs.is_empty() {
+            let mut t = Site {
+                hosts: theirs,
+                ..s.clone()
+            };
+            for (l, left) in t.locations.iter_mut().zip(left) {
+                if let Some(x) = l.taken.take().filter(|_| left) {
+                    let reason = format!(
+                        "the source refuses other ways to write this path with it, and you have routes of your own for {}: only the path itself is closed there, so add the expression by hand if another route serves them",
+                        t.hosts.join(", ")
+                    );
+                    imp.skip(l.at.clone(), x, &reason);
+                }
+            }
+            out.push(t);
+        }
+        if free.is_empty() {
+            continue;
+        }
+        s.hosts = free;
+        let mut locations = Vec::with_capacity(s.locations.len());
+        for (mut l, wide) in std::mem::take(&mut s.locations).into_iter().zip(wide) {
+            let Some(x) = l.taken.take().filter(|_| wide) else {
+                locations.push(l);
+                continue;
+            };
+            let mut any = Location {
+                prefix: "/".into(),
+                exact: false,
+                regex: Some(x),
+                ..l.clone()
+            };
+            // The prefix is what a rewrite is about: it stays, and other
+            // ways to write it are refused.
+            if rewrites(&l) {
+                any.action = Action::Respond(403);
+                any.mw = Mw::default();
+                l.priority = l.priority.saturating_add(1);
+                locations.push(l);
+            }
+            locations.push(any);
+        }
+        s.locations = locations;
+        out.push(s);
+    }
+    imp.sites = out;
+}
+
+/// The gateway orders routes by their paths; a path expression has none to
+/// compare. Hosts that have one keep the order of the source (as route
+/// priorities), all others the gateway's. Next to routes of the operator's
+/// own such priorities would take over what those serve: there, expressions
+/// are left to the operator, and what they would have protected is closed.
+fn in_source_order(imp: &mut Import, own: impl Fn(&str, bool) -> bool) {
+    let mut with = BTreeSet::new();
+    // Per host the paths they would have protected: `None` for any, else
+    // those that begin with one.
+    let mut close: BTreeMap<(String, bool), BTreeSet<Option<String>>> = BTreeMap::new();
+    for s in &imp.sites {
+        for l in s.locations.iter().filter(|l| l.regex.is_some()) {
+            for h in s.hosts.iter().map(|h| (plain_host(h), s.tls)) {
+                if l.restricts() && own(&h.0, h.1) {
+                    let paths = close.entry(h.clone()).or_default();
+                    paths.insert(l.begins.clone());
+                }
+                with.insert(h);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(imp.sites.len());
+    for mut site in std::mem::take(&mut imp.sites) {
+        let (ordered, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut site.hosts)
+            .into_iter()
+            .partition(|h| with.contains(&(plain_host(h), site.tls)));
+        let (theirs, ordered): (Vec<_>, Vec<_>) = ordered
+            .into_iter()
+            .partition(|h| own(&plain_host(h), site.tls));
+        let (closed, theirs): (Vec<_>, Vec<_>) = theirs
+            .into_iter()
+            .partition(|h| close.contains_key(&(plain_host(h), site.tls)));
+        let closed = closed.into_iter().map(|h| {
+            let paths = close.get(&(plain_host(&h), site.tls));
+            (vec![h], false, paths)
+        });
+        for (hosts, keep, shut) in [
+            (ordered, true, None),
+            (plain, false, None),
+            (theirs, false, None),
+        ]
+        .into_iter()
+        .chain(closed)
+        {
+            if hosts.is_empty() {
+                continue;
+            }
+            let mut s = Site {
+                hosts,
+                ..site.clone()
+            };
+            if !keep {
+                for l in s.locations.iter().filter(|l| l.regex.is_some()) {
+                    let reason = format!(
+                        "you have routes of your own for {}: add this path expression by hand, with a priority that fits them",
+                        s.hosts.join(", ")
+                    );
+                    imp.skip(l.at.clone(), l.regex.clone().unwrap_or_default(), &reason);
+                }
+                s.locations.retain(|l| l.regex.is_none());
+                s.locations.iter_mut().for_each(|l| l.priority = 0);
+            }
+            if let Some(paths) = shut {
+                // A location for the path itself, or a longer one, has what
+                // the source gives it; a broader one would serve the rest.
+                let broader = |l: &Location, p: &str| {
+                    let rest = p.strip_prefix(l.prefix.trim_end_matches('/'));
+                    !l.exact && rest.is_some_and(|r| r.len() > 1 && r.starts_with('/'))
+                };
+                for l in &mut s.locations {
+                    let serves = (paths.iter()).any(|p| p.as_ref().is_none_or(|p| broader(l, p)));
+                    if serves && !matches!(l.action, Action::RedirectHttps(_)) {
+                        l.action = Action::Respond(403);
+                        l.mw = Mw::default();
+                    }
+                }
+            }
+            if !s.locations.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+    imp.sites = out;
+    let hosts: BTreeSet<String> = close.into_keys().map(|(h, _)| h).collect();
+    for h in hosts {
+        imp.skip(
+            format!("host {h}"),
+            "a path expression that protects something",
+            "it was not converted, and another route would serve its paths: the imported routes of the host that would do so answer 403 until you have added it by hand",
+        );
+    }
+}
+
 /// Turns an import into gateway objects on top of `doc`. Ids start with
 /// `import-` and are derived from names, so importing the same source
 /// again replaces its own objects. Routes the operator made are never
@@ -541,6 +1343,12 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
     let acme = doc["acme"].is_object();
     let mut out = doc.clone();
     let mut notes = Vec::new();
+    let pairs = (imp.sites.iter())
+        .map(|s| s.hosts.len().saturating_mul(s.locations.len().max(1)))
+        .fold(0, usize::saturating_add);
+    if !imp.charge(pairs / 2) {
+        return Err(too_much_work());
+    }
 
     // Upstreams; groups with a target the gateway cannot reach are left out
     // with the routes that use them.
@@ -611,6 +1419,8 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
     // their methods. A route that needs a header or parameter leaves the rest to others,
     // and so does one with a negative priority: imported ones come first.
     let mut taken: BTreeMap<(String, String, String, bool), Vec<Owner>> = BTreeMap::new();
+    // Hosts the operator has any route for.
+    let mut own: BTreeSet<(String, String)> = BTreeSet::new();
     for r in doc["routes"].as_array().into_iter().flatten() {
         let id = r["id"].as_str().unwrap_or_default();
         if id.starts_with("import-") {
@@ -618,13 +1428,6 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
         }
         let prefix = r["path_prefix"].as_str().unwrap_or("/").to_owned();
         let exact = r["path_exact"].as_bool().unwrap_or(false);
-        if ["headers", "query"]
-            .iter()
-            .any(|k| r[*k].as_array().is_some_and(|h| !h.is_empty()))
-            || r["priority"].as_i64().is_some_and(|p| p < 0)
-        {
-            continue;
-        }
         let texts = |k: &str| -> Vec<String> {
             r[k].as_array()
                 .into_iter()
@@ -633,6 +1436,18 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                 .collect()
         };
         let (on, methods, hosts) = (texts("listeners"), texts("methods"), texts("hosts"));
+        own.extend(
+            on.iter()
+                .flat_map(|l| hosts.iter().map(|h| (l.clone(), h.clone()))),
+        );
+        if ["headers", "query"]
+            .iter()
+            .any(|k| r[*k].as_array().is_some_and(|h| !h.is_empty()))
+            || r["path_regex"].is_string()
+            || r["priority"].as_i64().is_some_and(|p| p < 0)
+        {
+            continue;
+        }
         for l in &on {
             for h in &hosts {
                 taken
@@ -646,24 +1461,34 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
         }
     }
 
+    let own = |h: &str, tls: bool| {
+        let on = if tls { &https } else { &http };
+        on.iter().any(|l| own.contains(&(l.clone(), h.to_owned())))
+    };
+    closed_where_unsaid(&mut imp);
+    as_expressions(&mut imp);
+    widen(&mut imp, own);
+    in_source_order(&mut imp, own);
+
     let mut ids = BTreeSet::new();
     let mut used = BTreeSet::new();
     // Hosts each (scheme, path, methods) already has from this import: the
     // gateway refuses two routes for the same request, and in the sources
     // the first match answers (Caddy's routes in order, NGINX's first
     // server of a name).
-    let mut claimed: BTreeMap<(bool, String, bool, Vec<String>), BTreeSet<String>> =
-        BTreeMap::new();
+    type Asked = (bool, String, bool, Option<String>, Vec<String>);
+    let mut claimed: BTreeMap<Asked, BTreeSet<String>> = BTreeMap::new();
     // Routes per source rate-limit bucket.
     let mut buckets: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    let mut certs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut certs: BTreeMap<String, (usize, Vec<String>, HashSet<String>)> = BTreeMap::new();
+    let mut numbers: HashMap<String, usize> = HashMap::new();
     let mut routes = 0usize;
     for site in std::mem::take(&mut imp.sites) {
-        let mut hosts = Vec::new();
+        let (mut hosts, mut seen) = (Vec::new(), HashSet::new());
         for h in &site.hosts {
-            let h = h.trim().trim_end_matches('.').to_ascii_lowercase();
+            let h = plain_host(h);
             if valid_host(&h) {
-                if !hosts.contains(&h) {
+                if seen.insert(h.clone()) {
                     hosts.push(h);
                 }
             } else {
@@ -758,6 +1583,9 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             let mut free: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for h in &hosts {
                 let owner = |l: &String| {
+                    if loc.regex.is_some() {
+                        return None;
+                    }
                     taken
                         .get(&(l.clone(), h.clone(), loc.prefix.clone(), loc.exact))?
                         .iter()
@@ -786,7 +1614,13 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             let mut methods = loc.methods.clone();
             methods.sort();
             let seen = claimed
-                .entry((site.tls, loc.prefix.clone(), loc.exact, methods))
+                .entry((
+                    site.tls,
+                    loc.prefix.clone(),
+                    loc.exact,
+                    loc.regex.clone(),
+                    methods,
+                ))
                 .or_default();
             let (loc_hosts, shadowed): (Vec<String>, Vec<String>) =
                 hosts.iter().cloned().partition(|h| !seen.contains(h));
@@ -804,7 +1638,9 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             let base = format!(
                 "import-{}{}",
                 slug(&hosts[0]),
-                if loc.prefix == "/" {
+                if loc.regex.is_some() {
+                    "-match".to_owned()
+                } else if loc.prefix == "/" {
                     String::new()
                 } else {
                     format!("-{}", slug(&loc.prefix))
@@ -815,14 +1651,21 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             } else {
                 format!("{base}-http")
             };
-            let mut id = base.clone();
-            let mut n = 2;
-            while !ids.insert(id.clone()) {
-                id = format!("{base}-{n}");
-                n += 1;
-            }
+            let mut fresh = || {
+                let n = numbers.entry(base.clone()).or_insert(1);
+                loop {
+                    let id = match *n {
+                        1 => base.clone(),
+                        n => format!("{base}-{n}"),
+                    };
+                    *n += 1;
+                    if ids.insert(id.clone()) {
+                        return id;
+                    }
+                }
+            };
             let mut route = json!({
-                "id": id, "tenant": tenant, "listeners": on, "hosts": loc_hosts,
+                "id": fresh(), "tenant": tenant, "listeners": on, "hosts": loc_hosts,
                 "action": action,
             });
             if loc.prefix != "/" || loc.exact {
@@ -830,6 +1673,12 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             }
             if loc.exact {
                 route["path_exact"] = json!(true);
+            }
+            if let Some(x) = &loc.regex {
+                route["path_regex"] = json!(x);
+            }
+            if loc.priority != 0 {
+                route["priority"] = json!(loc.priority);
             }
             if !loc.methods.is_empty() {
                 route["methods"] = json!(loc.methods);
@@ -844,8 +1693,11 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             let mut response_headers = loc.mw.response_headers.clone();
             if loc.mw.cors.is_some() {
                 let before = response_headers.len();
-                response_headers
-                    .retain(|k, _| !k.to_ascii_lowercase().starts_with("access-control-"));
+                response_headers.retain(|k, _| {
+                    !ruled_header(k)
+                        .to_ascii_lowercase()
+                        .starts_with("access-control-")
+                });
                 if response_headers.len() < before {
                     imp.skip(
                         loc.at.clone(),
@@ -927,28 +1779,30 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                 part["listeners"] = json!(on);
                 part["hosts"] = json!(hosts);
                 if i > 0 {
-                    while !ids.insert(id.clone()) {
-                        id = format!("{base}-{n}");
-                        n += 1;
-                    }
-                    part["id"] = json!(id);
+                    part["id"] = json!(fresh());
                 }
                 put(&mut out, "routes", part);
                 routes += 1;
             }
         }
         if site.tls {
-            let name = format!("import-{}", slug(&hosts[0]));
-            match certs.iter_mut().find(|c| c.0 == name) {
-                Some(c) => {
-                    for h in &hosts {
-                        if !c.1.contains(h) {
-                            c.1.push(h.clone());
-                        }
-                    }
-                }
-                None => certs.push((name, hosts.clone())),
-            }
+            let number = certs.len();
+            let (_, all, has) = certs
+                .entry(format!("import-{}", slug(&hosts[0])))
+                .or_insert_with(|| (number, Vec::new(), HashSet::new()));
+            // The certificate of a wildcard holds the names under it.
+            let wild: HashSet<&str> = hosts.iter().filter_map(|h| h.strip_prefix("*.")).collect();
+            let needed = |h: &&String| {
+                h.split_once('.')
+                    .is_none_or(|(label, parent)| label == "*" || !wild.contains(parent))
+            };
+            all.extend(
+                hosts
+                    .iter()
+                    .filter(needed)
+                    .filter(|h| has.insert((*h).clone()))
+                    .cloned(),
+            );
         }
     }
     for (bucket, (at, n)) in buckets {
@@ -969,6 +1823,8 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
     }
     up_notes.append(&mut notes);
     let mut notes = up_notes;
+    let mut certs: Vec<_> = certs.into_iter().collect();
+    certs.sort_by_key(|(_, (number, ..))| *number);
     if !certs.is_empty() {
         let list = out["acme"]
             .as_object_mut()
@@ -977,7 +1833,7 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or("acme.certificates is not a list")?;
-        for (name, hosts) in certs {
+        for (name, (_, hosts, _)) in certs {
             list.retain(|c| c["name"] != name.as_str());
             notes.push(format!(
                 "certificate {name} (ACME) for {}",
@@ -1024,6 +1880,76 @@ fn describe(a: &Action, ups: &BTreeMap<String, String>) -> String {
     }
 }
 
+/// The routes of an import into an empty gateway.
+#[cfg(test)]
+fn planned(source: Source, text: &str) -> Vec<Value> {
+    let doc = json!({"version": 1, "listeners": [
+        {"name": "web", "address": "0.0.0.0:80", "protocol": "http"}]});
+    let request = Request {
+        source,
+        text: text.to_owned(),
+        tenant: Some("t".into()),
+    };
+    let plan = plan(&doc, &request).expect("plan");
+    let config: ployrix_gateway_config::GatewayConfig =
+        serde_json::from_value(plan.document.clone()).expect("document");
+    let problems = config.validate();
+    assert!(problems.is_ok(), "{problems:?}");
+    let routes = plan.document["routes"].as_array().cloned();
+    routes.unwrap_or_default()
+}
+
+/// What an import does with a request: `open`, `ask` or the status. Routes
+/// are looked at in the gateway's order (`Router::finish`).
+#[cfg(test)]
+fn answer(source: Source, text: &str, host: &str, path: &str) -> String {
+    let expression = |r: &Value| {
+        let x = r["path_regex"].as_str()?;
+        Some(ployrix_gateway_config::path_regex::PathRegex::new(x).expect(x))
+    };
+    let mut routes = planned(source, text);
+    routes.sort_by_key(|r| {
+        let x = expression(r);
+        let prefix = r["path_prefix"].as_str().unwrap_or("/").len();
+        std::cmp::Reverse((
+            r["priority"].as_i64().unwrap_or(0),
+            r["path_exact"] == true,
+            prefix.max(x.as_ref().map_or(0, |x| x.fixed().len())),
+            x.map_or(0, |x| x.pattern().len()),
+        ))
+    });
+    let serves = |r: &Value, host: &str| {
+        let prefix = r["path_prefix"].as_str().unwrap_or("/");
+        r["hosts"]
+            .as_array()
+            .is_some_and(|h| h.contains(&json!(host)))
+            && within((prefix, r["path_exact"] == true), (path, true))
+            && expression(r).is_none_or(|x| x.is_match(path))
+    };
+    // A name of its own first, then `*.` and the rest of it.
+    let wild = host
+        .split_once('.')
+        .map(|(_, parent)| format!("*.{parent}"));
+    let found = [Some(host), wild.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|h| routes.iter().find(|r| serves(r, h)));
+    let Some(r) = found else {
+        return "none".into();
+    };
+    if let Some(s) = r["action"]["status"]
+        .as_u64()
+        .filter(|_| r["action"]["type"] == "respond")
+    {
+        return s.to_string();
+    }
+    if (r["action"]["type"].as_str()).is_some_and(|t| t.starts_with("redirect")) {
+        return "away".into();
+    }
+    let ask = r["middlewares"]["basic_auth"].is_array();
+    if ask { "ask" } else { "open" }.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,6 +1973,10 @@ mod tests {
                 at: "line 2".into(),
                 prefix: "/".into(),
                 exact: false,
+                regex: None,
+                taken: None,
+                begins: None,
+                priority: 0,
                 methods: Vec::new(),
                 action,
                 mw: Mw::default(),
@@ -1141,6 +2071,647 @@ mod tests {
     }
 
     #[test]
+    fn next_to_routes_of_your_own_expressions_are_left_to_you() {
+        let loc = |regex: Option<&str>, priority, action| Location {
+            regex: regex.map(str::to_owned),
+            taken: None,
+            begins: None,
+            priority,
+            ..site("x.test", false, action).locations.remove(0)
+        };
+        let build = |status: u16| {
+            let mut imp = Import::default();
+            imp.add_site(Site {
+                hosts: vec!["mine.test".into(), "free.test".into()],
+                locations: vec![
+                    loc(Some("^/x"), 2, Action::Respond(status)),
+                    loc(None, 1, Action::Respond(204)),
+                ],
+                ..site("x.test", false, Action::Respond(204))
+            });
+            let mut d = json!({"version": 1, "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}], "upstreams": []});
+            d["routes"] = json!([{"id": "own", "tenant": "t", "listeners": ["web"], "hosts": ["mine.test"],
+                "path_prefix": "/own", "action": {"type": "respond", "status": 200}}]);
+            let p = build(&d, imp, Some("t")).expect("plan");
+            let of = |h: &str| -> Vec<(bool, i64, u64)> {
+                p.document["routes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["hosts"][0] == h && r["id"] != "own")
+                    .map(|r| {
+                        (
+                            r["path_regex"].is_string(),
+                            r["priority"].as_i64().unwrap_or(0),
+                            r["action"]["status"].as_u64().unwrap_or(0),
+                        )
+                    })
+                    .collect()
+            };
+            (of("mine.test"), of("free.test"))
+        };
+        assert_eq!(
+            build(201),
+            (vec![(false, 0, 204)], vec![(true, 2, 201), (false, 1, 204)])
+        );
+        // What the expression refused is not served by the other route.
+        assert_eq!(
+            build(403),
+            (vec![(false, 0, 403)], vec![(true, 2, 403), (false, 1, 204)])
+        );
+    }
+
+    #[test]
+    fn beside_routes_of_your_own_only_what_would_be_opened_is_closed() {
+        let mut d = json!({"version": 1,
+            "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}]});
+        d["routes"] = json!([{"id": "own", "tenant": "t", "listeners": ["web"], "hosts": ["mine.test"],
+            "path_prefix": "/mine", "action": {"type": "forward", "upstream": "own"}}]);
+        d["upstreams"] =
+            json!([{"id": "own", "tenant": "t", "targets": [{"address": "127.0.0.1:9"}]}]);
+        let plan = |locations: &str| {
+            let app = "proxy_pass http://127.0.0.1:9000;";
+            let conf = format!(
+                "server {{ listen 80; server_name mine.test; {} }}",
+                locations.replace("APP", app)
+            );
+            let imp = super::nginx::read(&conf).expect("read");
+            let p = build(&d, imp, Some("t")).expect("plan");
+            let routes = p.document["routes"].as_array().expect("routes").clone();
+            let of = |r: &Value| {
+                let path = r["path_prefix"].as_str().unwrap_or("/").to_owned();
+                (path, r["action"]["status"].as_u64())
+            };
+            let imported = routes.iter().filter(|r| r["id"] != "own");
+            imported.map(of).collect::<BTreeMap<_, _>>()
+        };
+        let of = |all: &[(&str, Option<u64>)]| -> BTreeMap<String, Option<u64>> {
+            all.iter().map(|(p, s)| ((*p).to_owned(), *s)).collect()
+        };
+        // Only `/a` would serve `/a/fav.ico`, only `/` `/fav.ico`.
+        assert_eq!(
+            plan("location /shop/ { APP } location /a/ { APP } location /a/fav { deny all; }"),
+            of(&[("/shop", None), ("/a", Some(403)), ("/a/fav", Some(403))])
+        );
+        assert_eq!(
+            plan("location / { APP } location /fav { deny all; } location /favs/ { APP }"),
+            of(&[("/", Some(403)), ("/fav", Some(403)), ("/favs", None)])
+        );
+        // Other expressions come before what else there is for their paths.
+        for refused in [
+            "location ~ /adm { deny all; }",
+            "location ~ ^/adm { deny all; }",
+            "rewrite ^/adm/ /login redirect;",
+            "location /x/ { rewrite ^/x/adm /login redirect; APP }",
+        ] {
+            let all = plan(&format!(
+                "location /adm/ {{ APP }} location = /adm/x {{ APP }} {refused}"
+            ));
+            assert!(all.len() > 1, "{refused}: {all:?}");
+            assert!(all.values().all(|s| *s == Some(403)), "{refused}: {all:?}");
+        }
+    }
+
+    /// What is not converted keeps its path closed however it is written.
+    #[test]
+    fn what_is_not_converted_is_closed_in_every_letter_case() {
+        let to = |dial: &str| json!([{"handler": "reverse_proxy", "upstreams": [{"dial": dial}]}]);
+        let doc = json!({"apps": {"http": {"servers": {"s": {"listen": [":80"], "routes": [
+            {"match": [{"host": ["a.test"], "path": ["/adm/*"]}],
+             "handle": [{"handler": "file_server"}]},
+            {"match": [{"host": ["a.test"]}], "handle": to("127.0.0.1:1")}
+        ]}}}}})
+        .to_string();
+        for (path, wanted) in [("/adm/x", "503"), ("/ADM/x", "503"), ("/x", "open")] {
+            let got = answer(Source::Caddy, &doc, "a.test", path);
+            assert_eq!(got, wanted, "{path}");
+        }
+    }
+
+    #[test]
+    fn redirects_that_keep_visitors_out_of_nginx_locations_do() {
+        const P: &str = "proxy_pass http://127.0.0.1:9000;";
+        let site = |body: &str| {
+            let body = body.replace("APP", P);
+            format!("server {{ listen 80; server_name s.test; {body} }}")
+        };
+        for (body, path, wanted) in [
+            // What comes before the application decides.
+            ("location /adm/ { return 302 /login; APP }", "/adm/x", "403"),
+            (
+                "location /adm/ { return 302 https://login.test/; APP }",
+                "/adm/x",
+                "403",
+            ),
+            ("location /adm/ { return $code; APP }", "/adm/x", "403"),
+            (
+                "location /adm/ { return https://login.test/; APP }",
+                "/adm/x",
+                "403",
+            ),
+            ("location /adm/ { return 301 /new/; APP }", "/adm/x", "503"),
+            (
+                "location /adm/ { return 404; return 200; APP }",
+                "/adm/x",
+                "404",
+            ),
+            (
+                "location /adm/ { rewrite ^ /login redirect; APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location /adm/ { rewrite ^ http://login.test/ last; APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { APP } location ~ ^/adm { return 302 /login; APP }",
+                "/adm/x",
+                "403",
+            ),
+            // Some paths only.
+            (
+                "location / { rewrite ^/adm/ /login redirect; APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { rewrite ^/adm/ /login redirect; APP }",
+                "/x",
+                "open",
+            ),
+            (
+                "location / { rewrite ^/adm/ /login permanent; APP }",
+                "/adm/x",
+                "503",
+            ),
+            (
+                "rewrite ^/adm/ /login redirect; location / { APP } location /adm/ { APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "rewrite ^/adm/ /login redirect; location / { APP }",
+                "/x",
+                "open",
+            ),
+            (
+                "location /shop/ { rewrite /$ /login redirect; APP } location / { APP }",
+                "/shop/",
+                "403",
+            ),
+            (
+                "location /shop/ { rewrite /$ /login redirect; APP } location / { APP }",
+                "/x/",
+                "open",
+            ),
+            (
+                "location = /adm { rewrite ^/adm /login redirect; APP } location / { APP }",
+                "/adm",
+                "403",
+            ),
+            (
+                "location = /adm { rewrite ^/x /login redirect; APP } location / { APP }",
+                "/adm",
+                "open",
+            ),
+            // `/adm` is sent to `/adm/` first, unless it is a location too.
+            (
+                "location /adm/ { rewrite ^/adm/ /login redirect; APP } location / { APP }",
+                "/adm",
+                "403",
+            ),
+            (
+                "rewrite ^/adm/ /login redirect; location /adm/ { APP } location / { APP }",
+                "/adm",
+                "403",
+            ),
+            (
+                "rewrite ^/adm/ /login redirect; location /adm/ { APP } location = /adm { APP }",
+                "/adm",
+                "open",
+            ),
+            (
+                "rewrite ^/adm/ /login redirect; location /adm { APP }",
+                "/adm",
+                "open",
+            ),
+            // The same expression in both.
+            (
+                "rewrite \\.php$ /login redirect; location ~ \\.php$ { APP } location / { APP }",
+                "/x.php",
+                "403",
+            ),
+            // The path may be another one by then, or is not known.
+            (
+                "location / { rewrite ^/a/(.*)$ /$1; rewrite ^/adm/ /login redirect; APP }",
+                "/a/adm/x",
+                "403",
+            ),
+            (
+                "location / { rewrite (a)\\1 /login redirect; APP }",
+                "/x",
+                "403",
+            ),
+            // Names that begin with the path.
+            (
+                "location / { APP } location /adm { return 302 /login; }",
+                "/adm.php",
+                "403",
+            ),
+            (
+                "location / { APP } location /adm { return 302 /login; }",
+                "/x",
+                "open",
+            ),
+            (
+                "location / { APP } location /adm { return 302 /login; } location /admin-help { APP }",
+                "/admin-help/x",
+                "open",
+            ),
+            (
+                "location / { APP } location /old { return 301 /new; }",
+                "/older",
+                "503",
+            ),
+            (
+                "location / { APP } location /adm { rewrite ^ /login redirect; }",
+                "/administrator",
+                "403",
+            ),
+            (
+                "location / { APP } location /adm { return 301 https://$host$request_uri; }",
+                "/adm.php",
+                "away",
+            ),
+            (
+                "location / { APP } location /adm { } location /adm-help { APP }",
+                "/adm.php",
+                "404",
+            ),
+            (
+                "location / { APP } location /adm { } location /adm-help { APP }",
+                "/adm-help/x",
+                "open",
+            ),
+            (
+                "auth_basic a; auth_basic_user_file /f; location / { auth_basic off; rewrite ^/adm/ /no/ last; APP } location /no/ { APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "auth_basic a; auth_basic_user_file /f; location / { auth_basic off; if ($uri ~ ^/adm/) { rewrite ^ /no/ last; } APP } location /no/ { APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { rewrite ^/adm/ /step/ last; APP } location /step/ { rewrite ^ /no/ last; } location /no/ { deny all; }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { rewrite ^/adm/ /s/a last; APP } location ~ ^/s/ { rewrite ^ /t/ last; } location /t/ { if ($uri) { rewrite ^ /no/ last; } } location /no/ { deny all; }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { rewrite ^/adm/ /closed last; APP } location = /closed { return 200 closed; }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { if ($uri ~ ^/adm/) { rewrite ^ /no/ last; } APP } location /no/ { deny all; }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "if ($request_uri ~ ^/adm/) { rewrite ^ /no/ last; } location /no/ { deny all; } location / { APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { rewrite ^/adm/ /no last; APP } location /no/ { deny all; APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { if ($request_method = POST) { return 302 /login; } APP }",
+                "/x",
+                "403",
+            ),
+            (
+                "location / { rewrite ^/old/(.*)$ /new/$1 last; APP } location /new/ { APP } location /no/ { deny all; }",
+                "/old/x",
+                "open",
+            ),
+            (
+                "location / { if ($uri ~ ^/old/) { rewrite ^ /new/ last; } APP } location /new/ { APP } location /no/ { deny all; }",
+                "/old/x",
+                "open",
+            ),
+            (
+                "location / { deny all; } location /old/ { rewrite ^ /new/x last; APP } location /new/ { APP }",
+                "/old/x",
+                "open",
+            ),
+            (
+                "location / { if (!-e $request_filename) { rewrite ^ /index.php last; } APP } location /no/ { deny all; }",
+                "/x",
+                "open",
+            ),
+            (
+                "location / { rewrite ^/a/ /b/ last; APP } location /b/ { rewrite ^ /c/ last; APP } location /c/ { rewrite ^ /b/ last; APP }",
+                "/a/x",
+                "open",
+            ),
+            (
+                "deny 10.9.9.9; location / { APP } location /adm { }",
+                "/adm.php",
+                "403",
+            ),
+            (
+                "location /adm { } location ~ ^/adm { } location ~ /ok/ { APP }",
+                "/adm/ok/x",
+                "404",
+            ),
+            (
+                "location /adm/ { deny all; APP } location / { location = /adm { APP } }",
+                "/adm",
+                "403",
+            ),
+            (
+                "location /adm/ { deny all; } location / { location = /adm { APP } }",
+                "/adm",
+                "open",
+            ),
+            (
+                "location / { APP } location /adm { alias /srv/x; }",
+                "/adm.php",
+                "503",
+            ),
+            (
+                "location / { if ($request_filename ~ \"-f\") { return 302 /login; } APP }",
+                "/adm-f",
+                "403",
+            ),
+            (
+                "location / { if ( !-f $request_filename ) { return 302 /missing; } APP }",
+                "/x",
+                "open",
+            ),
+            // Not all paths, but the guard is on the other side.
+            (
+                "rewrite ^/adm/(.*)$ https://$host/adm/$1 permanent; location / { APP }",
+                "/adm/x",
+                "503",
+            ),
+            (
+                "rewrite ^(/.*)$ https://$host$1 permanent; location / { APP }",
+                "/x",
+                "away",
+            ),
+            // To a location that refuses, and to others.
+            (
+                "rewrite ^/adm/ /no/ last; location /no/ { deny all; } location / { APP }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "location / { rewrite ^/adm/ /no/x last; APP } location /no/ { return 302 /login; }",
+                "/adm/x",
+                "403",
+            ),
+            (
+                "rewrite ^/a/(.*)$ /b/$1 last; location /b/no/ { deny all; } location / { APP }",
+                "/a/no/x",
+                "403",
+            ),
+            (
+                "rewrite ^/a /x.sql; location ~ \\.sql$ { deny all; } location / { APP }",
+                "/a",
+                "403",
+            ),
+            (
+                "location / { rewrite ^/adm/ /no/x break; APP } location /no/ { deny all; }",
+                "/adm/x",
+                "open",
+            ),
+            (
+                "rewrite ^/(.*)$ /index.php?q=$1 last; location /no/ { deny all; } location ~ /\\.ht { deny all; } location / { APP }",
+                "/x",
+                "open",
+            ),
+            // `last` ends it: what follows is for other paths.
+            (
+                "rewrite ^/a/ /b/ last; rewrite ^/adm/ /login redirect; location / { APP }",
+                "/x",
+                "open",
+            ),
+            // Conditions about the path, and those that are not.
+            (
+                "location / { if ($request_filename ~ /adm) { return 302 /login; } APP }",
+                "/x",
+                "403",
+            ),
+            (
+                "location / { if (\"$uri:$request_method\" = \"/adm:GET\") { return 302 /login; } APP }",
+                "/x",
+                "403",
+            ),
+            (
+                "location / { if (!-f $request_filename) { return 302 /missing; } APP }",
+                "/x",
+                "open",
+            ),
+            (
+                "location / { if ($request_uri ~ ^/adm) { return 302 /login; } APP }",
+                "/x",
+                "403",
+            ),
+            (
+                "location / { if ($http_user_agent ~ Mobile) { return 302 https://m.s.test$request_uri; } APP }",
+                "/x",
+                "open",
+            ),
+            (
+                "location / { if ($scheme = http) { rewrite ^ https://$host$request_uri? redirect; } APP }",
+                "/x",
+                "open",
+            ),
+        ] {
+            assert_eq!(
+                answer(Source::Nginx, &site(body), "s.test", path),
+                wanted,
+                "{body} {path}"
+            );
+        }
+        for (body, action) in [
+            (
+                "rewrite ^ https://$host$request_uri? permanent;",
+                json!({"type": "redirect_https", "status": 301}),
+            ),
+            (
+                "rewrite ^(.*)$ https://$host$1 redirect;",
+                json!({"type": "redirect_https", "status": 302}),
+            ),
+            (
+                "rewrite ^/(.*)$ https://$server_name/$1;",
+                json!({"type": "redirect_https", "status": 302}),
+            ),
+        ] {
+            let routes = planned(
+                Source::Nginx,
+                &site(&format!("{body} location / {{ {P} }}")),
+            );
+            assert_eq!(routes.len(), 1, "{routes:?}");
+            assert_eq!(routes[0]["action"], action, "{body}");
+        }
+    }
+
+    #[test]
+    fn copies_of_long_lists_and_headers_are_counted() {
+        let many = |head: &str, each: &str| {
+            let each: String = (0..1000)
+                .map(|i| each.replace('#', &i.to_string()))
+                .collect();
+            format!("server {{ listen 80; server_name s.test; {head} {each} }}")
+        };
+        let long = "v".repeat(50_000);
+        let denied: String = (0..1000)
+            .map(|i| format!("deny 10.0.{}.{};", i / 250, i % 250))
+            .collect();
+        for text in [
+            many(
+                &format!("add_header X-A {long};"),
+                "location /#/ { return 404; }",
+            ),
+            many(&format!("root /{long};"), "location /#/ { }"),
+            many(&denied, "location /#/ { return 404; }"),
+            many(
+                &format!(
+                    "location ~ ^/ {{ add_header X-A {long}; proxy_pass http://127.0.0.1:9000; }}"
+                ),
+                "location /# { return 404; } location /#/ { return 404; }",
+            ),
+        ] {
+            let refused = nginx::read(&text).is_err_and(|e| e.contains("steps"));
+            assert!(refused, "{}", &text[..120]);
+        }
+        let usual = many(
+            "add_header X-A \"max-age=31536000; includeSubDomains\";",
+            "location /#/ { return 404; }",
+        );
+        assert!(nginx::read(&usual).is_ok());
+    }
+
+    #[test]
+    fn paths_a_document_cannot_name_become_expressions() {
+        let nginx = "server { listen 80; server_name a.test;
+            location / { proxy_pass http://127.0.0.1:9000; }
+            location /ürün/ { deny all; } location '/a b/' { deny all; } location = /ç { return 404; }
+            location /. { return 404; } location /x/../y/ { deny all; } }";
+        let traefik = json!({"http": {
+            "routers": {"r": {"rule": "Host(`a.test`) && PathPrefix(`/ürün`)", "service": "s"}},
+            "services": {"s": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:9000"}]}}}}});
+        let caddy = json!({"apps": {"http": {"servers": {"s": {"listen": [":80"], "routes": [
+            {"match": [{"host": ["a.test"], "path": ["/.*", "/ürün/*"]}],
+             "handle": [{"handler": "static_response", "status_code": 404}]},
+            {"match": [{"host": ["a.test"]}],
+             "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:9000"}]}]}]}}}}});
+        for (source, text, wanted) in [
+            (
+                Source::Nginx,
+                nginx.to_owned(),
+                vec!["^/\\.", "^/a b(?:/|$)", "^/ç$", "^/ürün(?:/|$)"],
+            ),
+            (Source::Traefik, traefik.to_string(), vec!["^/ürün"]),
+            (
+                Source::Caddy,
+                caddy.to_string(),
+                vec!["(?i)^/\\.", "(?i)^/ürün(?:/|$)"],
+            ),
+        ] {
+            let routes = planned(source, &text);
+            let mut got: Vec<_> = (routes.iter())
+                .filter_map(|r| r["path_regex"].as_str())
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, wanted, "{routes:?}");
+            let app = |r: &&Value| r["action"]["type"] == "forward";
+            assert_eq!(routes.iter().filter(app).count(), 1, "{routes:?}");
+        }
+    }
+
+    #[test]
+    fn expressions_that_mean_the_same_here_are_taken() {
+        for ok in [
+            r"^/a/\d+$",
+            r"\.(?:php|phtml)$",
+            "^/(?<id>[a-z]+)/",
+            "(?P<x>a)",
+            "^/a b",
+            "^/ü",
+            "^/@fs/",
+            "<a>",
+        ] {
+            assert_eq!(Import::default().path_regex(ok).as_deref(), Ok(ok));
+        }
+        for no in [
+            r"/a\s",
+            r"/a\x20",
+            r"[\r\n]",
+            "[[:space:]]",
+            "^/(?!x)",
+            r"(a)\1",
+            "(",
+        ] {
+            assert!(Import::default().path_regex(no).is_err(), "{no}");
+        }
+    }
+
+    /// `header Location /login` with `respond 302` and the like: a document
+    /// that says so would be refused as a whole.
+    #[test]
+    fn an_answer_no_document_may_hold_closes_its_path() {
+        let to = |status| Action::Redirect {
+            to: "https://b.test".into(),
+            status,
+        };
+        for (action, header, want, said) in [
+            (Action::Respond(302), "Location", 403, 1),
+            (Action::Respond(301), "", 503, 1),
+            (Action::Respond(999), "", 503, 1),
+            (Action::Respond(201), "+location", 201, 1),
+            (Action::Respond(304), "X-A", 304, 0),
+            (Action::RedirectHttps(303), "", 403, 1),
+            (to(200), "", 503, 1),
+            (to(302), "Location", 302, 1),
+        ] {
+            let what = format!("{action:?} {header}");
+            let mut imp = Import::default();
+            let mut s = site("a.test", false, action);
+            if !header.is_empty() {
+                let rule = (header.to_owned(), "/login".to_owned());
+                s.locations[0].mw.response_headers.insert(rule.0, rule.1);
+            }
+            imp.add_site(s);
+            let p = build(&base(), imp, None).expect("plan");
+            let read =
+                ployrix_gateway_config::GatewayConfig::from_json(p.document.to_string().as_bytes());
+            assert!(read.is_ok(), "{what}: {read:?}");
+            let r = (p.document["routes"].as_array().into_iter().flatten())
+                .find(|r| r["hosts"][0] == "a.test")
+                .expect("route");
+            let status = r.pointer("/middlewares/redirect/status");
+            let status = status.unwrap_or(&r["action"]["status"]);
+            assert_eq!(status, want, "{what}: {r}");
+            let lost = p.report["not_converted"].as_array().map_or(0, Vec::len);
+            assert_eq!(lost, said, "{what}: {}", p.report);
+        }
+    }
+
+    #[test]
     fn a_later_route_for_the_same_request_is_reported_and_the_first_kept() {
         // Caddy's `respond @outside 403` before `reverse_proxy` in one
         // handle block: both cover /internal, the first answers.
@@ -1223,6 +2794,25 @@ mod tests {
         assert!(
             e.contains("nothing in it could be converted: if ($x)"),
             "{e}"
+        );
+    }
+
+    #[test]
+    fn a_wildcards_certificate_holds_the_names_under_it() {
+        let doc = json!({"version": 1, "acme": {"directory_url": "https://ca.test/dir",
+                "contact": ["mailto:a@a.test"], "agree_to_terms": true, "storage_dir": "/var/lib/x"},
+            "listeners": [
+                {"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
+                {"name": "tls", "address": "0.0.0.0:443", "protocol": "https"}]});
+        let request = Request {
+            source: Source::Nginx,
+            text: "server { listen 443 ssl; server_name *.s.test a.s.test s.test a.b.s.test; return 204; }".into(),
+            tenant: Some("t".into()),
+        };
+        let plan = plan(&doc, &request).expect("plan");
+        assert_eq!(
+            plan.document["acme"]["certificates"][0]["hosts"],
+            json!(["*.s.test", "s.test", "a.b.s.test"])
         );
     }
 }

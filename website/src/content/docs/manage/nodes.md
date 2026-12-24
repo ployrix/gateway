@@ -7,7 +7,7 @@ One gateway is a single point of failure. To keep your sites up when a server di
 
 How it works in short: the panel stays the only place where configuration is written. Every version it applies goes to the primary gateway first, then to each node, one at a time. The gateways do not talk to each other and need no agreement protocol, because each one runs a complete, validated document. The panel is not in the traffic path: if it is down, the gateways keep serving their last configuration.
 
-The rollout is sequential, not atomic. It stops at the first node that fails. Later nodes keep their previous version and show as drift (a node that runs another version than the panel). The panel pushes the running version to drifted nodes again every 30 seconds.
+The rollout is sequential, not atomic. It stops at the first node that fails. Later nodes keep their previous version and show as drift (a node that runs another version than the panel). A rollout starts no further node after 40 seconds; the rest wait for the next round. The panel pushes the running version to drifted nodes again every 30 seconds, and a node that fails there does not stop the others.
 
 ## Words
 
@@ -45,6 +45,12 @@ Remote nodes talk to the panel over mutual TLS: each side proves who it is with 
    ```
 
    This writes the node's key, certificate (valid 90 days), the panel's node CA and a token. `--dir` chooses the folder.
+
+   If the gateway runs under its own account (`User=` in its unit), make the folder first and give it to that account. Run as root, `enroll` and `renew` give the files they write to the folder's owner:
+
+   ```bash
+   install -d -m 0700 -o ployrix-gateway -g ployrix-gateway /etc/ployrix-gateway/node
+   ```
 3. Start the node's gateway with the flags `enroll` prints: `--admin`, `--admin-tls-cert`, `--admin-tls-key`, `--admin-client-ca` and `--admin-token-file`. Give it a `--node-id` and a `--state-dir`. See [The admin API listener](/manage/admin-api/#tls-and-mutual-tls).
 4. Renew before the certificate expires, weekly. The repository has a timer for it:
 
@@ -87,11 +93,19 @@ Long connections (WebSocket, streaming) on a gateway that stops must be reopened
 - For ACME across nodes, set `cluster.challenge_peers`, so a validation request that reaches the wrong node is forwarded. See [Modules, cluster and country database](/configure/modules-cluster/).
 - Static sites uploaded in the panel reach nodes when each node runs with `--content-dir` set to the same path as the panel's `--sites-dir`.
 
+## Rate limits and quotas
+
+Rate limits and quotas count over all gateways together. There is nothing to set. A limit of 100 requests a second is 100 for one visitor, whichever gateway answers.
+
+The panel keeps the counts together, about once a second. Requests never wait for it, so this is not exact to the last request: a visitor who spreads requests over several gateways can get one burst from each before the others know. The servers' clocks must agree, so run NTP on them.
+
+The column **Limits** in the panel's Nodes list shows `On its own` for a gateway that counts alone, and why: it cannot be reached, or its version is older. Connection limits, the login guard and AI budgets are always counted by each gateway for itself.
+
 ## What happens when
 
 | Event | Behaviour |
 |---|---|
-| The panel is down | Gateways keep serving their last valid configuration. Nothing can be changed until it is back. |
+| The panel is down | Gateways keep serving their last valid configuration, and each counts rate limits and quotas alone. Nothing can be changed until it is back. |
 | A node is unreachable | The rollout stops at that node. Later nodes keep their version and show as drift. The apply itself succeeds on the primary. The panel retries every 30 seconds, with growing pauses. |
 | A node refuses a document | It keeps its previous configuration. The rollout stops and reports the node's error. |
 | Two people apply at once | The second gets a conflict (CLI exit `4`) and must read again. |

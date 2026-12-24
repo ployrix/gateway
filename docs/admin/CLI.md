@@ -59,10 +59,11 @@ private CA, `--json` for scripts.
 | Canary | `rollout set\|promote\|abort <upstream> --canary <address>…` | [MANAGE.md → Canary rollout](MANAGE.md#canary-rollout) |
 | Containers | `container list`, `container labels <host>… [--port] [--path] [--strip-path] [--tls auto\|acme\|file\|off] [--network] [--compress] [--cache none\|static\|wordpress] [--format labels\|compose\|docker-run]` (built by the server, nothing applied) | [DOCKER.md](../DOCKER.md) |
 | Doctor | `diagnostics run [--domain <name>]` (problems first, `--all` adds passed checks; exit 7 when something is critical), `diagnostics fix <check> <subject> [--yes]` (preview; `--yes` applies exactly that preview as a version) | [DOCTOR.md](../DOCTOR.md) |
-| Traffic | `traffic routes` (totals since start, by class, p50/p95), `traffic rates [--interval <s>]` (requests and 5xx per second from two readings) | [MANAGE.md](MANAGE.md) |
+| Traffic | `traffic routes` (totals since start, by class, p50/p95), `traffic rates [--interval <s>]` (requests and 5xx per second from two readings), `traffic requests [--node <n>] [--host <h>] [--path <p>] [--route <r>\|--unmatched] [--status 404\|5xx] [--client <address or network>] [--method <m>] [--slow <ms>] [--refused] [--limit <n>]` (requests as they are answered, until Ctrl-C; needs the requests scope) | [MANAGE.md](MANAGE.md) |
 | Nodes | `node list` (exit 5 when one is out of sync, including a node missing site content; the content state follows each line), `node sync` | [HA.md](HA.md) |
 | Import | `migrate nginx\|traefik\|caddy <file> [--dry-run]` | [MANAGE.md → Import](MANAGE.md#import-from-another-proxy) |
 | Security | `security posture` (exit 7 when something is critical), `security audit [--limit <n>]` (newest first, needs the audit scope), `security users` (needs the users scope), `security tokens` (owner, scopes, expiry, last use; never the secret) | [SECURITY.md](../SECURITY.md) |
+| Alerts | `alert list` (open problems first; exit 7 while a critical one is open) | [MANAGE.md → Alerts](MANAGE.md#alerts) |
 | Settings | `settings show` (panel version, update state, every module and its state) | [MANAGE.md](MANAGE.md) |
 | Status | `status` | |
 
@@ -76,7 +77,7 @@ section, `modules.ai_gateway.enabled`, the routes with the `ai` action);
 `--dry-run` stops there; `--yes` removes the section and the switch and
 applies the result as a new version (permission `config_write`, audit
 `config.remove_unavailable`). A route with the `ai` action is not deleted:
-it keeps its hosts, matchers and access rules (allow lists, countries,
+it keeps its hosts, matchers and access rules (allow lists, countries, networks,
 basic auth, ...) and answers 503 with no body, and the output says
 "route X will answer 503; delete it yourself if you want its requests to
 go to another route". Deleted, its requests would go to a broader route of
@@ -109,6 +110,13 @@ ployrix-gateway-admin node remove <name>                                 # revok
 ployrix-gateway-admin gateway check --gateway-admin 127.0.0.1:9901 --gateway-token-file <f>
 ployrix-gateway-admin doctor [--config …] [--domain …]                   # read-only diagnostics
 ```
+
+A panel on a port of its own (`--listen 0.0.0.0:9443`) needs a host name of its
+own as well: browsers send its cookie to every port of the name, so also to an
+application the gateway serves there. Where a name is shared, only an owner may
+add or change routes that answer for it, and Security, Posture says so
+(`PNL-005`). A panel behind a route of the gateway that names its host needs
+none of this: the gateway keeps that name from other tenants on every port.
 
 `user disable`, `enable` and `remove` keep the panel's rule: the last enabled
 owner who is a person is neither disabled nor removed (the terminal-management

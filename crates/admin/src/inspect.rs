@@ -54,6 +54,7 @@ fn route_view(r: &Value) -> Value {
         "hosts": r["hosts"],
         "path_prefix": r.get("path_prefix").cloned().unwrap_or(json!("/")),
         "path_exact": r["path_exact"].as_bool().unwrap_or(false),
+        "path_regex": r["path_regex"],
         "methods": r.get("methods").cloned().unwrap_or(json!([])),
         "header_names": arr(&r["headers"]).filter_map(|h| h["name"].as_str()).collect::<Vec<_>>(),
         "query_names": arr(&r["query"]).filter_map(|h| h["name"].as_str()).collect::<Vec<_>>(),
@@ -83,8 +84,9 @@ fn route_view(r: &Value) -> Value {
 pub fn enrich(answer: &Value, doc: &Value) -> Value {
     let host = answer["host"].as_str().unwrap_or_default();
     let mut out = answer.clone();
-    if let Some(listeners) = out["listeners"].as_array_mut() {
-        for l in listeners {
+    // Without indexing into what is no object: that would end the panel.
+    if let Some(listeners) = out.get_mut("listeners").and_then(Value::as_array_mut) {
+        for l in listeners.iter_mut().filter(|l| l.is_object()) {
             let name = l["listener"].as_str().unwrap_or_default().to_owned();
             let chosen = l["route"].as_str().map(str::to_owned);
             let candidates: Vec<Value> = arr(&doc["routes"])
@@ -122,6 +124,18 @@ mod tests {
         assert!(!host_covers("*.shop.test", "a.eu.shop.test"));
         assert!(!host_covers("*.shop.test", "shop.test"));
         assert!(host_covers("*", "anything.test"));
+    }
+
+    #[test]
+    fn an_odd_answer_ends_nothing() {
+        for odd in [
+            json!("no"),
+            json!([1]),
+            json!({"listeners": 1}),
+            json!({"listeners": ["x", null]}),
+        ] {
+            assert_eq!(enrich(&odd, &json!({"routes": []})), odd);
+        }
     }
 
     #[test]

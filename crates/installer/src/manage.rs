@@ -1006,10 +1006,10 @@ fn route_needs(r: &Value) -> String {
     let mut out = format!(
         "prefix {}{}",
         r["path_prefix"].as_str().map_or("/".into(), sanitize),
-        if r["path_exact"] == true {
-            " (exact)"
-        } else {
-            ""
+        match r["path_regex"].as_str() {
+            Some(x) => format!(" matching {}", sanitize(x)),
+            None if r["path_exact"] == true => " (exact)".to_owned(),
+            None => String::new(),
         }
     );
     if r["methods"].as_array().is_some_and(|m| !m.is_empty()) {

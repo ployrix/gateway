@@ -42,12 +42,14 @@ Bu ne yapar: gateway 80. portu dinler. `example.com` için gelen istekler `127.0
 | `acme` | Otomatik sertifikalar. | [TLS ve ACME](/tr/configure/tls-acme/) |
 | `cache` | Yanıt önbelleğinin boyutu. | [Önbellek](/tr/configure/caching/) |
 | `cluster` | Sertifika doğrulamalarını paylaşan birkaç gateway. | [Düğümler](/tr/manage/nodes/) |
-| `geoip` | Ülke filtresi için bir ülke veritabanı. | [Güvenlik ayarları](/tr/configure/security/) |
-| `api_gateway`, `ai_gateway` | API anahtarları, JWT, OIDC ve AI uç noktası (`ai_gateway` bir önizlemedir: beta derlemelerinde yoktur). | [API ve AI gateway](/tr/configure/api-ai/) |
+| `geoip` | Ülke ve ağ filtreleri için veritabanları. | [Modüller, küme ve veritabanları](/tr/configure/modules-cluster/) |
+| `blocklist` | Hiçbir route'un yanıt vermediği adresler ve ağlar. | [Güvenlik ayarları](/tr/configure/security/#ziyaretçileri-her-yerde-engelleme) |
+| `api_gateway`, `ai_gateway` | API anahtarları, JWT, OIDC, LDAP ve AI uç noktası (`ai_gateway` bir önizlemedir: beta derlemelerinde yoktur). | [API ve AI gateway](/tr/configure/api-ai/) |
 | `waf` | WAF programının nerede olduğu. | [WAF'ı açın](/tr/guides/waf/) |
 | `certificate_watch_interval_ms` | Sertifika dosyalarının değişiklik için ne sıklıkla denetlendiği. Varsayılan `10000`. `0` kapatır. | [TLS ve ACME](/tr/configure/tls-acme/) |
 | `error_pages` | Gateway'in kendi hataları için sayfalar. | [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md) |
 | `security_headers` | Her rota için varsayılan bir güvenlik başlıkları kümesi. | [Güvenlik ayarları](/tr/configure/security/) |
+| `exclusive_hosts` | `true`: bir host adı her HTTP ve HTTPS listener'ında kendi tenant'ına aittir. Başka tenant'ların `*` rotaları o ada yanıt vermez, yalnızca ziyaretçiyi HTTPS'e yönlendirebilir. Varsayılan `false`. | [Yönlendirme](/tr/configure/routing/) |
 | `modules` | İsteğe bağlı modülleri kapatır: `{"http_cache": {"enabled": false}}`. | [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md) |
 
 Depoda bir JSON Schema vardır: `schemas/gateway-config.schema.json`. Tamamlama ve anında hata işaretleri için düzenleyicinizi ona yönlendirin.
@@ -61,7 +63,7 @@ Depoda bir JSON Schema vardır: `schemas/gateway-config.schema.json`. Tamamlama 
 - Host adları küçük harfe çevrilir ve sondaki nokta kaldırılır.
 - Adlar (`name`, `id`, `tenant`) `a-z`, `0-9`, `.`, `_` ve `-` karakterlerinden 1 ile 128 arası karakter kullanır ve bir harf ya da rakamla başlar.
 
-En fazla 64 listener, 50.000 sertifika, 50.000 upstream, 100.000 rota ve 10.000 TCP rotası. `PUT /config` için bir gövde en fazla 64 MiB olabilir.
+En fazla 64 listener, 50.000 sertifika, 50.000 upstream, 100.000 rota ve 10.000 TCP rotası. Bütün rotaların host'ları, bulundukları her listener için bir kez sayılarak, en fazla 1.000.000 olabilir. `PUT /config` için bir gövde en fazla 64 MiB olabilir.
 
 ## Uygulamadan önce denetleyin
 

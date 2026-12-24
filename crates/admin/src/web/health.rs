@@ -2,10 +2,10 @@
 //! from the existing gateway counters, never from a browser or a probe.
 use super::{Actor, ApiError, ApiResult, Shared, api};
 use crate::versions;
-use ployrix_gateway_config::{GatewayConfig, ModuleId};
+use ployrix_gateway_config::ModuleId;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::time::Duration;
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -88,8 +88,7 @@ pub(super) async fn apply(
         ));
     }
     let previous = base.ok_or_else(|| ApiError::bad("health rollback needs a previous version"))?;
-    let cfg =
-        GatewayConfig::from_json(text.as_bytes()).map_err(|e| ApiError::new(422, e.to_string()))?;
+    let cfg = (crate::versions::read(text).await).map_err(|e| ApiError::new(422, e.to_string()))?;
     if !cfg.module_enabled(ModuleId::Observability) {
         return Err(ApiError::bad("health rollback requires observability"));
     }
@@ -127,8 +126,12 @@ pub(super) async fn apply(
     }
     // Authorize both directions now. A version adopted from outside the
     // panel might refer to a path the panel may never apply.
-    let old_doc: Value = serde_json::from_str(&old).map_err(|_| changed())?;
-    let new_doc: Value = serde_json::from_str(text).map_err(|_| changed())?;
+    let old_doc: api::Document = serde_json::from_str(&old)
+        .map(Arc::new)
+        .map_err(|_| changed())?;
+    let new_doc: api::Document = serde_json::from_str(text)
+        .map(Arc::new)
+        .map_err(|_| changed())?;
     api::guard_change(st, a, Some(&old_doc), &new_doc).await?;
     api::guard_change(st, a, Some(&new_doc), &old_doc).await?;
     let next = generation.checked_add(1).ok_or_else(changed)?;

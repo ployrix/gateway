@@ -177,12 +177,13 @@ fn dial(a: &TargetAddress) -> Option<String> {
 /// The protected routes of `doc`, as sites of the WAF.
 fn sites_of(doc: &GatewayConfig) -> Vec<OwnedSite> {
     let default = doc.waf.as_ref().map(|w| w.fail_mode).unwrap_or_default();
+    let upstreams = doc.upstreams_by_id();
     doc.waf_routes()
         .filter_map(|(_, r, p)| {
             let RouteAction::Forward { upstream, .. } = &r.action else {
                 return None;
             };
-            let u = doc.upstreams.iter().find(|u| &u.id == upstream)?;
+            let u = upstreams.get(upstream.as_str())?;
             Some(OwnedSite {
                 id: r.id.clone(),
                 label: format!("route '{}'", r.id),

@@ -472,6 +472,18 @@ async fn serve(o: Opts) -> Result<(), String> {
         }
     };
     let store = Store::open(&o.data_dir).await.map_err(|e| e.to_string())?;
+    if let Some((version, author, place)) =
+        ployrix_gateway_admin::versions::stored_by_position(&store)
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        tracing::warn!(
+            version,
+            author,
+            place,
+            "the current configuration holds a value written by position, which earlier releases did not check against the rules for accounts that are not owners: look at it and write it by name"
+        );
+    }
     if o.root_socket.is_some() {
         // The account requests on root's socket act as.
         store
@@ -507,6 +519,14 @@ async fn serve(o: Opts) -> Result<(), String> {
                 .clone()
                 .map(|path| web::RootSocket { path, uid: 0 }),
             tcp: !o.no_listen,
+            own_ports: (!o.no_listen)
+                .then(|| o.listen.port())
+                .into_iter()
+                .chain(match &o.gateway_admin {
+                    Endpoint::Tcp(a) => Some(a.port()),
+                    _ => None,
+                })
+                .collect(),
             web: !o.no_web,
         },
         assets: if o.no_web { None } else { web::embedded() },
@@ -527,6 +547,7 @@ async fn serve(o: Opts) -> Result<(), String> {
             }
         },
         resolver: Default::default(),
+        watching: Default::default(),
     });
     let listen = if o.no_listen {
         "off".to_owned()
@@ -551,6 +572,10 @@ async fn serve(o: Opts) -> Result<(), String> {
     actix_web::rt::spawn(async move { ployrix_gateway_admin::waf::schedule(waf).await });
     let nodes = state.clone();
     actix_web::rt::spawn(async move { ployrix_gateway_admin::nodes::schedule(&nodes.store).await });
+    let usage = state.clone();
+    actix_web::rt::spawn(async move { ployrix_gateway_admin::shared_usage::schedule(usage).await });
+    let alerts = state.clone();
+    actix_web::rt::spawn(async move { ployrix_gateway_admin::alerts::schedule(alerts).await });
     let imports = state.clone();
     actix_web::rt::spawn(async move {
         ployrix_gateway_admin::certs::prune_schedule(&imports.store, &imports.gateway).await

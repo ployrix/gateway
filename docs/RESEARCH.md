@@ -53,7 +53,7 @@ Decision: hyper 1.x as the HTTP engine (the same engine Ployrix's dependencies a
 | hyper / hyper-util | 1.13.1 / 0.1.21 | MIT | active | HTTP/1, HTTP/2 server and client, upgrades | used |
 | rustls / tokio-rustls | 0.23.48 / 0.26.6 | Apache-2.0/MIT/ISC | active | TLS 1.2/1.3, SNI resolver | used |
 | rustls-webpki | 0.103 | ISC | active | checking a certificate covers its configured hosts | used |
-| ring | 0.17 | ISC-style | active | crypto provider (same as Ployrix) | used; rustls now marks the ring provider deprecated because it lacks post-quantum key exchange (ADR-G0002) |
+| ring | 0.17 | ISC-style | active | crypto provider (same as Ployrix) | used without the `post-quantum` feature and for signatures; rustls now marks the ring provider deprecated because it lacks post-quantum key exchange (ADR-G0002) |
 | arc-swap | 1.9.5 | MIT/Apache-2.0 | active | lock-free snapshot swap | used |
 | prometheus-client | 0.26.0 | Apache-2.0 | active (official Prometheus org) | metrics | used; chosen over `prometheus` 0.14 (last release 2025-03) |
 | tracing / tracing-subscriber | 0.1 / 0.3 | MIT | active | logs, JSON access log | used |

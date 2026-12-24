@@ -42,6 +42,7 @@ export function question(target: string, method: string, headers: string): Inspe
 /** What a rival route needs that the request did not give, in words. */
 export function conditions(r: InspectRoute): string {
   const parts = [`${r.path_exact ? 'path' : 'prefix'} ${r.path_prefix}`];
+  if (r.path_regex) parts.push(`matching ${r.path_regex}`);
   if (r.methods.length) parts.push(`methods ${r.methods.join('/')}`);
   if (r.header_names.length) parts.push(`headers ${r.header_names.join(', ')}`);
   if (r.query_names?.length) parts.push(`query ${r.query_names.join(', ')}`);

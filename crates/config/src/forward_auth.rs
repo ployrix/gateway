@@ -124,12 +124,13 @@ impl crate::Validator {
 
     /// The service each route names.
     pub(crate) fn forward_auth_upstreams(&mut self, c: &GatewayConfig) {
+        let upstreams = c.upstreams_by_id();
         for (i, r) in c.routes.iter().enumerate() {
             let Some(f) = &r.middlewares.forward_auth else {
                 continue;
             };
             let at = format!("routes[{i}].middlewares.forward_auth.upstream");
-            match c.upstreams.iter().find(|u| u.id == f.upstream) {
+            match upstreams.get(f.upstream.as_str()) {
                 None => self.err(at, format!("unknown upstream '{}'", f.upstream)),
                 Some(u) if u.tenant != r.tenant => self.err(
                     at,

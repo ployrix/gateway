@@ -151,10 +151,41 @@ async fn versions_roll_out_to_nodes_and_drift_is_synced() {
     )
     .await;
     viewer.me().await;
-    let (s, _) = viewer.get("/api/v1/nodes").await;
+    let (s, v) = viewer.get("/api/v1/nodes").await;
     assert_eq!(s, StatusCode::OK);
+    // Where this server's admin APIs are is for owners.
+    assert_eq!(v["nodes"][0]["address"], "on this server", "{v}");
+    assert_eq!(v["nodes"][0]["in_sync"], n["nodes"][0]["in_sync"], "{v}");
+    let at = n["nodes"][0]["address"].as_str().expect("address");
+    assert!(
+        at.starts_with("127.0.0.1:") && !v.to_string().contains(at),
+        "{v}"
+    );
     let (s, _) = viewer.post("/api/v1/nodes/sync", json!({})).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+    // Nor in what is said about one that does not answer.
+    let mut operator = member(
+        &env,
+        "nodes-operator@example.com",
+        ployrix_gateway_admin::rbac::Role::Operator,
+    )
+    .await;
+    operator.me().await;
+    let place = tmpdir("no-node").join("admin.sock").display().to_string();
+    let store = &env.state.store;
+    let (gone, token) = (format!("unix:{place}"), token_c.display().to_string());
+    assert!(store.put_node("a-gone", &gone, &token).await.expect("node"));
+    let (_, seen) = viewer.get("/api/v1/nodes").await;
+    let (s, steps) = operator.post("/api/v1/nodes/sync", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{steps}");
+    let (_, all) = b.get("/api/v1/nodes").await;
+    let why = steps["steps"][0]["error"].as_str().unwrap_or_default();
+    assert!(why.contains("on the server"), "{steps}");
+    for said in [&seen, &steps] {
+        assert!(!said.to_string().contains(&place), "{said}");
+    }
+    assert!(all.to_string().contains(&place), "{all}");
+    assert!(store.delete_node("a-gone").await.expect("deleted"));
     let (s, v) = b.post("/api/v1/nodes/sync", json!({})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(
@@ -274,6 +305,14 @@ async fn remote_nodes_enroll_over_mutual_tls_renew_and_are_revoked() {
     let code = v["code"].as_str().expect("code").to_owned();
     let (_, n) = b.get("/api/v1/nodes").await;
     assert_eq!(n["invites"][0]["name"], "edge-r", "{n}");
+    let mut viewer = member(
+        &env,
+        "nodes-view@example.com",
+        ployrix_gateway_admin::rbac::Role::Viewer,
+    )
+    .await;
+    let (_, seen) = viewer.get("/api/v1/nodes").await;
+    assert_eq!(seen["invites"], json!([]), "{seen}");
     assert!(
         !n.to_string().contains(&code[7..]),
         "the code is never listed"

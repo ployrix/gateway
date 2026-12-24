@@ -29,6 +29,7 @@ async fn a_set_is_saved_applied_to_routes_and_recognised() {
     for bad in [
         json!({"middlewares": {"basic_auth": []}}),
         json!({"middlewares": {"oidc": {}}}),
+        json!({"middlewares": {"ldap": {"directory": "corp"}}}),
         json!({"middlewares": {"compres": true}}),
         json!({"middlewares": {}}),
     ] {
@@ -59,7 +60,7 @@ async fn a_set_is_saved_applied_to_routes_and_recognised() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["sets"][0]["name"], "strict");
     assert_eq!(v["sets"][0]["used_by"], json!([]));
-    assert!(v["fields"].as_array().is_some_and(|f| f.len() == 13), "{v}");
+    assert!(v["fields"].as_array().is_some_and(|f| f.len() == 14), "{v}");
 
     // Planned on the running version, nothing applied yet.
     let (s, plan) = b

@@ -221,12 +221,7 @@ impl crate::Validator {
         }
         if let Some(c) = &tls.client_certificate {
             for (field, path) in [("cert_path", &c.cert_path), ("key_path", &c.key_path)] {
-                if !path.is_absolute() {
-                    self.err(
-                        format!("{q}.client_certificate.{field}"),
-                        "must be an absolute path",
-                    );
-                }
+                self.file_path(&format!("{q}.client_certificate.{field}"), path);
             }
         }
     }

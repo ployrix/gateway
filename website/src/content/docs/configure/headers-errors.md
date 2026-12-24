@@ -67,14 +67,16 @@ content-type: text/html; charset=utf-8
 
 ## Request and response headers
 
-`request_headers` is set on the request sent to your application. `response_headers` is set on the response sent to the visitor. An empty value removes the header.
+`request_headers` is set on the request sent to your application. `response_headers` is set on the response sent to the visitor. An empty value removes the header. A `+` before the name adds a value beside those there: `"+Set-Cookie": "a=b"` keeps your application's own cookies.
+
+`Host` in `request_headers` is the name your application is asked for. Set it when the application is another site that answers only to its own name (`"Host": "app.example.net"`). The visitor's name stays in `X-Forwarded-Host`.
 
 | Rule | Value |
 |---|---|
 | Headers per map | At most 32. |
 | Names | HTTP header-name characters, 1 to 64, unique ignoring case. |
 | Values | At most 1,024 characters of space, tab or printable ASCII. |
-| Cannot be set or removed | `host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`, `x-forwarded-prefix`. |
+| Cannot be set or removed | `host` in responses (and removed or added in requests), `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`, `x-forwarded-prefix`. |
 
 If you set a reserved name, `--check-config` refuses the document and names the path. Response headers apply to the backend's answers, not to the gateway's own refusals (`403`, `401`, `429`).
 

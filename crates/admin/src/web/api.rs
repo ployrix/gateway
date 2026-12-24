@@ -3,6 +3,7 @@
 
 use super::auth::Actor;
 use super::{ApiError, ApiResult, Shared, mail};
+use crate::alerts;
 use crate::guard;
 use crate::rbac::{Permission, Role};
 use crate::versions::{self, ApplyError};
@@ -10,11 +11,13 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::sync::Arc;
 
 pub fn routes(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/api/v1")
             .route("/gateway/status", web::get().to(gw_status))
+            .route("/blocklist/status", web::get().to(gw_blocklist))
             .route("/gateway/providers", web::get().to(gw_providers))
             .route("/containers", web::get().to(containers))
             .route("/inspect", web::post().to(inspect))
@@ -36,6 +39,7 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
             .route("/gateway/metrics", web::get().to(gw_metrics))
             .route("/traffic/routes", web::get().to(traffic_routes))
             .route("/traffic/stream", web::get().to(traffic_stream))
+            .route("/requests", web::post().to(requests))
             .route("/cache/purge", web::post().to(cache_purge))
             .route("/cache/stats", web::get().to(cache_stats))
             .route("/cache/paths", web::get().to(cache_paths))
@@ -94,6 +98,10 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
             .route("/settings/email", web::get().to(email_get))
             .route("/settings/email", web::put().to(email_put))
             .route("/settings/email/test", web::post().to(email_test))
+            .route("/alerts", web::get().to(alerts_get))
+            .route("/settings/alerts", web::get().to(alerts_settings_get))
+            .route("/settings/alerts", web::put().to(alerts_settings_put))
+            .route("/settings/alerts/test", web::post().to(alerts_test))
             .route("/settings/geoip", web::get().to(geoip_get))
             .route("/settings/geoip", web::put().to(geoip_put))
             .route("/geoip/status", web::get().to(geoip_status))
@@ -137,12 +145,22 @@ pub(super) fn relay(r: Result<crate::gateway::Answer, String>) -> ApiResult<Http
 
 async fn gw_status(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
-    relay(st.gateway.get("/status").await)
+    let mut answer = st.gateway.get("/status").await;
+    super::for_reader(&a, &mut answer);
+    relay(answer)
+}
+
+/// The lists of known bad addresses: how many entries, how fresh.
+async fn gw_blocklist(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
+    a.need(Permission::Read)?;
+    relay(st.gateway.get("/blocklist").await)
 }
 
 async fn gw_providers(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
-    relay(st.gateway.get("/providers").await)
+    let mut answer = st.gateway.get("/providers").await;
+    super::for_reader(&a, &mut answer);
+    relay(answer)
 }
 
 /// `GET /containers`: the containers the gateway's Docker provider sees
@@ -151,11 +169,9 @@ async fn gw_providers(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
 /// reads the gateway's provider report. `enabled: false` without `--docker`.
 async fn containers(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
-    let r = st
-        .gateway
-        .get("/providers")
-        .await
-        .map_err(|e| ApiError::unreachable(&e))?;
+    let mut answer = st.gateway.get("/providers").await;
+    super::for_reader(&a, &mut answer);
+    let r = answer.map_err(|e| ApiError::unreachable(&e))?;
     if !r.status.is_success() {
         return Err(ApiError::new(
             502,
@@ -172,8 +188,14 @@ async fn posture(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Users)?;
     a.need(Permission::Audit)?;
     let now = crate::store::now();
+    let running = match st.store.current_version().await? {
+        Some(id) => st.store.version_document(id).await?,
+        None => None,
+    };
+    let running = running.and_then(|d| serde_json::from_str(&d).ok());
     let facts = crate::posture::Facts {
         now,
+        shares_its_host: running.and_then(|d| guard::shares_its_host(&d, &st.panel.public_url)),
         public_url: st.panel.public_url.clone(),
         allow_networks: st.panel.allow.len(),
         proxy_socket: st.panel.proxy_socket.is_some(),
@@ -434,6 +456,97 @@ async fn traffic_stream(
         .streaming(body))
 }
 
+/// `POST /requests`: the requests one gateway answered since the last
+/// question ([`crate::watching`]).
+async fn requests(
+    st: Shared,
+    a: Actor,
+    body: web::Json<crate::watching::Question>,
+) -> ApiResult<HttpResponse> {
+    a.need(Permission::Requests)?;
+    let q = body.into_inner();
+    let node = q.node.as_deref().unwrap_or_default();
+    let far = match node {
+        "" => None,
+        name => {
+            let n = st
+                .store
+                .node(name)
+                .await?
+                .ok_or_else(|| ApiError::new(404, "no such node"))?;
+            Some(
+                crate::nodes::api(&st.store, &n)
+                    .await
+                    .map_err(|e| ApiError::unreachable(&e))?
+                    .at_most(crate::watching::MAX_ANSWER),
+            )
+        }
+    };
+    if q.too_long() {
+        return Err(ApiError::bad("the filter is too long"));
+    }
+    let ask = serde_json::to_vec(&q.for_gateway()).map_err(|e| ApiError::bad(e.to_string()))?;
+    let r = far
+        .as_ref()
+        .unwrap_or(&st.gateway)
+        .call(http::Method::POST, "/requests", Some(ask))
+        .await
+        .map_err(|e| ApiError::unreachable(&e))?;
+    let refused = |status: u16| {
+        let said = r.error();
+        Err(ApiError::new(
+            status,
+            said.unwrap_or_else(|| "not a valid question".to_owned()),
+        ))
+    };
+    match r.status.as_u16() {
+        400 => refused(400),
+        429 => refused(429),
+        404 => Err(ApiError::new(
+            502,
+            "this gateway cannot show its requests (upgrade it)",
+        )),
+        s if !(200..300).contains(&s) => {
+            Err(ApiError::new(502, format!("the gateway answered {s}")))
+        }
+        _ => {
+            let now = std::time::Instant::now();
+            if st.watching.due(&a.name(), node, &q, now) {
+                // A filter the gateway refuses shows nothing and leaves no
+                // entry; those it takes are not to fill the log either.
+                if !st
+                    .store
+                    .limits
+                    .watched
+                    .allow(&a.name(), crate::store::now())
+                {
+                    return Err(ApiError::new(
+                        429,
+                        "too many different filters in a minute; wait and try again",
+                    ));
+                }
+                // Before the answer: nobody sees requests without the audit
+                // log saying so.
+                st.store
+                    .audit(
+                        &a.name(),
+                        "requests.watched",
+                        if node.is_empty() { "gateway" } else { node },
+                        json!({"filter": q.filter}),
+                        &a.ip,
+                    )
+                    .await?;
+                st.watching.written(&a.name(), node, &q, now);
+            }
+            let answer = crate::watching::explained(&r.body)
+                .ok_or_else(|| ApiError::new(502, "the gateway's answer cannot be read"))?;
+            Ok(HttpResponse::Ok()
+                .content_type("application/json")
+                .body(answer))
+        }
+    }
+}
+
 /// `POST /cache/purge`: drops pages from the gateway's cache. Config
 /// writers only (it changes what visitors are served); audited without the
 /// URLs or tags.
@@ -575,16 +688,22 @@ pub(super) fn view(a: &Actor, doc: &mut serde_json::Value) {
 }
 
 /// The document of the version the panel last applied or adopted.
-async fn current_document(st: &Shared) -> ApiResult<Option<serde_json::Value>> {
-    Ok(match st.store.current_version().await? {
-        Some(id) => st
-            .store
-            .version_document(id)
-            .await?
-            .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok()),
-        None => None,
-    })
+async fn current_document(st: &Shared) -> ApiResult<Option<Document>> {
+    match st.store.current_version().await? {
+        Some(id) => stored_document(st, id).await,
+        None => Ok(None),
+    }
 }
+
+async fn stored_document(st: &Shared, id: i64) -> ApiResult<Option<Document>> {
+    let text = st.store.version_document(id).await?;
+    Ok(text
+        .and_then(|d| serde_json::from_str(&d).ok())
+        .map(Arc::new))
+}
+
+/// A configuration document, shared with the thread that judges it.
+pub(super) type Document = Arc<serde_json::Value>;
 
 /// In a document as sent, puts the stored path back wherever a secret
 /// file's path is the marker non-owners are shown (`old`: the document it
@@ -611,17 +730,48 @@ fn keep_hidden(
 /// can replace the document in between.
 ///
 /// [`Store::lock_apply`]: crate::store::Store::lock_apply
-pub(super) async fn guarded(st: &Shared, a: &Actor, new: &serde_json::Value) -> ApiResult<()> {
+pub(super) async fn guarded(st: &Shared, a: &Actor, new: &Document) -> ApiResult<()> {
     let old = current_document(st).await?;
     guard_change(st, a, old.as_ref(), new).await
 }
 
+/// [`guarded`] from a document that is at hand.
 pub(super) async fn guard_change(
     st: &Shared,
     a: &Actor,
-    old: Option<&serde_json::Value>,
-    new: &serde_json::Value,
+    old: Option<&Document>,
+    new: &Document,
 ) -> ApiResult<()> {
+    judge(st, a, old, new)
+        .await
+        .map_err(|against| match against {
+            Against::Invalid(m) => apply_error(ApplyError::Invalid(m)),
+            Against::Refused(e) => e,
+        })
+}
+
+/// What [`judge`] has against a change.
+enum Against {
+    /// The document is not valid, which every apply refuses.
+    Invalid(String),
+    Refused(ApiError),
+}
+
+impl<E: Into<ApiError>> From<E> for Against {
+    fn from(e: E) -> Self {
+        Self::Refused(e.into())
+    }
+}
+
+/// Whoever may not make a change is told that first, also when the document
+/// is not valid, as long as judging it costs no more than judging a valid
+/// one ([`guard::is_measured`]).
+async fn judge(
+    st: &Shared,
+    a: &Actor,
+    old: Option<&Document>,
+    new: &Document,
+) -> Result<(), Against> {
     let who = guard::Who {
         // An owner's session, or an owner's API token that carries the
         // Settings scope ([`Actor::is_owner`]): a token is only what its
@@ -632,27 +782,50 @@ pub(super) async fn guard_change(
         settings: a.permissions.contains(&Permission::Settings),
     };
     let nodes = st.store.nodes().await?;
-    if let Some(sites) = st.panel.sites.as_deref()
-        && let Some(m) = sites.missing_release(new)
-    {
-        return Err(ApiError::new(409, m));
-    }
     let prot = guard::Protected::new(st.store.dir(), st.gateway.token_file())
         .with_token_files(nodes.iter().map(|n| std::path::Path::new(&n.token_file)))
         .with_panel_socket(st.panel.proxy_socket.as_deref())
         .with_root_socket(st.panel.root_socket.as_ref().map(|r| r.path.as_path()))
         .with_sites_dir(st.panel.sites.as_deref().map(crate::sites::Sites::dir))
-        .with_geoip_dir(st.geoip.dir());
-    guard::check(old, new, who, &prot)
-        .map_err(|guard::Refused(m)| ApiError::forbidden(owner_hint(a, m)))?;
+        .with_geoip_dir(st.geoip.dir())
+        .with_own_ports(&st.panel.own_ports)
+        .with_public_url(&st.panel.public_url);
+    let (sites, before, after) = (st.panel.sites.clone(), old.cloned(), new.clone());
+    let judged = move || {
+        let (old, new) = (before.as_deref(), &*after);
+        let text = serde_json::to_vec(new).map_err(|e| ApiError::bad(e.to_string()))?;
+        let valid = ployrix_gateway_config::GatewayConfig::from_json(&text);
+        let read = match &valid {
+            Ok(read) => serde_json::to_value(read).map_err(|e| ApiError::bad(e.to_string()))?,
+            Err(e) => match guard::as_read(new).filter(guard::is_measured) {
+                Some(read) => read,
+                None => return Err(Against::Invalid(e.to_string())),
+            },
+        };
+        guard::same_shape(new, &read).map_err(|m| ApiError::new(422, m))?;
+        if let Some(m) = sites.and_then(|s| s.missing_release(new)) {
+            return Err(ApiError::new(409, m).into());
+        }
+        guard::check_read(old, new, &read, who, &prot)
+            .map_err(|guard::Refused(m)| ApiError::forbidden(m))?;
+        valid.map_or_else(|e| Err(Against::Invalid(e.to_string())), |_| Ok(()))
+    };
+    // Seconds for the largest documents: not on a thread that answers
+    // everybody else's requests.
+    let judged = tokio::task::spawn_blocking(judged).await;
+    let owners = |guard::Refused(m)| ApiError::forbidden(owner_hint(a, m));
+    match judged.map_err(|_| ApiError::new(500, "The change could not be checked."))? {
+        Err(Against::Refused(e)) if e.status.as_u16() == 403 => {
+            return Err(owners(guard::Refused(e.message)).into());
+        }
+        judged => judged?,
+    }
     if !who.owner {
         // What the names among the new upstream targets resolve to: a name
         // for this machine or a metadata address is refused like the
         // address itself.
-        st.resolver
-            .check_added(old, new)
-            .await
-            .map_err(|guard::Refused(m)| ApiError::forbidden(owner_hint(a, m)))?;
+        let old = old.map(|d| &**d);
+        (st.resolver.check_added(old, new).await).map_err(owners)?;
     }
     Ok(())
 }
@@ -690,19 +863,25 @@ async fn refused(st: &Shared, a: &Actor, action: &str, target: &str, e: &ApiErro
         .await;
 }
 
+/// What went wrong between the panel and what it drives, for the caller; the
+/// log has it with the paths.
+fn without_paths(m: String) -> String {
+    let shown = super::hide_paths(&m);
+    if shown == m {
+        return m;
+    }
+    tracing::warn!(error = %m, "the gateway or the web application firewall could not be asked");
+    shown.into_owned()
+}
+
 pub(super) fn apply_error(e: ApplyError) -> ApiError {
     match e {
         ApplyError::Conflict { .. } | ApplyError::Managed(_) => ApiError::new(409, e.to_string()),
         ApplyError::Invalid(_) => ApiError::new(422, e.to_string()),
-        ApplyError::Refused(_) | ApplyError::Waf(_) => ApiError::new(422, e.to_string()),
-        ApplyError::WafStale(_) => ApiError::new(503, e.to_string()),
-        ApplyError::Gateway(m) => {
-            let shown = super::hide_paths(&m);
-            if shown != m {
-                tracing::warn!(error = %m, "the gateway could not be asked");
-            }
-            ApiError::new(502, shown)
-        }
+        ApplyError::Refused(_) => ApiError::new(422, e.to_string()),
+        ApplyError::Waf(_) => ApiError::new(422, without_paths(e.to_string())),
+        ApplyError::WafStale(_) => ApiError::new(503, without_paths(e.to_string())),
+        ApplyError::Gateway(m) => ApiError::new(502, without_paths(m)),
         ApplyError::Store(s) => s.into(),
     }
 }
@@ -749,47 +928,43 @@ async fn config_apply(
         Some(_) => None,
     };
     let old = match (&lock, body.base) {
-        (None, Some(base)) => st
-            .store
-            .version_document(base)
-            .await?
-            .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok()),
+        (None, Some(base)) => stored_document(&st, base).await?,
         _ => current_document(&st).await?,
     };
-    let judged = match keep_hidden(raw.as_bytes(), old.as_ref(), &mut doc) {
-        Ok(restored) => guard_change(&st, &a, old.as_ref(), &doc)
-            .await
-            .map(|()| restored),
-        Err(e) => Err(e),
+    let kept = keep_hidden(raw.as_bytes(), old.as_deref(), &mut doc);
+    let doc = Arc::new(doc);
+    let judged = async {
+        let as_text = |t: serde_json::Result<String>| t.map_err(|e| ApiError::bad(e.to_string()));
+        // What was sent, with the kept paths put back.
+        let sent = match kept? {
+            true => as_text(serde_json::to_string(&*doc))?.into(),
+            false => std::borrow::Cow::Borrowed(raw),
+        };
+        match judge(&st, &a, old.as_ref(), &doc).await {
+            // What was sent may still be refused where what was made of it is
+            // not: with a field that is there twice.
+            Ok(()) if versions::read(&sent).await.is_ok() => {
+                as_text(serde_json::to_string_pretty(&*doc))
+            }
+            // Not pretty-printed (only a valid one's depth is bounded): it
+            // goes on as sent, and the apply refuses it with every error at
+            // its path.
+            Ok(()) | Err(Against::Invalid(_)) => Ok(sent.into_owned()),
+            Err(Against::Refused(e)) => Err(e),
+        }
     };
-    let restored = match judged {
-        Ok(r) => r,
+    let text = match judged.await {
+        Ok(text) => text,
         Err(e) => {
             drop(lock);
             refused(&st, &a, "config.apply_refused", "", &e).await;
             return Err(e);
         }
     };
-    // What was sent, with the kept paths put back.
-    let sent = if restored {
-        std::borrow::Cow::Owned(
-            serde_json::to_string(&doc).map_err(|e| ApiError::bad(e.to_string()))?,
-        )
-    } else {
-        std::borrow::Cow::Borrowed(raw)
-    };
-    // Only a valid document is pretty-printed (its depth is bounded); any
-    // other goes on as sent, and the apply refuses it with every error at
-    // its path.
-    let text = if ployrix_gateway_config::GatewayConfig::from_json(sent.as_bytes()).is_ok() {
-        serde_json::to_string_pretty(&doc).map_err(|e| ApiError::bad(e.to_string()))?
-    } else {
-        sent.into_owned()
-    };
     drop(doc);
     if body.dry_run {
         let checked = async {
-            ployrix_gateway_config::GatewayConfig::from_json(text.as_bytes())
+            (versions::read(&text).await)
                 .map_err(|e| apply_error(ApplyError::Invalid(e.to_string())))?;
             let current = st.store.current_version().await?;
             if current != body.base {
@@ -834,7 +1009,7 @@ async fn config_apply(
         let id = super::health::apply(&st, &a, &text, body.base, &body.note, policy).await?;
         return Ok(HttpResponse::Ok().json(json!({
             "version": id, "unchanged": Some(id) == body.base,
-            "waf_sync": waf_sync(&st), "health_rollback": policy,
+            "waf_sync": waf_sync(&st, &a), "health_rollback": policy,
         })));
     }
     let id = versions::apply_locked(
@@ -850,14 +1025,19 @@ async fn config_apply(
     drop(lock);
     // The running document sent again: no version was recorded.
     Ok(HttpResponse::Ok().json(json!({
-        "version": id, "unchanged": Some(id) == body.base, "waf_sync": waf_sync(&st),
+        "version": id, "unchanged": Some(id) == body.base, "waf_sync": waf_sync(&st, &a),
     })))
 }
 
 /// Where the WAF's configuration stands after an apply (`not_managed`
-/// when this panel manages none), for the apply's answer.
-pub(super) fn waf_sync(st: &Shared) -> crate::waf::SyncStatus {
-    st.gateway.waf().map(|w| w.status()).unwrap_or_default()
+/// when this panel manages none), for the apply's answer. Where the WAF is
+/// reached is an owner's to know.
+pub(super) fn waf_sync(st: &Shared, a: &Actor) -> serde_json::Value {
+    let mut sync = json!(st.gateway.waf().map(|w| w.status()).unwrap_or_default());
+    if !a.is_owner() {
+        super::hide_error_paths(&mut sync);
+    }
+    sync
 }
 
 /// `POST /domains/plan`: the running document with a domain added by the
@@ -937,7 +1117,9 @@ fn plan_answer(
 /// (names, issuer, validity) and ACME state. Never key material.
 async fn certificates(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
-    relay(st.gateway.get("/certificates").await)
+    let mut answer = st.gateway.get("/certificates").await;
+    super::for_reader(&a, &mut answer);
+    relay(answer)
 }
 
 /// Asks the gateway to renew an ACME certificate now. Audited.
@@ -1337,9 +1519,18 @@ async fn rollout_plan(
 /// Further gateway nodes and what each runs against the running version.
 async fn nodes_list(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
-    let nodes = crate::nodes::states(&st.store).await?;
+    let mut nodes = crate::nodes::states(&st.store).await?;
+    if !a.is_owner() {
+        nodes
+            .iter_mut()
+            .for_each(crate::nodes::NodeState::without_places);
+    }
     let version = st.store.current_version().await?;
-    let invites = st.store.invites().await?;
+    // Who invited which server is for those who can.
+    let invites = match a.need(Permission::Settings) {
+        Ok(()) => st.store.invites().await?,
+        Err(_) => Vec::new(),
+    };
     Ok(HttpResponse::Ok().json(json!({"version": version, "nodes": nodes, "invites": invites})))
 }
 
@@ -1504,7 +1695,12 @@ async fn nodes_renew(
 /// Pushes the running version to the nodes that do not run it.
 async fn nodes_sync(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::ConfigWrite)?;
-    let steps = crate::nodes::reconcile(&st.store, &a.name()).await?;
+    let mut steps = crate::nodes::reconcile(&st.store, &a.name()).await?;
+    if !a.is_owner() {
+        for e in steps.iter_mut().filter_map(|s| s.error.as_mut()) {
+            *e = super::hide_paths(e).into_owned();
+        }
+    }
     Ok(HttpResponse::Ok().json(json!({"steps": steps})))
 }
 
@@ -1665,13 +1861,17 @@ async fn config_validate(
         && let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
     {
         let old = current_document(&st).await?;
-        if guard::restore_secret_paths(old.as_ref(), &mut doc).is_ok()
+        if guard::restore_secret_paths(old.as_deref(), &mut doc).is_ok()
             && let Ok(b) = serde_json::to_vec(&doc)
         {
             bytes = b.into();
         }
     }
-    match ployrix_gateway_config::GatewayConfig::from_json(&bytes) {
+    // The checks of a large document take seconds: not on a worker that
+    // answers everybody else's requests.
+    let read = move || ployrix_gateway_config::GatewayConfig::from_json(&bytes);
+    let read = tokio::task::spawn_blocking(read).await;
+    match read.map_err(|e| ApiError::new(500, e.to_string()))? {
         Ok(doc) => {
             let warnings: Vec<_> = doc
                 .warnings()
@@ -1873,9 +2073,15 @@ async fn preview_get(st: Shared, a: Actor, id: web::Path<String>) -> ApiResult<H
 
 async fn config_versions(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
+    let mut versions = st.store.versions(versions::KEEP).await?;
+    if !a.is_owner() {
+        for e in versions.iter_mut().filter_map(|v| v.error.as_mut()) {
+            *e = super::hide_paths(e).into_owned();
+        }
+    }
     Ok(HttpResponse::Ok().json(json!({
         "current": st.store.current_version().await?,
-        "versions": st.store.versions(versions::KEEP).await?,
+        "versions": versions,
     })))
 }
 
@@ -1914,7 +2120,7 @@ async fn config_rollback(
     // Judged and applied under one lock: the version the guard compares
     // with is the one this rollback replaces.
     let lock = st.store.lock_apply().await;
-    if let Err(e) = guarded(&st, &a, &target).await {
+    if let Err(e) = guarded(&st, &a, &Arc::new(target)).await {
         drop(lock);
         refused(
             &st,
@@ -1937,7 +2143,7 @@ async fn config_rollback(
     .await
     .map_err(apply_error)?;
     drop(lock);
-    Ok(HttpResponse::Ok().json(json!({"version": new, "waf_sync": waf_sync(&st)})))
+    Ok(HttpResponse::Ok().json(json!({"version": new, "waf_sync": waf_sync(&st, &a)})))
 }
 
 #[derive(Deserialize)]
@@ -1987,12 +2193,13 @@ async fn config_remove_unavailable(
             "applied": false,
         })));
     }
+    let new = Arc::new(new);
     if let Err(e) = guard_change(&st, &a, Some(&old), &new).await {
         drop(lock);
         refused(&st, &a, "config.remove_unavailable_refused", "", &e).await;
         return Err(e);
     }
-    let text = serde_json::to_string_pretty(&new).map_err(|e| ApiError::bad(e.to_string()))?;
+    let text = serde_json::to_string_pretty(&*new).map_err(|e| ApiError::bad(e.to_string()))?;
     let id = versions::apply_locked(
         &st.store,
         &st.gateway,
@@ -2018,7 +2225,7 @@ async fn config_remove_unavailable(
         .await;
     Ok(HttpResponse::Ok().json(json!({
         "version": id, "removed": removed, "routes_answering_503": answering,
-        "applied": true, "waf_sync": waf_sync(&st),
+        "applied": true, "waf_sync": waf_sync(&st, &a),
     })))
 }
 
@@ -2247,6 +2454,121 @@ async fn token_revoke(st: Shared, a: Actor, id: web::Path<i64>) -> ApiResult<Htt
     Ok(HttpResponse::NoContent().finish())
 }
 
+// ---- Alerts ----
+
+/// What is wrong now and what was lately, and whether anybody is told.
+async fn alerts_get(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
+    a.need(Permission::Read)?;
+    let s = alerts::load(&st.store).await?;
+    let told = s.enabled && (s.webhook.is_some() || mail::configured(&st.store).await?);
+    Ok(HttpResponse::Ok().json(json!({
+        "open": st.store.alerts_open().await?,
+        "ended": st.store.alerts_ended(100).await?,
+        "enabled": s.enabled,
+        "told": told,
+    })))
+}
+
+async fn alerts_settings_get(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
+    a.need(Permission::Settings)?;
+    let s = alerts::load(&st.store).await?;
+    // The server only: the rest of the URL lets its holder write there.
+    let host = s
+        .webhook
+        .as_ref()
+        .and_then(|w| w.url.as_deref())
+        .and_then(|u| alerts::webhook_target(u).ok())
+        .map(|(e, _)| e.host);
+    Ok(HttpResponse::Ok().json(json!({
+        "settings": s,
+        "webhook_host": host,
+        "mail_configured": mail::configured(&st.store).await?,
+        "sent_to": alerts::recipients(&st.store, &s).await?,
+        "kinds": alerts::Kind::ALL,
+    })))
+}
+
+/// Only an owner decides who hears of problems: whoever could change it
+/// could silence the alerts about their own doing.
+async fn alerts_settings_put(
+    st: Shared,
+    a: Actor,
+    body: web::Json<alerts::Settings>,
+) -> ApiResult<HttpResponse> {
+    a.need(Permission::Settings)?;
+    if !a.is_owner() {
+        return Err(ApiError::forbidden(
+            "only an owner changes who is told about problems",
+        ));
+    }
+    a.need_recent_auth()?;
+    body.check().map_err(ApiError::bad)?;
+    let new_url = body.webhook.as_ref().is_some_and(|w| w.url.is_some());
+    if body.webhook.is_some() && !new_url {
+        let kept = alerts::load(&st.store).await?.webhook;
+        if kept.and_then(|w| w.url).is_none() {
+            return Err(ApiError::bad("enter the webhook's URL"));
+        }
+    }
+    alerts::save(&st.store, &body).await?;
+    st.store
+        .audit(
+            &a.name(),
+            "settings.alerts",
+            "",
+            json!({
+                "enabled": body.enabled,
+                "recipients": body.recipients.len(),
+                "muted": body.muted,
+                "webhook": body.webhook.as_ref().map(|w| w.format),
+                "webhook_url_changed": new_url,
+            }),
+            &a.ip,
+        )
+        .await?;
+    Ok(HttpResponse::Ok().json(json!({})))
+}
+
+/// Sends a test on every channel. An owner's to use, like the settings:
+/// it names what the mail server or the webhook answered.
+async fn alerts_test(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
+    a.need(Permission::Settings)?;
+    if !a.is_owner() {
+        return Err(ApiError::forbidden("only an owner sends test alerts"));
+    }
+    if !st
+        .store
+        .limits
+        .mail_tests
+        .allow(&format!("user:{}", a.user.id), crate::store::now())
+    {
+        return Err(ApiError::new(
+            429,
+            "too many test messages in a minute; wait and try again",
+        ));
+    }
+    let r = alerts::test(&st).await.map_err(|e| ApiError::new(500, e))?;
+    if r["mail"].is_null() && r["webhook"].is_null() {
+        return Err(ApiError::new(
+            409,
+            "nobody is told yet: set up email or a webhook first",
+        ));
+    }
+    st.store
+        .audit_best_effort(
+            &a.name(),
+            "settings.alerts_tested",
+            "",
+            json!({
+                "mail": r["mail"]["error"].is_null() && !r["mail"].is_null(),
+                "webhook": r["webhook"]["error"].is_null() && !r["webhook"].is_null(),
+            }),
+            &a.ip,
+        )
+        .await;
+    Ok(HttpResponse::Ok().json(r))
+}
+
 // ---- Email ----
 
 async fn email_get(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
@@ -2343,7 +2665,7 @@ async fn email_test(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     Ok(HttpResponse::Ok().json(json!({"sent_to": a.user.email})))
 }
 
-// ---- Country database ----
+// ---- Country and network databases ----
 
 /// `GET /settings/geoip`: whether automatic updates are on, and from where.
 async fn geoip_get(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
@@ -2390,7 +2712,17 @@ async fn geoip_put(st: Shared, a: Actor, body: web::Json<GeoipSetting>) -> ApiRe
 /// check, and the attribution to show.
 async fn geoip_status(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
-    Ok(HttpResponse::Ok().json(crate::geoip::status(&st).await))
+    let mut status = crate::geoip::status(&st).await;
+    // Where the panel keeps its databases; what the configuration names is
+    // in the configuration.
+    if a.need(Permission::Settings).is_err() {
+        status["path"] = serde_json::Value::Null;
+        status["asn_path"] = serde_json::Value::Null;
+        if let Some(e) = status["last_error"].as_str() {
+            status["last_error"] = super::hide_paths(e).into();
+        }
+    }
+    Ok(HttpResponse::Ok().json(status))
 }
 
 /// `POST /geoip/update-now`: checks for a newer database right away. One
@@ -2440,6 +2772,23 @@ struct AuditQuery {
     limit: Option<i64>,
 }
 
+/// What a row of the audit log tells others than owners: what failed, but
+/// not where on this server.
+fn hide_audit_places(action: &str, detail: &mut serde_json::Value) {
+    super::hide_error_paths(detail);
+    if action == "nodes.add"
+        && let Some(address) = detail.get_mut("address")
+    {
+        *address = "on this server".into();
+    }
+    if let Some(serde_json::Value::String(why)) = detail.get_mut("reason") {
+        // A refused change begins with its place in the document.
+        let place = why.find(": ").filter(|_| action.starts_with("config."));
+        let (place, said) = why.split_at(place.unwrap_or(0));
+        *why = format!("{place}{}", super::hide_paths(said));
+    }
+}
+
 async fn audit(st: Shared, a: Actor, q: web::Query<AuditQuery>) -> ApiResult<HttpResponse> {
     a.need(Permission::Audit)?;
     let rows =
@@ -2453,13 +2802,18 @@ async fn audit(st: Shared, a: Actor, q: web::Query<AuditQuery>) -> ApiResult<Htt
     let list = rows
         .iter()
         .map(|r| -> Result<_, sqlx::Error> {
+            let detail = r.try_get::<String, _>("detail")?;
+            let mut detail = serde_json::from_str(&detail).unwrap_or_default();
+            if !a.is_owner() {
+                hide_audit_places(&r.try_get::<String, _>("action")?, &mut detail);
+            }
             Ok(json!({
                 "id": r.try_get::<i64, _>("id")?,
                 "at": r.try_get::<i64, _>("at")?,
                 "actor": r.try_get::<String, _>("actor")?,
                 "action": r.try_get::<String, _>("action")?,
                 "target": r.try_get::<String, _>("target")?,
-                "detail": serde_json::from_str::<serde_json::Value>(&r.try_get::<String, _>("detail")?).unwrap_or_default(),
+                "detail": detail,
                 "ip": r.try_get::<String, _>("ip")?,
             }))
         })

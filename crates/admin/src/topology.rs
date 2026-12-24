@@ -351,10 +351,10 @@ pub fn lines(v: &Value) -> Vec<Line> {
                     text: format!(
                         "{}{}{}  → {}  (route {})",
                         sanitize(&path(r)),
-                        if r["path_exact"] == true {
-                            " (exact)"
-                        } else {
-                            ""
+                        match r["path_regex"].as_str() {
+                            Some(x) => format!(" ~ {}", sanitize(x)),
+                            None if r["path_exact"] == true => " (exact)".to_owned(),
+                            None => String::new(),
                         },
                         if needs.is_empty() {
                             String::new()

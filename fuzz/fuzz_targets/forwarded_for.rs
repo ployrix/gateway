@@ -7,12 +7,12 @@ use ployrix_gateway::net::{Networks, client_behind};
 use std::net::IpAddr;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(s) = std::str::from_utf8(data) else { return };
     let trusted = Networks::parse(&["10.0.0.0/8", "fd00::/8"]).expect("networks");
     let peer: IpAddr = "10.1.2.3".parse().expect("peer");
-    let lines: Vec<&str> = s.split('\n').collect();
-    let got = client_behind(peer, &trusted, lines.iter().copied());
+    let got = client_behind(peer, &trusted, data.split(|b| *b == b'\n'));
     if got != peer {
+        // Bytes that are not text are in no address, and never eat a comma.
+        let s = String::from_utf8_lossy(data);
         let written = s.split(['\n', ',']).any(|e| {
             let e = e.trim();
             e.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical() == got)

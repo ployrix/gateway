@@ -3471,6 +3471,8 @@ version = "0.1.0-beta.2"
 dependencies = [
  "ployrix-gateway-waf",
  "proptest",
+ "regex-automata",
+ "regex-syntax",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -3535,6 +3537,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "ployrix-gateway-config",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

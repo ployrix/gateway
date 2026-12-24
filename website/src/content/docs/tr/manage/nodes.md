@@ -7,7 +7,7 @@ Tek bir gateway tek bir arıza noktasıdır. Bir sunucu çöktüğünde siteleri
 
 Kısaca nasıl çalışır: yapılandırmanın yazıldığı tek yer paneldir. Panelin uyguladığı her sürüm önce birincil gateway'e, sonra sırayla her node'a gider. Gateway'ler birbiriyle konuşmaz ve bir uzlaşma protokolüne ihtiyaç duymaz, çünkü her biri eksiksiz, doğrulanmış bir belge çalıştırır. Panel trafik yolunda değildir: panel kapalıysa gateway'ler son yapılandırmalarını sunmaya devam eder.
 
-Dağıtım sıralıdır, atomik değildir. Başarısız olan ilk node'da durur. Sonraki node'lar önceki sürümlerini korur ve sapma (drift: panelden farklı bir sürüm çalıştıran node) olarak görünür. Panel, çalışan sürümü sapan node'lara her 30 saniyede bir yeniden gönderir.
+Dağıtım sıralıdır, atomik değildir. Başarısız olan ilk node'da durur. Sonraki node'lar önceki sürümlerini korur ve sapma (drift: panelden farklı bir sürüm çalıştıran node) olarak görünür. Dağıtım 40 saniyeden sonra yeni bir node'a başlamaz, kalanlar bir sonraki turu bekler. Panel, çalışan sürümü sapan node'lara her 30 saniyede bir yeniden gönderir; bu turda başarısız olan bir node diğerlerini durdurmaz.
 
 ## Kelimeler
 
@@ -45,6 +45,12 @@ Uzak node'lar panelle karşılıklı TLS üzerinden konuşur: her taraf kim oldu
    ```
 
    Bu komut node'un anahtarını, sertifikasını (90 gün geçerli), panelin node CA'sını ve bir belirteci yazar. Klasörü `--dir` seçer.
+
+   Gateway kendi hesabıyla çalışıyorsa (birimindeki `User=`) önce klasörü oluşturup o hesaba verin. Root olarak çalışan `enroll` ve `renew`, yazdıkları dosyaları klasörün sahibine verir:
+
+   ```bash
+   install -d -m 0700 -o ployrix-gateway -g ployrix-gateway /etc/ployrix-gateway/node
+   ```
 3. Node'un gateway'ini `enroll` komutunun yazdığı bayraklarla başlatın: `--admin`, `--admin-tls-cert`, `--admin-tls-key`, `--admin-client-ca` ve `--admin-token-file`. Ona bir `--node-id` ve bir `--state-dir` verin. Bkz. [Yönetim API'si listener'ı](/tr/manage/admin-api/#tls-ve-karşılıklı-tls).
 4. Sertifikanın süresi dolmadan, haftada bir yenileyin. Depoda bunun için bir zamanlayıcı var:
 
@@ -87,11 +93,19 @@ Duran bir gateway'deki uzun bağlantıları (WebSocket, akış) istemciler yenid
 - Node'lar arasında ACME için `cluster.challenge_peers` ayarlayın; böylece yanlış node'a ulaşan bir doğrulama isteği iletilir. Bkz. [Modüller, küme ve ülke veritabanı](/tr/configure/modules-cluster/).
 - Panelde yüklenen statik siteler, her node `--content-dir` panelin `--sites-dir` değeriyle aynı yola ayarlı çalıştığında node'lara ulaşır.
 
+## Hız sınırları ve kotalar
+
+Hız sınırları ve kotalar bütün gateway'lerde birlikte sayılır. Ayarlanacak bir şey yoktur. Saniyede 100 isteklik bir sınır, hangi gateway yanıt verirse versin bir ziyaretçi için 100'dür.
+
+Sayıları yaklaşık saniyede bir panel birleştirir. İstekler bunu hiç beklemez; bu yüzden sayım son isteğe kadar kesin değildir: isteklerini birkaç gateway'e yayan bir ziyaretçi, diğerleri öğrenene kadar her birinden bir ani yük (burst) alabilir. Sunucuların saatleri aynı olmalıdır; NTP çalıştırın.
+
+Paneldeki Nodes listesinde **Limits** sütunu, tek başına sayan bir gateway için `On its own` ve nedenini gösterir: ulaşılamıyordur ya da sürümü eskidir. Bağlantı sınırlarını, giriş korumasını ve AI bütçelerini her gateway her zaman kendisi için sayar.
+
 ## Ne olunca ne olur
 
 | Olay | Davranış |
 |---|---|
-| Panel kapalı | Gateway'ler son geçerli yapılandırmalarını sunmaya devam eder. Panel geri gelene kadar hiçbir şey değiştirilemez. |
+| Panel kapalı | Gateway'ler son geçerli yapılandırmalarını sunmaya devam eder; hız sınırlarını ve kotaları her biri kendisi sayar. Panel geri gelene kadar hiçbir şey değiştirilemez. |
 | Bir node'a ulaşılamıyor | Dağıtım o node'da durur. Sonraki node'lar sürümlerini korur ve sapma olarak görünür. Uygulamanın kendisi birincilde başarılı olur. Panel her 30 saniyede bir, giderek uzayan aralarla yeniden dener. |
 | Bir node bir belgeyi reddediyor | Önceki yapılandırmasını korur. Dağıtım durur ve node'un hatasını bildirir. |
 | İki kişi aynı anda uyguluyor | İkincisi bir çakışma alır (CLI çıkış kodu `4`) ve yeniden okumalıdır. |

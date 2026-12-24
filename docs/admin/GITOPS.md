@@ -107,7 +107,8 @@ The paths of secret files (`api_key_file`, `client_secret_file`,
 `cookie_key_file`, `api_token_file`, `password_file`) are shown as
 `(redacted)` to every reader who is not an owner (a token: an owner's with
 `settings`). Here the placeholder is safe to apply back: left where it was
-read, on the same item, it means "keep the stored path". On another item,
+read, on the same item, it means "keep the stored path". The path in an AI
+provider's `base_url` is shown and kept the same way. On another item,
 on a new one, or where no path is stored, it is refused. An export for an
 archive that must hold the real paths needs an owner's token with
 `settings`. Certificate private keys are

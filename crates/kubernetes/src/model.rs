@@ -1,6 +1,7 @@
 //! The Gateway API subset the translator reads (`gateway.networking.k8s.io`
 //! v1 for Gateway, HTTPRoute, GRPCRoute and ReferenceGrant; v1alpha2 for
-//! TLSRoute and TCPRoute), as plain serde types. Unknown fields are
+//! TLSRoute and TCPRoute; v1 or v1alpha3 for BackendTLSPolicy), as plain
+//! serde types. Unknown fields are
 //! ignored: they belong to newer API versions or other features, and a
 //! field the translator does not know never changes what it builds.
 //! Fields that would change matching or forwarding and are not supported
@@ -42,6 +43,16 @@ pub struct GatewaySpec {
     /// Requested addresses; read so a Gateway that asks for one is refused
     /// (this implementation serves on the pods' own addresses).
     pub addresses: Vec<serde_json::Value>,
+    pub tls: Option<GatewayTls>,
+}
+
+/// TLS settings of a whole Gateway, read so one that has them is refused:
+/// left out, clients would come in without the certificate it asks for.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GatewayTls {
+    pub frontend: Option<serde_json::Value>,
+    pub backend: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -61,6 +72,11 @@ pub struct ListenerTls {
     /// `Terminate` (default) or `Passthrough`.
     pub mode: Option<String>,
     pub certificate_refs: Vec<ObjectRef>,
+    /// Client certificates; read so a listener that asks for them is
+    /// refused.
+    pub frontend_validation: Option<serde_json::Value>,
+    /// Settings of an implementation's own; none are known here.
+    pub options: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -155,8 +171,25 @@ pub struct HttpRule {
     pub matches: Vec<HttpMatch>,
     pub filters: Vec<HttpFilter>,
     pub backend_refs: Vec<BackendRef>,
-    /// Rule timeouts: not supported (the route is refused).
-    pub timeouts: Option<serde_json::Value>,
+    pub timeouts: Option<HttpTimeouts>,
+    pub retry: Option<HttpRetry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HttpTimeouts {
+    /// Durations as the API writes them (`10s`, `1h30m`, `500ms`).
+    pub request: Option<String>,
+    pub backend_request: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HttpRetry {
+    pub codes: Vec<u16>,
+    /// Retries after the first attempt.
+    pub attempts: Option<u32>,
+    pub backoff: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -196,6 +229,36 @@ pub struct HttpFilter {
     pub response_header_modifier: Option<HeaderModifier>,
     pub request_redirect: Option<RequestRedirect>,
     pub url_rewrite: Option<UrlRewrite>,
+    pub request_mirror: Option<RequestMirror>,
+    pub cors: Option<CorsFilter>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RequestMirror {
+    pub backend_ref: BackendRef,
+    /// Share of the requests copied; all of them without either.
+    pub percent: Option<u32>,
+    pub fraction: Option<Fraction>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Fraction {
+    pub numerator: u32,
+    pub denominator: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CorsFilter {
+    pub allow_origins: Vec<String>,
+    pub allow_credentials: Option<bool>,
+    pub allow_methods: Vec<String>,
+    pub allow_headers: Vec<String>,
+    pub expose_headers: Vec<String>,
+    /// Seconds a browser keeps the answer (the API's default is 5).
+    pub max_age: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -311,6 +374,45 @@ pub struct GrantTo {
     pub name: Option<String>,
 }
 
+/// TLS to the Services it names, and how their certificate is checked.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackendTlsPolicySpec {
+    pub target_refs: Vec<PolicyTarget>,
+    pub validation: BackendTlsValidation,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PolicyTarget {
+    pub group: String,
+    pub kind: String,
+    pub name: String,
+    /// One port of the Service, by name.
+    pub section_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackendTlsValidation {
+    /// ConfigMaps of the policy's namespace with a `ca.crt`.
+    pub ca_certificate_refs: Vec<ObjectRef>,
+    /// `System`.
+    #[serde(rename = "wellKnownCACertificates")]
+    pub well_known_ca_certificates: Option<String>,
+    pub hostname: String,
+    pub subject_alt_names: Vec<SubjectAltName>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubjectAltName {
+    /// `Hostname` or `URI`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub hostname: Option<String>,
+}
+
 /// A Service, reduced to what routing needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Service {
@@ -358,10 +460,29 @@ pub struct Cluster {
     pub tls_routes: Vec<Object<StreamRouteSpec>>,
     pub tcp_routes: Vec<Object<StreamRouteSpec>>,
     pub grants: Vec<Object<ReferenceGrantSpec>>,
+    pub backend_tls: Vec<Object<BackendTlsPolicySpec>>,
+    /// The controller may not read those policies, so there may be some.
+    pub backend_tls_unread: bool,
+    /// `ca.crt` of the ConfigMaps those policies name, by (namespace, name):
+    /// only ones the gateway can use.
+    pub authorities: BTreeMap<(String, String), String>,
     pub services: Vec<Service>,
     pub endpoints: Vec<EndpointSlice>,
     /// TLS Secrets by (namespace, name).
     pub secrets: BTreeMap<(String, String), CertFiles>,
     /// Namespace labels, for `allowedRoutes.namespaces.selector`.
     pub namespaces: BTreeMap<String, BTreeMap<String, String>>,
+    pub serving: Serving,
+}
+
+/// What is served already, from the statuses this controller wrote: every
+/// replica reads the same there, also after a restart. An object changed
+/// later comes after it, however old it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Serving {
+    /// Listeners by Gateway and name, with what their status says they
+    /// have.
+    pub listeners: BTreeMap<((String, String), String), String>,
+    /// The host names of routes, by kind, namespace and name.
+    pub routes: BTreeMap<(&'static str, String, String), Vec<String>>,
 }

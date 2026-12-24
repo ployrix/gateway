@@ -8,6 +8,7 @@ const LABELS: Record<Permission, string> = {
   settings: 'Settings',
   backups: 'Backups',
   audit: 'Audit log',
+  requests: "Watch visitors' requests",
 };
 
 /** The accessible name of a token scope's checkbox: what it allows, and its id. */

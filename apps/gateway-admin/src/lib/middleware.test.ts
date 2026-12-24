@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { corsOriginProblem, lifetimeText, warmPathProblem, formToMiddlewares, headersToRows, ipProblem, listToMatchRows, matchFields, matchRowsToList, matchToForm, middlewareSummary, middlewareToForm, originProblem, rowsToHeaders, validateForwardAuth, validateMatch, validateMiddleware } from './middleware';
+import { corsOriginProblem, lifetimeText, warmPathProblem, formToMiddlewares, headersToRows, ipProblem, listToMatchRows, matchFields, matchRowsToList, matchToForm, middlewareSummary, middlewareToForm, originProblem, redirectOriginProblem, pathNote, rowsToHeaders, validateForwardAuth, validateMatch, validateMiddleware } from './middleware';
 
 const HASH = '$2b$12$' + 'a'.repeat(53);
 const mw = {
@@ -30,6 +30,9 @@ describe('header rows', () => {
     expect(matchRowsToList([{ name: ' X ', value: 'v' }, { name: '', value: '' }])).toEqual([{ name: 'X', value: 'v' }]);
     expect(listToMatchRows([{ name: 'a', value: 'b' }, 3])).toEqual([{ name: 'a', value: 'b' }]);
     expect(listToMatchRows(undefined)).toEqual([]);
+    const both = [{ name: 'X', value: 'v' }, { name: 'User-Agent', regex: '(?i)bot' }];
+    expect(listToMatchRows(both)[1]).toEqual({ name: 'User-Agent', value: '(?i)bot', regex: true });
+    expect(matchRowsToList(listToMatchRows(both))).toEqual(both);
   });
 });
 
@@ -50,18 +53,26 @@ describe('matching', () => {
   it('round-trips and omits defaults', () => {
     const r = { path_exact: true, priority: 5, methods: ['GET'], headers: [{ name: 'X', value: 'y' }] };
     const f = matchToForm(r);
-    expect(f).toEqual({ path_exact: true, priority: '5', methods: ['GET'], headers: [{ name: 'X', value: 'y' }], query: [] });
-    expect(matchFields(f)).toEqual({ ...r, query: undefined });
-    expect(matchFields(matchToForm({}))).toEqual({ path_exact: undefined, priority: undefined, methods: undefined, headers: undefined, query: undefined });
+    expect(f).toEqual({ path_exact: true, path_regex: '', priority: '5', methods: ['GET'], headers: [{ name: 'X', value: 'y' }], query: [] });
+    expect(matchFields(f)).toEqual({ ...r, path_regex: undefined, query: undefined });
+    expect(matchFields(matchToForm({ path_regex: '^/a' })).path_regex).toBe('^/a');
+    expect(matchFields(matchToForm({}))).toEqual({ path_exact: undefined, path_regex: undefined, priority: undefined, methods: undefined, headers: undefined, query: undefined });
     expect(matchFields({ ...f, priority: '0' }).priority).toBeUndefined();
   });
   it('validates', () => {
     expect(validateMatch(matchToForm({}))).toEqual({});
+    expect(validateMatch(matchToForm({ path_regex: '^/a' }))).toEqual({});
+    expect(validateMatch(matchToForm({ path_regex: '^/a', path_exact: true })).path_regex).toBeTruthy();
+    expect(validateMatch(matchToForm({ path_regex: 'a'.repeat(1025) })).path_regex).toBeTruthy();
+    expect([pathNote({ path_exact: true }), pathNote({ path_regex: '^/a' }), pathNote({})]).toEqual([' (exact)', ' ~ ^/a', '']);
     const q = { query: [{ name: 'v', value: 'a b' }, { name: 'debug', value: '' }] };
     expect(matchFields(matchToForm(q)).query).toEqual(q.query);
     expect(validateMatch(matchToForm(q))).toEqual({});
     expect(validateMatch(matchToForm({ query: [...q.query, { name: 'v', value: '2' }] }))['q.2']).toBeDefined();
     expect(validateMatch({ ...matchToForm({}), priority: 'x' }).priority).toBeDefined();
+    const x = (regex: string) => validateMatch(matchToForm({ headers: [{ name: 'X', regex }] }))['h.0'];
+    expect([x('é{2}'), x('a'.repeat(1024))]).toEqual([undefined, undefined]);
+    expect([x(''), x('a'.repeat(1025))]).toEqual([expect.stringMatching(/1,024/), expect.stringMatching(/1,024/)]);
     const e = validateMatch({ ...matchToForm({}), headers: [{ name: 'Host', value: 'a' }, { name: 'X', value: '' }, { name: 'X', value: 'b' }, { name: 'bad name', value: 'a' }] });
     expect(e['h.0']).toMatch(/cannot be matched/);
     expect(e['h.1']).toMatch(/value/);
@@ -193,7 +204,7 @@ describe('validateMiddleware', () => {
   });
   it('checks headers', () => {
     const x = f();
-    x.request_headers = [{ name: 'Host', value: 'x' }, { name: 'X-A', value: 'ok' }, { name: 'x-a', value: 'dup' }, { name: 'X B', value: '' }, { name: 'X-C', value: 'é' }];
+    x.request_headers = [{ name: 'Connection', value: 'x' }, { name: 'X-A', value: 'ok' }, { name: 'x-a', value: 'dup' }, { name: 'X B', value: '' }, { name: 'X-C', value: 'é' }];
     const e = validateMiddleware(x);
     expect(e['req.0']).toMatch(/cannot be set/);
     expect(e['req.1']).toBeUndefined();
@@ -343,6 +354,41 @@ describe('browser cache', () => {
   });
 });
 
+describe('header rules', () => {
+  const problems = (side: 'request_headers' | 'response_headers', rules: Record<string, string>) => {
+    const m = { [side]: rules };
+    const f = middlewareToForm(m);
+    expect(formToMiddlewares(m, f)).toEqual(m);
+    return Object.keys(validateMiddleware(f)).length;
+  };
+  it('takes the host, removed and added headers', () => {
+    expect(problems('request_headers', { Host: 'app.internal:8080', 'X-A': '', 'x-b': '1', '+X-B': '2' })).toBe(0);
+    expect(problems('response_headers', { '+Set-Cookie': 'a=b', Server: '' })).toBe(0);
+  });
+  it('refuses what the gateway refuses', () => {
+    const bad: Record<string, string>[] = [{ Host: '' }, { Host: 'a/b' }, { '+Host': 'a' }, { '+': 'a' }, { '+x': '' }, { '+Connection': 'x' }, { 'a b': 'x' }];
+    for (const r of bad) expect(problems('request_headers', r), JSON.stringify(r)).toBe(1);
+    expect(problems('response_headers', { Host: 'a.test' })).toBe(1);
+  });
+});
+
+describe('redirect host and path', () => {
+  it('takes {host} for the host alone', () => {
+    for (const ok of ['https://{host}', 'http://{host}:8080', 'https://a.test']) expect(redirectOriginProblem(ok), ok).toBeNull();
+    for (const bad of ['{host}', 'https://{host}/x', 'https://{host}.a.test', 'https://a.{host}', 'https://{host}:0']) expect(redirectOriginProblem(bad), bad).toBeTruthy();
+  });
+  it('reads, checks and writes the path', () => {
+    for (const path of [{ type: 'replace', path: '/new/' }, { type: 'replace_prefix', with: '/' }]) {
+      const m = { redirect: { to: 'https://{host}', path } };
+      const f = middlewareToForm(m);
+      expect(validateMiddleware(f)).toEqual({});
+      expect(formToMiddlewares(m, f)).toEqual(m);
+      expect(formToMiddlewares(m, { ...f, redirect_path_kind: '' })).toEqual({ redirect: { to: 'https://{host}' } });
+      for (const bad of ['', 'x', '/a?b', '/a#b']) expect(validateMiddleware({ ...f, redirect_path: bad }).redirect_path, bad).toBeTruthy();
+    }
+  });
+});
+
 describe('redirect status', () => {
   const round = (redirect: Record<string, unknown>, status: '301' | '302' | '307' | '308') => {
     const f = { ...middlewareToForm({ redirect }), redirect_status: status };
@@ -450,5 +496,24 @@ describe('CORS and the IP deny list', () => {
     expect(bad({ cors_headers: '*' })).toEqual(['cors_headers']);
     expect(bad({ cors_max_age: '86401' })).toEqual(['cors_max_age']);
     expect(bad({ response_headers: [{ name: 'Access-Control-Allow-Origin', value: '*' }] })).toEqual(['cors_on']);
+  });
+});
+
+describe('networks', () => {
+  const asn = { allow: [64496], deny: [64497], unknown: 'allow' };
+  const on = { ...middlewareToForm(null), as_on: true };
+  it('reads and writes the filter, keeping unknown fields', () => {
+    const f = middlewareToForm({ asn });
+    expect(f).toMatchObject({ as_on: true, as_mode: 'allow', as_allow: 'AS64496', as_deny: 'AS64497', as_unknown: 'allow' });
+    expect(formToMiddlewares({ asn: { ...asn, future: 1 } }, f)).toEqual({ asn: { ...asn, future: 1 } });
+    expect(formToMiddlewares(null, { ...on, as_allow: '1', as_deny: 'AS7 8' })).toEqual({ asn: { deny: [7, 8] } });
+    expect(middlewareSummary({ asn })).toBe('networks');
+  });
+  it('is checked like the gateway checks it', () => {
+    expect(validateMiddleware(on).as_on).toMatch(/block/);
+    expect(validateMiddleware({ ...on, as_mode: 'allow' }).as_on).toMatch(/may reach/);
+    expect(validateMiddleware({ ...on, as_deny: 'AS7' })).toEqual({});
+    expect(validateMiddleware({ ...on, as_deny: 'Hetzner' }).as_deny).toMatch(/not an AS number/);
+    expect(validateMiddleware({ ...on, as_mode: 'allow', as_allow: '7', as_deny: 'AS7' }).as_deny).toMatch(/both/);
   });
 });

@@ -13,12 +13,18 @@
 //! A single-threaded runtime has one queue and serves it in order. A
 //! connection is given to a worker when it is accepted and stays there, so
 //! every connection waits its turn and nothing is stolen between cores.
-//! The listeners, the limits at accept time and everything that is not a
-//! client connection stay on the shared runtime.
+//! Everything that is not a client connection stays on the shared runtime.
+//!
+//! On Linux each worker accepts for itself, from a socket of its own on the
+//! listener's address (`SO_REUSEPORT`): a new connection is served where it
+//! arrived, without waking another thread. The kernel spreads connections
+//! by a hash of their addresses, which is uneven for few of them, so a
+//! worker that holds more than another gives the new one away. Elsewhere
+//! one task on the shared runtime accepts and hands out in turn.
 
 use std::future::Future;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 
@@ -37,18 +43,51 @@ pub fn configured() -> Option<usize> {
 /// are then served on the runtime that accepted them.
 #[derive(Debug, Default)]
 pub struct Workers {
-    handles: OnceLock<Box<[Handle]>>,
+    workers: OnceLock<Box<[Worker]>>,
     next: AtomicUsize,
+}
+
+/// One worker. On a cache line of its own: its count changes with every
+/// connection it opens and closes.
+#[derive(Debug)]
+#[repr(align(128))]
+struct Worker {
+    runtime: Handle,
+    /// Connections it serves now.
+    open: Arc<AtomicUsize>,
+}
+
+/// A connection counted for its worker.
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(open: &Arc<AtomicUsize>) -> Self {
+        open.fetch_add(1, Ordering::Relaxed);
+        Self(open.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a worker with `own` open connections gives a new one to a
+/// worker with `other`: at a difference that is felt. Giving away costs
+/// more than a short connection that stays.
+fn gives_away(own: usize, other: usize) -> bool {
+    own > other + 1 + own / 8
 }
 
 impl Workers {
     /// Starts `count` worker threads, once; later calls change nothing.
     /// The threads live as long as the process.
     pub fn start(&self, count: usize) -> std::io::Result<()> {
-        if count == 0 || self.handles.get().is_some() {
+        if count == 0 || self.workers.get().is_some() {
             return Ok(());
         }
-        let mut handles = Vec::with_capacity(count);
+        let mut workers = Vec::with_capacity(count);
         for i in 0..count {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             std::thread::Builder::new()
@@ -67,29 +106,55 @@ impl Workers {
                         }
                     }
                 })?;
-            let handle = rx
+            let runtime = rx
                 .recv()
                 .map_err(|_| std::io::Error::other("a connection worker ended while starting"))??;
-            handles.push(handle);
+            workers.push(Worker {
+                runtime,
+                open: Arc::default(),
+            });
         }
-        let _ = self.handles.set(handles.into_boxed_slice());
+        let _ = self.workers.set(workers.into_boxed_slice());
         Ok(())
     }
 
     /// How many workers serve connections (0: the accepting runtime does).
     pub fn count(&self) -> usize {
-        self.handles.get().map_or(0, |h| h.len())
+        self.workers.get().map_or(0, |w| w.len())
     }
 
-    /// Serves an accepted connection: on the next worker in turn, or, with
-    /// no workers, on the current runtime. The socket joins the event loop
-    /// of the one that serves it.
-    pub(crate) fn serve<F, Fut>(&self, stream: std::net::TcpStream, serve: F)
+    /// The runtime of worker `at`, for a task that accepts there.
+    pub(crate) fn runtime(&self, at: usize) -> Option<&Handle> {
+        self.workers.get()?.get(at).map(|w| &w.runtime)
+    }
+
+    /// Serves a connection accepted on worker `here`: there, unless another
+    /// one has fewer. Accepted elsewhere (`None`): on the next worker in
+    /// turn, or, with no workers, on the current runtime. The socket joins
+    /// the event loop of the one that serves it.
+    pub(crate) fn serve<F, Fut>(&self, stream: std::net::TcpStream, here: Option<usize>, serve: F)
     where
         F: FnOnce(TcpStream) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        let on = self.workers.get().map(|all| {
+            let next = self.next.fetch_add(1, Ordering::Relaxed) % all.len();
+            // Two are compared, not all of them: enough to stay even.
+            match here.and_then(|h| all.get(h)) {
+                Some(own)
+                    if !gives_away(
+                        own.open.load(Ordering::Relaxed),
+                        all[next].open.load(Ordering::Relaxed),
+                    ) =>
+                {
+                    own
+                }
+                _ => &all[next],
+            }
+        });
+        let counted = on.map(|w| Counted::new(&w.open));
         let serving = async move {
+            let _counted = counted;
             match stream
                 .set_nonblocking(true)
                 .and_then(|()| TcpStream::from_std(stream))
@@ -100,14 +165,9 @@ impl Workers {
                 }
             }
         };
-        match self.handles.get() {
-            Some(handles) => {
-                let at = self.next.fetch_add(1, Ordering::Relaxed) % handles.len();
-                handles[at].spawn(serving);
-            }
-            None => {
-                tokio::spawn(serving);
-            }
+        match on {
+            Some(worker) => drop(worker.runtime.spawn(serving)),
+            None => drop(tokio::spawn(serving)),
         }
     }
 }
@@ -126,7 +186,7 @@ mod tests {
         let (stream, _) = listener.accept().await.expect("accept");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let stream = stream.into_std().expect("a plain socket");
-        workers.serve(stream, move |mut s| async move {
+        workers.serve(stream, None, move |mut s| async move {
             let name = std::thread::current().name().unwrap_or("").to_owned();
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await.expect("read");
@@ -149,6 +209,63 @@ mod tests {
         let (echo, thread) = echo_once(&workers).await;
         assert_eq!(echo, "ping");
         assert!(!thread.starts_with("gw-conn-"), "{thread}");
+    }
+
+    #[test]
+    fn a_connection_moves_only_at_a_difference_that_is_felt() {
+        for (own, other, moves) in [
+            (0, 0, false),
+            (1, 0, false),
+            (2, 0, true),
+            (9, 7, false),
+            (10, 7, true),
+            (100, 88, false),
+            (100, 80, true),
+            (7, 100, false),
+        ] {
+            assert_eq!(gives_away(own, other), moves, "{own} {other}");
+        }
+    }
+
+    /// Where the kernel puts connections is chance; ten that stay open and
+    /// all arrive at one worker are shared out all the same.
+    #[tokio::test]
+    async fn a_worker_keeps_what_arrives_until_it_holds_more_than_another() {
+        let workers = Workers::default();
+        workers.start(2).expect("start");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut clients = Vec::new();
+        let mut threads = Vec::new();
+        for _ in 0..10 {
+            clients.push(TcpStream::connect(addr).await.expect("connect"));
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            workers.serve(
+                stream.into_std().expect("a plain socket"),
+                Some(0),
+                move |mut s| async move {
+                    let _ = tx.send(std::thread::current().name().unwrap_or("").to_owned());
+                    let _ = s.read(&mut [0u8; 1]).await;
+                },
+            );
+            threads.push(rx.await.expect("thread name"));
+        }
+        assert_eq!(threads[0], "gw-conn-0", "served where it arrived");
+        let here = threads.iter().filter(|t| *t == "gw-conn-0").count();
+        assert!((4..=8).contains(&here), "{threads:?}");
+        // Closed connections no longer count.
+        drop(clients);
+        let all = workers.workers.get().expect("started");
+        for _ in 0..500 {
+            if all.iter().all(|w| w.open.load(Ordering::Relaxed) == 0) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("still counted: {all:?}");
     }
 
     #[tokio::test]

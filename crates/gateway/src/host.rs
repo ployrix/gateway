@@ -182,8 +182,9 @@ fn valid_port(p: &str) -> bool {
 /// segment without its `;params`; an origin that decodes first would drop
 /// what follows `%3b` too, so `/private%3bx` could pass by the route for
 /// `/private`), NUL and other control bytes.
-/// Routing then works on the same path the backend sees; encodings of
-/// other characters (`%20`, `%25`, `%3F`, UTF-8) stay as they are.
+/// Encodings of other characters (`%20`, `%25`, `%3F`, UTF-8) go to the
+/// backend as they are; routes are matched with them read
+/// ([`crate::router::read_escapes`]).
 pub fn path_is_safe(path: &str) -> bool {
     let b = path.as_bytes();
     // A target that starts with `//` is a network-path reference to

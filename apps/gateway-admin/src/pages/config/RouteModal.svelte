@@ -10,13 +10,13 @@
   import type { ConfigDraft } from '../../lib/draft.svelte';
   import { ACTIONS, formToRoute, REDIRECT_CHOICES, routeToForm } from '../../lib/forms';
   import { commonTenant, list, merge, str, strs, upsert, type Item } from '../../lib/gwconfig';
-  import { formToMiddlewares, matchFields, matchToForm, METHODS, middlewareSummary, middlewareToForm, validateForwardAuth, validateMatch, validateMiddleware, type MatchForm, type MiddlewareForm } from '../../lib/middleware';
+  import { formToMiddlewares, matchFields, matchToForm, METHODS, middlewareSummary, middlewareToForm, ruledHeader, validateForwardAuth, validateMatch, validateMiddleware, type MatchForm, type MiddlewareForm } from '../../lib/middleware';
   import { formToRouteLimits, routeLimitPlaceholders, routeLimitsToForm, validateRouteLimits, type RouteLimitsForm } from '../../lib/routeLimits';
   import { protectionOf, PROTECTIONS } from '../../lib/settings';
   import { securityProfileOf } from '../../lib/securityHeaders';
   import { hasErrors, splitList, validateRoute, type RouteForm } from '../../lib/validation';
   import { apiAuthFields, apiAuthToForm, configProblems, hasApiSettings, routeAuthErrors, validateApiAuth, type ApiAuthForm } from '../../lib/apigw';
-  import { listOf } from '../../lib/idproviders';
+  import { listOf, type ProviderList } from '../../lib/idproviders';
   import { modules } from '../../lib/modules.svelte';
   import { isObject } from '../../lib/gwconfig';
   import StatusBadge from '../../components/StatusBadge.svelte';
@@ -110,15 +110,16 @@
       else if (!doc.cache) e.cache = 'Caching needs the top-level "cache" settings. Add them in the JSON tab first.';
     }
     if (f.action === 'redirect') mw.response_headers.forEach((r, i) => {
-      if (r.name.trim().toLowerCase() === 'location') e[`res.${i}`] = 'A redirect route sets Location from its address; remove this header.';
+      if (ruledHeader(r.name) === 'location') e[`res.${i}`] = 'A redirect route sets Location from its address; remove this header.';
     });
     if (f.action === 'redirect_https' && middlewareSummary(formToMiddlewares(null, { ...mw, users: mw.users.map((u) => ({ ...u, hash: u.hash || 'x' })) }))) e.redirect = 'A route that redirects to HTTPS cannot have middlewares. Clear them or change the action.';
     return e;
   });
-  const refs = (kind: 'jwt_providers' | 'introspection_providers' | 'oidc_clients') => listOf(doc, kind).map((p) => ({ id: str(p, 'id'), tenant: str(p, 'tenant') }));
+  const refs = (kind: ProviderList) => listOf(doc, kind).map((p) => ({ id: str(p, 'id'), tenant: str(p, 'tenant') }));
   const providerList = $derived(refs('jwt_providers'));
   const introspectionList = $derived(refs('introspection_providers'));
   const oidcList = $derived(refs('oidc_clients'));
+  const ldapList = $derived(refs('ldap_directories'));
   const plainListeners = $derived(f.listeners.filter((n) => listeners.some((l) => str(l, 'name') === n && str(l, 'protocol') !== 'https')));
   // The section shows while the module runs, and for a route that already has the setting.
   // The WAF mode is read-only here: it is edited with the route's policy, exclusions and all.
@@ -128,7 +129,7 @@
   const showAuth = $derived(!apiGwOff || auth.kind !== 'none');
   const authErrors = $derived(
     validateApiAuth(auth, {
-      action: f.action, basicAuth: mw.users.length > 0, cache: mw.cache_on, providers: providerList, introspection: introspectionList, oidc: oidcList,
+      action: f.action, basicAuth: mw.users.length > 0, cache: mw.cache_on, providers: providerList, introspection: introspectionList, oidc: oidcList, ldap: ldapList,
       routeTenant: f.tenant, hasSection: isObject(doc.api_gateway), plainListeners, rateKey: mw.rl_on ? mw.rl_key : null,
     }),
   );
@@ -289,6 +290,7 @@
       {:else if section === 'matching'}
         <Field id="rt-prio" label="Priority" error={shownMatch.priority} hint="Higher wins among routes for the same kind of host. Empty: 0."><input id="rt-prio" class="input mono" inputmode="numeric" bind:value={m.priority} autocomplete="off" aria-invalid={!!shownMatch.priority} /></Field>
         <label class="flex items-center gap-2"><input type="checkbox" bind:checked={m.path_exact} /> The path must equal the prefix exactly (no sub-paths)</label>
+        <Field id="rt-regex" label="Path expression" error={shownMatch.path_regex} hint="A regular expression the path must also match, such as ^/users/[0-9]+/orders$. Without ^ and $ it may match anywhere in the path."><input id="rt-regex" class="input mono" bind:value={m.path_regex} autocomplete="off" spellcheck="false" aria-invalid={!!shownMatch.path_regex} /></Field>
         <fieldset class="m-0 min-w-0 border-0 p-0">
           <legend class="label">Methods</legend>
           <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
@@ -299,7 +301,7 @@
           <p class="field-hint">None checked: every method. A request with another method goes on to the next route.</p>
           {#if shownMatch.methods}<p class="field-error">{shownMatch.methods}</p>{/if}
         </fieldset>
-        <RowsEditor bind:rows={m.headers} errors={shownMatch} prefix="h" legend="Request headers that must match" hint="Every row must be present with exactly this value (name ignores case, value does not). Up to 8." addLabel="Add condition" />
+        <RowsEditor bind:rows={m.headers} errors={shownMatch} prefix="h" legend="Request headers that must match" hint="Every row must be present: with exactly this value, or with one the regular expression is found in (^ and $ for the whole value). Case counts in values, not in names. Up to 8." addLabel="Add condition" expressions />
         <RowsEditor bind:rows={m.query} errors={shownMatch} prefix="q" legend="Query parameters that must match" hint="Every row must be in the address with exactly this value (/page?v=2). Write them decoded; case counts. Up to 8." addLabel="Add parameter" />
         {#if shownMatch.query}<p class="field-error">{shownMatch.query}</p>{/if}
       {:else if section === 'limits'}
@@ -321,7 +323,7 @@
         <TrafficFields bind:f={tr} errors={shownTraffic} upstreams={upstreamIds.filter((u) => u !== f.upstream)} />
       {:else}
         {#if showAuth && f.action !== 'redirect_https'}
-          <ApiAuthFields bind:f={auth} errors={shownAuth} providers={providerList} introspection={introspectionList} oidc={oidcList} moduleOff={apiGwOff} />
+          <ApiAuthFields bind:f={auth} errors={shownAuth} providers={providerList} introspection={introspectionList} oidc={oidcList} ldap={ldapList} moduleOff={apiGwOff} />
         {/if}
         <MiddlewareFields bind:f={mw} errors={shownMw} redirectRoute={f.action === 'redirect_https'} tenant={f.tenant} {hosts} apiKind={auth.kind} defaultSecurity={securityProfileOf(doc.security_headers)} upstreams={upstreamTenants} />
       {/if}

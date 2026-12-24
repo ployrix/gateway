@@ -28,14 +28,15 @@ If you start the panel yourself and no account exists, it writes a one-time setu
 | Section | What you do there |
 |---|---|
 | Overview | See the gateway's state and health, and the nodes fed from this panel ([Several gateways](/manage/nodes/)). |
-| Traffic | Live requests per route. |
+| Traffic | Requests per second for each route, and which route a request would take. |
+| Live requests | Requests as they are answered, and why one was refused ([Watch requests](/operate/observability/#watch-requests)). |
 | Cache | Look at hit rates and purge. |
 | Doctor | Run checks and apply a reviewed fix ([Doctor](/operate/doctor/)). |
 | Configuration | Routes, upstreams, listeners, certificates, middleware sets, domains, application presets, the import assistant for other proxies, and the history of versions with compare and rollback. |
 | Containers | See the containers the Docker provider reads and write labels for them. |
 | Static sites | Upload site releases and choose which one a route serves. |
 | Security | Accounts, API tokens, sessions, the audit log and the posture checks. |
-| Settings | Tabs: Email (SMTP), Backups, Modules, System (updates and the country database) and My account. |
+| Settings | Tabs: Email (SMTP), Alerts ([Alerts](/manage/alerts/)), Backups, Modules, System (updates and the country database) and My account. |
 | API Gateway | Consumers, analytics and identity providers (when the module is on). |
 | AI Gateway | Providers, models, pricing, budgets, usage and cost (preview: only in a build with the `ai-gateway` feature, so not in the beta builds). |
 | Web application firewall | Overview, policies, events and the WAF endpoint (when the module is on). |
@@ -51,13 +52,15 @@ Every request is checked on the server against the account's role. Hiding a butt
 | Role | May do |
 |---|---|
 | Viewer | Read status, routes, certificates and configuration. |
-| Operator | Everything a Viewer may, and change routes, upstreams and middlewares, and manage certificates. |
+| Operator | Everything a Viewer may, and change routes, upstreams and middlewares, manage certificates, and watch live requests. |
 | Administrator | Everything an Operator may, and manage accounts, panel settings and security settings, and read the audit log. Not backups. |
 | Owner | Everything, including backups, and managing other owners. |
 
 An Administrator can manage only roles below their own, so Administrators cannot act on each other. Give people the lowest role that lets them do their work.
 
 Some changes are kept to owners even when a role could write the configuration. They are the ones that touch the host or other trust boundaries: host paths and certificate files, sockets, targets on the same machine, outbound endpoints and secret files, a listener's `trusted_proxies`, `trust_all_peers` and `proxy_protocol`, and `cluster` peers.
+
+Where the panel itself is reached through the gateway, everything that decides who answers there is an owner's too: its routes, the listeners they are on and any other listener on the same port, and the certificates for its host name. The gateway never gives the panel's host name to somebody else's route for every host (`*`), on any port, because browsers send the panel's cookie to all ports of its host: such a request gets 404. An Operator can still make the panel unreachable, for example by blocking addresses. The server's terminal and an SSH tunnel keep working.
 
 ### Manage accounts from the server
 
@@ -95,6 +98,7 @@ Create tokens in the panel under Security, API tokens. A token carries a subset 
 | `settings` | SMTP, panel settings, security settings. |
 | `backups` | Create and restore backups. |
 | `audit` | Read the audit log. |
+| `requests` | Watch requests as they are answered, with visitors' addresses. |
 
 Give a token only the scopes it needs, and an expiry. Tokens are stored only as hashes: the token is shown once. Step by step: [Use the CLI with an API token](/guides/cli-token/).
 
@@ -129,7 +133,7 @@ More options exist for the WAF, static sites, folders the pickers may list, and 
 
 ## Security checks of the panel itself
 
-Security, Posture lists checks of the panel, for example `PNL-001` (is the panel served over HTTPS?), `ACC-001` (accounts without a second factor), `TOK-001` (write tokens unused for 30 days), `TOK-002` (tokens about to expire) and `SGN-001` (many failed sign-ins). On the command line `ployrix-gateway security posture` prints them and exits `7` when one is critical. It needs the Users permission (the `users` scope for a token); without it the command exits `6`.
+Security, Posture lists checks of the panel, for example `PNL-001` (is the panel served over HTTPS?), `ACC-001` (accounts without a second factor), `PNL-005` (applications answer at the panel's host name too), `TOK-001` (write tokens unused for 30 days), `TOK-002` (tokens about to expire) and `SGN-001` (many failed sign-ins). On the command line `ployrix-gateway security posture` prints them and exits `7` when one is critical. It needs the Users permission (the `users` scope for a token); without it the command exits `6`.
 
 ## If it does not work
 

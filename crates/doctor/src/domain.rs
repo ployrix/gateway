@@ -377,7 +377,7 @@ async fn page<R: Resolve>(client: &Client, dns: &Pinned<R>, host: &str, out: &mu
             .evidence(ev)
             .expected("2xx for the site's front page")
             .explain("The front page is refused or missing; sites behind authentication answer 401 or 403 here, which is expected for them.")
-            .fix("Check the route's path and access rules (IP allow list, countries, authentication)."),
+            .fix("Check the route's path and access rules (IP allow list, countries, networks, authentication) and the blocklist."),
     });
     let ms = r.ttfb.as_millis();
     out.push(match ms {

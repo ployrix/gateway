@@ -9,10 +9,11 @@
 //! - **Never, for anyone:** a static or PHP `root`, a secret `*_file` or a
 //!   `unix:` target inside a protected place (system directories, the
 //!   gateway's and the panel's own files), or a `root` that contains one.
-//! - **Owners only:** the panel's own (`tenant: "system"`) routes, upstreams
-//!   and certificates, routes on their host names, and every host path,
-//!   socket or outbound endpoint the gateway would use — except a site
-//!   `root` under `/var/www` or `/srv`.
+//! - **Owners only:** the panel's own (`tenant: "system"`) routes and
+//!   upstreams, the listeners they are on and any other on the same port,
+//!   the certificates for their host names, routes that would take those
+//!   names, and every host path, socket or outbound endpoint the gateway
+//!   would use — except a site `root` under `/var/www` or `/srv`.
 //! - **Certificates permission:** `certificates` and `acme`.
 //!
 //! Readers without `config_write` see basic-auth hashes and request header
@@ -21,7 +22,7 @@
 //! the stored path ([`hide_secret_paths`], [`restore_secret_paths`]).
 
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 /// Directories a document may never point into or expose.
@@ -72,11 +73,16 @@ pub struct Protected {
     /// The panel's sites folder (`--sites-dir`): its releases are site
     /// roots any configuration writer may use, and never PHP roots.
     sites: Option<PathBuf>,
-    /// The panel's country database folder (`--geoip-dir`; the installer's
+    /// The panel's database folder (`--geoip-dir`; the installer's
     /// is `/var/lib/ployrix-gateway-geoip`, a protected name): the
-    /// databases the panel keeps there may be `geoip.database`, and nothing
-    /// else in it, nor anywhere else.
+    /// databases the panel keeps there may be `geoip.database` and
+    /// `geoip.asn_database`, and nothing else in it, nor anywhere else.
     geoip: Option<PathBuf>,
+    /// The ports the panel and the gateway's admin API listen on.
+    own_ports: BTreeSet<u16>,
+    /// The host name people open the panel at (`--public-url`), unless it
+    /// is a name of the visitor's own machine.
+    panel_host: Option<String>,
 }
 
 impl Protected {
@@ -102,7 +108,24 @@ impl Protected {
             panel_socket: None,
             sites: None,
             geoip: None,
+            own_ports: BTreeSet::new(),
+            panel_host: None,
         }
+    }
+
+    /// Where people open the panel (`--public-url`).
+    pub fn with_public_url(mut self, url: &str) -> Self {
+        self.panel_host = panel_host(url);
+        self
+    }
+
+    /// The ports of the panel's own `--listen` and of the gateway's admin
+    /// API: nobody but an owner has the gateway listen there, where it would
+    /// answer in their place while they restart (and be sent passwords and
+    /// the gateway's token).
+    pub fn with_own_ports(mut self, ports: &[u16]) -> Self {
+        self.own_ports = ports.iter().copied().filter(|p| *p != 0).collect();
+        self
     }
 
     /// The panel's country database folder (`admin::geoip`).
@@ -111,7 +134,7 @@ impl Protected {
         self
     }
 
-    /// Whether `p` is a country database the panel manages: a file named
+    /// Whether `p` is a database the panel manages: a file named
     /// as the panel names its downloads, directly in its `--geoip-dir`, and
     /// not a link (as written and, when it is there, on disk).
     fn managed_geoip(&self, p: &Path) -> bool {
@@ -278,14 +301,28 @@ fn is_host_key(k: &str) -> bool {
                 | "fpm_root"
                 | "dir"
                 | "database"
+                | "asn_database"
         )
 }
 
-/// Whether `path` under `at` is what a request asks for and no path on this
-/// machine: a health check's or a sign-in service's.
-fn request_path(at: &str, k: &str) -> bool {
-    k == "path" && (at.ends_with("/health_check") || at.ends_with("/forward_auth"))
+/// Whether `k` under `at` is text of a request and no path on this machine:
+/// what a health check or a sign-in service is asked for, what a rewrite or
+/// a redirect makes of a path, a header of any name.
+fn request_text(at: &str, k: &str) -> bool {
+    let path = [
+        "/health_check",
+        "/forward_auth",
+        "/rewrite",
+        "/redirect/path",
+    ];
+    let map = at.rsplit('/').next().unwrap_or_default();
+    (k == "path" && path.iter().any(|p| at.ends_with(p))) || HEADER_MAPS.contains(&map)
 }
+
+/// Headers by name: whoever may change a route chooses the names.
+const HEADER_MAPS: [&str; 2] = ["request_headers", "response_headers"];
+
+const BLOCKLIST_SOURCES: &str = "/blocklist/sources";
 
 /// Every (pointer, value) the gateway would use as a host path, socket or
 /// endpoint, plus `unix:` targets.
@@ -295,8 +332,16 @@ fn host_values(v: &Value, at: &str, out: &mut BTreeSet<(String, String)>) {
             for (k, x) in m {
                 let here = format!("{at}/{k}");
                 match x {
+                    // Files the gateway reads and servers it asks; a list
+                    // it knows by name is neither.
+                    Value::Array(a) if here == BLOCKLIST_SOURCES => {
+                        let named = a.iter().filter_map(Value::as_str);
+                        for s in named.filter(|s| s.contains('/')) {
+                            out.insert((format!("{here}/[{s}]"), s.to_owned()));
+                        }
+                    }
                     Value::String(s)
-                        if (is_host_key(k) && !request_path(at, k)) || s.starts_with("unix:") =>
+                        if (is_host_key(k) && !request_text(at, k)) || s.starts_with("unix:") =>
                     {
                         out.insert((here, s.clone()));
                     }
@@ -328,21 +373,24 @@ fn check_paths(doc: &Value, prot: &Protected, show_resolved: bool) -> Result<(),
     host_values(doc, "", &mut vals);
     // By id, and only ids used once: the gateway refuses duplicates too,
     // but another tenant's item must never borrow a system item's path.
-    let ids = |u: &Value| u["id"].as_str().map(str::to_owned);
-    let all: Vec<String> = items(doc, "upstreams").filter_map(ids).collect();
-    let system_upstreams: Vec<String> = items(doc, "upstreams")
-        .filter(|u| is_system(u))
-        .filter_map(ids)
-        .filter(|id| all.iter().filter(|x| *x == id).count() == 1)
-        .map(|id| format!("/upstreams/[{id}]/targets/"))
-        .collect();
+    let upstreams = by_id(doc, "upstreams");
+    let of_system_upstream = |at: &str| {
+        at.strip_prefix("/upstreams/[").is_some_and(|rest| {
+            rest.match_indices("]/targets/")
+                .filter_map(|(end, _)| upstreams.get(&rest[..end]))
+                .any(|all| matches!(all[..], [only] if is_system(only)))
+        })
+    };
     for (at, s) in &vals {
         let key = at.rsplit('/').next().unwrap_or("");
         let (path, root) = if let Some(p) = s.strip_prefix("unix:") {
             (p, false)
         } else if is_root_key(key) {
             (s.as_str(), true)
-        } else if key.ends_with("_file") || key == "database" || key == "dir" {
+        } else if key.ends_with("_file")
+            || matches!(key, "database" | "asn_database" | "dir")
+            || (at.starts_with(BLOCKLIST_SOURCES) && !s.starts_with("https://"))
+        {
             (s.as_str(), false)
         } else {
             continue;
@@ -352,12 +400,13 @@ fn check_paths(doc: &Value, prot: &Protected, show_resolved: bool) -> Result<(),
                 "{at}: use an absolute path without . or .. components"
             )));
         };
-        let own_socket = prot.panel_socket.as_deref() == Some(p.as_path())
-            && system_upstreams.iter().any(|u| at.starts_with(u.as_str()));
-        // The panel's own country database, where it keeps it: its folder
+        let own_socket =
+            prot.panel_socket.as_deref() == Some(p.as_path()) && of_system_upstream(at);
+        // The panel's own databases, where it keeps it: its folder
         // has a protected name (`/var/lib/ployrix-gateway-*`), but the
         // gateway must be able to read the databases the panel put there.
-        let own_geoip = at == "/geoip/database" && prot.managed_geoip(&p);
+        let own_geoip = matches!(at.as_str(), "/geoip/database" | "/geoip/asn_database")
+            && prot.managed_geoip(&p);
         // Judged as written and with links resolved (either is enough to
         // refuse). The gateway also opens secret files without following
         // a link, which covers a link made after this check.
@@ -391,6 +440,19 @@ fn items<'a>(doc: &'a Value, section: &str) -> impl Iterator<Item = &'a Value> {
     doc[section].as_array().into_iter().flatten()
 }
 
+/// The items of a section by id. The rules here look them up for every item
+/// of another section: going through the list each time would take minutes
+/// for the largest documents.
+fn by_id<'a>(doc: &'a Value, section: &str) -> BTreeMap<&'a str, Vec<&'a Value>> {
+    let mut out: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for it in items(doc, section) {
+        if let Some(id) = it["id"].as_str() {
+            out.entry(id).or_default().push(it);
+        }
+    }
+    out
+}
+
 fn is_system(item: &Value) -> bool {
     item["tenant"] == "system"
 }
@@ -414,20 +476,302 @@ fn system_hosts(doc: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// Routes of other tenants on the panel's host names.
-fn on_system_hosts(doc: &Value, hosts: &BTreeSet<String>) -> BTreeSet<String> {
-    items(doc, "routes")
-        .filter(|r| !is_system(r))
-        .filter(|r| {
-            r["hosts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|h| hosts.contains(&h.to_ascii_lowercase()))
+/// The host name of `url`; `None` for one that is another machine on every
+/// visitor's, such as `localhost`.
+fn panel_host(url: &str) -> Option<String> {
+    let url: http::Uri = url.parse().ok()?;
+    let host = url.host()?.trim_end_matches('.').to_ascii_lowercase();
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    let local = match ip.parse::<std::net::IpAddr>() {
+        // `0.0.0.0` stands for a name nobody told.
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => host == "localhost" || host.ends_with(".localhost"),
+    };
+    (!local).then_some(host)
+}
+
+/// Whether a route for `pattern` takes requests for `host`.
+fn takes(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(parent) => host.split_once('.').is_some_and(|(_, p)| p == parent),
+        None => pattern == "*" || pattern == host,
+    }
+}
+
+/// Whether the gateway can tell that `host` is the panel's, and keeps it
+/// from everybody else's routes for every host (`router::Router::keep`): a
+/// route of the panel's own names it. None does when the panel is reached at
+/// a port of its own or with a route for every host.
+fn is_kept(doc: &Value, host: &str) -> bool {
+    system_hosts(doc).iter().any(|h| h != "*" && takes(h, host))
+}
+
+/// What answers for `host` in the name of other tenants: their routes that
+/// take it, the listeners those are on and the applications they lead to,
+/// each with whether visitors get anything of somebody's there
+/// ([`shows_nothing`]).
+fn answering_for(doc: &Value, host: &str) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let mut on: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    for r in items(doc, "routes")
+        .filter(|r| !is_system(r) && strs(&r["hosts"]).iter().any(|h| takes(h, host)))
+    {
+        let shows = !shows_nothing(r);
+        *out.entry(r.to_string()).or_default() |= shows;
+        for l in r["listeners"].as_array().into_iter().flatten() {
+            *on.entry(l.as_str().unwrap_or_default()).or_default() |= shows;
+        }
+        if shows {
+            let leads = r.as_object().into_iter().flatten();
+            for (_, v) in leads.filter(|(k, _)| !tells_which(k)) {
+                texts(v, &mut names);
+            }
+        }
+    }
+    for l in items(doc, "listeners") {
+        if let Some(shows) = l["name"].as_str().and_then(|n| on.get(n)) {
+            let place = ["name", "address", "protocol", "http3"].map(|k| &l[k]);
+            *out.entry(serde_json::json!(place).to_string()).or_default() |= shows;
+        }
+    }
+    out.extend(led_to(doc, names).into_iter().map(|a| (a, true)));
+    out
+}
+
+/// The applications of these names, and those they name in turn, each with
+/// its addresses and the ones it leads to.
+fn led_to<'a>(doc: &'a Value, mut names: BTreeSet<&'a str>) -> BTreeSet<String> {
+    let upstreams = by_id(doc, "upstreams");
+    let mut left: Vec<&str> = names.iter().copied().collect();
+    let mut out = BTreeSet::new();
+    while let Some(name) = left.pop() {
+        for u in upstreams.get(name).into_iter().flatten() {
+            let of: Vec<_> = items(u, "targets").map(|t| &t["address"]).collect();
+            let mut more = BTreeSet::new();
+            texts(u, &mut more);
+            more.retain(|n| *n != name && upstreams.contains_key(n));
+            out.insert(serde_json::json!([name, of, more]).to_string());
+            left.extend(more.into_iter().filter(|n| names.insert(n)));
+        }
+    }
+    out
+}
+
+/// Whether a field of a route tells which requests it takes, or its name,
+/// and not where it leads.
+fn tells_which(field: &str) -> bool {
+    matches!(field, "id" | "tenant") || MATCH_FIELDS.contains(&field)
+}
+
+/// Whether a route sends every visitor to HTTPS at the same name, or tells
+/// them nothing but an error, and does nothing else with the request.
+fn shows_nothing(route: &Value) -> bool {
+    let action = &route["action"];
+    let nothing = match action["type"].as_str() {
+        Some("redirect_https") => true,
+        Some("respond") => {
+            action["status"].as_u64().is_some_and(|s| s >= 400) && action["body"].is_null()
+        }
+        _ => false,
+    };
+    let more = route.as_object().into_iter().flatten();
+    nothing
+        && more
+            .filter(|(k, _)| *k != "action" && !tells_which(k))
+            .all(|(_, v)| v.is_null())
+}
+
+/// Every text in `v`.
+fn texts<'a>(v: &'a Value, out: &mut BTreeSet<&'a str>) {
+    match v {
+        Value::String(s) => {
+            out.insert(s);
+        }
+        Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+        Value::Object(o) => o.values().for_each(|v| texts(v, out)),
+        _ => {}
+    }
+}
+
+/// The host name of the panel's `public_url`, when an application of another
+/// tenant's answers at it too: browsers send it the panel's cookie.
+pub fn shares_its_host(doc: &Value, public_url: &str) -> Option<String> {
+    panel_host(public_url)
+        .filter(|h| !is_kept(doc, h) && answering_for(doc, h).values().any(|shows| *shows))
+}
+
+/// Whether a route asks its application for one of `hosts` (a `Host` in
+/// `request_headers`): with this gateway as the application, a request that
+/// no route of the panel's took would arrive there from the server itself.
+fn asks_for(route: &Value, hosts: &BTreeSet<String>) -> bool {
+    let rules = route["middlewares"]["request_headers"].as_object();
+    rules
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .filter_map(|(_, v)| v.as_str())
+        .any(|v| {
+            let v = v.to_ascii_lowercase();
+            let name = match v.rsplit_once(':') {
+                Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+                _ => v.as_str(),
+            };
+            let name = name.trim_end_matches('.');
+            hosts.iter().any(|h| match h.strip_prefix("*.") {
+                Some(under) => name.strip_suffix(under).is_some_and(|l| l.ends_with('.')),
+                None => h == name || h == "*",
+            })
         })
-        .map(Value::to_string)
+}
+
+/// Routes of other tenants that take requests for the panel's host names,
+/// and where those for TCP lead.
+///
+/// One for every host (`*`) takes none of them: the gateway never gives a
+/// host name of this tenant to another's (`router::Router::keep`). It does
+/// not know the name a TCP connection is for unless a route asks for one:
+/// a TCP route that takes them all counts where visitors of the panel
+/// arrive and on the usual two ports, as whoever answers there for a name
+/// can have a certificate issued for it. So does one that asks for the
+/// panel's.
+fn on_system_hosts(
+    doc: &Value,
+    hosts: &BTreeSet<String>,
+    ports: &BTreeSet<u16>,
+) -> BTreeSet<String> {
+    let http = items(doc, "routes")
+        .filter(|r| !is_system(r))
+        .filter(|r| strs(&r["hosts"]).iter().any(|h| hosts.contains(h)) || asks_for(r, hosts))
+        .map(Value::to_string);
+    let there: BTreeSet<&str> = items(doc, "listeners")
+        .filter(|l| listener_port(l).is_some_and(|p| WEB_PORTS.contains(&p) || ports.contains(&p)))
+        .filter_map(|l| l["name"].as_str())
+        .collect();
+    let is_there = |r: &Value| {
+        let on = r["listeners"].as_array().into_iter().flatten();
+        on.filter_map(Value::as_str).any(|l| there.contains(l))
+    };
+    let tcp: Vec<_> = items(doc, "tcp_routes")
+        .filter(|r| !hosts.is_empty() && !is_system(r) && is_there(r))
+        .filter(|r| {
+            let sni = strs(&r["sni"]);
+            sni.is_empty()
+                || sni
+                    .iter()
+                    .any(|s| hosts.iter().any(|h| takes(s, h) || takes(h, s)))
+        })
+        .collect();
+    let names = tcp.iter().filter_map(|r| r["upstream"].as_str()).collect();
+    http.chain(tcp.iter().map(|r| r.to_string()))
+        .chain(led_to(doc, names))
         .collect()
+}
+
+/// Where visitors of a host name arrive who name no port.
+const WEB_PORTS: [u16; 2] = [80, 443];
+
+/// The port of a listener; `None` where the system picks one.
+fn listener_port(l: &Value) -> Option<u16> {
+    let at: std::net::SocketAddr = l["address"].as_str()?.parse().ok()?;
+    Some(at.port()).filter(|p| *p != 0)
+}
+
+/// The listeners the panel's own routes are on, by name, and their ports.
+fn system_places(doc: &Value) -> (BTreeSet<String>, BTreeSet<u16>) {
+    let names: BTreeSet<String> = items(doc, "routes")
+        .filter(|r| is_system(r))
+        .flat_map(|r| r["listeners"].as_array().into_iter().flatten())
+        .filter_map(|n| n.as_str().map(str::to_owned))
+        .collect();
+    let ports = items(doc, "listeners")
+        .filter(|l| l["name"].as_str().is_some_and(|n| names.contains(n)))
+        .filter_map(listener_port)
+        .collect();
+    (names, ports)
+}
+
+/// The listeners of these names and all others on these ports, with what
+/// decides who answers there. One for a single address takes what arrives
+/// at it from one for all addresses.
+fn listeners_at(
+    doc: &Value,
+    names: &BTreeSet<String>,
+    ports: &BTreeSet<u16>,
+) -> BTreeSet<[String; 4]> {
+    items(doc, "listeners")
+        .filter(|l| {
+            l["name"].as_str().is_some_and(|n| names.contains(n))
+                || listener_port(l).is_some_and(|p| ports.contains(&p))
+        })
+        .map(|l| ["name", "address", "protocol", "http3"].map(|k| l[k].to_string()))
+        .collect()
+}
+
+/// The certificates, of files and of the certificate authority, that
+/// visitors of `hosts` are shown, each with all that decides what they are
+/// for. One for the very name comes before a wildcard's, which then says
+/// nothing about it.
+fn certificates_for(doc: &Value, hosts: &BTreeSet<String>) -> BTreeSet<String> {
+    let of_acme = doc["acme"]["certificates"].as_array().into_iter().flatten();
+    let all: Vec<_> = items(doc, "certificates")
+        .chain(of_acme)
+        .map(|c| (strs(&c["hosts"]), c))
+        .collect();
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, (names, _)) in all.iter().enumerate() {
+        for name in names {
+            by_name.entry(name).or_default().push(i);
+        }
+    }
+    let mut found: BTreeSet<usize> = BTreeSet::new();
+    for h in hosts {
+        let wildcard = || {
+            let (_, parent) = h.split_once('.')?;
+            by_name.get(format!("*.{parent}").as_str())
+        };
+        let shown = by_name.get(h.as_str()).or_else(wildcard);
+        found.extend(shown.into_iter().flatten());
+    }
+    let usual =
+        serde_json::to_value(ployrix_gateway_config::AcmeChallenge::default()).unwrap_or_default();
+    found
+        .into_iter()
+        .map(|i| {
+            let (names, c) = &all[i];
+            let challenge = Some(&c["challenge"]).filter(|v| !v.is_null());
+            serde_json::json!([
+                c["name"],
+                names,
+                c["cert_path"],
+                c["key_path"],
+                c["default"] == true,
+                challenge.unwrap_or(&usual),
+            ])
+            .to_string()
+        })
+        .collect()
+}
+
+/// The servers the gateway asks whether a DNS record is there, by setting.
+fn dns_servers(doc: &Value) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for (k, v) in doc["acme"].as_object().into_iter().flatten() {
+        for list in ["resolvers", "nameservers"] {
+            for s in strs(&v["propagation_check"][list]) {
+                out.insert((format!("{k}/{list}"), s));
+            }
+        }
+    }
+    out
+}
+
+/// Where the panel's own requests go when one of its routes is behind the
+/// web application firewall.
+fn system_waf(doc: &Value) -> Option<[&Value; 2]> {
+    items(doc, "routes")
+        .any(|r| is_system(r) && !r["waf"].is_null())
+        .then(|| [&doc["waf"]["address"], &doc["waf"]["health_port"]])
 }
 
 /// Host values a non-owner may set: a site root under the web roots or
@@ -467,7 +811,6 @@ fn check_uploads_not_run(doc: &Value, prot: &Protected) -> Result<(), Refused> {
     Ok(())
 }
 
-/// Checks a change from `old` (the running document, if any) to `new`.
 /// Every route's `waf` policy, by route id.
 fn route_wafs(doc: &Value) -> std::collections::BTreeMap<&str, &Value> {
     doc["routes"]
@@ -480,18 +823,19 @@ fn route_wafs(doc: &Value) -> std::collections::BTreeMap<&str, &Value> {
 }
 
 /// The fields that decide which route serves a request.
-const MATCH_FIELDS: [&str; 8] = [
+const MATCH_FIELDS: [&str; 9] = [
     "listeners",
     "hosts",
     "path_prefix",
     "path_exact",
+    "path_regex",
     "priority",
     "headers",
     "query",
     "methods",
 ];
 
-fn match_fields(r: &Value) -> [&Value; 8] {
+fn match_fields(r: &Value) -> [&Value; 9] {
     MATCH_FIELDS.map(|f| &r[f])
 }
 
@@ -500,36 +844,75 @@ fn strs(v: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
         .collect()
 }
 
-/// Whether a route on host pattern `other` can take a request that a route
-/// on `protected` would serve (the router's order: exact hosts, then
-/// single-label wildcards, then `*`).
-fn may_take(protected: &str, other: &str) -> bool {
-    if protected == "*" || protected == other {
-        return true;
-    }
-    match protected.strip_prefix("*.") {
-        // An exact host under the wildcard beats it.
-        Some(parent) => {
-            !other.starts_with("*.") && other.split_once('.').is_some_and(|(_, p)| p == parent)
-        }
-        None => false,
-    }
+/// Some routes, to look up whether another one could take requests of
+/// theirs.
+#[derive(Default)]
+struct Taken<'a> {
+    /// By host pattern; under the empty one those without any, which are for
+    /// every host.
+    by_host: BTreeMap<String, OnListeners<'a>>,
+    all: OnListeners<'a>,
 }
 
-/// Whether route `r` could take requests the protected route `p` serves:
-/// they share a listener (a route without listeners counts as on all) and
-/// some host of `r` may take one of `p`'s.
-fn overlaps(p: &Value, r: &Value) -> bool {
-    let (pl, rl) = (strs(&p["listeners"]), strs(&r["listeners"]));
-    let listeners = pl.is_empty() || rl.is_empty() || pl.iter().any(|l| rl.contains(l));
-    let (ph, rh) = (strs(&p["hosts"]), strs(&r["hosts"]));
-    let hosts =
-        ph.is_empty() || rh.is_empty() || ph.iter().any(|a| rh.iter().any(|b| may_take(a, b)));
-    listeners && hosts
+/// Routes by listener, the first on each; under the empty name those on all.
+type OnListeners<'a> = BTreeMap<String, &'a Value>;
+
+/// The names in a list, or the empty one when there are none.
+fn or_empty(v: &Value) -> BTreeSet<String> {
+    let mut names: BTreeSet<_> = strs(v).into_iter().collect();
+    if names.is_empty() {
+        names.insert(String::new());
+    }
+    names
+}
+
+impl<'a> Taken<'a> {
+    fn of(routes: &[&'a Value]) -> Self {
+        let mut out = Self::default();
+        for r in routes {
+            let hosts = or_empty(&r["hosts"]);
+            for l in or_empty(&r["listeners"]) {
+                for h in &hosts {
+                    let on = out.by_host.entry(h.clone()).or_default();
+                    on.entry(l.clone()).or_insert(r);
+                }
+                out.all.entry(l).or_insert(r);
+            }
+        }
+        out
+    }
+
+    /// One of the routes that `r` could take requests of: they share a
+    /// listener (a route without listeners counts as on all), and some host
+    /// of `r` can take a request for one of the route's (the router's order:
+    /// exact hosts, then single-label wildcards, then `*`).
+    fn by(&self, r: &Value) -> Option<&'a Value> {
+        let on = or_empty(&r["listeners"]);
+        let shared = |there: &OnListeners<'a>| match on.contains("") {
+            true => there.values().next().copied(),
+            false => (on.iter().map(String::as_str))
+                .chain([""])
+                .find_map(|l| there.get(l).copied()),
+        };
+        or_empty(&r["hosts"]).iter().find_map(|h| {
+            if h.is_empty() {
+                return shared(&self.all);
+            }
+            // An exact host under a wildcard beats it.
+            let wildcard = (h.split_once('.'))
+                .filter(|(first, _)| *first != "*")
+                .map(|(_, parent)| format!("*.{parent}"));
+            ["", "*", h.as_str()]
+                .into_iter()
+                .chain(wildcard.as_deref())
+                .filter_map(|p| self.by_host.get(p))
+                .find_map(shared)
+        })
+    }
 }
 
 /// Routes whose requests go through the WAF in `doc` (a policy whose mode
@@ -553,19 +936,21 @@ fn check_waf_coverage(old: &Value, new: &Value) -> Result<(), Refused> {
     if protected.is_empty() {
         return Ok(());
     }
-    let old_routes: Vec<&Value> = old["routes"].as_array().into_iter().flatten().collect();
+    let old_routes = by_id(old, "routes");
+    let taken = Taken::of(&protected);
+    let protected: BTreeSet<_> = protected.iter().filter_map(|p| p["id"].as_str()).collect();
     for r in new["routes"].as_array().into_iter().flatten() {
         let id = r["id"].as_str().unwrap_or("");
-        let before = old_routes.iter().find(|o| o["id"] == r["id"]);
+        let before = old_routes.get(id).and_then(|all| all.first());
         if before.is_some_and(|b| match_fields(b) == match_fields(r)) {
             continue;
         }
-        if protected.iter().any(|p| p["id"] == r["id"]) {
+        if protected.contains(id) {
             return Err(Refused(format!(
                 "route '{id}' goes through the web application firewall: changing its hosts, paths, listeners, priority, headers or methods needs the Settings permission"
             )));
         }
-        if let Some(p) = protected.iter().find(|p| overlaps(p, r)) {
+        if let Some(p) = taken.by(r) {
             return Err(Refused(format!(
                 "route '{id}' could take requests of route '{}', which goes through the web application firewall: adding or moving routes on its host names needs the Settings permission",
                 p["id"].as_str().unwrap_or("")
@@ -575,7 +960,113 @@ fn check_waf_coverage(old: &Value, new: &Value) -> Result<(), Refused> {
     Ok(())
 }
 
+/// Refuses a document that writes a part in another shape than its own: a
+/// list where an object with named fields belongs (`["static", "/etc"]`), an
+/// object for a plain word, a number for a word. The typed document reads
+/// some of those too, by position, but the rules here (and what is hidden
+/// from readers) go by the names.
+///
+/// A document that cannot be read at all passes: the apply refuses it, with
+/// every error at its path.
+pub fn check_shape(doc: &Value) -> Result<(), String> {
+    as_read(doc).map_or(Ok(()), |read| same_shape(doc, &read))
+}
+
+/// [`check_shape`] of a document and what was read from it.
+pub fn same_shape(doc: &Value, read: &Value) -> Result<(), String> {
+    match other_shape(doc, read) {
+        Some((at, sent, own)) => Err(format!(
+            "{}: is {sent}, write it as {own}",
+            at.trim_start_matches('.')
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The first place where `sent` has another shape than what was read from
+/// it: its path, what is there and what belongs there.
+fn other_shape(sent: &Value, read: &Value) -> Option<(String, &'static str, &'static str)> {
+    let below = |step: String, a: &Value, b: &Value| {
+        other_shape(a, b).map(|(at, sent, own)| (step + &at, sent, own))
+    };
+    match (sent, read) {
+        (Value::Object(a), Value::Object(b)) => a
+            .iter()
+            .find_map(|(k, v)| below(format!(".{k}"), v, b.get(k)?)),
+        (Value::Array(a), Value::Array(b)) => {
+            (a.iter().zip(b).enumerate()).find_map(|(i, (v, r))| below(format!("[{i}]"), v, r))
+        }
+        (Value::Null, _) => None,
+        (Value::Array(_), _) => Some((
+            String::new(),
+            "a list",
+            match read {
+                Value::Object(_) => "an object with named fields",
+                _ => "one value",
+            },
+        )),
+        (Value::Object(_), _) => Some((String::new(), "an object", "one value")),
+        (Value::Number(_), Value::String(_)) => Some((String::new(), "a number", "text")),
+        (_, Value::Object(_)) => Some((String::new(), "one value", "an object with named fields")),
+        (_, Value::Array(_)) => Some((String::new(), "one value", "a list")),
+        _ => None,
+    }
+}
+
+/// The document as the gateway reads it: names without the spaces, capitals
+/// and trailing dots they may be written with, defaults filled in. `None`
+/// for one that cannot be read, which the apply refuses.
+pub fn as_read(doc: &Value) -> Option<Value> {
+    let mut c: ployrix_gateway_config::GatewayConfig = serde_json::from_value(doc.clone()).ok()?;
+    c.normalize();
+    serde_json::to_value(c).ok()
+}
+
+/// Whether the names in a document are short enough for the rules here, which
+/// put them before each thing that belongs to them. Those of a valid
+/// document are.
+pub fn is_measured(doc: &Value) -> bool {
+    const LONGEST: usize = 256;
+    match doc {
+        Value::Object(m) => m.iter().all(|(k, v)| {
+            k.len() <= LONGEST
+                && match v {
+                    Value::String(s) => {
+                        !matches!(k.as_str(), "id" | "name" | "tenant") || s.len() <= LONGEST
+                    }
+                    v => is_measured(v),
+                }
+        }),
+        Value::Array(a) => a.iter().all(is_measured),
+        _ => true,
+    }
+}
+
+/// Checks a change from `old` (the running document, if any) to `new`.
 pub fn check(old: Option<&Value>, new: &Value, who: Who, prot: &Protected) -> Result<(), Refused> {
+    match as_read(new) {
+        Some(read) => check_read(old, new, &read, who, prot),
+        None => judge(old, new, who, prot),
+    }
+}
+
+/// [`check`] with what was read from `new`.
+pub fn check_read(
+    old: Option<&Value>,
+    new: &Value,
+    read: &Value,
+    who: Who,
+    prot: &Protected,
+) -> Result<(), Refused> {
+    // Both or none, or the two ways of writing would count as changes.
+    match old.map(as_read) {
+        None => judge(None, read, who, prot),
+        Some(Some(old)) => judge(Some(&old), read, who, prot),
+        Some(None) => judge(old, new, who, prot),
+    }
+}
+
+fn judge(old: Option<&Value>, new: &Value, who: Who, prot: &Protected) -> Result<(), Refused> {
     check_paths(new, prot, who.owner)?;
     check_uploads_not_run(new, prot)?;
     let empty = Value::Null;
@@ -612,10 +1103,16 @@ pub fn check(old: Option<&Value>, new: &Value, who: Who, prot: &Protected) -> Re
             "only an owner may change the admin panel's own routes, upstreams and certificates (tenant \"system\")".into(),
         ));
     }
-    // JWT and introspection providers and OIDC clients make the gateway
-    // call a URL (possibly a private address) and read files (CA bundles,
-    // client secrets, cookie keys): the owner's call, like other endpoints.
-    for list in ["jwt_providers", "introspection_providers", "oidc_clients"] {
+    // JWT and introspection providers, OIDC clients and LDAP directories
+    // make the gateway call a URL (possibly a private address) and read
+    // files (CA bundles, client secrets, cookie keys): the owner's call,
+    // like other endpoints. A directory also gets visitors' passwords.
+    for list in [
+        "jwt_providers",
+        "introspection_providers",
+        "oidc_clients",
+        "ldap_directories",
+    ] {
         if old["api_gateway"][list] != new["api_gateway"][list] {
             return Err(Refused(format!(
                 "only an owner may change `api_gateway.{list}` (outbound identity endpoints and secret files)"
@@ -651,13 +1148,57 @@ pub fn check(old: Option<&Value>, new: &Value, who: Who, prot: &Protected) -> Re
     // that address on), and every address rule of every route.
     if listener_trust(old) != listener_trust(new) {
         return Err(Refused(
-            "only an owner may change a listener's `trusted_proxies`, `trust_all_peers` or `proxy_protocol` (whose word about the client's address is believed)".into(),
+            "only an owner may change a listener's `trusted_proxies`, `trust_all_peers` or `proxy_protocol`, or the address of one that has them (whose word about the client's address is believed)".into(),
         ));
     }
-    let hosts = system_hosts(old);
-    if on_system_hosts(old, &hosts) != on_system_hosts(new, &hosts) {
+    // Whoever answers where the panel's visitors arrive can show them a
+    // sign-in page of their own under the panel's name and certificate.
+    let mut hosts = system_hosts(old);
+    let mut named = hosts.clone();
+    if let Some(host) = prot.panel_host.as_deref().filter(|h| !is_kept(old, h)) {
+        let (before, after) = (answering_for(old, host), answering_for(new, host));
+        let added = (after.iter())
+            .filter(|(r, _)| !before.contains_key(*r))
+            .any(|(_, shows)| *shows || hosts.contains("*"));
+        // One taken away hands the name to those that stay.
+        let handed_on = before.keys().any(|r| !after.contains_key(r)) && after.values().any(|s| *s);
+        if added || handed_on {
+            return Err(Refused(format!(
+                "only an owner may add, change or take away a route that answers for {host}, where it leads or the listener it is on: people open the admin panel at that name, and browsers send its cookie to every port of it. A route of the panel's own (tenant \"system\") that names {host}, or a name of its own for the panel, lifts this"
+            )));
+        }
+        named.insert(host.to_owned());
+        // Routed with a route for every host.
+        if hosts.contains("*") {
+            hosts.insert(host.to_owned());
+        }
+    }
+    let (names, mut ports) = system_places(old);
+    // Taking one away hands the names to nobody.
+    if !on_system_hosts(new, &named, &ports).is_subset(&on_system_hosts(old, &named, &ports)) {
         return Err(Refused(
-            "only an owner may route the admin panel's host names".into(),
+            "only an owner may route the admin panel's host names, by name or with a TCP route for every name on a port where the panel's visitors arrive".into(),
+        ));
+    }
+    ports.extend(&prot.own_ports);
+    if listeners_at(old, &names, &ports) != listeners_at(new, &names, &ports) {
+        return Err(Refused(
+            "only an owner may change the listeners the admin panel is reached at, or have another on the same port or on one of this installation's own".into(),
+        ));
+    }
+    if certificates_for(old, &hosts) != certificates_for(new, &hosts) {
+        return Err(Refused(
+            "only an owner may change the certificates of the admin panel's host names".into(),
+        ));
+    }
+    if dns_servers(old) != dns_servers(new) {
+        return Err(Refused(
+            "only an owner may change the `resolvers` and `nameservers` of a `propagation_check` (servers the gateway asks)".into(),
+        ));
+    }
+    if system_waf(old) != system_waf(new) {
+        return Err(Refused(
+            "only an owner may change where the web application firewall is while the admin panel is behind it".into(),
         ));
     }
     let mut before = BTreeSet::new();
@@ -732,13 +1273,12 @@ type Target = (String, String);
 /// first.
 fn targets(doc: &Value) -> BTreeSet<Target> {
     let mut out = BTreeSet::new();
-    let owner_of = |kind: &str, section: &str, i: usize, item: &Value| {
+    let (upstreams, routes) = (by_id(doc, "upstreams"), by_id(doc, "routes"));
+    let owner_of = |kind: &str, i: usize, item: &Value| {
         let id = item["id"].as_str().unwrap_or("");
         let tenant = item["tenant"].as_str().unwrap_or("");
-        let once = items(doc, section)
-            .filter(|x| x["id"].as_str() == Some(id))
-            .count()
-            == 1;
+        let all = if kind == "route" { &routes } else { &upstreams };
+        let once = all.get(id).is_some_and(|all| all.len() == 1);
         if once && !id.is_empty() {
             format!("{kind} {tenant:?}/{id:?}")
         } else {
@@ -746,7 +1286,7 @@ fn targets(doc: &Value) -> BTreeSet<Target> {
         }
     };
     for (i, u) in items(doc, "upstreams").enumerate() {
-        let owner = owner_of("upstream", "upstreams", i, u);
+        let owner = owner_of("upstream", i, u);
         let probe = u["health_check"]["port"]
             .as_u64()
             .and_then(|p| u16::try_from(p).ok());
@@ -763,7 +1303,7 @@ fn targets(doc: &Value) -> BTreeSet<Target> {
         }
     }
     for (i, r) in items(doc, "routes").enumerate() {
-        let owner = owner_of("route", "routes", i, r);
+        let owner = owner_of("route", i, r);
         fpm_values(r, &mut |a| {
             out.insert((owner.clone(), a.to_owned()));
         });
@@ -860,8 +1400,9 @@ fn host_port(addr: &str) -> (String, u16) {
 }
 
 /// Whose `X-Forwarded-For` and PROXY header each listener believes, by
-/// listener name; a listener that believes nobody is left out.
-fn listener_trust(doc: &Value) -> BTreeSet<(String, String, bool)> {
+/// listener name and address (who can reach it is part of whom it
+/// believes); a listener that believes nobody is left out.
+fn listener_trust(doc: &Value) -> BTreeSet<(String, String, String, bool)> {
     items(doc, "listeners")
         .enumerate()
         .filter_map(|(i, l)| {
@@ -880,7 +1421,8 @@ fn listener_trust(doc: &Value) -> BTreeSet<(String, String, bool)> {
             let name = l["name"]
                 .as_str()
                 .map_or_else(|| i.to_string(), str::to_owned);
-            (!proxies.is_empty() || proxy_protocol).then_some((name, proxies, proxy_protocol))
+            let at = l["address"].to_string();
+            (!proxies.is_empty() || proxy_protocol).then_some((name, at, proxies, proxy_protocol))
         })
         .collect()
 }
@@ -1231,17 +1773,50 @@ fn is_secret_file_key(k: &str) -> bool {
     k.ends_with("_file")
 }
 
+/// `scheme://host[:port]` of a URL (its path, query and any user part
+/// left out).
+pub(crate) fn url_origin(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    if scheme.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{scheme}://{host}")
+    }
+}
+
+/// The address of an AI provider as others than owners see it: some have
+/// the name of the account in their path.
+fn hidden_url(url: &str) -> Option<String> {
+    let origin = url_origin(url);
+    let more = url.strip_prefix(&origin).is_none_or(|path| path.len() > 1);
+    more.then(|| format!("{origin}/{HIDDEN}"))
+}
+
+/// What stands for `kept` when the value of `key` is not for the reader.
+fn hidden(key: &str, kept: &str) -> Option<String> {
+    match key {
+        "base_url" => hidden_url(kept),
+        k if is_secret_file_key(k) && !kept.is_empty() => Some(HIDDEN.into()),
+        _ => None,
+    }
+}
+
 /// A copy for readers who are not owners: every secret file's path is
-/// replaced by [`HIDDEN`]. Where the gateway keeps its secrets is the
-/// owner's to know; a configuration writer who sends the document back
-/// keeps the stored paths ([`restore_secret_paths`]).
+/// replaced by [`HIDDEN`], and so is the path in an AI provider's address.
+/// Where the gateway keeps its secrets is the owner's to know; a
+/// configuration writer who sends the document back keeps the stored paths
+/// ([`restore_secret_paths`]).
 pub fn hide_secret_paths(doc: &mut Value) {
     match doc {
         Value::Object(m) => {
             for (k, v) in m.iter_mut() {
                 match v {
-                    Value::String(s) if is_secret_file_key(k) && !s.is_empty() => {
-                        *s = HIDDEN.into();
+                    Value::String(s) => {
+                        if let Some(shown) = hidden(k, s) {
+                            *s = shown;
+                        }
                     }
                     v => hide_secret_paths(v),
                 }
@@ -1252,59 +1827,133 @@ pub fn hide_secret_paths(doc: &mut Value) {
     }
 }
 
+/// `text` about `doc` with [`hide_secret_paths`]'s markers for what that
+/// hides: a gateway that cannot read a secret file says where it looked.
+pub fn without_secret_paths(text: String, doc: &Value) -> String {
+    fn find<'a>(v: &'a Value, out: &mut BTreeMap<&'a str, String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    match v {
+                        Value::String(s) => {
+                            if let Some(shown) = hidden(k, s) {
+                                out.insert(s, shown);
+                            }
+                        }
+                        // Of any name, and no files.
+                        _ if HEADER_MAPS.contains(&k.as_str()) => {}
+                        v => find(v, out),
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| find(v, out)),
+            _ => {}
+        }
+    }
+    let mut kept = BTreeMap::new();
+    find(doc, &mut kept);
+    kept.retain(|kept, _| text.contains(kept));
+    if kept.is_empty() {
+        return text;
+    }
+    // Once over what was said, so nothing is looked for in a marker.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(c) = rest.chars().next() {
+        // The longest: one may begin like another.
+        let here = kept.iter().filter(|(kept, _)| rest.starts_with(**kept));
+        let len = match here.max_by_key(|(kept, _)| kept.len()) {
+            Some((kept, shown)) => {
+                out.push_str(shown);
+                kept.len()
+            }
+            None => {
+                out.push(c);
+                c.len_utf8()
+            }
+        };
+        rest = &rest[len..];
+    }
+    out
+}
+
 /// Whether `text` (a document as sent) may hold a [`HIDDEN`] marker.
 pub fn may_hold_hidden(text: &[u8]) -> bool {
     text.windows(HIDDEN.len()).any(|w| w == HIDDEN.as_bytes())
 }
 
-/// The item of `list` that stands for `item`: the one with the same `id`
-/// (or `name`) when that is the only one in both lists, else the one at
-/// the same position when neither is named.
-fn same_item<'a>(list: &'a [Value], new: &[Value], i: usize, item: &Value) -> Option<&'a Value> {
-    for key in ["id", "name"] {
-        if let Some(id) = item[key].as_str() {
-            let once = |l: &[Value]| l.iter().filter(|x| x[key].as_str() == Some(id)).count() == 1;
-            return (once(list) && once(new))
-                .then(|| list.iter().find(|x| x[key].as_str() == Some(id)))
-                .flatten();
+/// What items of a list are told apart by.
+const NAMED_BY: [&str; 2] = ["id", "name"];
+
+/// The items of a list by `id` and by `name`, those that share theirs left
+/// out.
+fn told_apart(list: &[Value]) -> [BTreeMap<&str, &Value>; 2] {
+    NAMED_BY.map(|key| {
+        let mut seen: BTreeMap<&str, Option<&Value>> = BTreeMap::new();
+        for x in list {
+            if let Some(id) = x[key].as_str() {
+                seen.entry(id).and_modify(|x| *x = None).or_insert(Some(x));
+            }
         }
-    }
-    list.get(i)
-        .filter(|x| x["id"].as_str().is_none() && x["name"].as_str().is_none())
+        let once = seen.into_iter().filter_map(|(id, x)| Some((id, x?)));
+        once.collect()
+    })
 }
 
-fn restore_at(old: Option<&Value>, new: &mut Value, at: &str) -> Result<(), Refused> {
+/// Whether the value of `key` is one that [`hidden`] makes.
+fn stands_for_stored(key: &str, value: &str) -> bool {
+    match key {
+        "base_url" => value.ends_with(HIDDEN),
+        k => is_secret_file_key(k) && value == HIDDEN,
+    }
+}
+
+/// The error is the place in the document that has none stored.
+fn restore_at(old: Option<&Value>, new: &mut Value) -> Result<(), String> {
     match new {
         Value::Object(m) => {
             for (k, v) in m.iter_mut() {
-                let here = format!("{at}/{k}");
                 let before = old.and_then(|o| o.get(k));
                 match v {
-                    Value::String(s) if is_secret_file_key(k) && s == HIDDEN => {
+                    Value::String(s) if stands_for_stored(k, s) => {
+                        // Not what stands for the stored one: another host.
                         match before.and_then(Value::as_str) {
-                            Some(kept) if !kept.is_empty() && kept != HIDDEN => {
+                            Some(kept)
+                                if kept != s.as_str() && hidden(k, kept).as_ref() == Some(s) =>
+                            {
                                 *s = kept.to_owned();
                             }
-                            _ => {
-                                return Err(Refused(format!(
-                                    "{here}: \"{HIDDEN}\" stands for a stored path, and none is stored here; the path of a secret file is written out, by an owner"
-                                )));
-                            }
+                            _ => return Err(format!("/{k}")),
                         }
                     }
-                    v => restore_at(before, v, &here)?,
+                    v => restore_at(before, v).map_err(|at| format!("/{k}{at}"))?,
                 }
             }
         }
         Value::Array(a) => {
             let before = old.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-            let now = a.clone();
+            let stored = told_apart(before);
+            let now: [BTreeSet<String>; 2] =
+                told_apart(a).map(|l| l.into_keys().map(str::to_owned).collect());
             for (i, v) in a.iter_mut().enumerate() {
-                let name = v["id"]
-                    .as_str()
-                    .or_else(|| v["name"].as_str())
-                    .map_or_else(|| i.to_string(), |k| format!("[{k}]"));
-                restore_at(same_item(before, &now, i, v), v, &format!("{at}/{name}"))?;
+                let by = NAMED_BY
+                    .iter()
+                    .enumerate()
+                    .find_map(|(n, k)| Some((n, v[*k].as_str()?.to_owned())));
+                // The one with the same `id` (or `name`) when that is the
+                // only one in both lists, else the one at the same position
+                // when neither is named.
+                let same = match &by {
+                    Some((n, id)) => {
+                        (stored[*n].get(id.as_str()).copied()).filter(|_| now[*n].contains(id))
+                    }
+                    None => (before.get(i))
+                        .filter(|x| NAMED_BY.iter().all(|k| x[*k].as_str().is_none())),
+                };
+                restore_at(same, v).map_err(|at| match by {
+                    Some((_, id)) => format!("/[{id}]{at}"),
+                    None => format!("/{i}{at}"),
+                })?;
             }
         }
         _ => {}
@@ -1319,17 +1968,32 @@ fn restore_at(old: Option<&Value>, new: &mut Value, at: &str) -> Result<(), Refu
 /// stored is refused, so it can neither be moved to another item nor made
 /// to stand for a path.
 pub fn restore_secret_paths(old: Option<&Value>, new: &mut Value) -> Result<(), Refused> {
-    restore_at(old, new, "")
+    restore_at(old, new).map_err(|at| {
+        Refused(format!(
+            "{at}: \"{HIDDEN}\" stands for a stored path, and none is stored here; the path of a secret file, or of an address, is written out, by an owner"
+        ))
+    })
 }
 
-/// A copy for readers without `config_write`: basic-auth hashes and request
-/// header values (which may carry upstream credentials) are replaced.
+/// A copy for readers without `config_write`: basic-auth hashes, request
+/// header values (which may carry upstream credentials) and the queries of
+/// list addresses (which may carry a key) are replaced.
 pub fn redact(doc: &mut Value) {
     match doc {
         Value::Object(m) => {
             for (k, v) in m.iter_mut() {
                 match (k.as_str(), v) {
                     ("hash", Value::String(s)) => *s = "(redacted)".into(),
+                    ("sources", Value::Array(l)) => {
+                        for x in l {
+                            match x {
+                                Value::String(s) => {
+                                    *s = ployrix_gateway_config::blocklist::shown(s).into_owned();
+                                }
+                                x => redact(x),
+                            }
+                        }
+                    }
                     ("request_headers", Value::Object(h)) => {
                         for x in h.values_mut() {
                             *x = Value::String("(redacted)".into());
@@ -1348,6 +2012,27 @@ pub fn redact(doc: &mut Value) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// As `super::check`, and with the version most documents here leave
+    /// out: whole documents are judged as the gateway reads them, the rest
+    /// as it is written, and both have to agree.
+    fn check(old: Option<&Value>, new: &Value, who: Who, prot: &Protected) -> Result<(), Refused> {
+        let whole = |d: &Value| {
+            let mut d = d.clone();
+            if d.is_object() && d["version"].is_null() {
+                d["version"] = json!(1);
+            }
+            d
+        };
+        let as_written = judge(old, new, who, prot);
+        let answer = super::check(old.map(whole).as_ref(), &whole(new), who, prot);
+        assert_eq!(
+            answer.is_ok(),
+            as_written.is_ok(),
+            "{answer:?} {as_written:?} {new}"
+        );
+        answer
+    }
 
     fn prot() -> Protected {
         Protected::new(
@@ -1645,6 +2330,11 @@ mod tests {
                 json!([{"id": "web", "issuer": "https://i.test", "client_id": "gw",
                 "cookie_key_file": "/srv/gateway-secrets/web.key"}]),
             ),
+            (
+                "ldap_directories",
+                json!([{"id": "corp", "urls": ["ldaps://dc.test"], "base_dn": "dc=x",
+                "bind_dn": "cn=a", "bind_password_file": "/srv/gateway-secrets/ldap.pw"}]),
+            ),
         ] {
             let mut new = old.clone();
             new["api_gateway"][list] = entry;
@@ -1655,6 +2345,10 @@ mod tests {
         let mut new = old.clone();
         new["api_gateway"]["oidc_clients"] = json!([{"id": "web", "issuer": "https://i.test",
             "client_id": "gw", "cookie_key_file": "/etc/ployrix-gateway/admin-token"}]);
+        assert!(check(Some(&old), &new, owner, &prot()).is_err());
+        let mut new = old.clone();
+        new["api_gateway"]["ldap_directories"] = json!([{"id": "corp", "urls": ["ldaps://dc.test"],
+            "bind_dn": "cn=a", "bind_password_file": "/etc/ployrix-gateway/admin-token"}]);
         assert!(check(Some(&old), &new, owner, &prot()).is_err());
         // Consumers are config writers' business.
         let mut consumers = old.clone();
@@ -1672,6 +2366,29 @@ mod tests {
         let mut d = base();
         d["routes"][1]["hosts"] = json!(["app.example.com", "ADMIN.example.com"]);
         assert!(check(Some(&base()), &d, OP, &prot()).is_err());
+
+        // Nor by the name a route asks its application for: that may be this
+        // gateway. Other names are an operator's.
+        for (host, ok) in [
+            ("ADMIN.example.com", false),
+            ("admin.example.com:8443", false),
+            ("app.internal:8080", true),
+            ("xadmin.example.com", true),
+        ] {
+            let mut d = base();
+            d["routes"][1]["middlewares"] = json!({"request_headers": {"host": host}});
+            assert_eq!(check(Some(&base()), &d, OP, &prot()).is_ok(), ok, "{host}");
+            assert_eq!(check(Some(&base()), &d, OWNER, &prot()), Ok(()), "{host}");
+        }
+        // Paths in addresses are no files.
+        let path = json!({"type": "replace", "path": "/new"});
+        let mut d = base();
+        d["routes"][1]["middlewares"] =
+            json!({"redirect": {"to": "https://{host}", "path": path.clone()}});
+        assert_eq!(check(Some(&base()), &d, OP, &prot()), Ok(()));
+        let mut d = base();
+        d["routes"][1]["action"]["rewrite"] = path;
+        assert_eq!(check(Some(&base()), &d, OP, &prot()), Ok(()));
 
         let mut d = base();
         d["acme"] = json!({"dns_provider": {"kind": "cloudflare", "api_token_file": "/opt/cf", "api_url": "https://evil.example"}});
@@ -1873,7 +2590,8 @@ mod tests {
             {"name": "edge", "address": "0.0.0.0:8080", "protocol": "http",
              "trusted_proxies": ["10.0.0.1"], "proxy_protocol": true}
         ]);
-        let changes: [fn(&mut Value); 6] = [
+        let changes: [fn(&mut Value); 7] = [
+            |d| d["listeners"][1]["address"] = json!("0.0.0.0:8081"),
             |d| d["listeners"][0]["trusted_proxies"] = json!(["0.0.0.0/0"]),
             |d| d["listeners"][0]["proxy_protocol"] = json!(true),
             |d| d["listeners"][1]["trusted_proxies"] = json!(["10.0.0.1", "::/0"]),
@@ -1901,12 +2619,344 @@ mod tests {
         let mut new = old.clone();
         new["listeners"][0]["trusted_proxies"] = json!([]);
         new["listeners"][0]["proxy_protocol"] = json!(false);
-        new["listeners"][1]["address"] = json!("0.0.0.0:8081");
+        new["listeners"][0]["address"] = json!("0.0.0.0:8081");
         new["listeners"]
             .as_array_mut()
             .unwrap()
             .push(json!({"name": "plain", "address": "0.0.0.0:82", "protocol": "http"}));
         assert_eq!(check(Some(&old), &new, OP, &prot()), Ok(()));
+    }
+
+    /// Every text of the document is judged here or is one that names
+    /// nothing of this machine or network. A new field fails this test until
+    /// somebody has decided which.
+    #[test]
+    fn every_text_of_the_document_is_judged_or_known_to_be_harmless() {
+        /// Judged by a rule of its own (or its whole section is an owner's).
+        const JUDGED: &str = "
+            AiProvider ClusterSettings
+            IntrospectionProvider JwtProvider LdapDirectory OidcClient
+            Blocklist.sources Listener.address Listener.name Listener.trusted_proxies
+            PropagationCheck.nameservers PropagationCheck.resolvers
+            Route.hosts Route.id Route.listeners Route.tenant
+            TcpRoute.id TcpRoute.listeners TcpRoute.sni TcpRoute.tenant
+            Upstream.id Upstream.tenant Target.address
+            UpstreamTls.ca UpstreamTls.pins UpstreamTls.server_name
+            RouteAction.fpm WafEndpoint.address
+            AcmeCertificate.hosts AcmeCertificate.name Certificate.hosts Certificate.name
+        ";
+        /// Compared with requests, sent in them or shown.
+        const HARMLESS: &str = "
+            .revision Acme.contact DnsHook.username DnsProvider.zone DnsProvider.zone_id
+            AiBudget AiGatewaySettings.currency AiModel ModelPricing ModelTarget PriceVersion
+            ApiKey ApiKeyAuth BasicAuthUser Consumer JwtAuth JwtSubject LdapAuth OidcAuth
+            Blocklist.addresses Blocklist.except Countries
+            BrowserCache CachePolicy CacheWarm ClientCertificate Cors
+            ErrorPages.pages ErrorPages.status ForwardAuth.response_headers ForwardAuth.upstream
+            HashBy HeaderMatch HealthCheck.expect_body HealthCheck.host LoginGuard
+            Middlewares MirrorPolicy OriginRedirect PathRewrite.with QueryMatch
+            RetryPolicy Route.methods Route.path_prefix Route.path_regex
+            RouteAction.body RouteAction.cache_control RouteAction.fallback
+            RouteAction.front_controller RouteAction.index RouteAction.models
+            RouteAction.no_php_under RouteAction.to RouteAction.upstream
+            SecurityHeaders Sticky TcpRoute.upstream Upstream.fallback
+            WafEndpoint.site_header WafRuleExclusion WafTarget
+        ";
+        let schema = serde_json::to_value(ployrix_gateway_config::json_schema()).unwrap();
+        let defs = schema["$defs"]
+            .as_object()
+            .or(schema["definitions"].as_object())
+            .unwrap();
+        let mut found = BTreeSet::new();
+        texts("", &schema, defs, &mut found);
+        for (name, def) in defs {
+            texts(name, def, defs, &mut found);
+        }
+        let known: BTreeSet<&str> = JUDGED
+            .split_whitespace()
+            .chain(HARMLESS.split_whitespace())
+            .collect();
+        let open: Vec<_> = found
+            .iter()
+            .filter(|(of, k)| {
+                !is_host_key(k)
+                    && !known.contains(of.as_str())
+                    && !known.contains(format!("{of}.{k}").as_str())
+            })
+            .map(|(of, k)| format!("{of}.{k}"))
+            .collect();
+        assert!(
+            open.is_empty(),
+            "decide who may write these: {}",
+            open.join(" ")
+        );
+        let gone: Vec<_> = known
+            .iter()
+            .filter(|n| {
+                !found
+                    .iter()
+                    .any(|(of, k)| **n == of || **n == format!("{of}.{k}"))
+            })
+            .collect();
+        assert!(gone.is_empty(), "no such text: {gone:?}");
+    }
+
+    /// The properties below `def` that hold text (alone, in a list or as
+    /// the values of a map), as (type, name).
+    fn texts(
+        of: &str,
+        def: &Value,
+        defs: &serde_json::Map<String, Value>,
+        out: &mut BTreeSet<(String, String)>,
+    ) {
+        fn holds(v: &Value, defs: &serde_json::Map<String, Value>) -> bool {
+            if let Some(name) = v["$ref"].as_str().and_then(|r| r.rsplit('/').next()) {
+                // A type of its own is walked by its own name.
+                return defs
+                    .get(name)
+                    .is_some_and(|d| d["type"] == "string" && holds(d, defs));
+            }
+            let is = |t: &str| {
+                v["type"] == t || v["type"].as_array().is_some_and(|a| a.contains(&t.into()))
+            };
+            (is("string") && v["enum"].is_null() && v["const"].is_null())
+                || holds_any(v, defs)
+                || v["items"].is_object() && holds(&v["items"], defs)
+                || v["additionalProperties"].is_object() && holds(&v["additionalProperties"], defs)
+        }
+        fn holds_any(v: &Value, defs: &serde_json::Map<String, Value>) -> bool {
+            ["anyOf", "oneOf", "allOf"]
+                .iter()
+                .flat_map(|k| v[*k].as_array().into_iter().flatten())
+                .any(|x| holds(x, defs))
+        }
+        for (k, v) in def["properties"].as_object().into_iter().flatten() {
+            if holds(v, defs) {
+                out.insert((of.to_owned(), k.clone()));
+            }
+        }
+        for part in ["anyOf", "oneOf", "allOf"] {
+            for x in def[part].as_array().into_iter().flatten() {
+                texts(of, x, defs, out);
+            }
+        }
+    }
+
+    /// The installer's document: the panel on both listeners, beside a site
+    /// and a route for every other host.
+    fn installed() -> Value {
+        json!({
+            "version": 1,
+            "listeners": [
+                {"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
+                {"name": "websecure", "address": "0.0.0.0:443", "protocol": "https"},
+                {"name": "other", "address": "0.0.0.0:8080", "protocol": "http"}
+            ],
+            "upstreams": [
+                {"id": "panel", "tenant": "system", "targets": [{"address": "127.0.0.1:9443"}]},
+                {"id": "app", "tenant": "t", "targets": [{"address": "10.0.0.2:3000"}]}
+            ],
+            "routes": [
+                {"id": "panel-https", "tenant": "system", "listeners": ["web"],
+                 "hosts": ["admin.example.com"], "action": {"type": "redirect_https"}},
+                {"id": "panel", "tenant": "system", "listeners": ["websecure"],
+                 "hosts": ["admin.example.com"], "action": {"type": "forward", "upstream": "panel"}},
+                {"id": "app", "tenant": "t", "listeners": ["web", "websecure"],
+                 "hosts": ["app.example.com"], "action": {"type": "forward", "upstream": "app"}}
+            ],
+            "certificates": [{"name": "own", "hosts": ["*.example.com"],
+                              "cert_path": "/srv/c.pem", "key_path": "/srv/k.pem"}],
+            "acme": {"directory_url": "https://ca.example/dir", "agree_to_terms": true,
+                     "storage_dir": "/srv/acme",
+                     "certificates": [{"name": "panel", "hosts": ["admin.example.com"]},
+                                      {"name": "app", "hosts": ["app.example.com"]}],
+                     "dns_provider": {"provider": "cloudflare", "api_token_file": "/srv/t",
+                                      "propagation_check": {}}}
+        })
+    }
+
+    /// Judged as the gateway reads it, or the test proves little.
+    fn is_read(doc: &Value) {
+        let read = serde_json::from_value::<ployrix_gateway_config::GatewayConfig>(doc.clone());
+        assert_eq!(read.err().map(|e| e.to_string()), None, "{doc}");
+    }
+
+    #[test]
+    fn only_an_owner_changes_who_answers_where_the_panels_visitors_arrive() {
+        fn add(d: &mut Value, section: &str, item: Value) {
+            if d[section].is_null() {
+                d[section] = json!([]);
+            }
+            d[section].as_array_mut().unwrap().push(item);
+        }
+        fn every(id: &str, listener: &str) -> Value {
+            json!({"id": id, "tenant": "t", "listeners": [listener], "hosts": ["*"],
+                   "action": {"type": "forward", "upstream": "app"}})
+        }
+        let prot = prot().with_own_ports(&[9443]);
+        type Change = fn(&mut Value);
+        let refused: [(&str, Change); 11] = [
+            ("one address of the same port", |d| {
+                add(
+                    d,
+                    "listeners",
+                    json!({"name": "x", "address": "203.0.113.5:443", "protocol": "https"}),
+                );
+            }),
+            ("the same port for IPv6", |d| {
+                add(
+                    d,
+                    "listeners",
+                    json!({"name": "x", "address": "[::]:443", "protocol": "https"}),
+                );
+            }),
+            ("another listener moved there", |d| {
+                d["listeners"][2]["address"] = json!("203.0.113.5:80");
+            }),
+            ("the panel's own moved away", |d| {
+                d["listeners"][1]["address"] = json!("0.0.0.0:8443");
+            }),
+            ("without encryption", |d| {
+                d["listeners"][1]["protocol"] = json!("http");
+            }),
+            ("browsers sent to another port", |d| {
+                d["listeners"][1]["http3"] = json!({"advertise_port": 9999});
+            }),
+            ("the panel's own port", |d| {
+                add(
+                    d,
+                    "listeners",
+                    json!({"name": "x", "address": "127.0.0.1:9443", "protocol": "http"}),
+                );
+            }),
+            ("its certificate for another name", |d| {
+                d["acme"]["certificates"][0]["hosts"] = json!(["b.example.com"]);
+            }),
+            ("another certificate for its name", |d| {
+                add(
+                    &mut d["acme"],
+                    "certificates",
+                    json!({"name": "x", "hosts": ["admin.example.com"]}),
+                );
+            }),
+            ("DNS servers to ask", |d| {
+                d["acme"]["dns_provider"]["propagation_check"]["resolvers"] =
+                    json!(["127.0.0.1:53"]);
+            }),
+            ("a host asked for", |d| {
+                d["routes"][2]["middlewares"] =
+                    json!({"request_headers": {"Host": "admin.example.com"}});
+            }),
+        ];
+        let old = installed();
+        for (what, change) in refused {
+            let mut new = old.clone();
+            change(&mut new);
+            is_read(&new);
+            assert!(check(Some(&old), &new, OP, &prot).is_err(), "{what}");
+            assert_eq!(check(Some(&old), &new, OWNER, &prot), Ok(()), "{what}");
+        }
+        let allowed: [(&str, Change); 7] = [
+            ("a listener of their own", |d| {
+                add(
+                    d,
+                    "listeners",
+                    json!({"name": "x", "address": "0.0.0.0:8081", "protocol": "http"}),
+                );
+            }),
+            ("another listener moved", |d| {
+                d["listeners"][2]["address"] = json!("0.0.0.0:8082");
+            }),
+            ("every other host, the panel's own routes first", |d| {
+                add(d, "routes", every("a", "web"));
+                add(d, "routes", every("b", "websecure"));
+            }),
+            // The gateway keeps the panel's names from it.
+            ("every host on another port", |d| {
+                add(d, "routes", every("c", "other"))
+            }),
+            ("certificates of other names", |d| {
+                d["acme"]["certificates"][1]["hosts"] = json!(["app.example.com", "b.example.net"]);
+            }),
+            ("a wildcard beside its own certificate", |d| {
+                d["certificates"][0]["hosts"] = json!(["*.example.com", "*.example.org"]);
+            }),
+            ("defaults written out", |d| {
+                d["listeners"][1]["trusted_proxies"] = json!([]);
+                d["acme"]["certificates"][0]["challenge"] =
+                    serde_json::to_value(ployrix_gateway_config::AcmeChallenge::default()).unwrap();
+                d["acme"]["dns_provider"]["propagation_check"]["resolvers"] = json!([]);
+            }),
+        ];
+        for (what, change) in allowed {
+            let mut new = old.clone();
+            change(&mut new);
+            is_read(&new);
+            assert_eq!(check(Some(&old), &new, OP, &prot), Ok(()), "{what}");
+        }
+        // It has none of its own: visitors are shown the wildcard's.
+        let mut old = installed();
+        old["acme"]["certificates"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let mut new = old.clone();
+        new["certificates"][0]["hosts"] = json!(["*.example.org"]);
+        assert!(check(Some(&old), &new, OP, &prot).is_err());
+        // A TCP route for every name where the panel's visitors arrive, or
+        // on port 80: a certificate for the panel's name could be had there.
+        let mut old = installed();
+        old["routes"].as_array_mut().unwrap().remove(0);
+        old["listeners"][0] = json!({"name": "raw", "address": "0.0.0.0:80", "protocol": "tcp"});
+        for r in old["routes"].as_array_mut().unwrap() {
+            r["listeners"] = json!(["websecure"]);
+        }
+        let route = |sni: Value| json!({"id": "x", "tenant": "t", "listeners": ["raw"], "sni": sni, "upstream": "app"});
+        let mut named = old.clone();
+        add(&mut named, "tcp_routes", route(json!(["b.example.com"])));
+        assert_eq!(check(Some(&old), &named, OP, &prot), Ok(()));
+        let mut every_name = old.clone();
+        add(&mut every_name, "tcp_routes", route(json!([])));
+        assert!(check(Some(&old), &every_name, OP, &prot).is_err());
+        let mut elsewhere = every_name.clone();
+        elsewhere["listeners"][0]["address"] = json!("0.0.0.0:8022");
+        assert_eq!(check(Some(&old), &elsewhere, OP, &prot), Ok(()));
+        assert!(check(Some(&elsewhere), &every_name, OP, &prot).is_err());
+        // An owner's may be taken away, not led elsewhere.
+        assert_eq!(check(Some(&every_name), &old, OP, &prot), Ok(()));
+        let mut led = every_name.clone();
+        let app = led["upstreams"].as_array_mut().unwrap();
+        let app = app.iter_mut().find(|u| u["id"] == "app").unwrap();
+        app["targets"] = json!([{"address": "198.51.100.7:80"}]);
+        is_read(&led);
+        assert!(check(Some(&every_name), &led, OP, &prot).is_err());
+        // Nothing of the panel's: nothing to keep.
+        let mut old = installed();
+        for r in old["routes"].as_array_mut().unwrap() {
+            r["tenant"] = json!("t");
+        }
+        old["upstreams"][0]["tenant"] = json!("t");
+        let mut new = old.clone();
+        new["listeners"][1]["address"] = json!("203.0.113.5:443");
+        assert_eq!(check(Some(&old), &new, OP, &prot), Ok(()));
+    }
+
+    #[test]
+    fn only_an_owner_moves_the_firewall_the_panel_is_behind() {
+        let admin = Who {
+            settings: true,
+            ..OP
+        };
+        let mut old = installed();
+        old["waf"] = json!({"address": "10.0.0.9:8080", "health_port": 8081});
+        let mut new = old.clone();
+        new["waf"]["address"] = json!("10.0.0.10:8080");
+        assert_eq!(check(Some(&old), &new, admin, &prot()), Ok(()));
+        for d in [&mut old, &mut new] {
+            d["routes"][1]["waf"] = json!({"mode": "block"});
+        }
+        assert!(check(Some(&old), &new, admin, &prot()).is_err());
+        assert_eq!(check(Some(&old), &new, OWNER, &prot()), Ok(()));
     }
 
     /// Two ways to take a host out of the WAF without touching a `waf`
@@ -2208,10 +3258,123 @@ mod tests {
             "request_headers": {"Authorization": "Bearer s3cret"},
             "response_headers": {"X-Frame-Options": "DENY"}
         }}]});
+        d["blocklist"] = json!({"sources": ["https://lists.test/bad?key=k3y", "spamhaus-drop"]});
         redact(&mut d);
+        assert_eq!(
+            d["blocklist"]["sources"],
+            json!(["https://lists.test/bad?…", "spamhaus-drop"])
+        );
         let s = d.to_string();
         assert!(!s.contains("$2b$") && !s.contains("s3cret"), "{s}");
         assert!(s.contains("DENY") && s.contains("\"u\""));
+    }
+
+    /// The typed document also reads objects by position; the rules go by
+    /// names, so nothing may be written that way, by anybody.
+    #[test]
+    fn a_part_written_in_another_shape_is_refused() {
+        let doc = |upstream: Value, route: Value, more: Value| {
+            let mut d = json!({
+                "version": 1,
+                "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}],
+                "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": "10.0.0.1:80"}]}],
+                "routes": [{"id": "r", "tenant": "t", "hosts": ["a.test"], "listeners": ["web"],
+                            "action": {"type": "forward", "upstream": "u"}}],
+            });
+            for (at, v) in [("/upstreams/0", upstream), ("/routes/0", route), ("", more)] {
+                let into = d.pointer_mut(at).expect("there");
+                for (k, v) in v.as_object().expect("object") {
+                    into[k] = v.clone();
+                }
+            }
+            d
+        };
+        let no = || json!({});
+        assert_eq!(check_shape(&doc(no(), no(), no())), Ok(()));
+        for (d, at) in [
+            (
+                doc(json!({"targets": [["127.0.0.1:9901"]]}), no(), no()),
+                "upstreams[0].targets[0]: is a list",
+            ),
+            (
+                doc(json!({"protocol": {"h2c": null}}), no(), no()),
+                "upstreams[0].protocol: is an object",
+            ),
+            (
+                doc(no(), json!({"action": ["static", "/etc"]}), no()),
+                "routes[0].action: is a list",
+            ),
+            (
+                doc(
+                    no(),
+                    json!({"action": {"type": "forward", "upstream": "u",
+                                      "rewrite": ["replace", "/x"]}}),
+                    no(),
+                ),
+                "routes[0].action.rewrite: is a list",
+            ),
+            (
+                doc(
+                    no(),
+                    json!({"action": {"type": "forward", "upstream": "u",
+                                      "rewrite": {"type": 0, "path": "/x"}}}),
+                    no(),
+                ),
+                "routes[0].action.rewrite.type: is a number",
+            ),
+        ] {
+            let read = ployrix_gateway_config::GatewayConfig::from_json(d.to_string().as_bytes());
+            assert!(read.is_ok(), "the case shows nothing: {at}: {read:?}");
+            let r = check_shape(&d);
+            assert!(r.as_ref().is_err_and(|m| m.starts_with(at)), "{at}: {r:?}");
+        }
+        // What cannot be read is for the apply to refuse.
+        assert_eq!(check_shape(&json!({"version": 1, "routes": 3})), Ok(()));
+    }
+
+    /// Every example is written as it is read.
+    #[test]
+    fn the_examples_have_the_shape_that_is_asked_for() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/examples");
+        let mut seen = 0;
+        for f in std::fs::read_dir(dir).expect("examples") {
+            let f = f.expect("entry").path();
+            if f.extension().is_some_and(|e| e == "json") {
+                let text = std::fs::read(&f).expect("read");
+                let doc: Value = serde_json::from_slice(&text).expect("json");
+                assert_eq!(check_shape(&doc), Ok(()), "{}", f.display());
+                seen += 1;
+            }
+        }
+        assert!(seen > 1, "{seen} examples");
+    }
+
+    /// A list the gateway reads is a file of this machine, or a server it
+    /// asks: the owner's to name, never a protected place. A list it knows
+    /// by name is neither.
+    #[test]
+    fn blocklist_sources_are_guarded_like_other_files() {
+        let with = |sources: Value| {
+            let mut d = base();
+            d["blocklist"] = json!({"sources": sources, "addresses": ["203.0.113.9"]});
+            d
+        };
+        let check = |d: &Value, who| super::check(Some(&base()), d, who, &prot());
+        assert_eq!(check(&with(json!(["spamhaus-drop"])), OP), Ok(()));
+        for named in ["/srv/lists/bad.txt", "https://lists.example.com/bad.txt"] {
+            assert_eq!(check(&with(json!([named])), OWNER), Ok(()), "{named}");
+            let r = check(&with(json!(["spamhaus-drop", named])), OP);
+            assert!(r.is_err(), "{named}: {r:?}");
+        }
+        for secret in ["/etc/shadow", "/var/lib/ployrix-gateway-admin/admin.db"] {
+            let r = check(&with(json!([secret])), OWNER);
+            assert!(r.is_err(), "{secret}: {r:?}");
+        }
+        // An operator may still change the rest of the section.
+        let old = with(json!(["/srv/lists/bad.txt"]));
+        let mut new = old.clone();
+        new["blocklist"]["addresses"] = json!(["203.0.113.0/24"]);
+        assert_eq!(super::check(Some(&old), &new, OP, &prot()), Ok(()));
     }
 
     /// The installer's country folder has a protected name
@@ -2323,5 +3486,425 @@ mod tests {
         assert!(prot.inside(&cwd.join("secrets")));
         assert!(!prot.inside(Path::new("/srv/sites/blog/releases/1")));
         assert!(!prot.refuses_root(Path::new("/opt/edge/site")));
+    }
+
+    /// The panel at a port of its own, and with a route for every host: the
+    /// gateway cannot tell its name from others.
+    #[test]
+    fn only_an_owner_changes_what_answers_at_the_panels_name_when_no_route_says_it() {
+        let own_port = json!({
+            "version": 1,
+            "listeners": [{"name": "websecure", "address": "0.0.0.0:443", "protocol": "https"},
+                          {"name": "other", "address": "0.0.0.0:8080", "protocol": "http"},
+                          {"name": "raw", "address": "0.0.0.0:80", "protocol": "tcp"}],
+            "upstreams": [{"id": "app", "tenant": "t", "targets": [{"address": "10.0.0.2:3000"}]},
+                          {"id": "shop", "tenant": "t", "targets": [{"address": "10.0.0.3:3000"}]}],
+            "routes": [{"id": "app", "tenant": "t", "listeners": ["websecure"],
+                        "hosts": ["example.com"], "action": {"type": "forward", "upstream": "app"}},
+                       {"id": "shop", "tenant": "t", "listeners": ["websecure"],
+                        "hosts": ["shop.example.org"], "action": {"type": "forward", "upstream": "shop"}}],
+            "tcp_routes": []
+        });
+        let mut everybody = own_port.clone();
+        everybody["upstreams"].as_array_mut().unwrap().push(
+            json!({"id": "panel", "tenant": "system", "targets": [{"address": "127.0.0.1:9443"}]}),
+        );
+        everybody["routes"][0] = json!({"id": "panel", "tenant": "system", "listeners": ["websecure"],
+            "hosts": ["*"], "action": {"type": "forward", "upstream": "panel"}});
+        let at = |url: &str| prot().with_public_url(url);
+        let panel = at("https://Example.com:9443/panel");
+        let route = |hosts: Value, on: &str| {
+            json!({"id": "new", "tenant": "t", "listeners": [on], "hosts": hosts,
+                   "action": {"type": "forward", "upstream": "shop"}})
+        };
+        let with = |d: &Value, r: Value| {
+            let mut d = d.clone();
+            d["routes"].as_array_mut().unwrap().push(r);
+            d
+        };
+        for old in [&own_port, &everybody] {
+            is_read(old);
+            for (new, fine) in [
+                (with(old, route(json!(["*"]), "other")), false),
+                (
+                    with(old, route(json!(["a.example.org", "*.com"]), "other")),
+                    false,
+                ),
+                (with(old, route(json!(["example.com"]), "other")), false),
+                (with(old, route(json!(["*.example.com"]), "other")), true),
+                (with(old, route(json!(["www.example.com"]), "other")), true),
+            ] {
+                is_read(&new);
+                let answer = check(Some(old), &new, OP, &panel);
+                assert_eq!(answer.is_ok(), fine, "{answer:?} {new}");
+                assert!(check(Some(old), &new, OWNER, &panel).is_ok());
+                // Nobody else's machine is at these names.
+                for url in [
+                    "http://localhost:9443",
+                    "https://127.0.0.1",
+                    "https://0.0.0.0:9443",
+                ] {
+                    let alone = old == &own_port;
+                    assert!(
+                        !alone || check(Some(old), &new, OP, &at(url)).is_ok(),
+                        "{url} {new}"
+                    );
+                }
+            }
+        }
+        // What answers there already: not where it leads, by any way.
+        let mut chained = own_port.clone();
+        chained["upstreams"][0]["fallback"] = json!("shop");
+        for (old, target, fine) in [
+            (&own_port, 0, false),
+            (&own_port, 1, true),
+            (
+                &chained,
+                1,
+                chained["upstreams"][0].get("fallback").is_none(),
+            ),
+        ] {
+            let mut new = old.clone();
+            new["upstreams"][target]["targets"][0]["address"] = json!("10.0.0.9:80");
+            assert_eq!(
+                check_raw(Some(old), &new, &panel).is_ok(),
+                fine,
+                "{target} {new}"
+            );
+        }
+        // Nor by a new way from one that answers there to another that does.
+        let mut two = own_port.clone();
+        two["routes"][1] = json!({"id": "plain", "tenant": "t", "listeners": ["other"],
+            "hosts": ["*"], "action": {"type": "forward", "upstream": "shop"}});
+        for (from, to) in [(0, "shop"), (1, "app")] {
+            let mut new = two.clone();
+            new["upstreams"][from]["fallback"] = json!(to);
+            is_read(&new);
+            for (old, new) in [(&two, &new), (&new, &two)] {
+                assert!(check(Some(old), new, OP, &panel).is_err(), "{from} {to}");
+                assert!(check(Some(old), new, OWNER, &panel).is_ok());
+            }
+        }
+        let without = |d: &Value, i: usize| {
+            let mut d = d.clone();
+            d["routes"].as_array_mut().unwrap().remove(i);
+            d
+        };
+        let may = |old: &Value, new: &Value| {
+            is_read(new);
+            assert!(check(Some(old), new, OWNER, &panel).is_ok());
+            check(Some(old), new, OP, &panel).is_ok()
+        };
+        assert!(may(&own_port, &without(&own_port, 0)));
+        // One of the owner's for every host: it does not get the name by
+        // taking away what answers before it, nor on another listener.
+        let mut both = with(&own_port, route(json!(["*"]), "other"));
+        both["routes"][0]["action"] = json!({"type": "respond", "status": 403});
+        assert!(!may(&both, &without(&both, 0)));
+        assert!(may(&both, &without(&both, 1)));
+        assert!(may(&both, &without(&without(&both, 2), 0)));
+        for (key, value) in [
+            ("protocol", json!("https")),
+            ("address", json!("0.0.0.0:8443")),
+        ] {
+            let mut new = both.clone();
+            new["listeners"][1][key] = value;
+            assert!(!may(&both, &new), "{key}");
+            new = both.clone();
+            new["listeners"][0][key] = json!(match key {
+                "protocol" => "http",
+                _ => "0.0.0.0:444",
+            });
+            assert!(!may(&both, &new), "{key}");
+        }
+        // What shows nobody anything may answer there, unless the panel is
+        // behind it.
+        for (action, more, fine) in [
+            (json!({"type": "redirect_https"}), json!({}), true),
+            (json!({"type": "respond", "status": 404}), json!({}), true),
+            (json!({"type": "respond", "status": 200}), json!({}), false),
+            (
+                json!({"type": "respond", "status": 404, "body": "sign in at evil.example"}),
+                json!({}),
+                false,
+            ),
+            (
+                json!({"type": "redirect", "to": "https://evil.example/"}),
+                json!({}),
+                false,
+            ),
+            (
+                json!({"type": "respond", "status": 404}),
+                json!({"response_headers": {"set-cookie": "a=b"}}),
+                false,
+            ),
+        ] {
+            let mut quiet = route(json!(["*"]), "other");
+            quiet["action"] = action;
+            if more != json!({}) {
+                quiet["middlewares"] = more;
+            }
+            let new = with(&own_port, quiet.clone());
+            assert_eq!(may(&own_port, &new), fine, "{quiet}");
+            let shared = shares_its_host(&new, "https://panel.example.net:9443");
+            assert_eq!(shared.is_none(), fine, "{quiet}");
+            assert!(!may(&everybody, &with(&everybody, quiet)));
+        }
+        // An application called as the listener is not where the route leads.
+        let mut named = own_port.clone();
+        named["upstreams"][1]["id"] = json!("websecure");
+        named["routes"][1]["action"]["upstream"] = json!("websecure");
+        let mut new = named.clone();
+        new["upstreams"][1]["targets"][0]["address"] = json!("10.0.0.9:80");
+        assert!(may(&named, &new));
+        // A connection for the name, handed through as it is.
+        for (sni, fine) in [
+            (json!(["example.com"]), false),
+            (json!(["*.com"]), false),
+            (json!(["*"]), false),
+            (json!(["db.example.org"]), true),
+        ] {
+            let mut new = own_port.clone();
+            new["tcp_routes"] = json!([{"id": "raw", "tenant": "t", "listeners": ["raw"], "sni": sni, "upstream": "shop"}]);
+            is_read(&new);
+            let answer = check(Some(&own_port), &new, OP, &panel);
+            assert_eq!(answer.is_ok(), fine, "{answer:?} {sni}");
+        }
+        // The gateway keeps a name that a route of the panel's says.
+        let kept = installed();
+        let new = with(&kept, route(json!(["*"]), "other"));
+        assert!(check(Some(&kept), &new, OP, &at("https://admin.example.com")).is_ok());
+
+        let shares = |d: &Value, url: &str| shares_its_host(d, url);
+        assert_eq!(
+            shares(&own_port, "https://example.com:9443").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(shares(&own_port, "https://panel.example.net:9443"), None);
+        assert_eq!(shares(&everybody, "https://example.com"), None);
+        let all = with(&own_port, route(json!(["*"]), "other"));
+        assert_eq!(
+            shares(&all, "https://panel.example.net:9443").as_deref(),
+            Some("panel.example.net")
+        );
+        assert_eq!(shares(&all, "http://127.0.0.1:9443"), None);
+        assert_eq!(shares(&new, "https://admin.example.com"), None);
+    }
+
+    /// The index says what comparing with every route says.
+    #[test]
+    fn a_route_that_could_take_requests_of_another_is_found() {
+        // As the router orders them: exact hosts, single-label wildcards, `*`.
+        let may_take = |protected: &str, other: &str| {
+            protected == "*"
+                || protected == other
+                || protected.strip_prefix("*.").is_some_and(|parent| {
+                    !other.starts_with("*.")
+                        && other.split_once('.').is_some_and(|(_, p)| p == parent)
+                })
+        };
+        let overlaps = |p: &Value, r: &Value| {
+            let meet = |k: &str, f: &dyn Fn(&str, &str) -> bool| {
+                let (p, r) = (strs(&p[k]), strs(&r[k]));
+                p.is_empty() || r.is_empty() || p.iter().any(|a| r.iter().any(|b| f(a, b)))
+            };
+            meet("listeners", &|a, b| a == b) && meet("hosts", &may_take)
+        };
+        let hosts = [
+            json!([]),
+            json!(["*"]),
+            json!(["a.test"]),
+            json!(["*.a.test", "b.test"]),
+            json!(["x.a.test"]),
+            json!(["y.x.a.test"]),
+            json!(["*.x.a.test", "*.test"]),
+        ];
+        let listeners = [
+            json!([]),
+            json!(["web"]),
+            json!(["web", "tls"]),
+            json!(["l3"]),
+        ];
+        let all: Vec<Value> = (hosts.iter())
+            .flat_map(|h| {
+                listeners
+                    .iter()
+                    .map(move |l| json!({"hosts": h, "listeners": l}))
+            })
+            .collect();
+        for r in &all {
+            for p in &all {
+                assert_eq!(Taken::of(&[p]).by(r).is_some(), overlaps(p, r), "{p} {r}");
+            }
+            for few in all.chunks(5) {
+                let few: Vec<&Value> = few.iter().collect();
+                let found = Taken::of(&few).by(r);
+                assert!(found.is_none_or(|p| overlaps(p, r)), "{found:?} {r}");
+                assert_eq!(found.is_some(), few.iter().any(|p| overlaps(p, r)), "{r}");
+            }
+        }
+    }
+
+    /// Every rule takes time in proportion to the document: comparing every
+    /// item with every other took minutes for the largest.
+    #[test]
+    fn large_documents_are_judged_soon() {
+        const N: usize = 20_000;
+        let many = |of: &dyn Fn(usize) -> Value| (0..N).map(of).collect::<Vec<_>>();
+        let site = |i: usize| {
+            json!({"id": format!("r{i}"), "tenant": "t", "listeners": ["web"],
+                "hosts": [format!("h{i}.test")], "waf": {"mode": "block"},
+                "action": {"type": "forward", "upstream": format!("u{i}")}})
+        };
+        let upstream = |i: usize| {
+            json!({"id": format!("u{i}"), "tenant": "t",
+                "targets": [{"address": "10.0.0.1:80"}], "tls": {"ca_file": "/opt/ca.pem"}})
+        };
+        let old = json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
+                {"name": "raw", "address": "0.0.0.0:443", "protocol": "tcp"}],
+            "routes": [{"id": "panel", "tenant": "system", "listeners": ["web"],
+                "hosts": ["*"], "action": {"type": "forward", "upstream": "u0"}}],
+        });
+        let mut routes = many(&site);
+        let everybody = many(&|i| {
+            json!({"id": format!("e{i}"), "tenant": "t", "listeners": ["web"], "hosts": ["*"],
+                "path_prefix": format!("/{i}"), "action": {"type": "forward", "upstream": format!("u{i}")}})
+        });
+        let tcp = many(&|i| {
+            json!({"id": format!("t{i}"), "tenant": "t", "listeners": ["raw"],
+                "upstream": format!("u{i}"), "sni": [format!("s{i}.test")]})
+        });
+        routes.extend(old["routes"].as_array().unwrap().iter().cloned());
+        let with = |routes: Vec<Value>| {
+            let mut d = old.clone();
+            d["routes"] = json!(routes);
+            d["upstreams"] = json!(many(&upstream));
+            d["tcp_routes"] = json!(tcp);
+            d
+        };
+        let (own, all) = (with(routes.clone()), with([routes, everybody].concat()));
+        let panel = prot().with_public_url("https://admin.example.com");
+        let began = std::time::Instant::now();
+        assert!(judge(Some(&own), &own, OP, &panel).is_ok());
+        assert!(judge(Some(&all), &all, OP, &panel).is_ok());
+        // Each of these gets through to the rule it is there for.
+        let moved = with(many(&|i| {
+            let mut r = site(i);
+            r["hosts"] = json!([format!("n{i}.example")]);
+            r
+        }));
+        assert!(judge(Some(&own), &moved, OP, &panel).is_err());
+        assert!(
+            check_waf_coverage(&own, &{
+                let mut more = own.clone();
+                let new = many(&|i| {
+                    json!({"id": format!("n{i}"), "listeners": ["web"],
+                "hosts": [format!("n{i}.example")]})
+                });
+                more["routes"].as_array_mut().unwrap().extend(new);
+                more
+            })
+            .is_ok()
+        );
+        assert!(answering_for(&all, "admin.example.com").len() > 2 * N);
+        let mut sent = all.clone();
+        hide_secret_paths(&mut sent);
+        assert!(sent != all);
+        restore_secret_paths(Some(&all), &mut sent).expect("all are stored");
+        assert_eq!(sent, all);
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    }
+
+    /// The path in a provider's address comes back with the document, for
+    /// the same provider at the same host only.
+    #[test]
+    fn a_providers_path_is_hidden_and_kept() {
+        let of = |url: &str| {
+            json!({"ai_gateway": {"providers": [
+                {"id": "a", "base_url": url, "api_key_file": "/etc/keys/a"},
+                {"id": "b", "base_url": "https://b.test"},
+                {"id": "c", "base_url": "https://c.test/"},
+            ]}})
+        };
+        let stored = of("https://a.test:8443/v1/acme/x");
+        let mut shown = stored.clone();
+        hide_secret_paths(&mut shown);
+        let url = |doc: &Value, i: usize| doc["ai_gateway"]["providers"][i]["base_url"].clone();
+        assert_eq!(url(&shown, 0), "https://a.test:8443/(redacted)");
+        assert_eq!(url(&shown, 1), "https://b.test");
+        assert_eq!(url(&shown, 2), "https://c.test/");
+        let mut back = shown.clone();
+        restore_secret_paths(Some(&stored), &mut back).expect("stored");
+        assert_eq!(back, stored);
+        for (i, other) in [
+            (0, "https://evil.test/(redacted)"),
+            (0, "https://a.test:8443/v1/(redacted)"),
+            (0, "(redacted)"),
+            (1, "https://b.test/(redacted)"),
+            (1, "https://a.test:8443/(redacted)"),
+        ] {
+            let mut sent = shown.clone();
+            sent["ai_gateway"]["providers"][i]["base_url"] = json!(other);
+            assert!(
+                restore_secret_paths(Some(&stored), &mut sent).is_err(),
+                "{other}"
+            );
+        }
+        assert!(may_hold_hidden(shown.to_string().as_bytes()));
+        // And in what is said about it.
+        let said = "cannot reach https://a.test:8443/v1/acme/x: /etc/keys/a: empty; /etc/keys";
+        assert_eq!(
+            without_secret_paths(said.into(), &stored),
+            "cannot reach https://a.test:8443/(redacted): (redacted): empty; /etc/keys"
+        );
+    }
+
+    /// Whoever may change a route chooses the names and values of headers.
+    #[test]
+    fn headers_change_nothing_in_what_is_hidden_from_a_refusal() {
+        let mut headers = json!({"y_file": "cookie_key_file: /", "z_file": "web"});
+        for from in 0..HIDDEN.len() {
+            for to in from + 1..=HIDDEN.len() {
+                headers[format!("h{from}-{to}_file")] = json!(HIDDEN[from..to]);
+            }
+        }
+        let doc = |file: &str| {
+            json!({
+                "routes": [{"middlewares": {"request_headers": headers,
+                                            "response_headers": headers}}],
+                "api_gateway": {"oidc_clients": [{"cookie_key_file": file}]}})
+        };
+        let said = "oidc_clients[0].cookie_key_file: /srv/web.key: not found";
+        let shown = without_secret_paths(said.into(), &doc("/srv/web.key"));
+        assert_eq!(
+            shown,
+            "oidc_clients[0].cookie_key_file: (redacted): not found"
+        );
+        // Nor is a marker looked at again.
+        let shown = without_secret_paths("a, a and ç".into(), &doc("a"));
+        assert_eq!(shown, "(redacted), (redacted) (redacted)nd ç");
+    }
+
+    /// The names an operator chooses stand before every path in the document.
+    #[test]
+    fn names_without_end_are_not_judged() {
+        let long = "x".repeat(300);
+        assert!(is_measured(&json!({"routes": [{"id": "a", "body": long}]})));
+        for doc in [
+            json!({"upstreams": [{"id": long, "targets": []}]}),
+            json!({"upstreams": [{"tenant": long}]}),
+            json!({"listeners": [{"name": long}]}),
+            json!({"acme": {(long.as_str()): {"path": "x"}}}),
+        ] {
+            assert!(!is_measured(&doc), "{doc}");
+        }
+    }
+
+    /// As written only: with fields a document may not have.
+    fn check_raw(old: Option<&Value>, new: &Value, prot: &Protected) -> Result<(), Refused> {
+        judge(old, new, OP, prot)
     }
 }

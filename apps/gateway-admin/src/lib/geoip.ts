@@ -8,8 +8,11 @@ export interface GeoipStatus {
   source: string;
   /** `YYYY-MM` of the newest installed file, or null. */
   installed_month: string | null;
-  /** The database the gateway is configured with, or the installed file. */
+  /** The same for the network (ASN) database. */
+  installed_asn_month: string | null;
+  /** The databases the gateway is configured with, or the installed files. */
   path: string | null;
+  asn_path: string | null;
   managed: boolean;
   last_check: number | null;
   last_error: string | null;
@@ -29,6 +32,7 @@ export interface GeoipOutcome {
 export function statusLines(s: GeoipStatus, now?: number): string[] {
   const lines: string[] = [];
   lines.push(s.installed_month ? `Installed: DB-IP Lite ${s.installed_month}.` : 'No DB-IP database installed yet.');
+  if (s.installed_month && s.installed_asn_month !== s.installed_month) lines.push(s.installed_asn_month ? `Network database: ${s.installed_asn_month}.` : 'No network database installed yet.');
   if (s.last_check == null) lines.push(s.enabled ? 'Not checked yet.' : 'Never checked.');
   else lines.push(`Last check ${relative(s.last_check, now)}.`);
   if (s.enabled && s.next_check != null) lines.push(`Next check ${relative(s.next_check, now)}.`);
@@ -48,8 +52,8 @@ export function outcomeMessage(o: GeoipOutcome): string {
  * The path field: while automatic updates are on, the path is managed (shown, not editable); the form's own
  * value is kept for when they are turned off.
  */
-export function pathField(s: GeoipStatus | null, formPath: string): { value: string; readonly: boolean } {
-  if (s?.enabled && s.available) return { value: s.path ?? '', readonly: true };
+export function pathField(s: GeoipStatus | null, formPath: string, which: 'path' | 'asn_path' = 'path'): { value: string; readonly: boolean } {
+  if (s?.enabled && s.available) return { value: s[which] ?? '', readonly: true };
   return { value: formPath, readonly: false };
 }
 

@@ -11,7 +11,7 @@ use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use ployrix_gateway::Gateway;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -198,6 +198,125 @@ async fn exact_paths_and_the_catch_all_host() {
     }
 }
 
+/// With `exclusive_hosts` a tenant's host name is its own on every listener,
+/// also where it has no route and another's takes every host.
+#[tokio::test]
+async fn exclusive_hosts_belong_to_their_tenant_on_every_listener() {
+    let named = upstream("named").await;
+    let any = upstream("any").await;
+    let gw = Gateway::new(None);
+    let mut doc = json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"},
+                      {"name": "side", "address": "127.0.0.1:0", "protocol": "http"},
+                      {"name": "plain", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [
+            {"id": "un", "tenant": "t", "targets": [{"address": named.addr.to_string()}]},
+            {"id": "ua", "tenant": "o", "targets": [{"address": any.addr.to_string()}]}
+        ],
+        "routes": [
+            {"id": "named", "tenant": "t", "listeners": ["web"],
+             "hosts": ["named.test", "*.apps.test"], "path_prefix": "/api",
+             "action": {"type": "forward", "upstream": "un"}},
+            {"id": "any", "tenant": "o", "listeners": ["web", "side"], "hosts": ["*"],
+             "action": {"type": "forward", "upstream": "ua"}},
+            {"id": "https", "tenant": "o", "listeners": ["plain"], "hosts": ["*"],
+             "action": {"type": "redirect_https"}}
+        ]
+    });
+    for exclusive in [false, true] {
+        doc["exclusive_hosts"] = json!(exclusive);
+        gw.apply(config(doc.clone())).await.expect("apply");
+        let of = async |l: &str| HttpClient::new(gw.listener_addr(l).await.expect("addr"));
+        let (web, side, plain) = (of("web").await, of("side").await, of("plain").await);
+        for host in ["named.test", "x.apps.test"] {
+            let (code, body, _) = web.get(host, "/api").await;
+            assert_eq!(code, StatusCode::OK, "{host}");
+            assert!(body.starts_with("named"), "{host}: {body}");
+            for (client, path) in [(&web, "/other"), (&side, "/api"), (&side, "/")] {
+                let (code, body, _) = client.get(host, path).await;
+                let want = [StatusCode::OK, StatusCode::NOT_FOUND][usize::from(exclusive)];
+                assert_eq!(code, want, "{host}{path}: {body}");
+                assert_eq!(body.starts_with("any"), !exclusive, "{host}{path}: {body}");
+            }
+            // Sending to HTTPS at the same name takes nothing from anybody.
+            let (code, _, headers) = plain.get(host, "/x").await;
+            assert!(code.is_redirection(), "{host}: {code}");
+            assert_eq!(headers["location"], format!("https://{host}/x"));
+        }
+        for client in [&web, &side] {
+            let (code, body, _) = client.get("free.test", "/api").await;
+            assert_eq!(code, StatusCode::OK);
+            assert!(body.starts_with("any"), "{body}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_expressions_take_the_paths_they_match() {
+    let gw = Gateway::new(None);
+    let answer = |id: &str, more: serde_json::Value, status: u16| {
+        let mut r = json!({"id": id, "tenant": "t", "listeners": ["web"], "hosts": ["x.test"],
+            "action": {"type": "respond", "status": status}});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            r[k] = v.clone();
+        }
+        r
+    };
+    let doc = |routes: Vec<serde_json::Value>| {
+        config(json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+            "routes": routes
+        }))
+    };
+    let mut routes = vec![
+        answer("all", json!({}), 200),
+        answer("scripts", json!({"path_regex": r"\.php$"}), 403),
+        answer(
+            "orders",
+            json!({"path_prefix": "/users", "path_regex": "^/users/[0-9]+/orders$"}),
+            201,
+        ),
+        answer("private", json!({"path_prefix": "/private"}), 401),
+    ];
+    gw.apply(doc(routes.clone())).await.expect("apply");
+    let client = HttpClient::new(gw.listener_addr("web").await.expect("addr"));
+    for (path, want) in [
+        ("/", 200),
+        ("/x.php", 403),
+        ("/x.php?a=b", 403),
+        ("/?x.php", 200),
+        // Other spellings of the same path.
+        ("/a//x.php", 403),
+        ("/x.php;a=b", 403),
+        ("/x%2ephp", 400),
+        ("/x.ph%70", 400),
+        ("/a/../x.php", 400),
+        ("/users/42/orders", 201),
+        ("/users/42/orders?page=2", 201),
+        ("/users/x/orders", 200),
+        ("/users/42/orders/7", 200),
+        // The longer plain path is closer.
+        ("/private/x.php", 401),
+    ] {
+        let (code, _, _) = client.get("x.test", path).await;
+        assert_eq!(code.as_u16(), want, "{path}");
+    }
+    // A priority puts the expression first.
+    routes[1]["priority"] = json!(1);
+    gw.apply(doc(routes.clone())).await.expect("apply");
+    let (code, _, _) = client.get("x.test", "/private/x.php").await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    // One that cannot be used changes nothing.
+    for bad in ["(", "(?=x)", r"(a{500}){500}"] {
+        routes[1]["path_regex"] = json!(bad);
+        assert!(gw.apply(doc(routes.clone())).await.is_err(), "{bad}");
+    }
+    let (code, _, _) = client.get("x.test", "/x.php").await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http2_clients_without_a_host_header_still_name_the_host_upstream() {
     let up = upstream("plain").await;
@@ -226,6 +345,84 @@ async fn http2_clients_without_a_host_header_still_name_the_host_upstream() {
     assert!(body.contains("x-forwarded-host: site.test\n"), "{body}");
 }
 
+/// `host` is what the application is asked for, whatever it speaks; the
+/// visitor's stays in `X-Forwarded-Host`. `+` adds to what is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn header_rules_set_the_host_and_add_values() {
+    let up = upstream("plain").await;
+    let gw = Gateway::new(None);
+    let rules = json!({
+        "request_headers": {"Host": "app.internal:8080", "+X-Tag": "two", "X-One": "set", "+x-one": "added"},
+        "response_headers": {"Content-Type": "text/x", "+Vary": "x-a", "+Content-Type": "text/y"}
+    });
+    let doc = |action: Value, rules: Value| {
+        config(json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+            "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": up.addr.to_string()}]}],
+            "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["site.test"],
+                        "middlewares": rules, "action": action}]
+        }))
+    };
+    gw.apply(doc(
+        json!({"type": "forward", "upstream": "u"}),
+        rules.clone(),
+    ))
+    .await
+    .expect("apply");
+    let addr = gw.listener_addr("web").await.expect("addr");
+    let client = HttpClient::new(addr);
+    let sent = [("x-tag", "one"), ("x-one", "visitor")];
+    let (code, body, headers) = client
+        .send(
+            "site.test",
+            http::Method::GET,
+            "/headers",
+            Bytes::new(),
+            &sent,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    let of = |name: &str| -> Vec<&str> {
+        let all = lines.iter().filter_map(|l| l.split_once(": "));
+        all.filter(|(n, _)| *n == name).map(|(_, v)| v).collect()
+    };
+    assert_eq!(of("host"), ["app.internal:8080"]);
+    assert_eq!(of("x-forwarded-host"), ["site.test"]);
+    assert_eq!(of("x-tag"), ["one", "two"]);
+    assert_eq!(of("x-one"), ["set", "added"]);
+    let kinds: Vec<_> = headers.get_all("content-type").iter().collect();
+    assert_eq!(kinds, ["text/x", "text/y"]);
+    assert_eq!(headers["vary"], "x-a");
+    // Over HTTP/2 too.
+    let backend = h2c_backend().await;
+    let mut h2 = serde_json::to_value(doc(
+        json!({"type": "forward", "upstream": "u"}),
+        json!({"request_headers": {"Host": "app.internal:8080"}}),
+    ))
+    .expect("document");
+    h2["upstreams"][0]["protocol"] = json!("h2c");
+    h2["upstreams"][0]["targets"][0]["address"] = json!(backend.to_string());
+    gw.apply(config(h2)).await.expect("apply");
+    let (_, body, _) = h2_request(addr, "site.test", "/x").await;
+    assert!(
+        body.contains("authority=app.internal:8080 host=- "),
+        "{body}"
+    );
+    // Every action's answers have them once.
+    for action in [
+        json!({"type": "respond", "status": 200}),
+        json!({"type": "respond", "status": 200, "body": "x"}),
+        json!({"type": "redirect", "to": "https://a.test/"}),
+    ] {
+        gw.apply(doc(action, rules.clone())).await.expect("apply");
+        let (_, _, headers) = client.get("site.test", "/").await;
+        assert_eq!(headers.get_all("vary").iter().count(), 1);
+        assert_eq!(headers.get_all("content-type").iter().count(), 2);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn respond_routes_answer_without_an_upstream_after_their_middlewares() {
     let gw = Gateway::new(None);
@@ -237,12 +434,35 @@ async fn respond_routes_answer_without_an_upstream_after_their_middlewares() {
              "action": {"type": "respond", "status": 503}},
             {"id": "moved", "tenant": "t", "listeners": ["web"], "hosts": ["old.test"],
              "middlewares": {"redirect": {"to": "https://new.test"}},
+             "action": {"type": "respond", "status": 500}},
+            {"id": "path", "tenant": "t", "listeners": ["web"], "hosts": ["*"], "path_prefix": "/old",
+             "middlewares": {"redirect": {"to": "https://{host}:8443", "status": 308,
+                 "path": {"type": "replace_prefix", "with": "/new"}}},
              "action": {"type": "respond", "status": 500}}
         ]
     })))
     .await
     .expect("apply");
     let client = HttpClient::new(gw.listener_addr("web").await.expect("addr"));
+    // To the host asked for, without its port, on another path.
+    for (host, uri, want) in [
+        (
+            "Any.Test:80",
+            "/old/a%20b?c=d",
+            "https://any.test:8443/new/a%20b?c=d",
+        ),
+        ("[::1]", "/old", "https://[::1]:8443/new"),
+        (
+            "any.test",
+            "/old//evil.test",
+            "https://any.test:8443/new//evil.test",
+        ),
+    ] {
+        let (code, _, headers) = client.get(host, uri).await;
+        assert_eq!(code, StatusCode::PERMANENT_REDIRECT, "{host}");
+        let to = headers.get("location").and_then(|v| v.to_str().ok());
+        assert_eq!(to, Some(want));
+    }
     let (code, body, _) = client.get("down.test", "/x").await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, "503 Service Unavailable\n");
@@ -253,6 +473,71 @@ async fn respond_routes_answer_without_an_upstream_after_their_middlewares() {
         headers.get("location").and_then(|v| v.to_str().ok()),
         Some("https://new.test/a?b=1")
     );
+}
+
+/// A header's value as an expression: any of its lines, as sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn header_expressions_take_the_requests_they_match() {
+    let gw = Gateway::new(None);
+    let answer = |id: &str, headers: serde_json::Value, status: u16| {
+        json!({"id": id, "tenant": "t", "listeners": ["web"], "hosts": ["x.test"],
+            "headers": headers, "action": {"type": "respond", "status": status}})
+    };
+    let doc = |routes: Vec<serde_json::Value>| {
+        config(json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+            "routes": routes
+        }))
+    };
+    let mut routes = vec![
+        answer("all", json!([]), 200),
+        answer(
+            "bots",
+            json!([{"name": "User-Agent", "regex": "(?i)bot|crawl"}]),
+            403,
+        ),
+        answer(
+            "v2",
+            json!([{"name": "X-Version", "regex": "^2(\\.[0-9]+)?$"}]),
+            202,
+        ),
+        answer("v2-0", json!([{"name": "X-Version", "value": "2.0"}]), 201),
+    ];
+    gw.apply(doc(routes.clone())).await.expect("apply");
+    let client = HttpClient::new(gw.listener_addr("web").await.expect("addr"));
+    let long = format!("{}bot", "x".repeat(9_000));
+    let sent: [(&[(&str, &str)], u16); 10] = [
+        (&[], 200),
+        (&[("user-agent", "Mozilla/5.0")], 200),
+        (&[("user-agent", "GoogleBot/2.1")], 403),
+        (&[("x-version", "2.17")], 202),
+        (&[("x-version", "2.0")], 201),
+        (&[("x-version", "2.x")], 200),
+        (&[("x-version", "12")], 200),
+        // Any line of the header.
+        (&[("x-version", "1"), ("x-version", "2.1")], 202),
+        // Longer than what an expression is asked about.
+        (&[("user-agent", &long)], 200),
+        (&[("x-other", "bot")], 200),
+    ];
+    for (headers, want) in sent {
+        let (code, _, _) = client
+            .send("x.test", http::Method::GET, "/", Bytes::new(), headers)
+            .await;
+        let shown: String = format!("{headers:?}").chars().take(80).collect();
+        assert_eq!(code.as_u16(), want, "{shown}");
+    }
+    // One that cannot be used changes nothing.
+    for bad in ["(", "(?=x)", "(a{500}){500}", ""] {
+        routes[1]["headers"][0]["regex"] = json!(bad);
+        assert!(gw.apply(doc(routes.clone())).await.is_err(), "{bad}");
+    }
+    let bot = [("user-agent", "bot")];
+    let (code, _, _) = client
+        .send("x.test", http::Method::GET, "/", Bytes::new(), &bot)
+        .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
 }
 
 /// A route with methods takes only those, before the route without; a
@@ -306,4 +591,45 @@ async fn method_conditions_pick_the_route() {
             None => assert_eq!(code, StatusCode::NOT_FOUND, "{method} {path}: {body}"),
         }
     }
+}
+
+/// New expressions take long to build: whatever else the only thread of a
+/// small server has to do goes on meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn building_expressions_keeps_nobody_waiting() {
+    let gw = Gateway::new(None);
+    let routes: Vec<_> = (0..40)
+        .map(|i| {
+            serde_json::json!({"id": format!("r{i}"), "tenant": "t", "listeners": ["web"],
+                "hosts": [format!("h{i}.test")], "path_regex": format!("^/{i}a?{{200}}$"),
+                "action": {"type": "respond", "status": 200}})
+        })
+        .collect();
+    let cfg = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "routes": routes
+    }))
+    .expect("parses");
+    let mut applied = tokio::spawn(async move { gw.apply(cfg).await });
+    let began = std::time::Instant::now();
+    let (mut turns, mut longest) = (0, std::time::Duration::ZERO);
+    let done = tokio::spawn(async move {
+        loop {
+            let turn = std::time::Instant::now();
+            tokio::select! {
+                done = &mut applied => break (done, turns, longest),
+                () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+            }
+            turns += 1;
+            longest = longest.max(turn.elapsed());
+        }
+    });
+    let (done, turns, longest) = done.await.expect("task");
+    done.expect("task").expect("applied");
+    let took = began.elapsed();
+    assert!(
+        turns > 5 && longest < took / 2,
+        "{turns} turns in {took:?}, the longest {longest:?}"
+    );
 }

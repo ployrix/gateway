@@ -140,11 +140,11 @@ Panelde her kişinin bir **rolü** olan bir hesabı vardır:
 | Rol | Kısaca |
 |---|---|
 | Viewer (izleyici) | Okur. |
-| Operator | Okur; rotaları, upstream'leri, middleware'leri ve sertifikaları değiştirir. |
+| Operator | Okur; rotaları, upstream'leri, middleware'leri ve sertifikaları değiştirir; canlı istekleri izler. |
 | Administrator | Ayrıca hesapları ve ayarları yönetir, denetim kaydını okur. |
 | Owner (sahip) | Yedekler dahil her şey. |
 
-**API belirteci**, bir betiğin bir hesap adına çalışmasını sağlar. **Kapsam** (scope), belirteçteki tek bir izindir: `read`, `config_write`, `certificates`, `users`, `settings`, `backups` veya `audit`. Belirteç yalnızca verdiğiniz kapsamları alır. Bkz. [Yönetim paneli](/tr/manage/admin-panel/) ve [CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/).
+**API belirteci**, bir betiğin bir hesap adına çalışmasını sağlar. **Kapsam** (scope), belirteçteki tek bir izindir: `read`, `config_write`, `certificates`, `users`, `settings`, `backups`, `audit` veya `requests`. Belirteç yalnızca verdiğiniz kapsamları alır. Bkz. [Yönetim paneli](/tr/manage/admin-panel/) ve [CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/).
 
 ## Yapılandırma sürümleri ve son geçerli yapılandırma
 

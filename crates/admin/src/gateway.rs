@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Most bytes of an answer; [`GatewayApi::at_most`] sets another limit.
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
 /// Where the gateway's admin API listens.
@@ -65,6 +66,8 @@ pub struct GatewayApi {
     )>,
     /// The WAF this process manages, loaded around every apply.
     waf: Option<std::sync::Arc<crate::waf::WafControl>>,
+    /// Most bytes of an answer that are read.
+    max_answer: usize,
 }
 
 impl std::fmt::Debug for GatewayApi {
@@ -81,12 +84,33 @@ pub struct Answer {
 }
 
 impl Answer {
+    /// The whole answer as a tree, which can take ninety times the bytes it
+    /// has: for this installation's own gateway. What another machine
+    /// answers is read with [`Self::read`].
     pub fn json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).unwrap_or(serde_json::Value::Null)
+    }
+    /// The parts of the answer `T` has; the rest is skipped, not kept.
+    pub fn read<'a, T: serde::Deserialize<'a>>(&'a self) -> Option<T> {
+        serde_json::from_slice(&self.body).ok()
+    }
+    /// The answer's `error`, fit to be shown.
+    pub fn error(&self) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Refused {
+            error: String,
+        }
+        self.read::<Refused>().map(|r| line(&r.error))
     }
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+}
+
+/// Text another machine sent, as a line to show: without control characters
+/// and at most 300 long.
+pub fn line(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
 /// `host:port` or `[v6]:port`; the host is a DNS name or an IP address.
@@ -120,7 +144,89 @@ impl From<SocketAddr> for Endpoint {
 /// A request body: bytes in memory or a file streamed from disk.
 type ReqBody = BoxBody<Bytes, std::io::Error>;
 
-async fn handshake<S>(stream: S) -> Result<hyper::client::conn::http1::SendRequest<ReqBody>, String>
+type Sender = hyper::client::conn::http1::SendRequest<ReqBody>;
+
+/// An open connection to a gateway's admin API; of no use after an error.
+pub struct Line {
+    auth: http::HeaderValue,
+    send: Sender,
+    max_answer: usize,
+}
+
+impl std::fmt::Debug for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Line").finish_non_exhaustive()
+    }
+}
+
+impl Line {
+    /// `POST`s a JSON document.
+    pub async fn post(&mut self, path: &str, body: Vec<u8>) -> Result<Answer, String> {
+        self.send
+            .ready()
+            .await
+            .map_err(|e| format!("gateway admin API: {e}"))?;
+        let body = Full::new(Bytes::from(body))
+            .map_err(|never| match never {})
+            .boxed();
+        request(
+            &mut self.send,
+            self.auth.clone(),
+            Method::POST,
+            path,
+            body,
+            true,
+            &[],
+            self.max_answer,
+        )
+        .await
+    }
+}
+
+fn bearer(token: &str) -> Result<http::HeaderValue, String> {
+    let mut auth = http::HeaderValue::try_from(format!("Bearer {token}"))
+        .map_err(|_| "the gateway token is not a valid header".to_owned())?;
+    auth.set_sensitive(true);
+    Ok(auth)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request(
+    send: &mut Sender,
+    auth: http::HeaderValue,
+    method: Method,
+    path: &str,
+    body: ReqBody,
+    json: bool,
+    headers: &[(&str, String)],
+    max_answer: usize,
+) -> Result<Answer, String> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "localhost")
+        .header(header::AUTHORIZATION, auth);
+    if json {
+        req = req.header(header::CONTENT_TYPE, "application/json");
+    }
+    for (k, v) in headers {
+        req = req.header(*k, v.as_str());
+    }
+    let req = req.body(body).map_err(|e| e.to_string())?;
+    let resp = send
+        .send_request(req)
+        .await
+        .map_err(|e| format!("gateway admin API: {e}"))?;
+    let status = resp.status();
+    let body = Limited::new(resp.into_body(), max_answer)
+        .collect()
+        .await
+        .map_err(|e| format!("gateway admin API: {e}"))?
+        .to_bytes();
+    Ok(Answer { status, body })
+}
+
+async fn handshake<S>(stream: S) -> Result<Sender, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -153,6 +259,7 @@ impl GatewayApi {
             inline_token: None,
             tls: None,
             waf: None,
+            max_answer: MAX_BODY,
         })
     }
 
@@ -173,6 +280,7 @@ impl GatewayApi {
             inline_token: Some(token.into()),
             tls: Some((tls, name)),
             waf: None,
+            max_answer: MAX_BODY,
         })
     }
 
@@ -180,6 +288,13 @@ impl GatewayApi {
     #[must_use]
     pub fn with_waf(mut self, waf: std::sync::Arc<crate::waf::WafControl>) -> Self {
         self.waf = Some(waf);
+        self
+    }
+
+    /// Reads no more than `bytes` of an answer: a longer one is an error.
+    #[must_use]
+    pub fn at_most(mut self, bytes: usize) -> Self {
+        self.max_answer = bytes;
         self
     }
 
@@ -275,6 +390,45 @@ impl GatewayApi {
             .await
     }
 
+    /// A new connection to the admin API.
+    async fn connect(&self) -> Result<Sender, String> {
+        match &self.addr {
+            Endpoint::Tcp(a) => {
+                handshake(
+                    tokio::net::TcpStream::connect(a)
+                        .await
+                        .map_err(|e| format!("gateway admin API {a}: {e}"))?,
+                )
+                .await
+            }
+            Endpoint::Remote(h, port) => {
+                let Some((tls, name)) = &self.tls else {
+                    return Err("internal: a remote node without TLS settings".into());
+                };
+                let tcp = tokio::net::TcpStream::connect((h.as_str(), *port))
+                    .await
+                    .map_err(|e| format!("node admin API {}: {e}", self.addr))?;
+                let _ = tcp.set_nodelay(true);
+                let tls = tokio_rustls::TlsConnector::from(tls.clone())
+                    .connect(name.clone(), tcp)
+                    .await
+                    .map_err(|e| format!("node admin API {}: TLS: {e}", self.addr))?;
+                handshake(tls).await
+            }
+            #[cfg(unix)]
+            Endpoint::Unix(p) => {
+                handshake(
+                    tokio::net::UnixStream::connect(p)
+                        .await
+                        .map_err(|e| format!("gateway admin API {}: {e}", p.display()))?,
+                )
+                .await
+            }
+            #[cfg(not(unix))]
+            Endpoint::Unix(p) => Err(format!("{}: Unix sockets need a Unix system", p.display())),
+        }
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -284,71 +438,11 @@ impl GatewayApi {
         headers: &[(&str, String)],
         timeout: Duration,
     ) -> Result<Answer, String> {
-        let token = self.token().await?;
+        let auth = bearer(&self.token().await?)?;
         let fut = async {
-            let mut send = match &self.addr {
-                Endpoint::Tcp(a) => {
-                    handshake(
-                        tokio::net::TcpStream::connect(a)
-                            .await
-                            .map_err(|e| format!("gateway admin API {a}: {e}"))?,
-                    )
-                    .await?
-                }
-                Endpoint::Remote(h, port) => {
-                    let Some((tls, name)) = &self.tls else {
-                        return Err("internal: a remote node without TLS settings".into());
-                    };
-                    let tcp = tokio::net::TcpStream::connect((h.as_str(), *port))
-                        .await
-                        .map_err(|e| format!("node admin API {}: {e}", self.addr))?;
-                    let _ = tcp.set_nodelay(true);
-                    let tls = tokio_rustls::TlsConnector::from(tls.clone())
-                        .connect(name.clone(), tcp)
-                        .await
-                        .map_err(|e| format!("node admin API {}: TLS: {e}", self.addr))?;
-                    handshake(tls).await?
-                }
-                #[cfg(unix)]
-                Endpoint::Unix(p) => {
-                    handshake(
-                        tokio::net::UnixStream::connect(p)
-                            .await
-                            .map_err(|e| format!("gateway admin API {}: {e}", p.display()))?,
-                    )
-                    .await?
-                }
-                #[cfg(not(unix))]
-                Endpoint::Unix(p) => {
-                    return Err(format!("{}: Unix sockets need a Unix system", p.display()));
-                }
-            };
-            let mut auth = http::HeaderValue::try_from(format!("Bearer {token}"))
-                .map_err(|_| "the gateway token is not a valid header".to_owned())?;
-            auth.set_sensitive(true);
-            let mut req = Request::builder()
-                .method(method.clone())
-                .uri(path)
-                .header(header::HOST, "localhost")
-                .header(header::AUTHORIZATION, auth);
-            if json {
-                req = req.header(header::CONTENT_TYPE, "application/json");
-            }
-            for (k, v) in headers {
-                req = req.header(*k, v.as_str());
-            }
-            let req = req.body(body).map_err(|e| e.to_string())?;
-            let resp = send
-                .send_request(req)
-                .await
-                .map_err(|e| format!("gateway admin API: {e}"))?;
-            let status = resp.status();
-            let body = Limited::new(resp.into_body(), MAX_BODY)
-                .collect()
-                .await
-                .map_err(|e| format!("gateway admin API: {e}"))?
-                .to_bytes();
-            Ok(Answer { status, body })
+            let mut send = self.connect().await?;
+            let most = self.max_answer;
+            request(&mut send, auth, method, path, body, json, headers, most).await
         };
         tokio::time::timeout(timeout, fut).await.map_err(|_| {
             format!(
@@ -357,6 +451,16 @@ impl GatewayApi {
                 timeout.as_secs()
             )
         })?
+    }
+
+    /// A connection to keep, for calls that come one after another. The
+    /// caller limits the time.
+    pub async fn line(&self) -> Result<Line, String> {
+        Ok(Line {
+            auth: bearer(&self.token().await?)?,
+            send: self.connect().await?,
+            max_answer: self.max_answer,
+        })
     }
 
     pub async fn get(&self, path: &str) -> Result<Answer, String> {

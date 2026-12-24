@@ -2,6 +2,117 @@
 
 ## Unreleased
 
+### Alerts
+- The panel tells when something is wrong: the gateway or an application does not answer, a certificate runs out or cannot be issued, a node is away, backups fail, the disk fills up. By mail to every owner as soon as mail is set up, and to Slack, Mattermost, Discord, Telegram or a program of your own (Settings, Alerts). A restart wakes nobody; what lasts is repeated once a day.
+- `alert list` shows them in a terminal.
+
+### Live requests
+- The panel's new page "Live requests" and `traffic requests` in a terminal show requests as they are answered: who asked, which route and target, how long it took, and for a refused one the rule that refused it. Filters by host, path, route, status, client, method and time.
+- Nothing is kept while nobody looks. Query strings, headers and bodies are never shown.
+- Roles from Operator up may watch, and tokens with the new scope `requests`. The audit log says who did.
+
+### Routing
+- `request_headers` can set `Host`, for an application that answers only to its own name. A `+` before a header's name adds a value beside those there: `+Set-Cookie` keeps the application's cookies.
+- The `redirect` middleware can change the path (`path`) and stay on the host asked for (`https://{host}:8443`).
+- An import from NGINX gives a location with `proxy_set_header`, `add_header` or `proxy_hide_header` lines of its own only those, as NGINX does. It added them to the server's before, so an application could be sent a header meant for another one (a password in `Authorization`). `include proxy_params` counts as such lines. A nested location asks its application for that one's name, not for its parent's.
+- `proxy_hide_header` is taken over.
+- `Content-Security-Policy` and `Cache-Control` from an imported configuration are sent beside the application's own, as NGINX and Caddy do; they took its place before.
+- An import from Traefik answers `403` where rules for request headers come before a `forwardAuth`, until you have looked at it: Traefik's sign-in service sees what they write, the gateway's sees what the visitor sent.
+- `headers` conditions of a route can be regular expressions (`"regex": "(?i)bot"`), in the panel and on Kubernetes (`RegularExpression`).
+- Imports from NGINX and Caddy keep all values of a header (two `Content-Security-Policy` lines hold together). A request header whose value the import cannot know (`proxy_set_header X-User $remote_user`) is removed and reported; a visitor could have sent it to the application before.
+- The cache takes the shortest lifetime when an answer has several (the application's and a header rule's).
+- An import with an answer the gateway does not give by itself (Caddy's `header Location /login` with `respond 302`, a redirect with `303`) is no longer refused as a whole: that path answers `403` or `503` and is reported.
+- Imports take over a fixed `Host` for the application (NGINX, Caddy, Traefik's `passHostHeader: false`, which was left out without a word), headers that are removed or added, and the header rules inside Caddy's `reverse_proxy`. A `Set-Cookie` or `Link` of the configuration no longer takes the place of the application's.
+- `path_regex` on a route: a regular expression the path must match, with the panel, the Docker label `path_regex` and Kubernetes (`RegularExpression` paths of HTTPRoute and GRPCRoute, which must match the whole path). Matching takes time in proportion to the path, whatever the expression.
+- An NGINX location that restricts access and has nothing the gateway can do answers 403. It was left out before, and a broader route served its paths.
+- An import from NGINX closes (403) the block of a directive it does not know: it may be a sign-in module, and such a site was open after the import. The report names each; what restricts nothing can be taken out of the text. Caddy's `forward_auth` answers 403 until you add it by hand; it was left out before. More of what the sources refuse is kept: a name's own server beside a wildcard's, Caddy's path patterns with `*` anywhere and in any letter case, its sign-ins inside a `route` block, Traefik's `PathPrefix(/admin)` for `/administrator`, address lists about an address in a header, and of several servers for one name the one visitors reach.
+- An import from Caddy answers 404 where a `handle` block matches and nothing in it answers. A broader route served those paths before. What follows a block in the same list keeps the sign-in before it, only the first matching route of a `group` counts, and a name whose own site answers nothing does not get the wildcard's.
+- An import from NGINX follows the order of nested locations and of `/x` beside `/x/`, answers 404 or 503 for a location it can do nothing with, and leaves out `.example.com` where NGINX ignores it.
+- Imports take over paths with letters outside ASCII, spaces or a leading dot (`/ürün`, `/.`). The plan could not be applied before; nor could that of a Traefik router with both `basicAuth` and `forwardAuth`, which answers 403 now, as one with two different `basicAuth` does (either password was enough before).
+- NGINX imports: a redirect to a sign-in page that could not be converted (`return 302 /login`, `rewrite ^/admin/ /login redirect`), or a `rewrite` to a location that refuses clients, was dropped, and an application behind it was served. These paths answer 403 now, permanent redirects 503. `rewrite` lines that send every path to HTTPS or to another origin are converted.
+- Imports count the memory that long headers and address lists take on many routes, and refuse a configuration that would need too much.
+- NGINX imports: a refused prefix (`location /xmlrpc.php { deny all; }`) refuses the names that begin with it and no longer closes the whole site. Beside routes of your own, only the imported routes that would serve such paths answer 403 until you add the rule.
+- The imports are compared with the real NGINX, Traefik and Caddy on thousands of random configurations.
+- Operators can save routes with a fixed new path (`rewrite` with `replace`) in the panel. It took the path for one on the server and asked for an owner.
+- An import from Traefik takes over `PathRegexp`, one from NGINX `location ~` and `~*`; hosts that have them keep the order of the source. Before, they were left out, and an NGINX server with a refusing one was closed altogether.
+
+### Blocking networks and bad addresses
+- `asn` on a route allows or blocks whole network operators (a provider, a hosting company) by AS number.
+- `blocklist` at the top level refuses clients on every route: your own addresses and networks, and lists by file or `https://` address, kept fresh by the gateway. The Spamhaus DROP list of criminal networks is one switch in the panel (Settings, Blocked visitors). It is off until you turn it on, because it is a daily download from a third party.
+- The panel's monthly DB-IP update now also fetches the network (ASN) database, about 9 MB.
+
+### Several gateways
+- Rate limits and quotas count over the primary gateway and all its nodes together, without a setting. Before, each counted alone, so three gateways let three times the limit through. If you lowered your limits to make up for that, raise them again.
+- The panel keeps the counts together, about once a second. A request never waits for it, and a gateway without the panel counts alone. Nodes of an older version do too; the Nodes list says so.
+
+### Browser login (OpenID Connect)
+- A provider that says `access_denied` or `unauthorized_client` ends the session as `invalid_grant` does. A wrong secret of the gateway's own (`invalid_client`, or status 401) ends sessions after 15 minutes.
+- Sessions are confirmed at the provider while they last: when it gave a refresh token, the gateway uses it as the access token runs out, so a user disabled there loses access within that time (an hour at most) instead of at the end of the session.
+- A logout goes on to the provider's own logout page. Before, only the session here ended and the next visit logged the same user in again without asking. When `post_logout_path` is set, register `https://<host><post_logout_path>` at the provider, or turn this off with `provider_logout: false`. A logout sent by a script (`fetch`) still ends only the session here.
+- `groups` on a route lets in only users of these groups; `groups_header` tells the application the user's groups. `groups_claim` on the client says where the ID token names them (`realm_access.roles` for Keycloak roles).
+- ID tokens up to 32 KiB are read (8 KiB before): users in many groups could not log in.
+- The manual said `cookie_key_file` keeps sessions over a restart. It does not: it lets a login that has begun finish.
+
+### Sign-in with LDAP
+- `ldap` on a route lets visitors in with the name and password of your own directory. It is tested with OpenLDAP; the manual has the settings for Active Directory, which has not been tried yet. Groups can decide who passes, and the application gets the name, the e-mail address and the groups in headers. In the panel: API Gateway, Identity providers, LDAP directories.
+- Passwords go to the directory over LDAPS or StartTLS; the certificate is always checked. Ten wrong ones in five minutes lock an address out for fifteen, without a setting.
+- `login_guard` no longer needs a path on routes with `basic_auth`.
+- `groups_header` of a browser login was left out when the groups took more than 256 characters.
+
+### New connections
+- On Linux every connection worker has its own listening socket, so a new connection is served by the thread it arrives at. Threads are woken 60 % less often per new connection; NGINX is about level (`bench/PERFORMANCE_PROGRESS.md`, exp-41).
+- A listener that cannot accept (no file descriptors left) says so in the log every five seconds, not at every try.
+
+### Security
+- **Client address behind a proxy.** When a trusted proxy added its line to an `X-Forwarded-For` that had a byte outside ASCII in it, the whole header was left out and the visitor passed as the proxy: address lists and limits looked at the wrong address. The header is read from the right now, as far as it is needed. beta.1 has this too.
+- **PHP paths.** `/index.php/private/x` could be served by the route for `/` although the one for `/private` asks for a password, depending on which path was closer. It now needs a route that has the rules of all the paths it can mean, and those of the script itself, else the answer is 404. beta.1 has this too. If a site needs such addresses, give both routes the same rules.
+- **PHP paths in a folder.** The same holds for `/blog/index.php/private/x` when the folder belongs to the application of `/`.
+- **File names in messages.** Accounts that are not owners no longer see where files are on the server (or where Docker is reached) in the errors of providers, also when a name has spaces in it.
+- **Encoded paths.** A route for `/@admin` did not take `/%40admin`, which then went to the next broader route. Routes are matched with percent-encoding read; the application still gets the path as it was sent.
+- **Password guessing.** Guesses sent at once, given up before the answer, or mixed with logins to an account of one's own got around `login_guard`. Each is counted before it is checked now, a right password clears only its own user name's failures, and all routes of an LDAP directory share one count and the strictest of their numbers. The same wrong password sent again, as a phone does, counts once.
+- **Panel: values written by position.** A configuration could name a part by position (`"targets": [["127.0.0.1:9901"]]`, `"action": ["static", "/etc"]`) instead of by name. The gateway read it, the panel's rules for non-owners did not see it: an operator could publish a service of the server itself, such as the gateway's own admin address, or a system folder. The panel refuses that form now, from everybody, and says where it is. A configuration that already holds such a value keeps running; the panel names it in its log at the start. Also in 0.1.0-beta.1: until you update, give the operator role and `config_write` tokens only to people you would make an owner.
+- **Panel: who answers at its address.** An operator could add a listener for one address of the panel's port, or move the panel's own, and have an application of theirs answer the panel's visitors under its name and certificate, a sign-in page included. Whoever is not an owner can no longer change the listeners the panel is reached at or add one on their ports, on the panel's own port or on that of the gateway's admin address, change the certificates for its host name, and the gateway itself never gives the panel's host name to a route for every host (`*`) of anybody else, on any port, since browsers send a cookie to all ports of a host: such a visitor gets 404. Routes for every host stay allowed. Update further nodes too. beta.1 has this too: until you update, give the Operator role and `config_write` tokens only to people you trust like an owner.
+- **Further nodes.** A node that was taken over could make the panel use gigabytes of memory with its answers, have a site's files sent to it over and over, and keep everybody's changes waiting while it took them. What a node answers is limited and read only in part now, each file is sent once, and a node may take 30 seconds of a rollout; site releases that need longer are sent in the background, and the nodes after it do not wait for them. Changes of the configuration no longer wait while nodes are only looked at, and a node that takes long or forgets what it was given is asked less often.
+- **Nodes that fail or are slow** no longer keep the others waiting: a node that fails does not end the round that repairs the rest, whoever took time last comes last, and a rollout starts no further node after 40 seconds.
+- **Panel on a port of its own.** Browsers send a panel's cookie to every port of its host name. An operator could add a route for that name (`https://admin.example.com:9443` beside a site at `admin.example.com`) and be sent the session of whoever visits both. Only an owner may add, change or take away such routes and their listeners now, unless a route of the panel's own names the host: then the gateway keeps the name itself. Security, Posture says when a name is shared (`PNL-005`). beta.1 has this too.
+- **Site uploads.** A small packed archive could keep the panel busy for a long time with headers alone, or make folders without a limit. Everything in an archive counts now, an upload stops before the disk is full (`507`), and names with control characters are refused at once instead of by the nodes later.
+- **Deleting a site or a release** that was interrupted (a crash, a power cut) left an incomplete release that could be served later. It is put out of the way in one step now, and the rest is removed when the panel starts.
+- **Deleting a site release** was allowed when the gateway could not say what it serves, and could meet a rollback that starts to serve it. It waits for changes under way now and is refused while that cannot be found out.
+- **What a Viewer sees.** The visitor's address and the page in the list of WAF events are for accounts that may watch requests, folders and the admin API's address in Diagnostics and where the admin APIs of gateways on this server are for owners, pending node invites for accounts that may invite, and the folder of the country database for accounts that may change settings. The same goes for the files and sockets named in errors of nodes, of the web application firewall and of the live traffic view. The address of a gateway's admin API is left out of alerts, errors, the history of versions and, but for owners, the audit log, a refused change names no secret file, and the path in an AI provider's `base_url` is shown to owners alone, also in `/config`.
+- **Slow expressions.** Some regular expressions with a small table took seconds to prepare. The time counts now as well as the size, for a document as a whole and on Kubernetes for each namespace, and an expression many routes have is prepared once. New connections are answered meanwhile, also on a server with one core.
+- **Large configurations.** What an account that is not an owner may change was checked by comparing every route with every other: a document of the largest size allowed kept everybody's changes waiting for minutes. The time grows with the document now, not with its square, and requests are answered meanwhile.
+- **Checking a configuration.** A small document whose routes name many hosts and many listeners could fill the memory of the panel or the gateway while it was checked, also when sent by an account that may only read. The hosts of all routes, counted once for each listener they are on, are at most 1,000,000 now (a stored document with more is refused after the update too), a document over a limit is refused before the rest is looked at, and at most 1,000 problems are listed. On Kubernetes one namespace gets half of that for its hosts, so it cannot take the room of others.
+- **Mail.** A mail server that answers without end, or a byte at a time, could hold up alerts for ever. A message has a minute now, all of them two, and the webhook goes first.
+- **`--json` in a terminal.** Names from elsewhere could hold characters that some terminals take as commands. They are written as escapes, also in `config export` and `config diff`.
+- **Panel: names are compared as the gateway reads them.** A host written with a space (`" *"`) or a listener name that ends in a dot was not recognized by the rules for people who are not owners.
+- **Kubernetes: routes without host names.** The host names of a namespace are kept from other namespaces' routes for every host by the gateway itself (new setting `exclusive_hosts`), no longer by extra routes for each port. A name whose route cannot be served for the moment is kept as well; before, its visitors went to such a route. A shared route that sends everybody to HTTPS works for all namespaces now, where it answered 404 for their names.
+- **Kubernetes: the cost of expressions.** One namespace could hold up everybody's changes for seconds with regular expressions that are refused in the end. What is built for a namespace is limited now, and sizes are remembered. The same document check in the panel stops after eight refused expressions.
+- **Panel: DNS servers.** The servers a `propagation_check` asks, and the firewall's address while the panel is behind it, are an owner's to change.
+- **The panel's name.** Only an owner may have a route ask its application for one of the panel's host names (`Host` in `request_headers`): the application may be this gateway.
+- Every list in a configuration has an upper bound, and a test holds each new one to it. Four had none: the listeners of a route and of a TCP route (64), the methods of `retry` and `mirror` (9).
+- All file paths in a configuration are checked the same way: absolute, at most 1024 bytes, no zero byte.
+- Secrets read from files are wiped from memory when they are no longer used. What the gateway remembers of a good basic-auth password is keyed with a random value.
+- Browser login: each use of `cookie_key_file` has its own derived key, and each login cookie one of its own. A login that is under way while you update has to be started again.
+- Installer: a certificate file named in the answers must hold a certificate and no private key, because everybody can read its copy. `upgrade`, `repair` and `uninstall` without root stop before they begin. System programs are looked up in `/usr/sbin` and `/usr/bin` first.
+- systemd: the panel's unit and the root helper's hide other processes; the unit that renews a node's certificate keeps two of root's powers instead of all.
+- A node's renewed key belongs to the account that owns its folder. Renewed by root for a gateway with its own account, it could not be read, and the admin API of that node stopped answering when the old certificate ran out.
+- `scripts/release.sh` signs only with the public key said (`--expect-public-key`).
+- New fuzz targets: HTTP/3, path expressions, block lists and what an LDAP directory answers.
+
+### Kubernetes
+- HTTPS to applications with BackendTLSPolicy (`v1`, `v1alpha3`): the certificate is always checked, and a Service whose policy cannot be followed is not reached at all. The controller needs the new permissions of the manifest (`backendtlspolicies`, `configmaps`); without them it goes on as before, says so in the log and in a condition of each Gateway, and looks again every five minutes.
+- A Gateway that asks for client certificates (`spec.tls.frontend`, `tls.frontendValidation`) or names one for the gateway itself (`spec.tls.backend`) is refused. It was accepted before and the setting ignored.
+- One namespace can use an eighth of the memory for path expressions and a quarter of the gateway's routes and upstreams, so it cannot keep the others' routes out.
+- TLSRoutes of different namespaces that share a server name, and a certificate for too many names, no longer stop the whole configuration: only what does not fit is left out, with the reason in its status.
+- A listener whose certificate is not valid for its host name, or whose port something else has, is refused on its own. With many of them in one namespace, or a taken port, no change of any namespace was applied before.
+- One namespace may use 8 MiB for certificates, a quarter of what the gateway takes. Before, it could use all of it and the HTTPS listeners of others stopped being served.
+- What is served stays: an older Gateway or route changed later took ports, host names and certificates from newer ones that were served. What was served stays with its owner also while it is broken for a time. That holds for whole TCP and TLS ports and for matches without a host name too. Visitors of a route see the certificate of the listener they arrive at. A listener elsewhere, with a closer name, could show them its own.
+- Long names got an id that two different objects could be made to share. The whole configuration was refused then, and no change of any namespace was applied.
+- `RequestRedirect` without a scheme keeps that of the request, and the listener's port. It went to `https` before; beta.1 has this too. Redirects can change the path or only the port, and answer 307 or 308.
+- `add` of the header filters adds to the values there, it replaced them; `URLRewrite` can set the host name.
+- A listener with `tls.options` is refused. They were ignored, also where they ask for client certificates.
+- HTTPRoute: the filters `CORS` and `RequestMirror`, and `timeouts` and `retry` of a rule. A route that used `CORS`, `RequestMirror` or `timeouts` was refused before; `retry` was ignored.
+
 ## 0.1.0-beta.2
 Access control and routing: forward auth, client certificates, CORS, IP deny lists, sticky sessions and routing by query parameter. A configuration of beta.1 works as it is.
 

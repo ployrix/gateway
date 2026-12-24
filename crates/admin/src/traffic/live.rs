@@ -283,7 +283,9 @@ async fn read(gateway: &GatewayApi) -> Result<Vec<RouteTraffic>, String> {
     let answer = tokio::time::timeout(READ_TIMEOUT, gateway.get("/metrics"))
         .await
         .map_err(|_| format!("the gateway did not answer in {} s", READ_TIMEOUT.as_secs()))?
-        .map_err(|e| format!("the gateway is unreachable: {e}"))?;
+        // One text for every reader of the stream; owners find where its
+        // admin API is in the gateway's status.
+        .map_err(|e| format!("the gateway is unreachable: {}", crate::web::hide_paths(&e)))?;
     if !answer.status.is_success() {
         return Err(format!("the gateway answered {}", answer.status));
     }

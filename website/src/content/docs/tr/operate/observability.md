@@ -64,6 +64,32 @@ Bu durumda, `RUST_LOG` açmadıkça süreç günlüğündeki istek satırları k
 
 Klasör var olmalı ve gateway'in hesabı tarafından yazılabilmelidir. Dosyayı her zamanki aracınızla döndürün (rotate) ve ardından gateway'in silinmiş bir dosyaya değil yeni dosyaya yazdığını kontrol edin. Sorgu dizesi günlüğe yazılmaz; böylece adreslerdeki belirteçler günlüğün dışında kalır. Bir araç sorguya ihtiyaç duyuyorsa, örneğin saldırı aramak için, `--access-log-query` ekleyin ve dosyayı gizli bilgi gibi koruyun.
 
+## Canlı istek izleme
+
+Biri "hata alıyorum" dediğinde, isteğine olduğu anda bakın. Panelde **Live requests** sayfasını açın ya da terminalde şunu çalıştırın:
+
+```bash
+sudo ployrix-gateway traffic requests --host shop.example.com
+```
+
+Her satır saati, durum kodunu, uygulamanın cevaba başlamasının ne kadar sürdüğünü, ziyaretçinin adresini, isteği ve rotayı gösterir. Gateway'in reddettiği bir istekte hangi kuralın reddettiği de yazar, örneğin `over the route's rate limit` (rotanın hız limiti aşıldı) ya da `on the route's deny list` (rotanın engelleme listesinde).
+
+| Yalnızca şunları göster | Seçenek |
+|---|---|
+| Gateway'in reddettiği ya da iletemediği istekler | `--refused` |
+| Tek bir durum kodu ya da bir sınıf | `--status 404`, `--status 5xx` |
+| Yavaş cevaplar | `--slow 500` (milisaniye) |
+| Tek bir ziyaretçi ya da bir ağ | `--client 203.0.113.7`, `--client 203.0.113.0/24` |
+| Tek bir rota ya da rotasız istekler | `--route shop`, `--unmatched` |
+| Yolun bir parçası | `--path /api/` |
+| Bu panele bağlı başka bir gateway | `--node eu-2` |
+
+Ctrl-C ile durdurun.
+
+- Şu andan sonraki istekleri görürsünüz, öncekileri değil. Onlar için erişim günlüğünü kullanın.
+- Kimse bakmıyorken gateway hiçbir şey tutmaz; sorgu dizesini, başlıkları ve gövdeleri hiçbir zaman göstermez.
+- Listede ziyaretçilerin adresleri vardır. Operator ya da daha yüksek bir rol veya `requests` kapsamlı bir belirteç gerekir; kimin izlediği denetim kaydına yazılır.
+
 ## Durum
 
 Yönetim API'sindeki `GET /status` ya da `ployrix-gateway status`, neyin canlı olduğunu gösterir. Düğüme `--node-id` ile bir ad verin.
@@ -107,7 +133,7 @@ gateway_requests_total{listener="web",route="site",code="5xx"} 1
 gateway_request_duration_seconds_bucket{le="0.0005",listener="web",route="none"} 0
 ```
 
-Temel metrikler `gateway_requests` (listener, rota ve durum sınıfına göre), `gateway_request_duration_seconds` (bir histogram), `gateway_upstream_errors`, `gateway_upstream_target_healthy`, `gateway_connections_active`, `gateway_config_reloads`, `gateway_config_generation` ve bellek göstergeleridir. Bir özellik kullanıldığında (ACME, WAF, önbellek, ülkeler) daha fazlası görünür. Etiket değerleri istek verisinden değil yalnızca yapılandırmanızdan gelir; bu yüzden bir saldırgan seri sayısını artıramaz. `route="none"`, hiçbir rotaya uymayan istekleri sayar.
+Temel metrikler `gateway_requests` (listener, rota ve durum sınıfına göre), `gateway_request_duration_seconds` (bir histogram), `gateway_upstream_errors`, `gateway_upstream_target_healthy`, `gateway_connections_active`, `gateway_config_reloads`, `gateway_config_generation` ve bellek göstergeleridir. Bir özellik kullanıldığında (ACME, WAF, önbellek, ülkeler, ağlar, engelleme listesi) daha fazlası görünür. Etiket değerleri istek verisinden değil yalnızca yapılandırmanızdan gelir; bu yüzden bir saldırgan seri sayısını artıramaz. `route="none"`, hiçbir rotaya uymayan istekleri sayar.
 
 Alarm kurmaya değer sayaçlar:
 

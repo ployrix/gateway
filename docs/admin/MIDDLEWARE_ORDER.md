@@ -9,9 +9,9 @@ is what the gateway runs.
 | # | Phase | What runs | Can be reordered |
 |---|---|---|---|
 | 1 | Connection | header and body limits, `X-Forwarded-*` from `trusted_proxies` only, memory shedding | no |
-| 2 | Access | `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit` (by address), `login_guard`, `redirect` | **yes** (`order`) |
+| 2 | Access | `ip_denylist`, `ip_allowlist`, `countries`, `asn`, `rate_limit` (by address), `login_guard`, `redirect` | **yes** (`order`) |
 | | | CORS preflights of a route with `cors` are answered here, after these checks; a `redirect` is skipped for them | no |
-| 3 | Authentication | `client_certificate`, then `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`; or `forward_auth` alone | no |
+| 3 | Authentication | `client_certificate`, then `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`, `ldap`; or `forward_auth` alone | no |
 | 4 | Authorization | scopes of the caller, `rate_limit` by consumer or key, `quota` | no |
 | 5 | Limits | the route's and the tenant's in-flight limits (`limits`) | no |
 | 6 | Cache | response cache lookup (`cache`) | no |
@@ -40,8 +40,8 @@ WAF and the cache keep a fixed place:
   it counts after authentication and cannot be ordered among the access
   checks.
 
-`order` accepts only `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`,
-`login_guard` and `redirect`; anything else (`basic_auth`, `waf`, `cache`,
+`order` accepts only `ip_denylist`, `ip_allowlist`, `countries`, `asn`,
+`rate_limit`, `login_guard` and `redirect`; anything else (`basic_auth`, `waf`, `cache`,
 ...) does not parse.
 
 ## `order`
@@ -56,7 +56,7 @@ WAF and the cache keep a fixed place:
 
 Listed checks run first, in the order given; checks that are set but not
 listed follow in the canonical order (`ip_denylist`, `ip_allowlist`, `countries`,
-`rate_limit`, `login_guard`, `redirect`). Every entry must be set on the
+`asn`, `rate_limit`, `login_guard`, `redirect`). Every entry must be set on the
 route and not switched off, and may appear once. The result is
 deterministic: the same document always runs the same order.
 
@@ -70,7 +70,7 @@ A switched-off middleware keeps its settings in the document and does not
 run; remove it from `disabled` to turn it on again. Entries must name a
 middleware the route sets, once each. The route must also be valid as it
 runs: switching off `api_key` while a `quota` stays is refused ("needs
-api_key, jwt, introspection or oidc ... (with the disabled middlewares
+api_key, jwt, introspection, oidc or ldap ... (with the disabled middlewares
 switched off)").
 
 ## Warnings

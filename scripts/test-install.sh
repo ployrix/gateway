@@ -850,10 +850,10 @@ e2e() {
   fi
 
   # The release folder, by the release tooling itself.
-  "$here/scripts/release.sh" --version "$version" --base-url "https://releases.e2e.test/gateway" \
-    --key "$RELEASE_KEY_FILE" --out "$rel/release" --arch "$arch" --bin-dir "$BIN_DIR" --allow-dirty \
-    > "$rel/release.log" 2>&1 || { cat "$rel/release.log" >&2; bad "scripts/release.sh"; }
   pubkey="$(openssl pkey -in "$RELEASE_KEY_FILE" -pubout -outform DER | tail -c 32 | openssl base64 -A)"
+  "$here/scripts/release.sh" --version "$version" --base-url "https://releases.e2e.test/gateway" \
+    --key "$RELEASE_KEY_FILE" --expect-public-key "$pubkey" --out "$rel/release" --arch "$arch" --bin-dir "$BIN_DIR" --allow-dirty \
+    > "$rel/release.log" 2>&1 || { cat "$rel/release.log" >&2; bad "scripts/release.sh"; }
   grep -qxF "RELEASE_KEY=\"$pubkey\"" "$rel/release/install.sh" || bad "the release's install.sh does not carry the key"
   grep -q '"install-script": {' "$rel/release/manifest.json" || bad "the manifest does not list install.sh"
   grep -q '  install.sh$' "$rel/release/SHA256SUMS" || bad "SHA256SUMS does not list install.sh"

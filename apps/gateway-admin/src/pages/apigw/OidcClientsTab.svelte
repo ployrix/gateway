@@ -140,6 +140,7 @@
         <dt>Discovery</dt><dd>{live.discovered ? 'Done' : 'Not yet'}{#if live.provider?.jwks_url}<span class="mono ml-1 break-all text-muted">{live.provider.jwks_url}</span>{/if}</dd>
         <dt>Sessions</dt><dd class="tabular-nums">{live.sessions.toLocaleString('en-US')} active · {live.used_logins.toLocaleString('en-US')} used logins remembered</dd>
         <dt>Logins</dt><dd class="tabular-nums">{live.logins.toLocaleString('en-US')} completed · {live.failed_logins.toLocaleString('en-US')} failed</dd>
+        <dt>Confirmed</dt><dd class="tabular-nums">{live.renewals.toLocaleString('en-US')} times at the provider · {live.ended_by_provider.toLocaleString('en-US')} sessions ended by it</dd>
         {#if live.provider?.last_error}<dt>Last error</dt><dd class="text-bad">{live.provider.last_error}</dd>{/if}
       </dl>
     {/if}
@@ -163,8 +164,8 @@
       <SecretFileField id="oc-secret" label="Client secret file" bind:value={f.client_secret_file} error={err('client_secret_file')} what="client secret" optional placeholder="/srv/ployrix-gateway/secrets/oidc-secret" />
       <p class="-mt-2 text-xs text-muted">Empty: a public client that relies on PKCE alone.</p>
       <SecretFileField id="oc-cookie" label="Cookie key file" bind:value={f.cookie_key_file} error={err('cookie_key_file')} what="cookie key" optional placeholder="/srv/ployrix-gateway/secrets/oidc-cookie-key" />
-      <p class="-mt-2 text-xs text-muted">The file holds 32 to 4096 bytes. Set it so sessions survive a restart and work on every node. Empty: a random key at each start.</p>
-      <Field id="oc-scopes" label="Scopes" error={err('scopes')} hint="One per line; must contain openid (add email to send the e-mail header).">
+      <p class="-mt-2 text-xs text-muted">The file holds 32 to 4096 bytes. Set it so a login that has begun can finish after a restart or on another node. Empty: a random key at each start.</p>
+      <Field id="oc-scopes" label="Scopes" error={err('scopes')} hint="One per line; must contain openid. Add email for the e-mail header, and offline_access where the provider needs it to give a refresh token (Entra ID, Okta, Auth0, Authentik).">
         <textarea id="oc-scopes" class="input mono h-16" bind:value={f.scopes} spellcheck="false" autocapitalize="off" aria-invalid={!!shown.scopes}></textarea>
       </Field>
       <div class="grid gap-3.5 sm:grid-cols-3">
@@ -172,7 +173,11 @@
         <Field id="oc-logout" label="Logout path" error={err('logout_path')} hint="Empty: /_oidc/logout."><input id="oc-logout" class="input mono" bind:value={f.logout_path} placeholder="/_oidc/logout" autocomplete="off" spellcheck="false" aria-invalid={!!shown.logout_path} /></Field>
         <Field id="oc-after" label="After logout" error={err('post_logout_path')} hint="Empty: /."><input id="oc-after" class="input mono" bind:value={f.post_logout_path} placeholder="/" autocomplete="off" spellcheck="false" aria-invalid={!!shown.post_logout_path} /></Field>
       </div>
-      <p class="rounded-lg border border-line bg-sunken px-3 py-2 text-[13px] text-muted">Register <code class="mono text-fg">{callbackUrl('', f)}</code> at the provider for each host of the routes that use this client. Routes with a browser login must listen only on https.</p>
+      <label class="flex items-start gap-2"><input type="checkbox" class="mt-1" bind:checked={f.provider_logout} /> <span>Log out at the provider too, when it offers that. Otherwise the next visit logs the same user in again without asking.</span></label>
+      <Field id="oc-groups" label="Groups claim" error={err('groups_claim')} hint="Where the ID token names the user's groups; dots lead into a claim (realm_access.roles). Empty: groups.">
+        <input id="oc-groups" class="input mono" bind:value={f.groups_claim} placeholder="groups" autocomplete="off" spellcheck="false" aria-invalid={!!shown.groups_claim} />
+      </Field>
+      <p class="rounded-lg border border-line bg-sunken px-3 py-2 text-[13px] text-muted">Register <code class="mono text-fg">{callbackUrl('', f)}</code> at the provider for each host of the routes that use this client{#if f.provider_logout && f.post_logout_path.trim()}, and <code class="mono text-fg">https://&lt;host&gt;{f.post_logout_path.trim()}</code> as the address after a logout{/if}. Routes with a browser login must listen only on https.</p>
       <div class="flex flex-col gap-2">
         <label class="flex items-center gap-2"><input type="checkbox" bind:checked={f.allow_private_addresses} /> Allow private network addresses for the provider's endpoints</label>
         {#if f.allow_private_addresses}<PrivateAddressWarning />{/if}
@@ -181,7 +186,7 @@
         <summary class="cursor-pointer font-medium">Sessions and tokens</summary>
         <div class="mt-3 flex flex-col gap-3.5">
           <div class="grid gap-3.5 sm:grid-cols-2">
-            <Field id="oc-session" label="Session length (seconds)" error={err('session_seconds')} hint="300 to 604800. Empty: 28800 (8 h)."><input id="oc-session" class="input mono" inputmode="numeric" bind:value={f.session_seconds} autocomplete="off" /></Field>
+            <Field id="oc-session" label="Session length (seconds)" error={err('session_seconds')} hint="300 to 604800. Empty: 28800 (8 h). With a refresh token the provider is asked at least every hour whether the user may stay."><input id="oc-session" class="input mono" inputmode="numeric" bind:value={f.session_seconds} autocomplete="off" /></Field>
             <Field id="oc-maxs" label="Sessions at most" error={err('max_sessions')} hint="10 to 100000. When full of live sessions a new login is refused (503). Empty: 10000."><input id="oc-maxs" class="input mono" inputmode="numeric" bind:value={f.max_sessions} autocomplete="off" /></Field>
             <Field id="oc-maxsub" label="Sessions per user at most" error={err('max_sessions_per_subject')} hint="1 to 100; a further login ends that user's oldest session. Empty: 5."><input id="oc-maxsub" class="input mono" inputmode="numeric" bind:value={f.max_sessions_per_subject} autocomplete="off" /></Field>
             <Field id="oc-maxp" label="Used logins remembered at most" error={err('max_pending')} hint="10 to 10000 used logins, each remembered for its 10 minutes so a replayed callback is refused. Empty: 1000."><input id="oc-maxp" class="input mono" inputmode="numeric" bind:value={f.max_pending} autocomplete="off" /></Field>

@@ -594,6 +594,7 @@ impl GatewayConfig {
                         for (n, name) in [
                             (a.introspection_providers.len(), "introspection providers"),
                             (a.oidc_clients.len(), "OIDC clients"),
+                            (a.ldap_directories.len(), "LDAP directories"),
                         ] {
                             if n > 0 {
                                 what.push_str(&format!(", {n} {name}"));
@@ -609,6 +610,7 @@ impl GatewayConfig {
                         (m.jwt.is_some(), "jwt"),
                         (m.introspection.is_some(), "introspection"),
                         (m.oidc.is_some(), "oidc"),
+                        (m.ldap.is_some(), "ldap"),
                         (m.quota.is_some(), "quota"),
                         (
                             m.rate_limit.is_some_and(|r| !r.key.is_ip()),
@@ -791,11 +793,11 @@ impl crate::Route {
     /// (with `body`, if any) to every request that passes its access
     /// rules. Id, tenant, listeners, hosts and every matcher stay, and so
     /// do the middlewares a `respond` route may carry: `ip_allowlist`,
-    /// `countries`, `rate_limit` by address, `login_guard`, `redirect`,
-    /// `basic_auth`, headers, security headers, error pages, `order` and
+    /// `countries`, `asn`, `rate_limit` by address, `login_guard`,
+    /// `redirect`, `basic_auth`, headers, security headers, error pages, `order` and
     /// `disabled`. A client those refused before is refused the same way.
     ///
-    /// API authentication (`api_key`, `jwt`, `introspection`, `oidc`),
+    /// API authentication (`api_key`, `jwt`, `introspection`, `oidc`, `ldap`),
     /// `forward_auth` (its service may be gone too) and
     /// what depends on it (`quota`, a rate limit by consumer or key) go,
     /// as do `cache`, `browser_cache`, `compress`, the firewall policy,
@@ -813,6 +815,7 @@ impl crate::Route {
         m.jwt = None;
         m.introspection = None;
         m.oidc = None;
+        m.ldap = None;
         m.forward_auth = None;
         m.quota = None;
         m.cache = None;

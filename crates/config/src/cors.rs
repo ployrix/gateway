@@ -280,7 +280,8 @@ impl crate::Validator {
             );
         }
         for name in m.response_headers.keys() {
-            if name.to_ascii_lowercase().starts_with("access-control-") {
+            let of = crate::ruled_header(name).to_ascii_lowercase();
+            if of.starts_with("access-control-") {
                 self.err(
                     format!("{p}.response_headers.{name}"),
                     "cors writes the Access-Control headers of this route; set it there",

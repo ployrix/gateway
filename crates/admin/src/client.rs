@@ -834,24 +834,44 @@ pub fn sanitize(s: &str) -> String {
             // isolates (text that displays in another order than it is)
             // and characters without width (text that hides what it holds)
             // become spaces.
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-            {
-                ' '
-            } else {
-                c
-            }
+            if drives_or_hides(c) { ' ' } else { c }
         })
         .take(2000)
         .collect()
+}
+
+fn drives_or_hides(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// `v` in one line of JSON for a terminal ([`json_shown`]).
+pub fn json_line(v: &serde_json::Value) -> String {
+    json_shown(&v.to_string())
+}
+
+/// JSON with the characters [`sanitize`] takes out written as escapes: JSON
+/// itself asks that only of those below a space. The same document.
+pub fn json_shown(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        // Between values; in a text it is an escape already.
+        if c != '\n' && drives_or_hides(c) {
+            // All of them are in the first 65,536.
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1146,6 +1166,29 @@ mod tests {
         symlink("loop-a", d.0.join("loop-b")).unwrap();
         let e = read_secret_file(&d.0.join("loop-a"), "password file").unwrap_err();
         assert!(e.contains("too many"), "{e}");
+    }
+
+    #[test]
+    fn json_for_a_terminal_has_no_control_characters() {
+        let v = serde_json::json!({"p\u{9b}": "/a\u{9b}31m\u{7f}\u{202e}\u{1b}\n\u{feff}é", "n": [1, null]});
+        let line = json_line(&v);
+        assert!(line.contains("\\u009b31m\\u007f\\u202e"), "{line}");
+        assert!(line.contains('é') && !line.chars().any(drives_or_hides));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).expect("json"),
+            v
+        );
+    }
+
+    #[test]
+    fn a_document_for_a_terminal_keeps_its_lines() {
+        let v = serde_json::json!({"body": "a\n\u{202e}b\u{9b}", "n": [1]});
+        let text = serde_json::to_string_pretty(&v).expect("json");
+        let shown = json_shown(&text);
+        assert_eq!(shown.lines().count(), text.lines().count());
+        assert!(!shown.chars().any(|c| c != '\n' && drives_or_hides(c)));
+        let read: serde_json::Value = serde_json::from_str(&shown).expect("json");
+        assert_eq!(read, v);
     }
 
     #[test]

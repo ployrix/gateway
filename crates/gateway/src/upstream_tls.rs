@@ -168,6 +168,20 @@ fn verifier(
                 )
             });
     };
+    private(ca, provider)
+}
+
+/// Whether `pem` can be an upstream's `tls.ca`.
+#[cfg(feature = "kubernetes")]
+pub(crate) fn authority_ok(pem: &str, provider: &Arc<CryptoProvider>) -> bool {
+    !pem.contains("PRIVATE KEY-----") && private(pem, provider).is_ok()
+}
+
+/// Trust in the authorities in `ca` alone.
+fn private(
+    ca: &str,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, (&'static str, String)> {
     let mut roots = RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(ca.as_bytes()) {
         let c = c.map_err(|e| ("ca", e.to_string()))?;

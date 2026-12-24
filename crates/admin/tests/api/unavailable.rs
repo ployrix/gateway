@@ -441,3 +441,118 @@ async fn the_running_document_is_adopted_only_from_one_consistent_answer() {
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(version_count(&env).await, before + 1, "adopted");
 }
+
+/// Why an apply was refused is in the history for everybody who may read
+/// it, but not where this machine keeps things.
+#[actix_web::test]
+async fn the_history_names_no_places_of_this_machine() {
+    use ployrix_gateway_admin::rbac;
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = start().await;
+    let (mut o, _, _) = owner(&env).await;
+    o.me().await;
+    let mut operator = member(&env, "op@example.com", rbac::Role::Operator).await;
+    let mut viewer = member(&env, "viewer@example.com", rbac::Role::Viewer).await;
+    let mut admin = member(&env, "admin@example.com", rbac::Role::Administrator).await;
+    let (_, v) = o.get("/api/v1/config").await;
+    let dir = tmpdir("key-too-short");
+    let key = dir.join("cookie.key");
+    std::fs::write(&key, "short").expect("written");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    let mut d = v["document"].clone();
+    d["api_gateway"] = json!({"oidc_clients": [{"id": "web", "tenant": "t",
+        "issuer": "https://idp.test", "client_id": "gw", "cookie_key_file": key}]});
+    let change = json!({"document": d, "base": v["version"]});
+    let (s, v) = o.put("/api/v1/config", change).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let said = v.to_string();
+    assert!(
+        said.contains("cookie_key_file") && said.contains("needs 32"),
+        "{v}"
+    );
+    assert!(!said.contains("cookie.key"), "{v}");
+
+    let newest = |v: &Value| v["versions"][0]["error"].as_str().expect("why").to_owned();
+    let (_, v) = o.get("/api/v1/config/versions").await;
+    assert!(newest(&v).contains("needs 32"), "{v}");
+    assert!(!newest(&v).contains("cookie.key"), "{v}");
+    for (place, why) in [
+        ("127.0.0.1:9901", "no answer in 15 s"),
+        ("/run/ployrix-gateway/admin.sock", "no answer in 15 s"),
+        ("/run/ployrix-waf/admin.sock", "permission denied"),
+    ] {
+        let kept = format!("gateway admin API {place}: {why}");
+        sqlx::query("UPDATE config_versions SET error = ? WHERE applied = 0")
+            .bind(&kept)
+            .execute(&env.state.store.pool)
+            .await
+            .expect("stored");
+        let (_, v) = o.get("/api/v1/config/versions").await;
+        assert_eq!(newest(&v), kept);
+        for b in [&mut operator, &mut viewer] {
+            let (_, v) = b.get("/api/v1/config/versions").await;
+            let shown = newest(&v);
+            assert!(shown.ends_with(why) && !shown.contains(place), "{shown}");
+        }
+    }
+
+    // The log of actions tells an administrator what failed, and an owner
+    // where.
+    let place = "/run/ployrix-gateway-2/admin.sock";
+    let detail = json!({"steps": [{"node": "b", "outcome": "failed",
+        "error": format!("gateway admin API {place}: no answer")}]});
+    (env.state.store)
+        .audit("o@example.com", "node.sync", "b", detail, "192.0.2.1")
+        .await
+        .expect("written");
+    let row = |v: &Value| {
+        v[0]["detail"]["steps"][0]["error"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let (_, v) = o.get("/api/v1/audit").await;
+    assert!(row(&v).expect("an error").contains(place), "{v}");
+    let (s, v) = admin.get("/api/v1/audit").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let shown = row(&v).expect("an error");
+    assert!(
+        shown.ends_with("no answer") && !v.to_string().contains(place),
+        "{v}"
+    );
+    let refused = |why: &str| json!({"status": 403, "reason": why});
+    let place = "/api_gateway/oidc_clients/[web]/cookie_key_file";
+    for (action, detail, field, shown) in [
+        (
+            "config.apply_refused",
+            refused(&format!(
+                "{place}: /srv/x.key (resolves to /etc/y.key) is protected"
+            )),
+            "reason",
+            format!(
+                "{place}: (a path on the server) (resolves to (a path on the server)) is protected"
+            ),
+        ),
+        (
+            "site.release_refused",
+            refused("/srv/sites/a: no room"),
+            "reason",
+            "(a path on the server): no room".to_owned(),
+        ),
+        (
+            "nodes.add",
+            json!({"address": "unix:/run/b.sock"}),
+            "address",
+            "on this server".to_owned(),
+        ),
+    ] {
+        let kept = detail[field].clone();
+        (env.state.store)
+            .audit("cli", action, "b", detail, "")
+            .await
+            .expect("written");
+        let (_, v) = o.get("/api/v1/audit").await;
+        assert_eq!(v[0]["detail"][field], kept, "{v}");
+        let (_, v) = admin.get("/api/v1/audit").await;
+        assert_eq!(v[0]["detail"][field], shown, "{v}");
+    }
+}

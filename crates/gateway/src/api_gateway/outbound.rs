@@ -85,16 +85,79 @@ pub struct Outbound {
     tls: ArcSwap<rustls::ClientConfig>,
     ca_bundle: Option<PathBuf>,
     allow_private: bool,
+    /// Whether the servers speak HTTP (named in the TLS handshake).
+    http: bool,
 }
 
 impl Outbound {
     /// Reads `ca_bundle` (the control path, never per request).
     pub fn new(ca_bundle: Option<&std::path::Path>, allow_private: bool) -> Result<Self, String> {
+        Self::with(ca_bundle, allow_private, true)
+    }
+
+    fn with(
+        ca_bundle: Option<&std::path::Path>,
+        allow_private: bool,
+        http: bool,
+    ) -> Result<Self, String> {
         Ok(Self {
-            tls: ArcSwap::new(tls_config(ca_bundle)?),
+            tls: ArcSwap::new(tls_config(ca_bundle, http)?),
             ca_bundle: ca_bundle.map(std::path::Path::to_path_buf),
             allow_private,
+            http,
         })
+    }
+
+    /// For servers that do not speak HTTP (LDAP): no protocol is named in
+    /// the TLS handshake, and private addresses are allowed, as such a
+    /// server is nearly always on one.
+    pub fn without_http(ca_bundle: Option<&std::path::Path>) -> Result<Self, String> {
+        Self::with(ca_bundle, true, false)
+    }
+
+    /// A TCP connection to `host`. `readable`: what is sent will not be
+    /// encrypted, so it is refused when an address of the host is public.
+    pub(crate) async fn dial(
+        &self,
+        host: &str,
+        port: u16,
+        readable: bool,
+    ) -> Result<Box<dyn Io>, String> {
+        let t = Target {
+            host: host.to_owned(),
+            port,
+            path_and_query: String::new(),
+        };
+        let addrs = self.addresses(&t).await?;
+        if readable && let Some(a) = addrs.iter().find(|a| is_public(a.ip())) {
+            return Err(format!(
+                "{host} resolves to the public address {}; passwords go there only encrypted",
+                a.ip()
+            ));
+        }
+        let mut last = String::from("no address");
+        for addr in addrs {
+            match tokio::time::timeout(DIAL_WAIT, tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
+                    let _ = tcp.set_nodelay(true);
+                    return Ok(Box::new(tcp));
+                }
+                Ok(Err(e)) => last = format!("connect {addr}: {e}"),
+                Err(_) => last = format!("connect {addr}: timed out"),
+            }
+        }
+        Err(last)
+    }
+
+    /// `io` in TLS, the server's certificate checked against `host`.
+    pub(crate) async fn secure(&self, io: Box<dyn Io>, host: &str) -> Result<Box<dyn Io>, String> {
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|e| format!("server name {host}: {e}"))?;
+        let tls = tokio_rustls::TlsConnector::from(self.tls.load_full())
+            .connect(name, io)
+            .await
+            .map_err(|e| format!("TLS with {host}: {e}"))?;
+        Ok(Box::new(tls))
     }
 
     /// Reads `ca_bundle` again (bounded, off the async threads). When it
@@ -104,7 +167,8 @@ impl Outbound {
         let Some(path) = self.ca_bundle.clone() else {
             return;
         };
-        let built = tokio::task::spawn_blocking(move || tls_config(Some(&path)))
+        let http = self.http;
+        let built = tokio::task::spawn_blocking(move || tls_config(Some(&path), http))
             .await
             .unwrap_or_else(|e| Err(format!("reading the CA bundle failed: {e}")));
         match built {
@@ -418,12 +482,15 @@ impl Outbound {
 }
 
 /// A connection, plain or TLS.
-trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+pub(crate) trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Io for T {}
 
 /// The TLS client: only `ca_bundle`'s roots when given, the system's
 /// otherwise.
-fn tls_config(ca_bundle: Option<&std::path::Path>) -> Result<Arc<rustls::ClientConfig>, String> {
+fn tls_config(
+    ca_bundle: Option<&std::path::Path>,
+    http: bool,
+) -> Result<Arc<rustls::ClientConfig>, String> {
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject;
     let builder = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
@@ -458,9 +525,15 @@ fn tls_config(ca_bundle: Option<&std::path::Path>) -> Result<Arc<rustls::ClientC
                 .with_no_client_auth()
         }
     };
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    if http {
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    }
     Ok(Arc::new(cfg))
 }
+
+/// Longest wait for one address to accept a connection, so that another
+/// of the host's addresses gets its turn.
+const DIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether `ip` is a public unicast address (not loopback, private,
 /// shared, link-local, documentation, benchmarking, multicast, reserved,
@@ -553,11 +626,14 @@ pub fn client_basic(client_id: &str, secret: &str) -> Result<HeaderValue, String
     Ok(v)
 }
 
+/// A secret in memory: wiped when the last user lets go of it.
+pub type Secret = Arc<zeroize::Zeroizing<String>>;
+
 /// A secret read from a file: bounded, trimmed of the line end, kept for
 /// a minute so a rotated file is picked up without a new document.
 #[derive(Default)]
 pub struct SecretFile {
-    cached: std::sync::Mutex<Option<(std::time::Instant, Arc<str>)>>,
+    cached: std::sync::Mutex<Option<(std::time::Instant, Secret)>>,
 }
 
 impl std::fmt::Debug for SecretFile {
@@ -572,7 +648,7 @@ const MAX_SECRET_BYTES: u64 = 4_096;
 const SECRET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl SecretFile {
-    pub async fn get(&self, path: &std::path::Path) -> Result<Arc<str>, String> {
+    pub async fn get(&self, path: &std::path::Path) -> Result<Secret, String> {
         if let Some((at, s)) = self
             .cached
             .lock()
@@ -596,8 +672,12 @@ impl SecretFile {
 /// (`O_NOFOLLOW`; `O_NONBLOCK` so a FIFO cannot hold the reader), only a
 /// regular file with no permission for group or others (0600 or 0400) is
 /// read, at most `max` bytes. The checks are made on the opened file, so
-/// the file cannot be swapped between check and read.
-pub(crate) fn read_private_file(path: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
+/// the file cannot be swapped between check and read. The bytes are wiped
+/// when dropped, and the buffer never moves while it is filled.
+pub(crate) fn read_private_file(
+    path: &std::path::Path,
+    max: u64,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     use std::io::Read as _;
     let shown = path.display();
     let mut opts = std::fs::OpenOptions::new();
@@ -631,8 +711,9 @@ pub(crate) fn read_private_file(path: &std::path::Path, max: u64) -> Result<Vec<
     if meta.len() > max {
         return Err(format!("{shown}: larger than {max} bytes"));
     }
-    let mut buf = Vec::new();
-    f.take(max + 1)
+    let room = usize::try_from(max.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(room));
+    f.take(max.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("{shown}: {e}"))?;
     if buf.len() as u64 > max {
@@ -641,14 +722,14 @@ pub(crate) fn read_private_file(path: &std::path::Path, max: u64) -> Result<Vec<
     Ok(buf)
 }
 
-fn read_secret(path: &std::path::Path) -> Result<Arc<str>, String> {
+fn read_secret(path: &std::path::Path) -> Result<Secret, String> {
     let buf = read_private_file(path, MAX_SECRET_BYTES)?;
-    let buf = String::from_utf8(buf).map_err(|_| format!("{}: not UTF-8", path.display()))?;
+    let buf = std::str::from_utf8(&buf).map_err(|_| format!("{}: not UTF-8", path.display()))?;
     let s = buf.trim_end_matches(['\r', '\n']);
     if s.is_empty() {
         return Err(format!("{}: empty", path.display()));
     }
-    Ok(Arc::from(s))
+    Ok(Arc::new(zeroize::Zeroizing::new(s.to_owned())))
 }
 
 #[cfg(test)]
@@ -696,7 +777,7 @@ mod tests {
         let file = dir.join("secret");
         std::fs::write(&file, "s3cret\n").unwrap();
         mode(&file, 0o600);
-        assert_eq!(&*read_secret(&file).expect("0600"), "s3cret");
+        assert_eq!(read_secret(&file).expect("0600").as_str(), "s3cret");
         mode(&file, 0o400);
         assert!(read_secret(&file).is_ok(), "0400");
         for m in [0o644, 0o640, 0o604, 0o660] {

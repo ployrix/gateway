@@ -103,7 +103,34 @@
           <option value="deny">Block</option>
         </select>
       </Field>
-      <p class="text-xs text-muted">The gateway needs a country database: set its path under Settings, "Country database". The country comes from the client address (behind a trusted proxy, the address it forwards), so it is only as exact as that database.</p>
+      <p class="text-xs text-muted">The gateway needs a country database: turn on automatic updates under Settings, "Country and network databases". The country comes from the client address (behind a trusted proxy, the address it forwards), so it is only as exact as that database.</p>
+    {/if}
+  </section>
+
+  <section class="flex flex-col gap-2.5" aria-label="Networks">
+    <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.as_on} /> Filter by network operator</label>
+    {#if f.as_on}
+      {#if errors.as_on}<p class="field-error" role="alert">{errors.as_on}</p>{/if}
+      <div class="flex flex-wrap gap-x-5 gap-y-1" role="radiogroup" aria-label="Network filter mode">
+        <label class="flex items-center gap-2"><input type="radio" name="mw-as-mode" value="allow" bind:group={f.as_mode} /> Allow only these networks</label>
+        <label class="flex items-center gap-2"><input type="radio" name="mw-as-mode" value="deny" bind:group={f.as_mode} /> Block these networks</label>
+      </div>
+      {#if f.as_mode === 'allow'}
+        <Field id="mw-as-allow" label="Allowed networks" error={errors.as_allow} hint="AS numbers, one per line. Visitors from other networks get 403.">
+          <textarea id="mw-as-allow" class="input mono h-20" bind:value={f.as_allow} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.as_allow} placeholder="AS64496"></textarea>
+        </Field>
+      {/if}
+      <Field id="mw-as-deny" label={f.as_mode === 'allow' ? 'Always blocked (optional)' : 'Blocked networks'} error={errors.as_deny} hint="AS numbers, one per line: every address of a provider or hosting company.">
+        <textarea id="mw-as-deny" class="input mono h-20" bind:value={f.as_deny} spellcheck="false" autocapitalize="off" aria-invalid={!!errors.as_deny} placeholder="AS64496"></textarea>
+      </Field>
+      <Field id="mw-as-unknown" label="Addresses of no known network" hint="Private, loopback and unlisted addresses. Default: blocked when only some networks are allowed, let in otherwise.">
+        <select id="mw-as-unknown" class="input" bind:value={f.as_unknown}>
+          <option value="">Default ({f.as_mode === 'allow' ? 'block' : 'allow'})</option>
+          <option value="allow">Allow</option>
+          <option value="deny">Block</option>
+        </select>
+      </Field>
+      <p class="text-xs text-muted">Needs the network database: turn on automatic updates under Settings, "Country and network databases". To block a network on every site, use "Blocked visitors" there.</p>
     {/if}
   </section>
 
@@ -128,12 +155,24 @@
   <section class="flex flex-col gap-2.5" aria-label="Redirect">
     <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.redirect_on} /> Redirect everything to another origin</label>
     {#if f.redirect_on}
-      <Field id="mw-rd-to" label="Redirect to" error={errors.redirect_to} hint="https://host[:port], no path. The request path and query are kept."><input id="mw-rd-to" class="input mono" bind:value={f.redirect_to} autocomplete="off" aria-invalid={!!errors.redirect_to} /></Field>
+      <Field id="mw-rd-to" label="Redirect to" error={errors.redirect_to} hint="https://host[:port], no path. &#123;host&#125; stands for the host the visitor asked for."><input id="mw-rd-to" class="input mono" bind:value={f.redirect_to} autocomplete="off" aria-invalid={!!errors.redirect_to} /></Field>
       <Field id="mw-rd-status" label="Status" hint="301 and 308 are permanent, 302 and 307 temporary; 307 and 308 keep the method and body.">
         <select id="mw-rd-status" class="input sm:max-w-xs" bind:value={f.redirect_status}>
           {#each REDIRECT_STATUSES as s (s)}<option value={s}>{s}</option>{/each}
         </select>
       </Field>
+      <div class="grid gap-2.5 sm:grid-cols-2">
+        <Field id="mw-rd-kind" label="Path" hint="The query is always kept.">
+          <select id="mw-rd-kind" class="input" bind:value={f.redirect_path_kind}>
+            <option value="">Keep the path</option>
+            <option value="replace">Always this path</option>
+            <option value="replace_prefix">Replace the route's path prefix</option>
+          </select>
+        </Field>
+        {#if f.redirect_path_kind}
+          <Field id="mw-rd-path" label="New path" error={errors.redirect_path}><input id="mw-rd-path" class="input mono" bind:value={f.redirect_path} placeholder="/new" autocomplete="off" aria-invalid={!!errors.redirect_path} /></Field>
+        {/if}
+      </div>
     {/if}
   </section>
 
@@ -208,8 +247,8 @@
     {/if}
   </section>
 
-  <RowsEditor bind:rows={f.request_headers} errors={errors} prefix="req" legend="Request headers" hint="Set on the request sent upstream. An empty value removes the header." />
-  <RowsEditor bind:rows={f.response_headers} errors={errors} prefix="res" legend="Response headers" hint="Set on the response sent to the client. An empty value removes the header." />
+  <RowsEditor bind:rows={f.request_headers} errors={errors} prefix="req" legend="Request headers" hint="Set on the request sent upstream. An empty value removes the header, + before the name adds a value. Host is the name the application is asked for." />
+  <RowsEditor bind:rows={f.response_headers} errors={errors} prefix="res" legend="Response headers" hint="Set on the response sent to the client. An empty value removes the header, + before the name adds a value (+Set-Cookie)." />
 
   <section class="flex flex-col gap-2.5" aria-label="CORS">
     <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.cors_on} /> Let scripts of other websites read this route (CORS)</label>

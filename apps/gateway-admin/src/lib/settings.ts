@@ -347,35 +347,50 @@ export function formToCluster(original: Item | null, f: ClusterForm): Item | und
   return merge(original, { challenge_peers: peers });
 }
 
-// ---- country database ----------------------------------------------------------------------
+// ---- country and network databases ----------------------------------------------------------
 
 export interface GeoIpForm {
   /** Absolute path of the `.mmdb` file; empty: no country database. */
   database: string;
+  /** The same for the file with AS numbers. */
+  asn_database: string;
 }
-export type GeoIpErrors = Errors<'database'>;
+export type GeoIpErrors = Errors<'database' | 'asn_database'>;
 
-export const geoipToForm = (g: Item | null): GeoIpForm => ({ database: typeof g?.database === 'string' ? g.database : '' });
+export const geoipToForm = (g: Item | null): GeoIpForm => ({
+  database: typeof g?.database === 'string' ? g.database : '',
+  asn_database: typeof g?.asn_database === 'string' ? g.asn_database : '',
+});
 
-/** `routesUsingCountries`: routes with a `countries` filter; the gateway rejects them without a database. */
-export function validateGeoIp(f: GeoIpForm, ctx: { routesUsingCountries: string[] }): GeoIpErrors {
-  const path = f.database.trim();
-  if (path === '') {
-    return ctx.routesUsingCountries.length ? { database: `Routes still filter by country: ${ctx.routesUsingCountries.join(', ')}. Remove the filter from them first.` } : {};
+/** `countries` and `asns`: what filters by them; the gateway rejects those without a database. */
+export function validateGeoIp(f: GeoIpForm, ctx: { countries: string[]; asns: string[] }): GeoIpErrors {
+  const e: GeoIpErrors = {};
+  for (const [k, users, what] of [['database', ctx.countries, 'country'], ['asn_database', ctx.asns, 'network']] as const) {
+    const path = f[k].trim();
+    if (path === '') {
+      if (users.length) e[k] = `Still filtering by ${what}: ${users.join(', ')}. Remove the filter there first.`;
+      continue;
+    }
+    const why = absolutePathProblem(path);
+    if (why) e[k] = why;
+    else if (new TextEncoder().encode(path).length > 1_024) e[k] = 'At most 1024 bytes.';
   }
-  const why = absolutePathProblem(path);
-  if (why) return { database: why };
-  if (new TextEncoder().encode(path).length > 1_024) return { database: 'At most 1024 bytes.' };
-  return {};
+  return e;
 }
 
 /** The `geoip` object, or `undefined` when no path is set. */
 export function formToGeoIp(original: Item | null, f: GeoIpForm): Item | undefined {
-  const path = f.database.trim();
-  return path === '' ? undefined : merge(original, { database: path });
+  const [database, asn_database] = [f.database.trim(), f.asn_database.trim()];
+  return database === '' && asn_database === '' ? undefined : merge(original, { database: database || undefined, asn_database: asn_database || undefined });
 }
 
+const routesWith = (routes: readonly Item[], k: string): string[] => routes.filter((r) => isObject(r.middlewares) && isObject(r.middlewares[k])).map((r) => (typeof r.id === 'string' ? r.id : '?'));
+
 /** Ids of the routes that filter by country. */
-export function routesUsingCountries(routes: readonly Item[]): string[] {
-  return routes.filter((r) => isObject(r.middlewares) && isObject(r.middlewares.countries)).map((r) => (typeof r.id === 'string' ? r.id : '?'));
+export const routesUsingCountries = (routes: readonly Item[]): string[] => routesWith(routes, 'countries');
+
+/** What names AS numbers: ids of routes, and the blocked visitors. */
+export function usingAsns(doc: Item): string[] {
+  const b = isObject(doc.blocklist) && Array.isArray(doc.blocklist.asns) && doc.blocklist.asns.length ? ['Blocked visitors'] : [];
+  return [...routesWith(Array.isArray(doc.routes) ? doc.routes.filter(isObject) : [], 'asn'), ...b];
 }

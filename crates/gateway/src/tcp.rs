@@ -144,6 +144,14 @@ pub async fn serve(mut client: TcpStream, peer: SocketAddr, listener: Arc<str>, 
         return;
     };
     let metrics = plane.metrics.clone();
+    if snap
+        .blocklist
+        .as_ref()
+        .is_some_and(|b| b.refuses(peer.ip()))
+    {
+        metrics.tcp_connection(&listener, "none", "blocked");
+        return;
+    }
     let mut head = Vec::new();
     let sni = if table.needs_sni() {
         let timeout = Duration::from_millis(snap.limits.tls_handshake_timeout_ms);

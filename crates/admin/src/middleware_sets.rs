@@ -10,19 +10,20 @@
 //! [`matches`] tells which routes currently carry a set unchanged.
 //!
 //! Credentials and identity (basic auth, API keys, JWT, introspection,
-//! OIDC, quotas) and the route-specific redirect are not allowed in a set:
+//! OIDC, LDAP, quotas) and the route-specific redirect are not allowed in a set:
 //! they belong to one route and some hold secrets.
 
 use ployrix_gateway_config::{GatewayConfig, Middlewares};
 use serde_json::{Map, Value};
 
 /// Fields a set may carry, with their labels. Access checks (address
-/// deny-list and allow-list, countries, rate limit) run before anything else; the
+/// deny-list and allow-list, countries, networks, rate limit) run before anything else; the
 /// gateway's order is fixed and a set cannot change it.
-pub const FIELDS: [(&str, &str); 13] = [
+pub const FIELDS: [(&str, &str); 14] = [
     ("ip_denylist", "Client address deny-list"),
     ("ip_allowlist", "Client address allow-list"),
     ("countries", "Countries"),
+    ("asn", "Networks (AS numbers)"),
     ("login_guard", "Login guard"),
     ("rate_limit", "Rate limit"),
     ("cache", "Response cache"),

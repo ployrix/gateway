@@ -11,6 +11,7 @@
   import { api } from '../lib/api';
   import { dateTime } from '../lib/format';
   import { Loader } from '../lib/loader.svelte';
+  import { pathNote } from '../lib/middleware';
   import type { Column } from '../lib/table';
   import type { ConfigCurrent, GatewayDoc, GatewayStatus } from '../lib/types';
 
@@ -126,7 +127,7 @@
       {#snippet cell(r, c)}
         {#if c.id === 'id'}<span class="inline-block min-w-[8rem] [overflow-wrap:anywhere]">{r.id}</span><p class="text-[13px] text-muted">{r.tenant}</p>
         {:else if c.id === 'hosts'}<span class="mono inline-block min-w-[10rem] [overflow-wrap:anywhere]">{r.hosts.join(', ')}</span>
-        {:else if c.id === 'path'}<span class="mono inline-block min-w-[5rem] [overflow-wrap:anywhere]">{r.path_prefix ?? '/'}{r.path_exact ? ' (exact)' : ''}</span>{#if r.methods?.length}<p class="text-[13px] text-muted">{r.methods.join(', ')}</p>{/if}
+        {:else if c.id === 'path'}<span class="mono inline-block min-w-[5rem] [overflow-wrap:anywhere]">{r.path_prefix ?? '/'}{pathNote(r)}</span>{#if r.methods?.length}<p class="text-[13px] text-muted">{r.methods.join(', ')}</p>{/if}
         {:else if c.id === 'listeners'}{#each r.listeners as l (l)}<span class="chip mr-1">{l}</span>{/each}
         {:else}<span class="mono break-words">{action(r.action)}</span>{/if}
       {/snippet}

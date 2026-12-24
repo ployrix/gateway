@@ -86,13 +86,15 @@ If no route fits, the visitor gets `404` with the gateway's built-in page. A `40
 
 ## 5. Middlewares: checks and changes
 
+First comes the [blocklist](/configure/security/#block-visitors-everywhere), if you have one: a listed client gets `403` on every route.
+
 The route's [middlewares](/start/concepts/#middleware) run in a fixed order. A check that refuses the request ends it here and the backend never sees it.
 
 | Phase | What runs | Typical refusal |
 |---|---|---|
 | Connection | Header and body limits, `X-Forwarded-*` from trusted proxies only. | `431`, `413`, `408` |
-| Access | `ip_denylist`, `ip_allowlist`, `countries`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, a redirect |
-| Authentication | `client_certificate`, then `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`; or `forward_auth` alone | `403` or `401`, a redirect to a login page |
+| Access | `ip_denylist`, `ip_allowlist`, `countries`, `asn`, `rate_limit`, `login_guard`, `redirect` | `403`, `429`, a redirect |
+| Authentication | `client_certificate`, then `basic_auth`, then one of `api_key`, `jwt`, `introspection`, `oidc`, `ldap`; or `forward_auth` alone | `403` or `401`, a redirect to a login page |
 | Authorization | Scopes, quotas, rate limits by consumer | `403`, `429` |
 | Limits | In-flight limits of the route and the tenant | `503` |
 | Cache | Look the response up in the cache. A hit ends the journey here. | |

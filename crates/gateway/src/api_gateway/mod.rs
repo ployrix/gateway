@@ -1,27 +1,28 @@
-//! The API Gateway module: consumers, API-key, JWT, token introspection and
-//! OpenID Connect login per route (`middlewares.api_key`, `jwt`,
-//! `introspection`, `oidc`), then per-consumer rate limits and quotas, and
-//! usage analytics.
+//! The API Gateway module: consumers, API-key, JWT, token introspection,
+//! OpenID Connect login and LDAP passwords per route
+//! (`middlewares.api_key`, `jwt`, `introspection`, `oidc`, `ldap`), then
+//! per-consumer rate limits and quotas, and usage analytics.
 //!
 //! Everything a request reads is built when a document is applied: the
 //! consumer table (key id → digest, scopes, expiry, quota), per JWT
 //! provider the cached public keys (refreshed by a task, see [`jwks`]),
 //! introspection clients and their caches, OIDC clients and their
-//! sessions. Checking an API key is one hash lookup, one SHA-256 and a
+//! sessions, LDAP directories and the sign-ins they confirmed. Checking an API key is one hash lookup, one SHA-256 and a
 //! fixed-length comparison; no lock is taken. Credentials are removed from
 //! the request before it is forwarded, and the consumer header (if any) is
 //! always the gateway's.
 //!
 //! What outlives a document ([`Shared`]): quota counters, analytics,
-//! consumers' rate-limit buckets, introspection caches and OIDC sessions
-//! (the last three while their settings do not change).
+//! consumers' rate-limit buckets, introspection caches, OIDC sessions and
+//! LDAP sign-ins (the last four while their settings do not change).
 //!
-//! Nothing here logs a key, a token, a secret or a cookie.
+//! Nothing here logs a key, a token, a secret, a password or a cookie.
 
 pub mod analytics;
 pub mod introspection;
 pub mod jwks;
 pub mod jwt;
+pub mod ldap;
 pub mod oidc;
 pub mod outbound;
 pub mod quota;
@@ -35,6 +36,7 @@ use http::{Request, Response, StatusCode};
 use ployrix_gateway_config::api_gateway::{
     ApiGatewaySettings, QuotaSettings, parse_api_key_hash, split_api_key,
 };
+use ployrix_gateway_config::shared_usage::{CONSUMERS, LetThrough};
 use ployrix_gateway_config::{ConfigError, GatewayConfig, Middlewares, RateLimit, RateLimitKey};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -225,6 +227,19 @@ impl Consumers {
     }
 }
 
+/// What [`Shared`] holds now, in numbers.
+#[derive(Debug, Clone, Copy)]
+pub struct Held {
+    pub introspectors: usize,
+    /// Remembered introspection answers.
+    pub answers: usize,
+    pub oidc_clients: usize,
+    pub sessions: usize,
+    pub directories: usize,
+    /// Remembered LDAP sign-ins.
+    pub sign_ins: usize,
+}
+
 /// What outlives documents: quota counters, analytics, and (while their
 /// settings stay) consumers' rate-limit buckets, introspection clients
 /// with their caches and OIDC clients with their sessions.
@@ -235,6 +250,7 @@ pub struct Shared {
     metrics: Arc<Metrics>,
     introspectors: Mutex<HashMap<Box<str>, Arc<introspection::Introspector>>>,
     oidc: Mutex<HashMap<Box<str>, Arc<oidc::Client>>>,
+    ldap: Mutex<HashMap<Box<str>, Arc<ldap::Directory>>>,
     limiters: Mutex<Limiters>,
 }
 
@@ -246,6 +262,7 @@ impl Shared {
             metrics,
             introspectors: Mutex::default(),
             oidc: Mutex::default(),
+            ldap: Mutex::default(),
             limiters: Mutex::default(),
         }
     }
@@ -256,11 +273,40 @@ impl Shared {
             rt.map(|r| r.introspectors.clone()).unwrap_or_default();
         *self.oidc.lock().unwrap_or_else(|e| e.into_inner()) =
             rt.map(|r| r.oidc.clone()).unwrap_or_default();
+        *self.ldap.lock().unwrap_or_else(|e| e.into_inner()) =
+            rt.map(|r| r.ldap.clone()).unwrap_or_default();
         *self.limiters.lock().unwrap_or_else(|e| e.into_inner()) =
             rt.map(|r| r.limiters.clone()).unwrap_or_default();
     }
 
-    /// Introspection providers' and OIDC clients' state
+    /// Exchanges consumers' own rate limits with other gateways; as
+    /// [`crate::middleware::RateStates::exchange`].
+    pub(crate) fn exchange_limits(
+        &self,
+        incoming: &crate::shared_usage::Incoming<'_>,
+        x: crate::shared_usage::Exchange,
+        out: &mut Vec<LetThrough>,
+        max: usize,
+    ) -> bool {
+        let theirs: HashMap<&str, u32> = incoming
+            .get(CONSUMERS)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        let limiters = self.limiters.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, (_, cell)) in &*limiters {
+            let n = cell.exchange(theirs.get(&**id).copied().unwrap_or(0), x);
+            // At most one entry per consumer: a document has no more of
+            // them than fit.
+            if n > 0 && out.len() < max.saturating_mul(2) {
+                out.push(LetThrough(CONSUMERS.to_owned(), id.to_string(), n));
+            }
+        }
+        false
+    }
+
+    /// Introspection providers', OIDC clients' and LDAP directories' state
     /// (`GET /api-gateway/providers`).
     pub fn statuses(&self) -> serde_json::Value {
         let mut intro: Vec<_> = self
@@ -279,7 +325,19 @@ impl Shared {
             .map(|c| c.status())
             .collect();
         oidc.sort_by(|a, b| a.id.cmp(&b.id));
-        serde_json::json!({"introspection_providers": intro, "oidc_clients": oidc})
+        let mut ldap: Vec<_> = self
+            .ldap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|d| d.status())
+            .collect();
+        ldap.sort_by(|a, b| a.id.cmp(&b.id));
+        serde_json::json!({
+            "introspection_providers": intro,
+            "oidc_clients": oidc,
+            "ldap_directories": ldap,
+        })
     }
 
     /// A live OIDC client (tests).
@@ -302,16 +360,20 @@ impl Shared {
             .cloned()
     }
 
-    /// (introspection providers, OIDC clients, sessions, cached answers).
-    pub fn footprint(&self) -> (usize, usize, usize, usize) {
+    /// What it holds now (introspection providers, OIDC clients, LDAP
+    /// directories and what they remember).
+    pub fn footprint(&self) -> Held {
         let intro = self.introspectors.lock().unwrap_or_else(|e| e.into_inner());
         let oidc = self.oidc.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            intro.len(),
-            oidc.len(),
-            oidc.values().map(|c| c.counts().0).sum(),
-            intro.values().map(|i| i.cached_len()).sum(),
-        )
+        let ldap = self.ldap.lock().unwrap_or_else(|e| e.into_inner());
+        Held {
+            introspectors: intro.len(),
+            answers: intro.values().map(|i| i.cached_len()).sum(),
+            oidc_clients: oidc.len(),
+            sessions: oidc.values().map(|c| c.counts().0).sum(),
+            directories: ldap.len(),
+            sign_ins: ldap.values().map(|d| d.cached_len()).sum(),
+        }
     }
 
     /// Current usage of consumers', keys' and routes' quotas, for the
@@ -388,6 +450,7 @@ pub struct ApiRuntime {
     /// The providers behind `oidc_clients`, by `oidc:<id>`.
     pub oidc_providers: HashMap<Box<str>, Arc<jwks::Provider>>,
     pub introspectors: HashMap<Box<str>, Arc<introspection::Introspector>>,
+    pub ldap: HashMap<Box<str>, Arc<ldap::Directory>>,
     pub oidc: HashMap<Box<str>, Arc<oidc::Client>>,
     pub quotas: Arc<quota::QuotaStore>,
     pub analytics: Arc<analytics::Analytics>,
@@ -457,6 +520,20 @@ impl ApiRuntime {
                 clients.insert(c.id.as_str().into(), client);
             }
         }
+        let mut directories = HashMap::new();
+        {
+            let live = shared.ldap.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, d) in a.ldap_directories.iter().enumerate() {
+                let it = match live.get(d.id.as_str()) {
+                    Some(running) if running.spec() == d => running.clone(),
+                    _ => Arc::new(ldap::Directory::new(
+                        d,
+                        &format!("api_gateway.ldap_directories[{i}]"),
+                    )?),
+                };
+                directories.insert(d.id.as_str().into(), it);
+            }
+        }
         let (consumers, limiters) = {
             let prior = shared.limiters.lock().unwrap_or_else(|e| e.into_inner());
             Consumers::build(a, &prior)
@@ -467,6 +544,7 @@ impl ApiRuntime {
             providers,
             oidc_providers,
             introspectors,
+            ldap: directories,
             oidc: clients,
             quotas: shared.quotas.clone(),
             analytics: shared.analytics.clone(),
@@ -496,7 +574,7 @@ struct Identity {
     consumer: Option<usize>,
     /// The consumer's id, or the namespaced subject
     /// (`jwt:<provider>:<sub>`, `oauth:<provider>:<sub>`,
-    /// `oidc:<client>:<sub>`).
+    /// `oidc:<client>:<sub>`, `ldap:<directory>:<name>`).
     name: Option<Arc<str>>,
     /// The API key's id and quota.
     key: Option<(Arc<str>, Option<quota::Limits>)>,
@@ -547,6 +625,19 @@ struct OidcCheck {
     client: Arc<oidc::Client>,
     consumer_header: Option<HeaderName>,
     email_header: Option<HeaderName>,
+    /// Any one of these; empty: everybody who can log in.
+    groups: Vec<String>,
+    groups_header: Option<HeaderName>,
+}
+
+#[derive(Debug)]
+struct LdapCheck {
+    directory: Arc<ldap::Directory>,
+    /// Any one of these; empty: everybody in the directory.
+    groups: Vec<ldap::Wanted>,
+    user_header: Option<HeaderName>,
+    email_header: Option<HeaderName>,
+    groups_header: Option<HeaderName>,
 }
 
 /// A route's API authentication.
@@ -555,6 +646,7 @@ enum RouteAuth {
     ApiKey(ApiKeyCheck),
     Token(TokenCheck),
     Oidc(OidcCheck),
+    Ldap(LdapCheck),
 }
 
 /// A route's per-key rate limit (`rate_limit` with a `key` other than
@@ -706,6 +798,21 @@ impl RouteApi {
                 client: c.clone(),
                 consumer_header: o.consumer_header.as_deref().map(header_name).transpose()?,
                 email_header: o.email_header.as_deref().map(header_name).transpose()?,
+                groups: o.groups.clone(),
+                groups_header: o.groups_header.as_deref().map(header_name).transpose()?,
+            })
+        } else if let Some(l) = &m.ldap {
+            let d = api
+                .ldap
+                .get(l.directory.as_str())
+                .ok_or_else(|| format!("no LDAP directory '{}'", l.directory))?;
+            other_tenant(d.tenant(), "LDAP directory", &l.directory)?;
+            RouteAuth::Ldap(LdapCheck {
+                directory: d.clone(),
+                groups: l.groups.iter().map(|g| ldap::Wanted::new(g)).collect(),
+                user_header: l.user_header.as_deref().map(header_name).transpose()?,
+                email_header: l.email_header.as_deref().map(header_name).transpose()?,
+                groups_header: l.groups_header.as_deref().map(header_name).transpose()?,
             })
         } else {
             return Err("quota and keyed rate limits need API authentication".into());
@@ -743,6 +850,12 @@ impl RouteApi {
         }
     }
 
+    /// Whether visitors sign in with a password on every request, which
+    /// the route's login guard counts.
+    pub(crate) fn takes_passwords(&self) -> bool {
+        matches!(self.auth, RouteAuth::Ldap(_))
+    }
+
     fn call(&self, who: &Identity) -> ApiCall {
         ApiCall {
             series: self.analytics.series(
@@ -769,52 +882,76 @@ impl RouteApi {
         self.metrics.api_refused(&self.route, reason);
         let call = self.call(who);
         resp.extensions_mut().insert(call);
-        resp
+        crate::recent::because(
+            resp,
+            match reason {
+                "unauthorized" => "api_unauthorized",
+                "forbidden" => "api_forbidden",
+                "unavailable" => "api_unavailable",
+                "quota_exceeded" => "api_quota",
+                _ => "api_rate_limit",
+            },
+        )
     }
 
     /// Authenticates and authorizes `req`, then applies rate limits and
     /// quotas. On success the credential is removed (unless a token route
     /// forwards it), the consumer header set, and the [`ApiCall`] put in
     /// the request's extensions; `Some(response)` refuses the request (the
-    /// call is in the response's extensions).
-    pub async fn check<B>(&self, req: &mut Request<B>) -> Option<Response<Body>> {
+    /// call is in the response's extensions). `Err`: the client `watch`
+    /// counts for has tried too many passwords, for so long.
+    pub async fn check<B>(
+        &self,
+        req: &mut Request<B>,
+        watch: Option<crate::login_guard::Watch<'_>>,
+    ) -> Result<Option<Response<Body>>, Duration> {
         let who = match &self.auth {
+            RouteAuth::Ldap(l) => l
+                .user(req, watch)
+                .await?
+                .and_then(|user| l.identity(self, req, &user)),
             RouteAuth::ApiKey(k) => k.check(self, req),
             RouteAuth::Token(t) => t.check(self, req).await,
             RouteAuth::Oidc(o) => o.check(self, req).await,
         };
-        let who = match who {
-            Ok(w) => w,
-            Err(resp) => {
-                let reason = match resp.status() {
-                    StatusCode::UNAUTHORIZED => "unauthorized",
-                    StatusCode::FORBIDDEN => "forbidden",
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => "unavailable",
-                    // A login redirect, the callback or logout: no refusal.
-                    _ => {
-                        let mut resp = resp;
-                        let call = self.call(&Identity::default());
-                        resp.extensions_mut().insert(call);
-                        return Some(resp);
-                    }
-                };
-                return Some(self.refuse(&Identity::default(), reason, resp));
+        Ok(match who {
+            Ok(who) => self.count(req, &who),
+            Err(resp) => Some(self.not_let_in(resp)),
+        })
+    }
+
+    /// The answer to a request whose sender is not known or not allowed.
+    fn not_let_in(&self, mut resp: Response<Body>) -> Response<Body> {
+        let reason = match resp.status() {
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => "unavailable",
+            // A login redirect, the callback or logout: no refusal.
+            _ => {
+                let call = self.call(&Identity::default());
+                resp.extensions_mut().insert(call);
+                return resp;
             }
         };
+        self.refuse(&Identity::default(), reason, resp)
+    }
+
+    /// Applies the rate limits and quotas of `who`, who may come in.
+    fn count<B>(&self, req: &mut Request<B>, who: &Identity) -> Option<Response<Body>> {
         let now = Instant::now();
         if let Some(rl) = &self.rate {
             let key = match rl.key {
                 RateLimitKey::ApiKey => who
                     .key
                     .as_ref()
-                    .map_or_else(|| self.limit_key(&who), |(k, _)| k.clone()),
+                    .map_or_else(|| self.limit_key(who), |(k, _)| k.clone()),
                 RateLimitKey::Ip | RateLimitKey::Consumer | RateLimitKey::Subject => {
-                    self.limit_key(&who)
+                    self.limit_key(who)
                 }
             };
             if let Err(wait) = rl.limiter.check(key, now) {
                 return Some(self.refuse(
-                    &who,
+                    who,
                     "rate_limited",
                     too_many(wait, Some(("route", rl.average, rl.period))),
                 ));
@@ -824,10 +961,10 @@ impl RouteApi {
         if let Some(cell) = consumer.and_then(|c| c.limiter.as_ref())
             && let Err(wait) = cell.check(now)
         {
-            return Some(self.refuse(&who, "rate_limited", too_many(wait, None)));
+            return Some(self.refuse(who, "rate_limited", too_many(wait, None)));
         }
-        let mut call = self.call(&who);
-        match self.quotas_take(&who, consumer) {
+        let mut call = self.call(who);
+        match self.quotas_take(who, consumer) {
             Ok(usage) => call.headers = usage.and_then(|u| u.headers()),
             Err(usage) => {
                 let mut resp = status(StatusCode::TOO_MANY_REQUESTS);
@@ -838,7 +975,7 @@ impl RouteApi {
                     h.insert(RATELIMIT_POLICY, policy);
                     h.insert(RATELIMIT, current);
                 }
-                return Some(self.refuse(&who, "quota_exceeded", resp));
+                return Some(self.refuse(who, "quota_exceeded", resp));
             }
         }
         req.extensions_mut().insert(call);
@@ -980,12 +1117,28 @@ fn strip_header<B>(req: &mut Request<B>, name: &HeaderName) {
 
 /// Sets the consumer header after removing every copy the client sent.
 fn set_consumer<B>(req: &mut Request<B>, name: Option<&HeaderName>, value: &str) -> bool {
+    set_header(req, name, value, 256)
+}
+
+/// The groups' names in header `name` (see [`oidc::groups_header`]).
+fn set_groups<B>(req: &mut Request<B>, name: Option<&HeaderName>, groups: &[String]) {
+    if name.is_some() {
+        let _ = set_header(req, name, &oidc::groups_header(groups), usize::MAX);
+    }
+}
+
+fn set_header<B>(
+    req: &mut Request<B>,
+    name: Option<&HeaderName>,
+    value: &str,
+    longest: usize,
+) -> bool {
     let Some(name) = name else {
         return true;
     };
     strip_header(req, name);
     match HeaderValue::try_from(value) {
-        Ok(v) if value.len() <= 256 => {
+        Ok(v) if value.len() <= longest => {
             req.headers_mut().insert(name.clone(), v);
             crate::proxy::keep_from_connection(req.headers_mut(), std::slice::from_ref(name));
             true
@@ -1237,9 +1390,13 @@ impl OidcCheck {
         api: &RouteApi,
         req: &mut Request<B>,
     ) -> Result<Identity, Response<Body>> {
-        for h in [&self.consumer_header, &self.email_header]
-            .into_iter()
-            .flatten()
+        for h in [
+            &self.consumer_header,
+            &self.email_header,
+            &self.groups_header,
+        ]
+        .into_iter()
+        .flatten()
         {
             strip_header(req, h);
         }
@@ -1247,6 +1404,9 @@ impl OidcCheck {
             oidc::Step::Pass(s) => s,
             oidc::Step::Respond(r) => return Err(r),
         };
+        if !self.groups.is_empty() && !session.groups.iter().any(|g| self.groups.contains(g)) {
+            return Err(status(StatusCode::FORBIDDEN));
+        }
         let (consumer, name) =
             subject_identity(api, &self.client.id, "oidc", Some(&session.subject));
         if consumer
@@ -1263,6 +1423,84 @@ impl OidcCheck {
         if let Some(e) = &session.email {
             // An address that does not fit a header is left out.
             let _ = set_consumer(req, self.email_header.as_ref(), e);
+        }
+        if !session.groups.is_empty() {
+            set_groups(req, self.groups_header.as_ref(), &session.groups);
+        }
+        Ok(Identity {
+            consumer,
+            name,
+            key: None,
+            anonymous: None,
+        })
+    }
+}
+
+impl LdapCheck {
+    /// Whose name and password the request has. The outer `Err`: its
+    /// client has tried too many, for so long.
+    async fn user<B>(
+        &self,
+        req: &mut Request<B>,
+        watch: Option<crate::login_guard::Watch<'_>>,
+    ) -> Result<Result<Arc<ldap::User>, Response<Body>>, Duration> {
+        const CHALLENGE: &str = "Basic realm=\"restricted\", charset=\"UTF-8\"";
+        for h in [&self.user_header, &self.email_header, &self.groups_header]
+            .into_iter()
+            .flatten()
+        {
+            strip_header(req, h);
+        }
+        let given = single(req, &header::AUTHORIZATION)
+            .ok()
+            .flatten()
+            .and_then(|v| crate::middleware::decode_basic(v.as_bytes()));
+        let Some((user, password)) = given else {
+            return Ok(Err(unauthorized(CHALLENGE)));
+        };
+        // The application never sees the password.
+        strip_header(req, &header::AUTHORIZATION);
+        let password = zeroize::Zeroizing::new(password);
+        Ok(match self.directory.check(&user, &password, watch).await? {
+            ldap::Verdict::Known(u) => Ok(u),
+            ldap::Verdict::Refused => Err(unauthorized(CHALLENGE)),
+            ldap::Verdict::Unavailable => Err(unavailable()),
+        })
+    }
+
+    /// Who `user` is to the route, told to the application in headers.
+    fn identity<B>(
+        &self,
+        api: &RouteApi,
+        req: &mut Request<B>,
+        user: &ldap::User,
+    ) -> Result<Identity, Response<Body>> {
+        if !self.groups.is_empty()
+            && !user
+                .groups
+                .iter()
+                .any(|g| self.groups.iter().any(|w| w.is(g)))
+        {
+            return Err(status(StatusCode::FORBIDDEN));
+        }
+        let (consumer, name) = subject_identity(api, &self.directory.id, "ldap", Some(&user.name));
+        if consumer
+            .and_then(|i| api.consumers.get(i))
+            .is_some_and(|c| !c.enabled)
+        {
+            return Err(status(StatusCode::FORBIDDEN));
+        }
+        let one = |s: &str| oidc::groups_header(std::slice::from_ref(&s.to_owned()));
+        if !set_header(req, self.user_header.as_ref(), &one(&user.name), 1_024) {
+            return Err(status(StatusCode::FORBIDDEN));
+        }
+        if let Some(e) = &user.email {
+            // An address that does not fit a header is left out.
+            let _ = set_consumer(req, self.email_header.as_ref(), e);
+        }
+        if self.groups_header.is_some() && !user.groups.is_empty() {
+            let names: Vec<String> = user.groups.iter().map(|g| g.name.clone()).collect();
+            set_groups(req, self.groups_header.as_ref(), &names);
         }
         Ok(Identity {
             consumer,

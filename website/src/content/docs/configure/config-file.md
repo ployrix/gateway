@@ -42,12 +42,14 @@ Every section except `version` is optional. An absent list means "none".
 | `acme` | Automatic certificates. | [TLS and ACME](/configure/tls-acme/) |
 | `cache` | The size of the response cache. | [Caching](/configure/caching/) |
 | `cluster` | Several gateways that share certificate challenges. | [Nodes](/manage/nodes/) |
-| `geoip` | A country database for the country filter. | [Security settings](/configure/security/) |
-| `api_gateway`, `ai_gateway` | API keys, JWT, OIDC, and the AI endpoint (`ai_gateway` is a preview: not in the beta builds). | [API and AI gateway](/configure/api-ai/) |
+| `geoip` | Databases for the country and network filters. | [Modules, cluster and databases](/configure/modules-cluster/) |
+| `blocklist` | Addresses and networks no route answers. | [Security settings](/configure/security/#block-visitors-everywhere) |
+| `api_gateway`, `ai_gateway` | API keys, JWT, OIDC, LDAP, and the AI endpoint (`ai_gateway` is a preview: not in the beta builds). | [API and AI gateway](/configure/api-ai/) |
 | `waf` | Where the WAF program is. | [Turn on the WAF](/guides/waf/) |
 | `certificate_watch_interval_ms` | How often certificate files are checked for changes. Default `10000`. `0` turns it off. | [TLS and ACME](/configure/tls-acme/) |
 | `error_pages` | The pages for the gateway's own errors. | [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md) |
 | `security_headers` | A default set of security headers for every route. | [Security settings](/configure/security/) |
+| `exclusive_hosts` | `true`: a host name belongs to its tenant on every HTTP and HTTPS listener. Other tenants' `*` routes do not answer for it, except to send visitors to HTTPS. Default `false`. | [Routing](/configure/routing/) |
 | `modules` | Switch optional modules off: `{"http_cache": {"enabled": false}}`. | [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md) |
 
 A JSON Schema is in the repository: `schemas/gateway-config.schema.json`. Point your editor at it for completion and instant error marks.
@@ -61,7 +63,7 @@ A JSON Schema is in the repository: `schemas/gateway-config.schema.json`. Point 
 - Host names are lower-cased and a trailing dot is removed.
 - Names (`name`, `id`, `tenant`) use 1 to 128 characters of `a-z`, `0-9`, `.`, `_` and `-`, and start with a letter or digit.
 
-At most 64 listeners, 50,000 certificates, 50,000 upstreams, 100,000 routes and 10,000 TCP routes. A body for `PUT /config` is at most 64 MiB.
+At most 64 listeners, 50,000 certificates, 50,000 upstreams, 100,000 routes and 10,000 TCP routes. The hosts of all routes, counted once for each listener they are on, are at most 1,000,000. A body for `PUT /config` is at most 64 MiB.
 
 ## Check before you apply
 

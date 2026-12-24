@@ -9,7 +9,7 @@ use super::{
     Failure, Opts, current, diff, exit, plain, print_changes, read_doc, server_validate, set_name,
     usage,
 };
-use crate::client::{Client, sanitize};
+use crate::client::{Client, json_line, sanitize};
 use http::Method;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -84,7 +84,10 @@ async fn edit(
     let changes = diff(&have, &want);
     if changes.is_empty() {
         if o.json {
-            println!("{}", json!({"ok": true, "changes": 0, "version": running}));
+            println!(
+                "{}",
+                json_line(&json!({"ok": true, "changes": 0, "version": running}))
+            );
         } else {
             println!("nothing to change");
         }

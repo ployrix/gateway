@@ -69,6 +69,10 @@ impl std::fmt::Display for RefusedLink {
 impl std::error::Error for RefusedLink {}
 
 impl Site {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn new(s: &StaticSite) -> Self {
         Self {
             // Resolved once, now; links in it later are refused.

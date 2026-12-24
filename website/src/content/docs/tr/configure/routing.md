@@ -47,7 +47,7 @@ Bu ne yapar:
 | `*.example.com` | `a.example.com` | `example.com`, `a.b.example.com` |
 | yalnızca `*` | başka hiçbir rotanın almadığı her host (her şeyi yakalayan) | |
 
-Tam bir ad joker karakterli bir adı yener, ikisi de `*` değerini yener. Bir host adı tek bir [tenant'a](/tr/start/concepts/#tenant-kiracı) aittir. Aynı host için başka bir tenant'ın rotası reddedilir. `"hosts"` alanını unutursanız ya da boş bırakırsanız belge reddedilir.
+Tam bir ad joker karakterli bir adı yener, ikisi de `*` değerini yener. Bir host adı tek bir [tenant'a](/tr/start/concepts/#tenant-kiracı) aittir. Aynı host için başka bir tenant'ın rotası reddedilir. Host'un rotası olmayan bir listener'da ise başka bir tenant'ın `*` rotası ona yanıt verir; belgede `"exclusive_hosts": true` varsa vermez. `"hosts"` alanını unutursanız ya da boş bırakırsanız belge reddedilir.
 
 ## Path önekleri
 
@@ -57,9 +57,10 @@ Tam bir ad joker karakterli bir adı yener, ikisi de `*` değerini yener. Bir ho
 |---|---|---|
 | `path_prefix` | `/` | Bu rotanın kapsadığı önek. |
 | `path_exact` | `false` | `true`: path, `path_prefix` değerine eşit olmalıdır. Tam path'ler öneklerden önce denenir. |
+| `path_regex` | yok | Path'in ayrıca uyması gereken düzenli ifade, örneğin `^/users/[0-9]+$`. |
 | `priority` | `0` | Bir sayı. Aynı türden host için olan rotalar arasında yüksek olan kazanır. |
 | `methods` | hepsi | `["GET", "POST"]` gibi bir liste. Başka bir metoda sahip istek sonraki rotaya geçer. |
-| `headers` | yok | `{"name": "...", "value": "..."}` öğelerinden oluşan bir liste. İstek her birini tam olarak o değerle taşımalıdır. |
+| `headers` | yok | `{"name": "...", "value": "..."}` öğelerinden oluşan bir liste. İstek her birini tam olarak o değerle taşımalıdır. `{"name": "...", "regex": "..."}`, içinde düzenli ifadenin bulunduğu her değeri kabul eder, örneğin `(?i)bot`. |
 | `query` | yok | `{"name": "...", "value": "..."}` öğelerinden oluşan bir liste. Adres her parametreyi tam olarak o değerle taşımalıdır: `v` = `2`, `/page?v=2` ile eşleşir. |
 
 Yapılandırmadaki bir path `/` ile başlamalı, `/` ile bitmemeli (`/` dışında) ve `?`, `#`, `%`, `\` ya da `.` ve `..` segmentleri içermemelidir. Buna uymayan bir path belgeyi geçersiz kılar.
@@ -69,10 +70,22 @@ Eşleşen rotalar arasından gateway şu sırayla seçer:
 1. Tam host, sonra joker karakterli host, sonra `*`.
 2. Daha yüksek `priority`.
 3. Tam path, sonra en uzun önek.
-4. `methods` içeren bir rota, sonra daha çok `headers` koşulu, sonra daha çok `query` koşulu içeren bir rota.
+4. `methods` içeren bir rota, sonra daha çok `headers` koşulu (tam değerler ifadelerden önce), sonra daha çok `query` koşulu içeren bir rota.
 5. Rotanın `id` değeri.
 
 İki rota aynı listener'a, host'a, path önekine ve önceliğe sahip olamaz. Belge reddedilir.
+
+### Path ifadeleri
+
+`path_regex` yalnızca belirli biçimdeki path'leri alır:
+
+```json
+{ "hosts": ["app.example.com"], "path_regex": "^/users/[0-9]+/orders$" }
+```
+
+- `^` ve `$` yazılmazsa path'in herhangi bir yerinde eşleşebilir. Başa yazılan `(?i)` büyük/küçük harf ayrımını kaldırır. `^/admin$`, `/admin/` ile eşleşmez: ikisi için `^/admin/?$` yazın.
+- İleri/geri bakış (`(?!…)`) ve geri başvuru desteklenmez. Çok büyük ifadeler reddedilir.
+- Sıralamada, başındaki düz metin kadar yakındır: `^/api/v[0-9]+/`, `/api` önekinden önce gelir; `\.php$` ise yalnızca `/` önekinden önce gelir. Bu yüzden `/private` için yazılan kural `/private/x.php` için de geçerlidir. İfade önce gelsin istiyorsanız `priority` verin.
 
 ## Yeniden yazma
 
@@ -131,6 +144,7 @@ Gateway bir isteğin ne anlama geldiğini tahmin etmek yerine onu reddeder. Bu, 
 
 - **Tekrarlanan eğik çizgiler birleştirilir.** `/a//b`, herhangi bir kural görmeden önce `/a/b` olarak okunur.
 - **`//` ile başlayan bir path `400` ile reddedilir.** `//host/x`, gateway'den sonra gelen bir şey tarafından başka bir host olarak okunabilir.
+- **Rota seçilirken yüzde kodlaması çözülür.** `/@admin` rotası `/%40admin` yolunu da alır. Uygulama, yolu istemcinin yazdığı gibi görür.
 - **`;params` segmentin parçası değildir.** Bir önek `;` karakterinde de eşleşir. `/admin;x`, `/admin` rotasındadır.
 - **`400` ile reddedilenler:**
   - herhangi bir yazımda nokta segmentleri (`.` ya da `..`), `..;` ve `.;x` dahil,
@@ -138,6 +152,7 @@ Gateway bir isteğin ne anlama geldiğini tahmin etmek yerine onu reddeder. Bu, 
   - kodlanmış bir `;` (`%3b`),
   - NUL ve kontrol baytları,
   - yüzde kodlamalı harfler, rakamlar, `-`, `.`, `_` ve `~` (örneğin `/%61dmin`).
+- **Bir PHP betiğinden geçen yol iki kez değerlendirilir.** `/index.php/private/x`, WordPress, Laravel ve benzerleri için `/private/x` demektir. Bu yüzden `/private` rotasının kuralları onda da geçerlidir. Betiğin kendi kuralları da geçerlidir; `\.css$` için yazılan bir rota `/admin.php/x.css` adresini açmaz. Bu kuralların hepsini taşıyan bir rota yoksa cevap `404` olur: bu adresleri sunması gereken rotaya ötekilerin kurallarını da verin. Klasör `/` ile aynı uygulamaya aitse klasördeki betikler için de (`/blog/index.php/private/x`) aynısı geçerlidir.
 - **Host belirsiz olmamalıdır.** URI'deki authority ile `Host` başlığı aynı olmalıdır. Yoksa `400`.
 - **TLS:** host, bağlantının SNI değeriyle aynı sertifikaya eşlenmelidir. Yoksa `421`.
 - **Metotlar:** `CONNECT` ve `TRACE` `405` ile cevaplanır.

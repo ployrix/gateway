@@ -144,6 +144,9 @@ fn prepare(dir: &Path) -> Result<(), String> {
 }
 
 /// Writes `name` in `dir` atomically with `mode`, never through a link.
+/// Root gives the file to whoever owns the folder: the gateway runs under
+/// an account of its own, and a renewed key it cannot read would end its
+/// admin API.
 fn write(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
     use std::io::Write;
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
@@ -159,12 +162,33 @@ fn write(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> 
     let _ = mode;
     let r = o
         .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|mut f| {
+            as_the_folder(&f, dir)?;
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
         .and_then(|()| std::fs::rename(&tmp, dir.join(name)));
     if let Err(err) = r {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot write {}: {err}", dir.join(name).display()));
     }
+    Ok(())
+}
+
+/// Gives `f`, made by root in the folder `dir` of another account, to that
+/// account and its group.
+#[cfg(unix)]
+fn as_the_folder(f: &std::fs::File, dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (file, folder) = (f.metadata()?, std::fs::metadata(dir)?);
+    if file.uid() == 0 && folder.uid() != 0 {
+        std::os::unix::fs::fchown(f, Some(folder.uid()), Some(folder.gid()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn as_the_folder(_: &std::fs::File, _: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -261,4 +285,38 @@ pub async fn renew(dir: &Path, panel_ca: Option<&Path>) -> Result<Enrolled, Stri
         name: meta.name,
         not_after: g.not_after,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    /// A renewed key can be read by the account the folder belongs to, and
+    /// by nobody else; what was there before is replaced whole.
+    #[test]
+    fn files_belong_to_whoever_owns_the_folder() {
+        let dir = std::env::temp_dir().join(format!("pgw-enroll-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        // Only root can give a folder away; elsewhere this is the user's.
+        let given = std::os::unix::fs::chown(&dir, Some(65_532), Some(65_532)).is_ok();
+        write(&dir, "node.key", b"old", 0o600).expect("written");
+        write(&dir, "node.key", b"new", 0o600).expect("replaced");
+        let file = dir.join("node.key");
+        let (m, d) = (
+            std::fs::metadata(&file).expect("file"),
+            std::fs::metadata(&dir).expect("dir"),
+        );
+        assert_eq!((m.uid(), m.permissions().mode() & 0o777), (d.uid(), 0o600));
+        if given {
+            assert_eq!((m.uid(), m.gid()), (65_532, 65_532));
+        }
+        assert_eq!(std::fs::read(&file).expect("read"), b"new");
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("dir").count(),
+            1,
+            "nothing left behind"
+        );
+        std::fs::remove_dir_all(&dir).expect("clean");
+    }
 }

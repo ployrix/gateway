@@ -205,7 +205,11 @@ async fn switch_inner(st: &Shared, a: &Actor, target: &str, body: Switch) -> Api
 
     // What the real switch would be refused for beyond validity, so a dry
     // run never says "valid" for a change that then answers 403.
-    let guard = guarded(st, a, &doc).await;
+    let doc = std::sync::Arc::new(doc);
+    let guard = match errors.is_empty() {
+        true => guarded(st, a, &doc).await,
+        false => Ok(()),
+    };
     if dry_run {
         let reason = guard.as_ref().err().map(|e| e.message.clone());
         if let Some(r) = &reason {
@@ -245,7 +249,7 @@ async fn switch_inner(st: &Shared, a: &Actor, target: &str, body: Switch) -> Api
         }))));
     }
     guard?;
-    let text = serde_json::to_string_pretty(&doc).map_err(|e| ApiError::bad(e.to_string()))?;
+    let text = serde_json::to_string_pretty(&*doc).map_err(|e| ApiError::bad(e.to_string()))?;
     let note = format!(
         "module {module} {}",
         if enabled { "enabled" } else { "disabled" }

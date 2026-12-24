@@ -47,7 +47,7 @@ What this does:
 | `*.example.com` | `a.example.com` | `example.com`, `a.b.example.com` |
 | `*` alone | every host that no other route takes (a catch-all) | |
 
-An exact name beats a wildcard, and both beat `*`. A host name belongs to one [tenant](/start/concepts/#tenant). A route of another tenant for the same host is rejected. If you forget `"hosts"` or leave it empty the document is refused.
+An exact name beats a wildcard, and both beat `*`. A host name belongs to one [tenant](/start/concepts/#tenant). A route of another tenant for the same host is rejected. On a listener where the host has no route, a `*` route of another tenant answers for it, unless the document says `"exclusive_hosts": true`. If you forget `"hosts"` or leave it empty the document is refused.
 
 ## Path prefixes
 
@@ -57,9 +57,10 @@ An exact name beats a wildcard, and both beat `*`. A host name belongs to one [t
 |---|---|---|
 | `path_prefix` | `/` | The prefix this route covers. |
 | `path_exact` | `false` | `true`: the path must equal `path_prefix`. Exact paths are tried before prefixes. |
+| `path_regex` | none | A regular expression the path must match too, for example `^/users/[0-9]+$`. |
 | `priority` | `0` | A number. Higher wins among routes for the same kind of host. |
 | `methods` | all | A list such as `["GET", "POST"]`. A request with another method goes on to the next route. |
-| `headers` | none | A list of `{"name": "...", "value": "..."}`. The request must carry every one with exactly that value. |
+| `headers` | none | A list of `{"name": "...", "value": "..."}`. The request must carry every one with exactly that value. `{"name": "...", "regex": "..."}` takes any value the regular expression is found in, for example `(?i)bot`. |
 | `query` | none | A list of `{"name": "...", "value": "..."}`. The address must have every parameter with exactly that value: `v` = `2` matches `/page?v=2`. |
 
 A path in the configuration must start with `/`, must not end with `/` (except `/` itself), and must not contain `?`, `#`, `%`, `\` or `.` and `..` segments. A path that breaks this makes the document invalid.
@@ -69,10 +70,22 @@ Among routes that match, the gateway picks in this order:
 1. Exact host, then wildcard host, then `*`.
 2. Higher `priority`.
 3. Exact path, then the longest prefix.
-4. A route with `methods`, then a route with more `headers` conditions, then one with more `query` conditions.
+4. A route with `methods`, then a route with more `headers` conditions (exact values before expressions), then one with more `query` conditions.
 5. The route `id`.
 
 Two routes may not have the same listener, host, path prefix and priority. The document is refused.
+
+### Path expressions
+
+`path_regex` takes only paths of a certain form:
+
+```json
+{ "hosts": ["app.example.com"], "path_regex": "^/users/[0-9]+/orders$" }
+```
+
+- Without `^` and `$` it may match anywhere in the path. `(?i)` at the beginning ignores case. `^/admin$` is not `/admin/`: write `^/admin/?$` for both.
+- Look-around (`(?!…)`) and back-references are not supported. Very large expressions are refused.
+- It is as close as the plain text it begins with: `^/api/v[0-9]+/` comes before the prefix `/api`, `\.php$` only before `/`. A rule for `/private` therefore also holds for `/private/x.php`. Give the expression a `priority` if it should come first.
 
 ## Rewrites
 
@@ -131,6 +144,7 @@ The gateway refuses a request instead of guessing what it means. This keeps your
 
 - **Repeated slashes are merged.** `/a//b` is read as `/a/b` before any rule sees it.
 - **A path that starts with `//` is refused with `400`.** `//host/x` could be read as another host by what comes after the gateway.
+- **Percent-encoding is read when a route is chosen.** A route for `/@admin` also takes `/%40admin`. The application gets the path as the client wrote it.
 - **`;params` are not part of the segment.** A prefix also matches at a `;`. `/admin;x` is on the route for `/admin`.
 - **Refused with `400`:**
   - dot segments (`.` or `..`) in any spelling, including `..;` and `.;x`,
@@ -138,6 +152,7 @@ The gateway refuses a request instead of guessing what it means. This keeps your
   - an encoded `;` (`%3b`),
   - NUL and control bytes,
   - percent-encoded letters, digits, `-`, `.`, `_` and `~` (for example `/%61dmin`).
+- **A path through a PHP script counts twice.** `/index.php/private/x` is `/private/x` to WordPress, Laravel and others, so the rules of the route for `/private` hold for it too. The rules of the script itself hold too, so a route for `\.css$` does not open `/admin.php/x.css`. When no route has all these rules, the answer is `404`: give the route that should serve such addresses the rules of the others. The same holds for a script in a folder (`/blog/index.php/private/x`) when the folder belongs to the application of `/`.
 - **Host must be unambiguous.** The URI authority and the `Host` header must agree. Otherwise `400`.
 - **TLS:** the host must map to the same certificate as the connection's SNI. Otherwise `421`.
 - **Methods:** `CONNECT` and `TRACE` are answered with `405`.

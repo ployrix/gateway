@@ -65,6 +65,10 @@ pub struct Panel {
     pub root_socket: Option<RootSocket>,
     /// Whether a TCP listener serves the API (`--listen off`: none).
     pub tcp: bool,
+    /// The ports of this machine that belong to the installation itself:
+    /// the panel's own and the gateway's admin API. Only an owner has the
+    /// gateway listen on one (`guard::Protected::with_own_ports`).
+    pub own_ports: Vec<u16>,
     /// Whether the web panel is served (`--no-web`: not), so people sign
     /// in to it.
     pub web: bool,
@@ -138,6 +142,8 @@ pub struct State {
     /// Resolves the host names a non-owner adds as upstream targets (the
     /// system resolver unless a test stands in).
     pub resolver: crate::guard::Resolver,
+    /// Who watched requests, for the audit log.
+    pub watching: crate::watching::Ledger,
 }
 
 pub type Shared = web::Data<Arc<State>>;
@@ -196,47 +202,174 @@ pub(crate) fn way_out(message: &str) -> Option<&'static str> {
 
 /// What stands for a path of this machine in an answer.
 const A_PATH: &str = "(a path on the server)";
+/// What stands before the address of a gateway's admin API in errors.
+const ADMIN_API: &str = "gateway admin API ";
+/// What stands for where Docker is reached.
+const DOCKER: &str = "(the Docker address)";
 
-/// `text` without the file paths of this machine in it: every word that is
-/// an absolute path of two or more parts is replaced (the punctuation
-/// around it stays). Where the panel keeps its files, its socket and the
-/// gateway's token is for whoever reads the admin log on the server, not
-/// for every account that can make a request fail.
+/// `text` without the file paths of this machine in it: what begins like an
+/// absolute path of two or more parts is replaced. Where the panel keeps its
+/// files, its socket and the gateway's token is for whoever reads the admin
+/// log on the server, not for every account that can make a request fail.
+///
+/// A path may have spaces in it. One in quotation marks ends with them,
+/// any other where errors have it end (`<path>: <why>`), else with its last
+/// word that has a slash.
+///
+/// So is the address of a gateway's admin API ([`ADMIN_API`]).
 pub(crate) fn hide_paths(text: &str) -> std::borrow::Cow<'_, str> {
-    let is_path = |w: &str| w.starts_with('/') && w[1..].contains('/');
-    let core = |w: &str| -> (usize, usize) {
-        let start = w.len() - w.trim_start_matches(['"', '\'', '(', '`', '[']).len();
-        let end = w
-            .trim_end_matches(['"', '\'', ')', '`', ']', ':', ',', ';', '.'])
-            .len()
-            .max(start);
-        (start, end)
-    };
-    if !text.split_whitespace().any(|w| {
-        let (a, b) = core(w);
-        is_path(&w[a..b])
-    }) {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(ADMIN_API) {
+        let (before, after) = rest.split_at(i + ADMIN_API.len());
+        out.push_str(before);
+        let end = after.find(": ").unwrap_or(after.len());
+        rest = match after[..end].parse::<std::net::SocketAddr>() {
+            Ok(_) => {
+                out.push_str("(its address)");
+                &after[end..]
+            }
+            Err(_) => after,
+        };
+    }
+    if out.is_empty() {
+        return without_paths(text);
+    }
+    without_paths(&(out + rest)).into_owned().into()
+}
+
+fn without_paths(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut rest = text;
+    // Where to go on looking, in `rest`.
+    let mut from = 0;
+    while let Some(i) = rest[from..].find('/').map(|i| from + i) {
+        let before = rest[..i].chars().next_back();
+        let begins = before
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '`' | '[' | '='))
+            || rest[..i].ends_with("unix://");
+        let len = if begins {
+            path_len(&rest[i..], before)
+        } else {
+            0
+        };
+        if len == 0 {
+            from = i + 1;
+            continue;
+        }
+        out.push_str(&rest[..i]);
+        out.push_str(A_PATH);
+        rest = &rest[i + len..];
+        from = 0;
+    }
+    if out.is_empty() {
         return text.into();
     }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        let ws = rest.len() - rest.trim_start().len();
-        out.push_str(&rest[..ws]);
-        rest = &rest[ws..];
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let w = &rest[..end];
-        let (a, b) = core(w);
-        if is_path(&w[a..b]) {
-            out.push_str(&w[..a]);
-            out.push_str(A_PATH);
-            out.push_str(&w[b..]);
-        } else {
-            out.push_str(w);
+    (out + rest).into()
+}
+
+/// How long the path at the start of `text` is, after the character
+/// `before` it; 0 when it is none.
+fn path_len(text: &str, before: Option<char>) -> usize {
+    let closing = |c: char| matches!(c, '"' | '\'' | ')' | '`' | ']' | ':' | ',' | ';' | '.');
+    let quoted = before
+        .filter(|c| matches!(c, '"' | '\'' | '`'))
+        .and_then(|q| {
+            // The same mark inside a name has a letter after it, or `\`
+            // before.
+            text.match_indices(q).map(|(i, _)| i).find(|i| {
+                !text[..*i].ends_with('\\')
+                    && (text[i + 1..].chars().next())
+                        .is_none_or(|c| c.is_whitespace() || closing(c))
+            })
+        });
+    let len = quoted.unwrap_or_else(|| {
+        // The last word with a slash; a path or address of its own aside.
+        let last = |s: &str, goes_on: bool| {
+            let mut end = None;
+            let mut at = 0;
+            for w in s.split_inclusive(char::is_whitespace) {
+                let own = w
+                    .trim_start_matches(['"', '\'', '(', '`', '['])
+                    .starts_with('/');
+                if (at > 0 || goes_on) && (own || w.contains("://")) {
+                    break;
+                }
+                at += w.len();
+                if w.contains('/') {
+                    end = Some(at - (w.len() - w.trim_end().len()));
+                }
+            }
+            end
+        };
+        let mut end = text.find(": ").unwrap_or(text.len());
+        if end == text.len() {
+            end = last(text, false).unwrap_or(end);
         }
-        rest = &rest[end..];
+        // A name with a colon in it goes on after it.
+        while let Some(more) = text
+            .get(end + 2..)
+            .filter(|_| text[end..].starts_with(": "))
+        {
+            let part = &more[..more.find(": ").unwrap_or(more.len())];
+            match last(part, true) {
+                Some(n) if part.len() == more.len() => end += 2 + n,
+                Some(_) => end += 2 + part.len(),
+                None => break,
+            }
+        }
+        text[..end].trim_end_matches(closing).len()
+    });
+    let path = &text[..len];
+    let parts = path[1..].contains('/') && !path[1..].starts_with(char::is_whitespace);
+    if parts { len } else { 0 }
+}
+
+/// An answer of the gateway's for `a`: only owners read where a file is
+/// that cannot be read, or where Docker is reached.
+fn for_reader(a: &Actor, answer: &mut Result<crate::gateway::Answer, String>) {
+    if !a.is_owner()
+        && let Ok(answer) = answer
+        && let Ok(mut doc) = serde_json::from_slice(&answer.body)
+    {
+        hide_error_paths(&mut doc);
+        answer.body = doc.to_string().into();
     }
-    out.into()
+}
+
+/// Every error in `doc` without the file paths in it, and no `endpoint`,
+/// which the errors beside it may name.
+fn hide_error_paths(doc: &mut serde_json::Value) {
+    use serde_json::Value;
+    match doc {
+        Value::Object(m) => {
+            let endpoint = m.remove("endpoint");
+            let endpoint = (endpoint.as_ref().and_then(Value::as_str)).filter(|e| !e.is_empty());
+            // An error about its certificate has the name alone.
+            let host = endpoint
+                .and_then(|e| e.split_once("://"))
+                .map(|(_, at)| at.rsplit_once(':').map_or(at, |(host, _)| host))
+                .filter(|host| host.len() > 3 && !host.starts_with('/'));
+            for (k, v) in m.iter_mut() {
+                match v {
+                    Value::String(s)
+                        if matches!(
+                            k.as_str(),
+                            "last_error" | "log_error" | "problem" | "message" | "error"
+                        ) =>
+                    {
+                        for e in endpoint.iter().chain(&host) {
+                            *s = s.replace(e, DOCKER);
+                        }
+                        *s = hide_paths(s).into_owned();
+                    }
+                    v => hide_error_paths(v),
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(hide_error_paths),
+        _ => {}
+    }
 }
 
 impl std::fmt::Display for ApiError {
@@ -903,20 +1036,127 @@ mod tests {
                 "\"/var/lib/ployrix-gateway-admin/backups/x.pgwb\": not a folder (a link is not followed here)",
                 "\"(a path on the server)\": not a folder (a link is not followed here)",
             ),
+            (
+                "gateway admin API 127.0.0.1:9901: Connection refused",
+                "gateway admin API (its address): Connection refused",
+            ),
+            (
+                "a: gateway admin API [::1]:9901: no answer in 5 s; gateway admin API: closed",
+                "a: gateway admin API (its address): no answer in 5 s; gateway admin API: closed",
+            ),
             // No path: API routes, addresses, plain words.
             (
                 "GET /config: 502 Bad Gateway",
                 "GET /config: 502 Bad Gateway",
             ),
             (
-                "gateway admin API 127.0.0.1:9901: Connection refused",
-                "gateway admin API 127.0.0.1:9901: Connection refused",
+                "upstream 10.0.0.5:80: Connection refused",
+                "upstream 10.0.0.5:80: Connection refused",
             ),
             ("a / b", "a / b"),
             ("", ""),
+            (
+                "ldaps://dc.corp.test/x/y: refused",
+                "ldaps://dc.corp.test/x/y: refused",
+            ),
+            // Names with spaces, marks and colons in them.
+            (
+                "/srv/my secrets/ldap.pw: No such file or directory (os error 2)",
+                "(a path on the server): No such file or directory (os error 2)",
+            ),
+            (
+                "cannot read '/srv/Ayla's keys/ldap.pw': denied",
+                "cannot read '(a path on the server)': denied",
+            ),
+            (
+                "cannot read \"/srv/a \\\"b\\\"/ldap.pw\": denied",
+                "cannot read \"(a path on the server)\": denied",
+            ),
+            (
+                "cannot read /srv/team: keys/ldap.pw: denied",
+                "cannot read (a path on the server): denied",
+            ),
+            (
+                "reading /srv/a b/c failed",
+                "reading (a path on the server) failed",
+            ),
+            // More than one.
+            (
+                "/srv/a b/x.pem: does not fit /srv/a b/x.key: no key (see /srv/a/log)",
+                "(a path on the server): does not fit (a path on the server): no key (see (a path on the server))",
+            ),
+            (
+                "copy /srv/a/x to /srv/b/y",
+                "copy (a path on the server) to (a path on the server)",
+            ),
+            (
+                "/srv/a/x: https://ca.test/dir/new answered HTTP/1.1 400",
+                "(a path on the server): https://ca.test/dir/new answered HTTP/1.1 400",
+            ),
         ] {
             assert_eq!(hide_paths(said), shown);
         }
+        for (endpoint, said, shown) in [
+            (
+                "unix:///var/run/docker.sock",
+                "unix:///var/run/docker.sock: permission denied",
+                "(the Docker address): permission denied",
+            ),
+            (
+                "tcp://10.0.0.9:2375",
+                "tcp://10.0.0.9:2375: Connection refused",
+                "(the Docker address): Connection refused",
+            ),
+            (
+                "https://docker.corp.test:2376",
+                "https://docker.corp.test:2376: certificate has expired",
+                "(the Docker address): certificate has expired",
+            ),
+            (
+                "https://docker.corp.test:2376",
+                "certificate not valid for name \"docker.corp.test\"",
+                "certificate not valid for name \"(the Docker address)\"",
+            ),
+            // One that was in use before.
+            (
+                "tcp://10.0.0.9:2375",
+                "unix:///var/run/docker.sock: permission denied",
+                "unix://(a path on the server): permission denied",
+            ),
+        ] {
+            let mut doc = serde_json::json!({"docker": {"endpoint": endpoint, "last_error": said}});
+            hide_error_paths(&mut doc);
+            assert_eq!(doc, serde_json::json!({"docker": {"last_error": shown}}));
+        }
+        let mut doc = serde_json::json!({"state": "unreachable",
+            "log_error": "cannot read /var/log/waf/audit.log: denied"});
+        hide_error_paths(&mut doc);
+        assert_eq!(
+            doc["log_error"],
+            "cannot read (a path on the server): denied"
+        );
+        let mut doc = serde_json::json!({"providers": [{"id": "x",
+            "last_error": {"at": 1, "error": "cannot read /etc/keys/x.key: denied"}}]});
+        hide_error_paths(&mut doc);
+        assert_eq!(
+            doc["providers"][0]["last_error"]["error"],
+            "cannot read (a path on the server): denied"
+        );
+        let mut doc = serde_json::json!({"docker": {"endpoint": "/run/docker.sock",
+            "last_error": "/run/docker.sock: denied"}, "ldap_directories": [
+            {"id": "/a/b", "last_error": "cannot read \"/etc/gw/bind.pw\": denied"},
+            {"id": "c", "last_error": null}],
+            "last_rejected": {"errors": [{"path": "/a/b", "message": "/etc/gw/x.pem: denied"}]}});
+        hide_error_paths(&mut doc);
+        assert_eq!(
+            doc,
+            serde_json::json!({"docker": {"last_error": "(the Docker address): denied"},
+                "ldap_directories": [
+                    {"id": "/a/b", "last_error": "cannot read \"(a path on the server)\": denied"},
+                    {"id": "c", "last_error": null}],
+                "last_rejected": {"errors": [
+                    {"path": "/a/b", "message": "(a path on the server): denied"}]}})
+        );
         let e = ApiError::unreachable("gateway token file /etc/x/token: denied");
         assert_eq!(e.status.as_u16(), 502);
         assert!(!e.message.contains("/etc/x"), "{}", e.message);
@@ -953,6 +1193,7 @@ mod tests {
             sites: None,
             root_socket: None,
             tcp: true,
+            own_ports: vec![],
             web: true,
         };
         assert_eq!(p.origin(), "https://admin.example.com:8443");

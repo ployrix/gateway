@@ -56,21 +56,26 @@ const MAX_HOPS: usize = 32;
 /// left, skipping trusted proxies; the first entry that is not trusted is
 /// the client. An entry that is not an address stops the walk (everything
 /// to its left was written by someone untrusted). With no usable entry the
-/// peer is the client.
+/// peer is the client. The values are taken as bytes: a client's own part
+/// of a line may be anything, and must not take the rest of the line, which
+/// its proxy added, with it.
 pub fn client_behind<'a>(
     peer: IpAddr,
     trusted: &Networks,
-    forwarded_for: impl Iterator<Item = &'a str>,
+    forwarded_for: impl Iterator<Item = &'a [u8]>,
 ) -> IpAddr {
-    let values: Vec<&str> = forwarded_for.collect();
+    let values: Vec<&[u8]> = forwarded_for.collect();
     let mut client = peer;
     let mut hops = 0;
-    for entry in values.iter().rev().flat_map(|v| v.rsplit(',')) {
+    for entry in values.iter().rev().flat_map(|v| v.rsplit(|c| *c == b',')) {
         hops += 1;
         if hops > MAX_HOPS || !trusted.contains(client) {
             break;
         }
-        match parse_entry(entry.trim()) {
+        match std::str::from_utf8(entry)
+            .ok()
+            .and_then(|e| parse_entry(e.trim()))
+        {
             Some(ip) => client = ip,
             None => break,
         }
@@ -100,7 +105,8 @@ mod tests {
     #[test]
     fn the_client_is_the_first_untrusted_entry_from_the_right() {
         let t = Networks::parse(&["10.0.0.0/8", "192.0.2.1"]).unwrap();
-        let c = |peer: &str, h: &[&str]| client_behind(ip(peer), &t, h.iter().copied());
+        let c =
+            |peer: &str, h: &[&str]| client_behind(ip(peer), &t, h.iter().map(|v| v.as_bytes()));
         // Untrusted peer: headers are ignored.
         assert_eq!(c("203.0.113.9", &["1.2.3.4"]), ip("203.0.113.9"));
         // Trusted peer: the entry it added.
@@ -117,6 +123,15 @@ mod tests {
         );
         // Garbage stops the walk at the last trusted hop.
         assert_eq!(c("10.0.0.5", &["198.51.100.7, junk"]), ip("10.0.0.5"));
+        // What a client wrote before it, in whatever bytes, hides nothing.
+        for junk in [&b"\xe9"[..], b"\xff\xfe,\x80", b"\"", b""] {
+            let line = [junk, b", 198.51.100.7"].concat();
+            assert_eq!(
+                client_behind(ip("10.0.0.5"), &t, std::iter::once(&line[..])),
+                ip("198.51.100.7"),
+                "{junk:?}"
+            );
+        }
         // Ports and IPv4-mapped forms.
         assert_eq!(c("10.0.0.5", &["198.51.100.7:443"]), ip("198.51.100.7"));
         assert_eq!(
@@ -133,7 +148,7 @@ mod tests {
     fn long_chains_are_cut() {
         let t = Networks::parse(&["10.0.0.0/8"]).unwrap();
         let chain = vec!["10.0.0.1"; 100].join(",");
-        let got = client_behind(ip("10.0.0.5"), &t, std::iter::once(chain.as_str()));
+        let got = client_behind(ip("10.0.0.5"), &t, std::iter::once(chain.as_bytes()));
         assert!(t.contains(got));
     }
 }

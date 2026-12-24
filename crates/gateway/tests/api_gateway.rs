@@ -1319,3 +1319,32 @@ async fn a_mirror_gets_neither_the_key_nor_the_consumer() {
         }
     }
 }
+
+/// A fetched list of bad addresses (`blocklist.sources`): every part or
+/// nothing, only from a server whose certificate is trusted.
+#[tokio::test]
+async fn a_blocklist_is_fetched_whole_and_only_from_a_trusted_server() {
+    use ployrix_gateway::{api_gateway::outbound::Outbound, blocklist::download};
+    let srv = JwksServer::start(&json!({"cidr": "198.51.100.0/24"})).await;
+    let url = |p: &str| format!("https://127.0.0.1:{}/{p}", srv.addr.port());
+    let both = [url("v4"), url("v6")];
+    let trusted = Outbound::new(Some(&srv.ca), true).expect("client");
+    let text = download(&trusted, &both).await.expect("both parts");
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+
+    srv.down.store(true, Ordering::SeqCst);
+    let e = download(&trusted, &both).await.expect_err("500");
+    assert!(e.contains("answered 500"), "{e}");
+    srv.down.store(false, Ordering::SeqCst);
+
+    let public = Outbound::new(None, true).expect("client");
+    assert!(download(&public, &both).await.is_err(), "unknown authority");
+    let public_only = Outbound::new(Some(&srv.ca), false).expect("client");
+    assert!(
+        download(&public_only, &both).await.is_err(),
+        "a private address"
+    );
+    *srv.doc.lock().expect("lock") = vec![b'x'; ployrix_gateway::blocklist::MAX_BYTES + 1];
+    assert!(download(&trusted, &both).await.is_err(), "too large");
+}

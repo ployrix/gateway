@@ -52,6 +52,8 @@ pub struct Store {
     dir: PathBuf,
     /// Bounds on hashing and sign-in floods, per process.
     pub limits: crate::limits::Limits,
+    /// How the exchange of counts with each gateway goes.
+    pub shared_usage: crate::shared_usage::Outcomes,
     /// One configuration change at a time: base check, record, push and
     /// mark happen under it (see [`Store::lock_apply`]).
     apply_lock: tokio::sync::Mutex<()>,
@@ -587,6 +589,7 @@ impl Store {
             keys,
             dir: dir.to_path_buf(),
             limits: crate::limits::Limits::default(),
+            shared_usage: Default::default(),
             apply_lock: tokio::sync::Mutex::new(()),
             write_turns: tokio::sync::Mutex::new(()),
             health_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
@@ -688,6 +691,7 @@ impl Store {
             keys,
             dir: dir.to_path_buf(),
             limits: crate::limits::Limits::default(),
+            shared_usage: Default::default(),
             apply_lock: tokio::sync::Mutex::new(()),
             write_turns: tokio::sync::Mutex::new(()),
             health_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),

@@ -16,10 +16,10 @@ use crate::rbac::Permission;
 use crate::store::now;
 use crate::versions::{self, ApplyError};
 use actix_web::{HttpResponse, web};
+use ployrix_gateway_config::RateLimit;
 use ployrix_gateway_config::api_gateway::{
     API_KEY_HASH_PREFIX, API_KEY_PREFIX, ApiKey, Consumer, JwtSubject, Quota,
 };
-use ployrix_gateway_config::{GatewayConfig, RateLimit};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -240,10 +240,10 @@ async fn change_inner(
     // consumer yet (JWT subjects need none), and the section is required.
 
     let new_text = serde_json::to_string_pretty(&doc).map_err(|e| ApiError::bad(e.to_string()))?;
-    if let Err(e) = GatewayConfig::from_json(new_text.as_bytes()) {
+    if let Err(e) = versions::read(&new_text).await {
         return Err(ApiError::new(422, e.to_string()));
     }
-    guarded(st, a, &doc).await?;
+    guarded(st, a, &std::sync::Arc::new(doc)).await?;
     let note = format!("{} {}", done.action, done.target);
     let version = versions::apply_locked(
         &st.store,
@@ -731,10 +731,13 @@ async fn quotas(st: Shared, a: Actor, q: web::Query<QuotaQuery>) -> ApiResult<Ht
 }
 
 /// `GET /api-gateway/providers` (Read): JWT providers, introspection
-/// providers and OIDC clients with their state (no secret).
+/// providers, OIDC clients and LDAP directories with their state (no
+/// secret). Only owners read where a secret file is that cannot be read.
 async fn providers(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
-    relay(st.gateway.get("/api-gateway/providers").await)
+    let mut answer = st.gateway.get("/api-gateway/providers").await;
+    super::for_reader(&a, &mut answer);
+    relay(answer)
 }
 
 #[cfg(test)]

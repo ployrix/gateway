@@ -573,8 +573,10 @@ pub fn storable(policy: &Policy, status: StatusCode, h: &HeaderMap) -> Option<Fr
             };
             match name.to_ascii_lowercase().as_str() {
                 "no-store" | "private" | "no-cache" => return None,
-                "max-age" => max_age = secs(),
-                "s-maxage" => s_maxage = secs(),
+                // Said twice (the application and a header rule), the
+                // shortest counts; one that cannot be read is none.
+                "max-age" => max_age = shortest(max_age, secs()),
+                "s-maxage" => s_maxage = shortest(s_maxage, secs()),
                 "stale-while-revalidate" => swr = secs(),
                 "stale-if-error" => sie = secs(),
                 "must-revalidate" | "proxy-revalidate" => revalidate = true,
@@ -612,6 +614,11 @@ pub fn storable(policy: &Policy, status: StatusCode, h: &HeaderMap) -> Option<Fr
         )
     };
     Some(Freshness { ttl, swr, sie })
+}
+
+fn shortest(before: Option<Duration>, more: Option<Duration>) -> Option<Duration> {
+    let more = more.unwrap_or(Duration::ZERO);
+    Some(before.map_or(more, |b| b.min(more)))
 }
 
 fn expires(h: &HeaderMap) -> Option<Duration> {
@@ -3355,6 +3362,30 @@ mod tests {
         );
         let f = storable(&p, ok, &hm(&[("cache-control", "max-age=999999")])).expect("fresh");
         assert_eq!(f.ttl, Duration::from_secs(3_600), "capped");
+        // The application's and a header rule's: the shorter one counts.
+        for (both, ttl) in [
+            (["max-age=60", "public, max-age=600"], 60),
+            (["max-age=600", "max-age=60"], 60),
+            (["max-age=5, s-maxage=90", "s-maxage=40, max-age=600"], 40),
+        ] {
+            let mut h = HeaderMap::new();
+            for v in both {
+                h.append(header::CACHE_CONTROL, HeaderValue::from_static(v));
+            }
+            let f = storable(&p, ok, &h).expect("fresh");
+            assert_eq!(f.ttl, Duration::from_secs(ttl), "{both:?}");
+        }
+        for unread in [
+            "max-age=x, max-age=60",
+            "max-age=60, max-age",
+            "max-age=0, max-age=60",
+        ] {
+            assert_eq!(
+                storable(&p, ok, &hm(&[("cache-control", unread)])),
+                None,
+                "{unread}"
+            );
+        }
         let f = storable(
             &p,
             ok,

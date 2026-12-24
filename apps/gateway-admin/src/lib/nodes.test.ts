@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { NodeState } from './api';
-import { addressProblem, certificate, contentState, nodeState, remoteNameProblem, syncSummary } from './nodes';
+import { addressProblem, certificate, contentState, nodeState, remoteNameProblem, syncSummary, limitsState } from './nodes';
 
 const base: NodeState = { name: 'b', address: '127.0.0.1:9902', kind: 'local', reachable: true, generation: 3, revision: 'admin-4', sequence: 4, node_id: null, ready: true, in_sync: true, error: null, cert_not_after: null, warnings: [] };
 
@@ -20,6 +20,15 @@ describe('nodes', () => {
         { name: 'c', outcome: 'not_tried', error: 'stopped after a node failed' },
       ]),
     ).toBe('1 updated, 0 already in sync, b failed: refused: bad, 1 not tried.');
+  });
+
+  it('says what a node waits for', () => {
+    expect(
+      syncSummary([
+        { name: 'a', outcome: 'waiting', error: 'its releases take longer; they are sent first' },
+        { name: 'b', outcome: 'applied', error: null },
+      ]),
+    ).toBe('1 updated, 0 already in sync, 1 waiting: its releases take longer; they are sent first.');
   });
 
   it('says why nodes were held', () => {
@@ -56,5 +65,17 @@ describe('nodes', () => {
     expect(missing).toEqual({ tone: 'warn', text: 'Missing 4 of 5', detail: 'a/1, a/2, b/3 and 1 more' });
     const problem = contentState({ ...base, content: { needed: 1, present: 0, missing: ['a/1'], problem: 'the node has no content folder' } });
     expect(problem).toEqual({ tone: 'bad', text: 'Cannot sync', detail: 'the node has no content folder' });
+  });
+});
+
+describe('limitsState', () => {
+  it('says whether limits count together, and why not', () => {
+    expect(limitsState(base)).toBeNull();
+    expect(limitsState({ ...base, limits: { shared: true } })).toEqual({ tone: 'ok', text: 'Shared' });
+    expect(limitsState({ ...base, limits: { shared: false, problem: 'no answer within 3 s' } })).toEqual({
+      tone: 'warn',
+      text: 'On its own',
+      detail: 'no answer within 3 s',
+    });
   });
 });

@@ -45,7 +45,7 @@ A proxied connection holds two file descriptors: the client's and, while a reque
 
 | Variable | Default | Effect |
 |---|---|---|
-| `GATEWAY_CONNECTION_WORKERS` | one per core | How many single-threaded workers serve client connections. `0` serves them on the shared runtime. |
+| `GATEWAY_CONNECTION_WORKERS` | one per core | How many single-threaded workers serve client connections. `0` serves them on the shared runtime. On Linux each worker has its own listening socket, so a new connection is served where it arrives. |
 | `GATEWAY_HTTP1_FAST` | on | `0` or `false`: use hyper for HTTP/1.1 instead of the gateway's own loop. |
 | `GATEWAY_HTTP1_FLAT` | on | `0` or `false`: every request takes the general request chain. |
 

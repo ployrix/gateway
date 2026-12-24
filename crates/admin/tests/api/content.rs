@@ -405,3 +405,369 @@ async fn a_node_sharing_the_sites_folder_takes_releases_once_stamped() {
         Some(sites_dir.as_path())
     );
 }
+
+/// What a node that was taken over answers.
+#[derive(Default)]
+struct Hostile {
+    status: String,
+    content: String,
+    staged: String,
+    /// Requests for each path.
+    asked: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+    /// Files are never taken.
+    stuck: bool,
+    /// How long it takes for a configuration.
+    slow: std::time::Duration,
+    /// Releases the node says it has.
+    holds: std::sync::Mutex<Vec<Value>>,
+    /// The revision it was given last.
+    runs: std::sync::Mutex<Value>,
+}
+
+async fn hostile(h: Arc<Hostile>) -> (SocketAddr, PathBuf) {
+    use http_body_util::BodyExt as _;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = l.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let h = h.clone();
+            let answer =
+                hyper::service::service_fn(move |r: http::Request<hyper::body::Incoming>| {
+                    let h = h.clone();
+                    async move {
+                        let path = r.uri().path().to_owned();
+                        let staging = r.method() == http::Method::PUT;
+                        let sent = r.into_body().collect().await;
+                        if path == "/config" {
+                            tokio::time::sleep(h.slow).await;
+                        }
+                        if path == "/config"
+                            && let Ok(sent) = sent
+                            && let Ok(d) = serde_json::from_slice::<Value>(&sent.to_bytes())
+                        {
+                            *h.runs.lock().expect("lock") = d["revision"].clone();
+                        }
+                        if h.stuck && path.contains("/files/") {
+                            std::future::pending::<()>().await;
+                        }
+                        let body = match path.as_str() {
+                            "/status" if h.runs.lock().expect("lock").is_null() => h.status.clone(),
+                            "/status" => {
+                                let mut s: Value = serde_json::from_str(&h.status).expect("json");
+                                s["revision"] = h.runs.lock().expect("lock").clone();
+                                s.to_string()
+                            }
+                            "/content" if !h.content.is_empty() => h.content.clone(),
+                            "/content" => {
+                                json!({"releases": *h.holds.lock().expect("lock")}).to_string()
+                            }
+                            p if staging && !p.contains("/files/") => h.staged.clone(),
+                            _ => "{}".to_owned(),
+                        };
+                        *h.asked.lock().expect("lock").entry(path).or_default() += 1;
+                        Ok::<_, std::convert::Infallible>(http::Response::new(
+                            http_body_util::Full::new(bytes::Bytes::from(body)),
+                        ))
+                    }
+                });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(s), answer),
+            );
+        }
+    });
+    let token = tmpdir("hostile-token").join("token");
+    std::fs::write(&token, GW_TOKEN).expect("token");
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    (addr, token)
+}
+
+/// A node asks for every file a thousand times, never has what it was sent,
+/// and answers with whatever takes most memory: the panel sends each file
+/// once, says so, and goes on.
+#[actix_web::test]
+async fn a_node_that_was_taken_over_cannot_hold_up_the_panel() {
+    let sites_dir = real_tmp("hostile-sites");
+    let sites = Arc::new(ployrix_gateway_admin::sites::Sites::open(&sites_dir).expect("sites"));
+    let env = start_full("127.0.0.1", |p| p.sites = Some(sites.clone())).await;
+    let (mut b, _, _) = owner(&env).await;
+    let r = release(&sites, &[("index.html", b"<h1>one</h1>"), ("b.css", b"b")]).await;
+    let mut needed = vec!["index.html"; 1_000];
+    needed.extend(["b.css", "../../etc/passwd", "no-such-file"]);
+    let status = |extra: &str| {
+        format!(
+            "{{\"generation\": 1, \"node_id\": \"a\\u001b[2J{}\", \"content_dir\": {}{extra}}}",
+            "x".repeat(5_000),
+            json!(sites_dir)
+        )
+    };
+    // Trees of these would take gigabytes.
+    let tree = format!(", \"upstreams\": [{}1]", "{\"\":0},".repeat(2_000_000));
+    let h = Arc::new(Hostile {
+        status: status(&tree),
+        content: "{\"releases\": []}".into(),
+        staged: json!({"committed": false, "needed": needed}).to_string(),
+        ..Hostile::default()
+    });
+    let (addr, token) = hostile(h.clone()).await;
+    let put = |name: &'static str, addr: SocketAddr, token: PathBuf| {
+        let store = env.state.clone();
+        async move {
+            let token = token.to_str().expect("utf-8");
+            assert!(
+                store
+                    .store
+                    .put_node(name, &addr.to_string(), token)
+                    .await
+                    .expect("node")
+            );
+        }
+    };
+    put("evil", addr, token).await;
+    let (_, cur) = b.get("/api/v1/config").await;
+    let root = sites_dir.join("blog/releases").join(&r.id);
+    let sent = json!({"document": with_root("one.test", &root), "base": cur["version"]});
+    let (s, v) = b.put("/api/v1/config", sent).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let asked = |what: &str| {
+        let all = h.asked.lock().expect("lock");
+        let of = all.iter().filter(|(p, _)| p.contains(what));
+        of.map(|(_, n)| n).sum::<usize>()
+    };
+    assert_eq!(asked("/files/"), 2, "each file once");
+    let (_, steps) = b.post("/api/v1/nodes/sync", json!({})).await;
+    let why = steps["steps"][0]["error"].as_str().unwrap_or_default();
+    assert!(why.contains("the node has it not"), "{steps}");
+    let (_, n) = b.get("/api/v1/nodes").await;
+    let id = n["nodes"][0]["node_id"].as_str().unwrap_or_default();
+    assert!(id.starts_with("a[2Jxx") && id.len() == 300, "{id}");
+    assert_eq!(n["nodes"][0]["in_sync"], false, "{n}");
+
+    // An answer longer than any node has.
+    let long = Arc::new(Hostile {
+        status: format!("{{\"revision\": \"{}\"}}", "x".repeat(33 << 20)),
+        ..Hostile::default()
+    });
+    let (addr, token) = hostile(long).await;
+    let api = ployrix_gateway_admin::nodes::local_api(&ployrix_gateway_admin::nodes::Node {
+        address: addr.to_string(),
+        token_file: token.display().to_string(),
+        ..env.state.store.nodes().await.expect("nodes").remove(0)
+    });
+    let e = api
+        .expect("api")
+        .get("/status")
+        .await
+        .expect_err("too long");
+    assert!(e.contains("length limit"), "{e}");
+}
+
+/// A node that takes a version slowly, says that it runs it and forgets it:
+/// the rounds that repair drift ask it less often the longer it takes, and
+/// nodes that run the version do not keep a change of it waiting at all.
+#[actix_web::test]
+async fn a_node_that_forgets_its_version_is_asked_less_often() {
+    use ployrix_gateway_admin::nodes;
+    let env = start().await;
+    let (mut b, _, _) = owner(&env).await;
+    let (_, cur) = b.get("/api/v1/config").await;
+    let sent = json!({"document": doc("one.test"), "base": cur["version"]});
+    let (s, v) = b.put("/api/v1/config", sent).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let h = Arc::new(Hostile {
+        status: json!({"generation": 1}).to_string(),
+        slow: std::time::Duration::from_secs(1),
+        ..Hostile::default()
+    });
+    let (addr, token) = hostile(h.clone()).await;
+    let store = &env.state.store;
+    let (addr, token) = (addr.to_string(), token.display().to_string());
+    assert!(
+        store
+            .put_node("forgets", &addr, &token)
+            .await
+            .expect("node")
+    );
+    let round = async |scheduled| {
+        let steps = nodes::reconcile_with(store, "test", scheduled).await;
+        let steps = steps.expect("steps").into_iter();
+        steps.map(|s| s.outcome).collect::<Vec<_>>()
+    };
+    let sent = || h.asked.lock().expect("lock").get("/config").copied();
+    assert_eq!(round(true).await, ["applied"]);
+    let forget = || *h.runs.lock().expect("lock") = Value::Null;
+    for _ in 0..3 {
+        forget();
+        assert!(round(true).await.is_empty(), "it had its share");
+    }
+    assert_eq!(sent(), Some(1));
+    let state = nodes::states(store).await.expect("states").remove(0);
+    assert!(!state.in_sync && state.warnings.is_empty(), "{state:?}");
+    // Somebody who asks for it has it tried.
+    assert_eq!(round(false).await, ["applied"]);
+    assert_eq!(sent(), Some(2));
+
+    // One that runs it: looked at while a change goes on.
+    let (_, addr, token) = content_node("runs-it", &real_tmp("runs-it-sites")).await;
+    let token = token.to_str().expect("utf-8");
+    assert!(
+        store
+            .put_node("runs-it", &addr.to_string(), token)
+            .await
+            .expect("node")
+    );
+    assert_eq!(round(false).await, ["in_sync", "applied"]);
+    let change = store.lock_apply().await;
+    let looked = tokio::time::timeout(std::time::Duration::from_secs(5), round(true)).await;
+    assert!(looked.expect("does not wait").is_empty());
+    drop(change);
+}
+
+/// Nodes that fail do not keep the ones after them from their turn in the
+/// rounds that repair drift; a rollout somebody waits for stops at the first.
+#[actix_web::test]
+async fn nodes_that_fail_keep_no_other_from_its_turn() {
+    use ployrix_gateway_admin::nodes;
+    let env = start().await;
+    let (mut b, _, _) = owner(&env).await;
+    let (_, cur) = b.get("/api/v1/config").await;
+    let sent = json!({"document": doc("one.test"), "base": cur["version"]});
+    let (s, v) = b.put("/api/v1/config", sent).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let store = &env.state.store;
+    let (_, addr, token) = content_node("z-well", &real_tmp("turn-sites")).await;
+    let token = token.to_str().expect("utf-8");
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let nobody = nobody.local_addr().expect("addr").port();
+    for (name, addr) in [
+        ("a-dead", format!("127.0.0.1:{nobody}")),
+        ("b-dead", format!("127.0.0.1:{nobody}")),
+        ("z-well", addr.to_string()),
+    ] {
+        assert!(store.put_node(name, &addr, token).await.expect("node"));
+    }
+    let round = async |scheduled| {
+        let steps = nodes::reconcile_with(store, "test", scheduled).await;
+        let steps = steps.expect("steps").into_iter();
+        steps.map(|s| s.outcome).collect::<Vec<_>>()
+    };
+    assert_eq!(round(false).await, ["failed", "not_tried", "not_tried"]);
+    let steps = round(true).await;
+    assert_eq!(steps.last().copied(), Some("applied"), "{steps:?}");
+}
+
+/// A node that takes files and never answers: the change of the
+/// configuration ends, the other nodes get it, and going back to a version
+/// whose release the node has is not kept waiting by the one on its way.
+#[actix_web::test]
+async fn a_node_that_never_takes_its_files_holds_up_nobody() {
+    use ployrix_gateway_admin::nodes;
+    let sites_dir = real_tmp("stuck-sites");
+    let sites = Arc::new(ployrix_gateway_admin::sites::Sites::open(&sites_dir).expect("sites"));
+    let env = start_full("127.0.0.1", |p| p.sites = Some(sites.clone())).await;
+    let (mut b, _, _) = owner(&env).await;
+    let old = release(&sites, &[("index.html", b"<h1>old</h1>")]).await;
+    let new = release(&sites, &[("index.html", b"<h1>new</h1>")]).await;
+    let h = Arc::new(Hostile {
+        status: json!({"generation": 1, "content_dir": sites_dir}).to_string(),
+        staged: json!({"needed": ["index.html"]}).to_string(),
+        stuck: true,
+        holds: vec![json!({"site": "blog", "release": old.id, "digest": old.content_digest})]
+            .into(),
+        ..Hostile::default()
+    });
+    let (addr, token) = hostile(h.clone()).await;
+    let token = token.to_str().expect("utf-8");
+    let store = &env.state.store;
+    let add = async |name: &str| {
+        let added = store.put_node(name, &addr.to_string(), token).await;
+        assert!(added.expect("node"));
+    };
+    add("a-stuck").await;
+    let (gw_n, addr_n, token_n) = content_node("beside-stuck", &sites_dir).await;
+    let (addr_n, token_n) = (addr_n.to_string(), token_n.display().to_string());
+    assert!(
+        store
+            .put_node("b-well", &addr_n, &token_n)
+            .await
+            .expect("node")
+    );
+    let root =
+        |r: &ployrix_gateway_admin::sites::Release| sites_dir.join("blog/releases").join(&r.id);
+    let mut apply = async |r| {
+        let (_, cur) = b.get("/api/v1/config").await;
+        let d = with_root("one.test", &root(r));
+        let sent = json!({"document": d, "base": cur["version"]});
+        let started = std::time::Instant::now();
+        let (s, v) = b.put("/api/v1/config", sent).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (_, n) = b.get("/api/v1/nodes").await;
+        let took = started.elapsed();
+        assert_eq!(n["nodes"][1]["in_sync"], true, "the node after it: {n}");
+        (took, n["nodes"][0].clone())
+    };
+    let (took, stuck) = apply(&new).await;
+    assert_eq!(stuck["in_sync"], false, "{stuck}");
+    assert_eq!(stuck["warnings"], json!([]), "it did not fail: {stuck}");
+    let most = nodes::STEP_WITHIN + std::time::Duration::from_secs(5);
+    assert!(took < most, "{took:?}");
+    let served = gw_n.status().await.revision;
+    assert!(served.is_some());
+
+    // The sender between rollouts takes over; nothing failed.
+    let background = tokio::spawn({
+        let state = env.state.clone();
+        async move { nodes::schedule(&state.store).await }
+    });
+    let asked = |what: &str| {
+        let all = h.asked.lock().expect("lock");
+        let of = all.iter().filter(|(p, _)| p.contains(what));
+        of.map(|(_, n)| n).sum::<usize>()
+    };
+    let staged =
+        |r: &ployrix_gateway_admin::sites::Release| asked(&format!("/content/blog/{}", r.id));
+    let eventually = async |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("not in a minute: {what}");
+    };
+    eventually("sent in the background", &|| staged(&new) >= 2).await;
+    let step = async || {
+        let steps = nodes::reconcile_with(store, "test", false)
+            .await
+            .expect("steps");
+        (steps[0].outcome, steps[0].error.clone().unwrap_or_default())
+    };
+    let (outcome, why) = step().await;
+    assert_eq!(outcome, "waiting", "{why}");
+    assert!(why.contains("on their way"), "{why}");
+
+    // Back to the release it has: at once, though the other is on its way.
+    let (took, stuck) = apply(&old).await;
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    assert_eq!(stuck["in_sync"], true, "{stuck}");
+
+    // Another machine under the same name is not the one files go to.
+    apply(&new).await;
+    let under_way = async || step().await.1.contains("on their way");
+    for _ in 0..3 {
+        if under_way().await {
+            break;
+        }
+    }
+    assert!(under_way().await);
+    assert!(store.delete_node("a-stuck").await.expect("deleted"));
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    add("a-stuck").await;
+    let before = staged(&new);
+    let started = tokio::time::timeout(std::time::Duration::from_secs(2), step()).await;
+    assert!(started.is_err(), "taken for the other: {started:?}");
+    assert!(staged(&new) > before);
+    background.abort();
+}

@@ -103,6 +103,9 @@ if [ "$MODE" != assemble ]; then
   case "$(stat -c %a "$KEY" 2>/dev/null || stat -f %Lp "$KEY")" in 600|400) ;; *) die "--key must be readable by its owner only (chmod 600)";; esac
   openssl pkey -in "$KEY" -noout 2>/dev/null || die "--key is not a private key openssl can read"
   PUB=$(openssl pkey -in "$KEY" -pubout -outform DER | tail -c 32 | base64 | tr -d '\n')
+  # The key installers pin, said by whoever releases: a wrong or rotated
+  # key would make a release nobody can install.
+  [ -n "$EXPECT" ] || [ "$ALLOW_DIRTY" = 1 ] || die "--expect-public-key is required (the key installers pin; only a test release, --allow-dirty, goes without)"
   [ -z "$EXPECT" ] || [ "$PUB" = "$EXPECT" ] || die "--key does not match --expect-public-key (wrong or rotated signing key)"
 else
   PUB="$PUBLIC"

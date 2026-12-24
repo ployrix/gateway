@@ -8,10 +8,10 @@ import {
   emptyQuotaForm, formToQuota, meter, quotaNotice, quotaPatch, quotaSummary, quotaToForm, ratePatch, rateToForm, resetsIn, usageFor, validateQuota, validateRate,
   type QuotaReport,
 } from './apiquota';
-import { apiAuthFields, apiAuthToForm, canEditProviders, emptyKey, hasApiSettings, keyBody, providerToForm, formToProvider, routeAuthErrors, validateApiAuth, validateKey, validateProvider, configProblems, type ApiAuthForm, type AuthContext, type ApiConsumer } from './apigw';
+import { apiAuthFields, apiAuthToForm, authSummary, canEditProviders, emptyKey, hasApiSettings, keyBody, providerToForm, formToProvider, routeAuthErrors, validateApiAuth, validateKey, validateProvider, configProblems, failureOf, type ApiAuthForm, type AuthContext, type ApiConsumer } from './apigw';
 import { AnalyticsStore, ConsumersStore, ProvidersStore, type ApiGwDeps } from './apigw.svelte';
 import {
-  allIds, filePathProblem, formToIntrospection, formToOidc, introspectionHealth, introspectionToForm, itemErrors, jwtHealth, localPathProblem, oidcHealth, oidcToForm, usesOf,
+  allIds, filePathProblem, formToIntrospection, formToOidc, introspectionHealth, introspectionToForm, ldapReadable, ldapToForm, formToLdap, validateLdap, type LdapForm, itemErrors, jwtHealth, localPathProblem, oidcHealth, oidcToForm, usesOf,
   validateIntrospection, validateOidc, withList,
 } from './idproviders';
 import { middlewareToForm, formToMiddlewares } from './middleware';
@@ -185,10 +185,43 @@ describe('identity providers', () => {
     expect(formToOidc(null, f)).toEqual({ id: 'web', issuer: 'https://sso/realm', client_id: 'gw' });
     const bad = validateOidc({ ...f, scopes: 'email', redirect_path: '/x', logout_path: '/x', post_logout_path: 'nope', cookie_key_file: '/root/k', session_seconds: '10', max_sessions_per_subject: '101' }, []);
     expect(Object.keys(bad).sort()).toEqual(['cookie_key_file', 'logout_path', 'max_sessions_per_subject', 'post_logout_path', 'scopes', 'session_seconds']);
+    expect(validateOidc({ ...f, groups_claim: 'my groups' }, [])).toHaveProperty('groups_claim');
+    const own = formToOidc(null, { ...f, provider_logout: false, groups_claim: 'realm_access.roles' });
+    expect(own).toMatchObject({ provider_logout: false, groups_claim: 'realm_access.roles' });
+    expect(oidcToForm(own)).toMatchObject({ provider_logout: false, groups_claim: 'realm_access.roles' });
+    expect(formToOidc(own, { ...oidcToForm(own), provider_logout: true, groups_claim: '' })).toEqual({ id: 'web', issuer: 'https://sso/realm', client_id: 'gw' });
     expect(formToOidc(null, { ...f, max_sessions_per_subject: '3' })).toMatchObject({ max_sessions_per_subject: 3 });
     expect(validateOidc({ ...f, logout_path: '/_oidc/callback' }, []).logout_path).toMatch(/differ/);
     expect(localPathProblem('/a?b')).toBeTruthy();
     expect(localPathProblem('//evil')).toBeTruthy();
+  });
+  it('validate and round-trip LDAP directories', () => {
+    const f = { ...ldapToForm(null), id: 'corp', urls: 'ldaps://dc1.test\nldap://10.0.0.4:3389', base_dn: 'dc=x', bind_dn: 'cn=a', bind_password_file: '/srv/s/pw' };
+    expect(validateLdap(f, [])).toEqual({});
+    const item = { id: 'corp', urls: ['ldaps://dc1.test', 'ldap://10.0.0.4:3389'], base_dn: 'dc=x', bind_dn: 'cn=a', bind_password_file: '/srv/s/pw' };
+    expect(formToLdap(null, f)).toEqual(item);
+    expect(ldapToForm({ ...item, future: 1 })).toEqual(f);
+    // The other way of signing in leaves nothing of the account behind.
+    const direct = formToLdap({ ...item, future: 1 }, { ...f, mode: 'direct', user_dn: '{user}@corp.test' });
+    expect(direct).toEqual({ id: 'corp', urls: item.urls, base_dn: 'dc=x', user_dn: '{user}@corp.test', future: 1 });
+    expect(ldapToForm(direct)).toMatchObject({ mode: 'direct', bind_dn: '' });
+
+    const bad = (over: Partial<LdapForm>) => Object.keys(validateLdap({ ...f, ...over }, ['kc'])).sort();
+    expect(bad({ id: 'kc' })).toEqual(['id']);
+    expect(bad({ urls: '' })).toEqual(['urls']);
+    expect(bad({ urls: 'https://dc.test' })).toEqual(['urls']);
+    expect(bad({ urls: 'ldaps://dc.test:99999' })).toEqual(['urls']);
+    expect(bad({ urls: 'ldaps://dc.test', start_tls: false })).toEqual(['start_tls']);
+    expect(bad({ base_dn: '' })).toEqual(['base_dn']);
+    expect(bad({ bind_dn: '' })).toEqual(['bind_dn']);
+    expect(bad({ bind_password_file: '' })).toEqual(['bind_password_file']);
+    expect(bad({ mode: 'direct', user_dn: 'uid=a' })).toEqual(['user_dn']);
+    expect(bad({ mode: 'direct', user_dn: '{user}@x', base_dn: '' })).toEqual(['base_dn']);
+    expect(bad({ mode: 'direct', user_dn: 'uid={user},dc=x', base_dn: '' })).toEqual([]);
+    expect(bad({ user_filter: 'uid={user}', group_filter: '(cn=a)' })).toEqual(['group_filter', 'user_filter']);
+    expect(bad({ cache_seconds: '3601', timeout_ms: '1' })).toEqual(['cache_seconds', 'timeout_ms']);
+    expect(ldapReadable({ urls: 'ldap://a', start_tls: false })).toBe(true);
+    expect(ldapReadable({ urls: 'ldap://a', start_tls: true })).toBe(false);
   });
   it('share one id namespace and know what uses an entry', () => {
     const doc = {
@@ -205,11 +238,22 @@ describe('identity providers', () => {
     expect(itemErrors(problems, 'oidc_clients', 1, Object.keys(oidcToForm(null))).errors).toEqual({ scopes: "must contain 'openid'", leeway: 'must be at most 300' });
     expect(itemErrors(problems, 'oidc_clients', 0, ['scopes']).rest).toHaveLength(2);
   });
+  it('puts a path nobody may use under its field, for an owner too', () => {
+    const at = (list: string) => new ApiError(403, `/api_gateway/${list}/[web]/client_secret_file: /etc/shadow is a protected location (system or Ployrix Gateway files)`);
+    const f = failureOf(at('oidc_clients'));
+    if (f.kind !== 'invalid') throw new Error(`expected invalid, got ${f.kind}`);
+    expect(itemErrors(f.problems, 'oidc_clients', 7, Object.keys(oidcToForm(null)))).toEqual({
+      errors: { client_secret_file: '/etc/shadow is a protected location (system or Ployrix Gateway files)' }, rest: [],
+    });
+    expect(itemErrors(f.problems, 'ldap_directories', 0, ['client_secret_file']).rest).toHaveLength(1);
+    expect(failureOf(new ApiError(403, 'only an owner may change `api_gateway.oidc_clients` (outbound identity endpoints and secret files)')).kind).toBe('denied');
+    expect(failureOf(new ApiError(403, 'missing or wrong CSRF token')).kind).toBe('denied');
+  });
   it('summarise live state', () => {
     expect(jwtHealth(undefined).text).toBe('Not running');
     expect(jwtHealth({ id: 'kc', issuer: '', jwks_url: null, discovery: true, state: 'stale', keys: 1, fetched_at_unix: null, age_seconds: null, fetches: 1, failures: 1, last_error: 'x' }).tone).toBe('warn');
     expect(introspectionHealth({ id: 'as', introspection_url: '', cached: 0, calls: 3, cache_hits: 0, failures: 1, last_error: 'timeout' }).tone).toBe('warn');
-    expect(oidcHealth({ id: 'w', issuer: '', discovered: false, sessions: 0, used_logins: 0, logins: 0, failed_logins: 0, provider: null }).text).toBe('Discovering');
+    expect(oidcHealth({ id: 'w', issuer: '', discovered: false, sessions: 0, used_logins: 0, logins: 0, failed_logins: 0, renewals: 0, ended_by_provider: 0, provider: null }).text).toBe('Discovering');
   });
 });
 
@@ -228,6 +272,10 @@ describe('route form mapping', () => {
     const o = apiAuthFields(null, form({ kind: 'oidc', provider: 'web', email_header: 'X-Email', quota_mode: 'custom', quota: { ...emptyQuotaForm(), day: '1000' } }));
     expect(o).toEqual({ oidc: { client: 'web', email_header: 'X-Email' }, quota: { per_day: 1000 } });
     expect(apiAuthToForm({ oidc: { client: 'web' }, quota: { per_minute: 5 } })).toMatchObject({ kind: 'oidc', provider: 'web', quota_mode: 'custom', quota: { minute: '5' } });
+    // Group names keep their spaces and commas.
+    const g = apiAuthFields(null, form({ kind: 'oidc', provider: 'web', groups: ' Web Admins\nCN=a,OU=b\n\nWeb Admins', groups_header: 'X-Groups' })).oidc;
+    expect(g).toEqual({ client: 'web', groups: ['Web Admins', 'CN=a,OU=b'], groups_header: 'X-Groups' });
+    expect(apiAuthToForm({ oidc: g })).toMatchObject({ groups: 'Web Admins\nCN=a,OU=b', groups_header: 'X-Groups' });
     // No authentication: no quota either (the gateway needs one for a quota).
     expect(apiAuthFields({ quota: { per_day: 1 } }, form({ quota_mode: 'custom' })).quota).toBeUndefined();
     expect(hasApiSettings({ rate_limit: { average: 1, burst: 1, key: 'consumer' } })).toBe(true);
@@ -236,6 +284,11 @@ describe('route form mapping', () => {
   it('refuses what the gateway refuses', () => {
     expect(validateApiAuth(form({ kind: 'oidc', provider: 'web' }), ctx()).auth_provider).toMatch(/tenant other/);
     expect(validateApiAuth(form({ kind: 'oidc', provider: 'web' }), ctx({ routeTenant: 'other', plainListeners: ['web80'] })).auth).toMatch(/HTTPS/);
+    const groups = (over: Partial<ApiAuthForm>) => validateApiAuth(form({ kind: 'oidc', provider: 'web', email_header: 'X-Mail', ...over }), ctx({ routeTenant: 'other' }));
+    expect(groups({ groups: 'a', groups_header: 'X-Groups' })).toEqual({});
+    expect(groups({ groups_header: 'x-mail' }).auth_groups_header).toMatch(/differ/);
+    expect(groups({ groups_header: 'Cookie' })).toHaveProperty('auth_groups_header');
+    expect(groups({ groups: Array.from({ length: 65 }, (_, i) => `g${i}`).join('\n') }).auth_groups).toMatch(/64/);
     expect(validateApiAuth(form({ kind: 'introspection' }), ctx({ introspection: [] })).auth_provider).toMatch(/introspection provider first/);
     expect(validateApiAuth(form({ kind: 'oidc', provider: 'web', consumer_header: 'X-C', email_header: 'x-c' }), ctx({ routeTenant: 'other' })).auth_email_header).toMatch(/differ/);
     expect(validateApiAuth(form({ kind: 'jwt', provider: 'kc', quota_mode: 'custom' }), ctx()).auth_quota).toMatch(/at least one window/);
@@ -252,6 +305,21 @@ describe('route form mapping', () => {
     expect(mw.rl_key).toBe('api_key');
     expect(formToMiddlewares({ rate_limit: { average: 5, burst: 10, key: 'api_key' } }, { ...mw, rl_key: 'ip' })?.rate_limit).toEqual({ average: 5, burst: 10 });
     expect(formToMiddlewares(null, { ...mw, rl_key: 'consumer' })?.rate_limit).toEqual({ average: 5, burst: 10, key: 'consumer' });
+  });
+  it('reads, writes and checks an LDAP sign-in', () => {
+    const f = form({ kind: 'ldap', provider: 'corp', user_header: 'X-User', email_header: 'X-Mail', groups: 'ops\ncn=dev,dc=x', groups_header: 'X-Groups' });
+    const ldap = { directory: 'corp', user_header: 'X-User', email_header: 'X-Mail', groups: ['ops', 'cn=dev,dc=x'], groups_header: 'X-Groups' };
+    expect(apiAuthFields(null, f)).toEqual({ ldap });
+    expect(apiAuthToForm({ ldap })).toEqual(f);
+    expect(hasApiSettings({ ldap })).toBe(true);
+    expect(authSummary({ ldap })).toBe('LDAP (corp)');
+    const c = ctx({ ldap: [{ id: 'corp', tenant: '' }] });
+    expect(validateApiAuth(f, c)).toEqual({});
+    expect(validateApiAuth(f, ctx()).auth_provider).toMatch(/no directory 'corp'/);
+    expect(validateApiAuth({ ...f, provider: '' }, ctx()).auth_provider).toMatch(/LDAP directory first/);
+    expect(validateApiAuth({ ...f, email_header: 'x-user' }, c).auth_email_header).toMatch(/user header/);
+    expect(validateApiAuth({ ...f, user_header: 'Cookie' }, c)).toHaveProperty('auth_user_header');
+    expect(routeAuthErrors(configProblems("1 configuration error; routes[0].middlewares.ldap.directory: no ldap_directories entry 'x'"), 0)).toEqual({ auth_provider: "no ldap_directories entry 'x'" });
   });
   it("maps the gateway's errors for the new fields", () => {
     const problems = configProblems(

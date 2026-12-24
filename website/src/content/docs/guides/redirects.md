@@ -12,7 +12,7 @@ You need a gateway that serves a site over HTTPS ([Put a site behind HTTPS](/gui
 | You want | Use | Result |
 |---|---|---|
 | `http://...` to `https://...` on the same host | The action `redirect_https` | `308` by default. You may set `status` to `301`, `302`, `307` or `308`. |
-| Another host, or another origin | The `redirect` middleware | `to` names the new origin. Path and query are kept. |
+| Another host, or another origin | The `redirect` middleware | `to` names the new origin. The query is kept, and the path unless `path` changes it. |
 | One path to one fixed address elsewhere (a download, a moved page) | The action `redirect` | `to` is the full address. `302` by default; only the query is added, with `keep_query`. See [Routing](/configure/routing/#redirect-and-fixed-answers). |
 
 Differences between the status codes: `301` and `308` are permanent, so browsers and search engines remember them. `302` and `307` are temporary. `307` and `308` keep the request method (a `POST` stays a `POST`), `301` and `302` may turn a `POST` into a `GET` in some browsers. When in doubt, use the default `308`.
@@ -56,6 +56,12 @@ What this does:
 - `site`: HTTPS requests for `example.com` reach your application.
 
 A `redirect` middleware needs an `https://` or `http://` origin in `to`, with no path (`https://example.com`, not `https://example.com/home`). `permanent: true` means `301`. You can also set `status` yourself (`301`, `302`, `307`, `308`). Setting both so that they contradict each other is refused.
+
+`{host}` stands for the host the visitor asked for, and `path` changes the path as a rewrite does. This sends `/old/...` to `/new/...` on the same host, for a route with `"path_prefix": "/old"`:
+
+```json
+{"redirect": {"to": "https://{host}", "status": 308, "path": {"type": "replace_prefix", "with": "/new"}}}
+```
 
 The certificate files must be readable by the account that runs the gateway, which is `ployrix-gateway` with the installer. A key that belongs to another account is refused with "Permission denied". Give it to the gateway and keep it private:
 

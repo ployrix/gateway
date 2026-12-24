@@ -25,7 +25,7 @@ impl Policy {
         let owned = |name: &str| {
             response_headers
                 .keys()
-                .any(|k| k.eq_ignore_ascii_case(name))
+                .any(|k| ployrix_gateway_config::ruled_header(k).eq_ignore_ascii_case(name))
         };
         let value = |v: &str| HeaderValue::try_from(v).map_err(|e| e.to_string());
         let hsts = match &r.hsts {

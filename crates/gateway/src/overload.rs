@@ -114,7 +114,7 @@ impl Gate {
     }
 
     /// Waits without a timeout or queue bound (accept loops: the waiting
-    /// is the backpressure, and only one task waits per listener).
+    /// is the backpressure, and only one task waits per listening socket).
     /// The future may be dropped while it waits (a listener stopped or
     /// replaced): the queue count is given back however it ends.
     pub(crate) async fn wait(self: &Arc<Self>) -> Permit {
@@ -295,7 +295,7 @@ pub(crate) fn refused(
     let mut r = crate::proxy::status(http::StatusCode::SERVICE_UNAVAILABLE);
     r.headers_mut()
         .insert(http::header::RETRY_AFTER, retry_after(retry));
-    r
+    crate::recent::because(r, kind)
 }
 
 /// `Retry-After` in whole seconds for a refusal after `waited`: at least

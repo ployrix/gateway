@@ -1,5 +1,5 @@
 //! A MaxMind DB (MMDB) writer for tests: IPv4 or IPv6 search trees with a
-//! country per network, in the layouts the real databases use. Follows
+//! country or an AS number per network, in the layouts the real databases use. Follows
 //! the MaxMind DB File Format Specification 2.0 (search tree, 16 zero
 //! bytes, data section, metadata marker and metadata map).
 #![allow(dead_code)]
@@ -18,6 +18,10 @@ pub enum Layout {
     TopLevel,
     /// A record without any country (`{"continent": {"code": "EU"}}`).
     NoCountry,
+    /// `{"autonomous_system_number": 64496}` (GeoLite2 ASN, DB-IP ASN).
+    Asn,
+    /// `{"asn": "AS64496"}` (IPinfo).
+    AsnText,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,7 +80,8 @@ impl Builder {
         self
     }
 
-    /// `net/prefix` maps to `code`. Later, more specific inserts split
+    /// `net/prefix` maps to `code` (an AS number in digits with
+    /// [`Layout::Asn`] and [`Layout::AsnText`]). Later, more specific inserts split
     /// earlier ones.
     pub fn network(mut self, net: &str, code: &str) -> Self {
         let (addr, prefix) = net.split_once('/').expect("a/b");
@@ -115,6 +120,19 @@ impl Builder {
                 &[("registered_country", &|d| {
                     map(d, &[("iso_code", &|d| string(d, code))])
                 })],
+            ),
+            Layout::Asn => map(
+                &mut self.data,
+                &[
+                    ("autonomous_system_number", &|d| {
+                        uint(d, 6, code.parse().expect("an AS number"));
+                    }),
+                    ("autonomous_system_organization", &|d| string(d, "Test")),
+                ],
+            ),
+            Layout::AsnText => map(
+                &mut self.data,
+                &[("asn", &|d| string(d, &format!("AS{code}")))],
             ),
             Layout::TopLevel => map(&mut self.data, &[("country_code", &|d| string(d, code))]),
             Layout::NoCountry => map(

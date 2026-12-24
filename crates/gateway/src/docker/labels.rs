@@ -98,6 +98,7 @@ pub enum Tls {
 pub struct Site {
     pub hosts: Vec<String>,
     pub path: String,
+    pub path_regex: Option<String>,
     pub strip_path: bool,
     pub port: Option<u16>,
     /// `scheme=https`: the container is reached over TLS, recognized by
@@ -209,6 +210,7 @@ fn parse(ours: &[(&str, &str)]) -> Result<Site, String> {
         return Err(format!("more than {MAX_LABELS} {PREFIX}* labels"));
     }
     let mut s = Site {
+        path_regex: None,
         hosts: Vec::new(),
         path: "/".into(),
         strip_path: false,
@@ -293,6 +295,11 @@ fn parse(ours: &[(&str, &str)]) -> Result<Site, String> {
                     return Err(format!("{PREFIX}path={v:?}: a path starting with /"));
                 }
                 s.path = v.to_owned();
+            }
+            "path_regex" => {
+                ployrix_gateway_config::path_regex::PathRegex::path_size(v)
+                    .map_err(|e| format!("{PREFIX}path_regex: {e}"))?;
+                s.path_regex = Some(v.to_owned());
             }
             "strip_path" => s.strip_path = flag(key, v)?,
             "tls" => {

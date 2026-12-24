@@ -90,7 +90,7 @@
               {#if e.score !== null}<span class="chip">score {e.score}</span>{/if}
               <span class="ml-auto flex items-center gap-2"><span class="mono text-[13px] text-muted" title="Reference">{e.reference}</span><CopyButton text={e.reference} label="Copy reference" what="Reference copied" /></span>
             </div>
-            <p class="mono break-all"><span class="font-medium">{e.method ?? '?'}</span> {e.path}<span class="ml-2 text-muted">from {e.client_ip}</span></p>
+            <p class="mono break-all"><span class="font-medium">{e.method ?? '?'}</span> {#if e.path === null}<span class="font-sans text-muted">(the page and the visitor are shown to accounts that may watch requests)</span>{:else}{e.path}<span class="ml-2 text-muted">from {e.client_ip}</span>{/if}</p>
             {#if e.rules.length}
               <ul class="flex flex-col gap-1" aria-label="Rules matched">
                 {#each e.rules as r, i (`${r.id}-${i}`)}

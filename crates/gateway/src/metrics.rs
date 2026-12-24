@@ -91,6 +91,17 @@ struct CountryLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct AsnLabels {
+    route: String,
+    asn: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ListLabels {
+    list: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct ConsumerLabels {
     route: String,
     consumer: String,
@@ -316,6 +327,8 @@ pub struct Metrics {
     overloaded: Family<KindLabels, Counter>,
     malformed: Family<KindLabels, Counter>,
     country_blocked: Family<CountryLabels, Counter>,
+    asn_blocked: Family<AsnLabels, Counter>,
+    blocklist_refused: Family<ListLabels, Counter>,
     cache_results: Family<KindLabels, Counter>,
     cache_purges: Family<KindLabels, Counter>,
     cache_warm: Family<ResultLabels, Counter>,
@@ -361,6 +374,8 @@ impl Metrics {
             overloaded: Family::default(),
             malformed: Family::default(),
             country_blocked: Family::default(),
+            asn_blocked: Family::default(),
+            blocklist_refused: Family::default(),
             cache_results: Family::default(),
             cache_purges: Family::default(),
             cache_warm: Family::default(),
@@ -450,6 +465,16 @@ impl Metrics {
                 "country_blocked_requests",
                 "Requests refused by a route's countries filter, by route and country (ISO code, or unknown)",
                 m.country_blocked.clone(),
+            );
+            r.register(
+                "asn_blocked_requests",
+                "Requests refused by a route's asn filter, by route and AS number (one the route denies, other, or unknown)",
+                m.asn_blocked.clone(),
+            );
+            r.register(
+                "blocklist_refused",
+                "Requests and TCP connections refused by the blocklist, by list (a source, addresses or asns)",
+                m.blocklist_refused.clone(),
             );
             r.register(
                 "cache_results",
@@ -644,6 +669,30 @@ impl Metrics {
             .get_or_create(&CountryLabels {
                 route: route.to_owned(),
                 country,
+            })
+            .inc();
+    }
+
+    /// A request refused by `asn`: `denied` when the route names the
+    /// number, which bounds the label's values.
+    pub fn asn_blocked(&self, route: &str, known: bool, denied: Option<u32>) {
+        self.asn_blocked
+            .get_or_create(&AsnLabels {
+                route: route.to_owned(),
+                asn: match denied {
+                    Some(n) => n.to_string(),
+                    None if known => "other".to_owned(),
+                    None => "unknown".to_owned(),
+                },
+            })
+            .inc();
+    }
+
+    /// `list`: a source of the document, `addresses` or `asns`.
+    pub fn blocklist_refused(&self, list: &str) {
+        self.blocklist_refused
+            .get_or_create(&ListLabels {
+                list: list.to_owned(),
             })
             .inc();
     }

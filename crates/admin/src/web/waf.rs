@@ -82,13 +82,17 @@ async fn status(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
         _ => Value::Null,
     };
     let waf = st.gateway.waf();
+    let mut sync = json!(waf.map(|w| w.status()).unwrap_or_default());
+    if !a.is_owner() {
+        super::hide_error_paths(&mut sync);
+    }
     Ok(HttpResponse::Ok().json(json!({
         "version": id,
         "module_enabled": cfg.as_ref().is_some_and(|c| c.module_enabled(ModuleId::Waf)),
         "endpoint": cfg.as_ref().and_then(|c| c.waf.clone()),
         "managed": waf.is_some_and(|w| w.managed()),
         "engine": {"image": image::tag(), "crs_version": image::CRS_VERSION},
-        "sync": waf.map(|w| w.status()).unwrap_or_default(),
+        "sync": sync,
         "health": health,
         "routes": {"detect": detect, "block": block, "off": off},
     })))
@@ -137,7 +141,9 @@ struct EventsQuery {
     route: Option<String>,
 }
 
-/// `GET /waf/events?limit=&route=`: newest first, at most 200.
+/// `GET /waf/events?limit=&route=`: newest first, at most 200. Who asked,
+/// and for which page, only for those who may watch requests (`null` for
+/// everybody else).
 async fn events(st: Shared, a: Actor, q: web::Query<EventsQuery>) -> ApiResult<HttpResponse> {
     a.need(Permission::Read)?;
     let limit = q.limit.unwrap_or(50).clamp(1, MAX_EVENTS_PER_REQUEST);
@@ -146,6 +152,7 @@ async fn events(st: Shared, a: Actor, q: web::Query<EventsQuery>) -> ApiResult<H
     {
         return Err(ApiError::bad("route: not a route id"));
     }
+    let visitors = a.need(Permission::Requests).is_ok();
     let list: Vec<Value> = st
         .gateway
         .waf()
@@ -168,9 +175,9 @@ async fn events(st: Shared, a: Actor, q: web::Query<EventsQuery>) -> ApiResult<H
                 "reference": e.tx_id,
                 "time": e.time,
                 "route": e.site,
-                "client_ip": e.client_ip,
+                "client_ip": visitors.then_some(e.client_ip),
                 "method": e.method,
-                "path": e.path,
+                "path": visitors.then_some(e.path),
                 "action": e.action,
                 "score": e.score,
                 "rules": rules,
@@ -315,9 +322,9 @@ async fn change(
             if let Some(o) = detail.as_object_mut() {
                 o.insert("version".into(), json!(version));
             }
-            let sync = waf_sync(st);
+            let sync = waf_sync(st, a);
             if let Some(o) = detail.as_object_mut() {
-                o.insert("waf_sync".into(), json!(sync));
+                o.insert("waf_sync".into(), sync.clone());
             }
             let ok = HttpResponse::Ok().json(json!({"version": version, "waf_sync": sync}));
             (Some(action), detail, Ok(ok))
@@ -376,10 +383,10 @@ async fn change_inner(
         .map_err(|e| ApiError::new(500, format!("the stored version is unreadable: {e}")))?;
     let detail = edit(&mut doc)?;
     let new_text = serde_json::to_string_pretty(&doc).map_err(|e| ApiError::bad(e.to_string()))?;
-    if let Err(e) = GatewayConfig::from_json(new_text.as_bytes()) {
+    if let Err(e) = versions::read(&new_text).await {
         return Err(ApiError::new(422, e.to_string()));
     }
-    guarded(st, a, &doc).await?;
+    guarded(st, a, &std::sync::Arc::new(doc)).await?;
     let version = versions::apply_locked(
         &st.store,
         &st.gateway,

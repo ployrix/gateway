@@ -4,6 +4,7 @@
 //! sits on the request path.
 
 pub mod accounts;
+pub mod alerts;
 pub mod backup;
 pub mod breached;
 pub mod browse;
@@ -34,6 +35,7 @@ pub mod qr;
 pub mod rbac;
 pub mod release;
 pub mod rollout;
+pub mod shared_usage;
 pub mod sites;
 pub(crate) mod smtp;
 pub mod store;
@@ -41,6 +43,7 @@ pub mod topology;
 pub mod traffic;
 pub mod versions;
 pub mod waf;
+pub mod watching;
 pub mod web;
 
 /// The file holding the one-time token that creates the first account.

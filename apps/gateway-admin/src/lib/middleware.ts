@@ -3,6 +3,7 @@
 // the form only until it is turned into a hash by the server; the draft only ever has the hash.
 import { isDnsName, pathPrefixProblem, splitList } from './validation';
 import { isObject, merge, str, strs, type Item } from './gwconfig';
+import { asnListProblem, asnsOf, asnText } from './asn';
 import { countryProblem, MAX_COUNTRIES } from './countries';
 import { errorPagesToForm, formToErrorPages, validateErrorPages, type ErrorPagesForm } from './errorpages';
 import { securityProfileOf, toSecurityHeaders, type SecurityProfile } from './securityHeaders';
@@ -10,6 +11,8 @@ import { securityProfileOf, toSecurityHeaders, type SecurityProfile } from './se
 export interface Row {
   name: string;
   value: string;
+  /** A condition: `value` is a regular expression looked for in the header. */
+  regex?: boolean;
 }
 export interface UserRow {
   username: string;
@@ -27,6 +30,10 @@ const numStr = (v: unknown) => (typeof v === 'number' ? String(v) : '');
 const optNum = (s: string): number | undefined => (s.trim() === '' ? undefined : Number(s));
 const optList = (s: string): string[] | undefined => {
   const l = splitList(s);
+  return l.length ? l : undefined;
+};
+const optAsns = (s: string): number[] | undefined => {
+  const l = asnsOf(s);
   return l.length ? l : undefined;
 };
 const obj = (v: unknown): Item | null => (isObject(v) ? v : null);
@@ -47,12 +54,12 @@ export function rowsToHeaders(rows: readonly Row[]): Record<string, string> | un
   const named = rows.filter((r) => r.name.trim() !== '');
   return named.length ? Object.fromEntries(named.map((r) => [r.name.trim(), r.value])) : undefined;
 }
-export function matchRowsToList(rows: readonly Row[]): { name: string; value: string }[] | undefined {
+export function matchRowsToList(rows: readonly Row[]): { name: string; value?: string; regex?: string }[] | undefined {
   const named = rows.filter((r) => r.name.trim() !== '');
-  return named.length ? named.map((r) => ({ name: r.name.trim(), value: r.value })) : undefined;
+  return named.length ? named.map((r) => ({ name: r.name.trim(), [r.regex ? 'regex' : 'value']: r.value })) : undefined;
 }
 export function listToMatchRows(list: unknown): Row[] {
-  return Array.isArray(list) ? list.filter(isObject).map((h) => ({ name: str(h, 'name'), value: str(h, 'value') })) : [];
+  return Array.isArray(list) ? list.filter(isObject).map((h) => (typeof h.regex === 'string' ? { name: str(h, 'name'), value: h.regex, regex: true } : { name: str(h, 'name'), value: str(h, 'value') })) : [];
 }
 
 // ---- addresses -------------------------------------------------------------------------------
@@ -111,27 +118,45 @@ export function originProblem(to: string): string | null {
   return null;
 }
 
+/** The header a rule's name is about: without the `+` of an added value. */
+export const ruledHeader = (name: string) => name.trim().toLowerCase().replace(/^\+/, '');
+
+/** A `redirect` rule's origin: `{host}` as the host stands for the one asked for. */
+export function redirectOriginProblem(to: string): string | null {
+  return originProblem(to.replace(/^(https?:\/\/)\{host\}(?=:|$)/, '$1host'));
+}
+
 // ---- matching --------------------------------------------------------------------------------
 
 export interface MatchForm {
   path_exact: boolean;
+  path_regex: string;
   priority: string;
   methods: string[];
   headers: Row[];
   query: Row[];
 }
 
-export const matchToForm = (r: Item | null): MatchForm => ({ path_exact: r?.path_exact === true, priority: numStr(r?.priority), methods: strs(r ?? {}, 'methods'), headers: listToMatchRows(r?.headers), query: listToMatchRows(r?.query) });
+/** What a list shows after a route's path: that it is the whole path, or the expression it must also match. */
+export function pathNote(r: Item | { path_exact?: boolean; path_regex?: string | null }): string {
+  if (typeof r.path_regex === 'string' && r.path_regex) return ` ~ ${r.path_regex}`;
+  return r.path_exact === true ? ' (exact)' : '';
+}
+
+export const matchToForm = (r: Item | null): MatchForm => ({ path_exact: r?.path_exact === true, path_regex: typeof r?.path_regex === 'string' ? r.path_regex : '', priority: numStr(r?.priority), methods: strs(r ?? {}, 'methods'), headers: listToMatchRows(r?.headers), query: listToMatchRows(r?.query) });
 
 /** The route fields the matching tab owns (undefined removes a field). */
 export function matchFields(f: MatchForm): Item {
   const p = optNum(f.priority);
-  return { path_exact: f.path_exact ? true : undefined, priority: p === undefined || p === 0 ? undefined : p, methods: f.methods.length ? [...f.methods] : undefined, headers: matchRowsToList(f.headers), query: matchRowsToList(f.query) };
+  return { path_exact: f.path_exact ? true : undefined, path_regex: f.path_regex.trim() || undefined, priority: p === undefined || p === 0 ? undefined : p, methods: f.methods.length ? [...f.methods] : undefined, headers: matchRowsToList(f.headers), query: matchRowsToList(f.query) };
 }
 
 export function validateMatch(f: MatchForm): Record<string, string> {
   const e: Record<string, string> = {};
   if (f.priority.trim() !== '' && !isInt(f.priority, -2147483648, 2147483647)) e.priority = 'A whole number (higher wins).';
+  const x = f.path_regex.trim();
+  if (x && f.path_exact) e.path_regex = 'Not together with an exact path.';
+  else if (new TextEncoder().encode(x).length > 1024) e.path_regex = 'At most 1,024 bytes.';
   if (f.methods.length > 9) e.methods = 'At most 9 methods.';
   if (f.headers.filter((r) => r.name.trim() !== '').length > 8) e.headers = 'At most 8 header conditions.';
   const seen = new Set<string>();
@@ -141,7 +166,10 @@ export function validateMatch(f: MatchForm): Record<string, string> {
     if (!TOKEN.test(n)) e[`h.${i}`] = 'Not an HTTP header name.';
     else if (UNMATCHABLE.includes(n.toLowerCase())) e[`h.${i}`] = `'${n}' cannot be matched; use hosts or the protocol.`;
     else if (seen.has(n)) e[`h.${i}`] = `'${n}' is listed twice.`;
-    else if (r.value.length < 1 || r.value.length > 256 || /[^\x20-\x7e]/.test(r.value)) e[`h.${i}`] = 'The value is 1 to 256 printable ASCII characters.';
+    else if (r.regex) {
+      const n = new TextEncoder().encode(r.value).length;
+      if (n < 1 || n > 1024) e[`h.${i}`] = 'The expression is 1 to 1,024 bytes.';
+    } else if (r.value.length < 1 || r.value.length > 256 || /[^\x20-\x7e]/.test(r.value)) e[`h.${i}`] = 'The value is 1 to 256 printable ASCII characters.';
     seen.add(n);
   });
   if (f.query.filter((r) => r.name.trim() !== '').length > 8) e.query = 'At most 8 query conditions.';
@@ -182,6 +210,9 @@ export interface MiddlewareForm {
   redirect_to: string;
   /** 301, 302, 307 or 308. */
   redirect_status: RedirectStatus;
+  /** What becomes of the path: kept, always `redirect_path`, or that instead of the route's prefix. */
+  redirect_path_kind: '' | 'replace' | 'replace_prefix';
+  redirect_path: string;
   users: UserRow[];
   /** Only clients with a certificate of these authorities (`client_certificate`). */
   cc_on: boolean;
@@ -237,6 +268,12 @@ export interface MiddlewareForm {
   co_deny: string;
   /** What to do with an address without a country: '' is the gateway's default (blocked when `allow` is set). */
   co_unknown: '' | 'allow' | 'deny';
+  /** Network filter (`asn`), as the country filter; AS numbers, one per line. */
+  as_on: boolean;
+  as_mode: 'allow' | 'deny';
+  as_allow: string;
+  as_deny: string;
+  as_unknown: '' | 'allow' | 'deny';
   guard_on: boolean;
   guard_preset: '' | 'wordpress';
   g_paths: string;
@@ -277,6 +314,12 @@ function redirectStatus(rd: Item | null): RedirectStatus {
   return rd?.permanent === true ? '301' : '302';
 }
 
+function redirectPath(f: MiddlewareForm): Item | undefined {
+  const v = f.redirect_path.trim();
+  if (f.redirect_path_kind === '') return undefined;
+  return f.redirect_path_kind === 'replace' ? { type: 'replace', path: v } : { type: 'replace_prefix', with: v };
+}
+
 /** 301 and 302 keep the older `permanent` form; 307 and 308 need `status`. */
 function redirectFields(s: RedirectStatus): Item {
   return {
@@ -288,11 +331,14 @@ function redirectFields(s: RedirectStatus): Item {
 export function middlewareToForm(m: Item | null): MiddlewareForm {
   const rl = obj(m?.rate_limit);
   const rd = obj(m?.redirect);
+  const rdPath = obj(rd?.path);
   const c = obj(m?.cache);
   const g = obj(m?.login_guard);
   const fa = obj(m?.forward_auth);
   const cc = obj(m?.client_certificate);
   const co = obj(m?.countries);
+  const as = obj(m?.asn);
+  const asUnknown = str(as ?? {}, 'unknown');
   const cors = obj(m?.cors);
   const unknown = str(co ?? {}, 'unknown');
   const preset = str(c ?? {}, 'preset');
@@ -318,6 +364,8 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
     redirect_on: rd !== null,
     redirect_to: str(rd ?? {}, 'to'),
     redirect_status: redirectStatus(rd),
+    redirect_path_kind: rdPath === null ? '' : rdPath.type === 'replace' ? 'replace' : 'replace_prefix',
+    redirect_path: str(rdPath ?? {}, 'path') || str(rdPath ?? {}, 'with'),
     users: Array.isArray(m?.basic_auth) ? m.basic_auth.filter(isObject).map((u) => ({ username: str(u, 'username'), hash: str(u, 'hash'), password: '' })) : [],
     cc_on: cc !== null,
     cc_ca: str(cc ?? {}, 'ca'),
@@ -357,6 +405,11 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
     co_allow: strs(co ?? {}, 'allow').join('\n'),
     co_deny: strs(co ?? {}, 'deny').join('\n'),
     co_unknown: unknown === 'allow' || unknown === 'deny' ? unknown : '',
+    as_on: as !== null,
+    as_mode: asnText(as?.allow) !== '' ? 'allow' : 'deny',
+    as_allow: asnText(as?.allow),
+    as_deny: asnText(as?.deny),
+    as_unknown: asUnknown === 'allow' || asUnknown === 'deny' ? asUnknown : '',
     guard_on: g !== null,
     guard_preset: gp === 'wordpress' ? 'wordpress' : '',
     g_paths: strs(g ?? {}, 'paths').join('\n'),
@@ -407,7 +460,7 @@ export function formToMiddlewares(original: Item | null, f: MiddlewareForm): Ite
         })
       : undefined,
     rate_limit: f.rl_on ? merge(obj(original?.rate_limit), { average: optNum(f.rl_average), burst: optNum(f.rl_burst), period_seconds: optNum(f.rl_period), key: f.rl_key === 'ip' ? undefined : f.rl_key }) : undefined,
-    redirect: f.redirect_on ? merge(obj(original?.redirect), { to: f.redirect_to.trim(), ...redirectFields(f.redirect_status) }) : undefined,
+    redirect: f.redirect_on ? merge(obj(original?.redirect), { to: f.redirect_to.trim(), ...redirectFields(f.redirect_status), path: redirectPath(f) }) : undefined,
     basic_auth: f.users.length ? f.users.map((u) => ({ username: u.username.trim(), hash: u.hash })) : undefined,
     client_certificate: f.cc_on
       ? merge(obj(original?.client_certificate), { ca: f.cc_ca, allow: optLines(f.cc_allow), deny: optLines(f.cc_deny), crl: f.cc_crl.trim() === '' ? undefined : f.cc_crl, name_header: f.cc_name.trim() || undefined, fingerprint_header: f.cc_print.trim() || undefined })
@@ -438,6 +491,7 @@ export function formToMiddlewares(original: Item | null, f: MiddlewareForm): Ite
         })
       : undefined,
     countries: f.co_on ? merge(obj(original?.countries), { allow: f.co_mode === 'allow' ? optList(f.co_allow) : undefined, deny: optList(f.co_deny), unknown: f.co_unknown || undefined }) : undefined,
+    asn: f.as_on ? merge(obj(original?.asn), { allow: f.as_mode === 'allow' ? optAsns(f.as_allow) : undefined, deny: optAsns(f.as_deny), unknown: f.as_unknown || undefined }) : undefined,
     login_guard: f.guard_on ? merge(obj(original?.login_guard), { preset: f.guard_preset || undefined, paths: optList(f.g_paths), max_failures: optNum(f.g_failures), window_seconds: optNum(f.g_window), ban_seconds: optNum(f.g_ban) }) : undefined,
     errors: formToErrorPages(obj(original?.errors), f.ep),
     // Fields the panel does not edit (classes, paths, mode...) stay as they were.
@@ -579,7 +633,7 @@ function validateCors(f: MiddlewareForm): Record<string, string> {
     for (const [key, list] of [['cors_methods', methods], ['cors_headers', headers], ['cors_expose', expose]] as const) if (list.includes('*')) e[key] = "Browsers do not read '*' as any when cookies are allowed; name them.";
   }
   if (f.cors_max_age.trim() !== '' && !isInt(f.cors_max_age, 0, 86_400)) e.cors_max_age = '0 to 86400 seconds (a day).';
-  const own = f.response_headers.find((r) => r.name.trim().toLowerCase().startsWith('access-control-'));
+  const own = f.response_headers.find((r) => ruledHeader(r.name).startsWith('access-control-'));
   if (own) e.cors_on = `The response header ${own.name.trim()} is written by this policy; remove it from the list of response headers.`;
   return e;
 }
@@ -600,8 +654,13 @@ export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
     if (f.rl_period.trim() !== '' && !isInt(f.rl_period, 1, 3600)) e.rl_period = '1 to 3600 seconds.';
   }
   if (f.redirect_on) {
-    const p = originProblem(f.redirect_to.trim());
+    const p = redirectOriginProblem(f.redirect_to.trim());
     if (p) e.redirect_to = p;
+    if (f.redirect_path_kind !== '') {
+      const v = f.redirect_path.trim();
+      const why = pathPrefixProblem(v.length > 1 && v.endsWith('/') ? v.slice(0, -1) : v);
+      if (why) e.redirect_path = why;
+    }
   }
   if (f.users.length > 64) e.users = 'At most 64 users.';
   const names = new Set<string>();
@@ -621,8 +680,12 @@ export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
       const n = r.name.trim();
       if (n === '' && r.value === '') return;
       const lower = n.toLowerCase();
-      if (!TOKEN.test(n)) e[`${key}.${i}`] = 'Not an HTTP header name.';
-      else if (RESERVED_HEADERS.includes(lower)) e[`${key}.${i}`] = `'${n}' cannot be set by a middleware.`;
+      const of = ruledHeader(n);
+      const host = key === 'req' && lower === 'host';
+      if (!TOKEN.test(of)) e[`${key}.${i}`] = 'Not an HTTP header name.';
+      else if (host && originProblem(`http://${r.value}`)) e[`${key}.${i}`] = 'Host is a host name or address, with a port if it needs one: app.internal:8080.';
+      else if (of !== lower && r.value === '') e[`${key}.${i}`] = 'An added header needs a value.';
+      else if (RESERVED_HEADERS.includes(of) && !host) e[`${key}.${i}`] = `'${n}' cannot be set by a middleware.`;
       else if (seen.has(lower)) e[`${key}.${i}`] = `'${n}' is listed twice (names ignore case).`;
       else if (r.value.length > 1024 || [...r.value].some((c) => c !== '\t' && (c.charCodeAt(0) < 32 || c.charCodeAt(0) > 126))) e[`${key}.${i}`] = 'The value is at most 1024 printable ASCII characters.';
       seen.add(lower);
@@ -671,6 +734,16 @@ export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
     const both = deny.find((c) => allow.includes(c));
     if (both !== undefined && !e.co_deny) e.co_deny = `${both} is in both lists.`;
   }
+  if (f.as_on) {
+    const allow = f.as_mode === 'allow' ? asnsOf(f.as_allow) : [];
+    const deny = asnsOf(f.as_deny);
+    if (f.as_mode === 'allow' ? allow.length === 0 : deny.length === 0) e.as_on = f.as_mode === 'allow' ? 'Add the networks that may reach this route, or switch to blocking.' : 'Add the networks to block.';
+    const [inAllow, inDeny] = [f.as_mode === 'allow' ? asnListProblem(f.as_allow) : undefined, asnListProblem(f.as_deny)];
+    if (inAllow) e.as_allow = inAllow;
+    const both = deny.find((n) => allow.includes(n));
+    if (inDeny) e.as_deny = inDeny;
+    else if (both !== undefined) e.as_deny = `AS${both} is in both lists.`;
+  }
   if (f.guard_on) {
     const paths = splitList(f.g_paths);
     if (!f.guard_preset && paths.length === 0) e.guard = 'Choose a preset or list at least one path.';
@@ -706,6 +779,7 @@ export function middlewareSummary(m: unknown): string {
     ['browser_cache', 'browser cache', !!m.browser_cache],
     ['security_headers', 'security headers', !!m.security_headers],
     ['countries', 'countries', !!m.countries],
+    ['asn', 'networks', !!m.asn],
     ['login_guard', 'login guard', !!m.login_guard],
     ['errors', 'error pages', !!m.errors],
     ['cors', 'CORS', isObject(m.cors)],

@@ -68,6 +68,13 @@ pub struct PhpSite {
     pool: Option<Arc<Pool>>,
 }
 
+impl PhpSite {
+    /// The document root, here.
+    pub fn root(&self) -> &std::path::Path {
+        self.files.root()
+    }
+}
+
 /// Kept-open connections to PHP-FPM, and the limit on all of them.
 #[derive(Debug)]
 pub struct Pool {

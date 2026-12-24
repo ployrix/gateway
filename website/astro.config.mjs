@@ -106,6 +106,7 @@ export default defineConfig({
             { slug: 'manage/terminal-ui' },
             { slug: 'manage/admin-api' },
             { slug: 'manage/gitops' },
+            { slug: 'manage/alerts' },
             { slug: 'manage/backup' },
             { slug: 'manage/updates' },
             { slug: 'manage/nodes' },

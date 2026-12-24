@@ -45,7 +45,7 @@ Vekil sunucudan geçen bir bağlantı iki dosya tanımlayıcısı tutar: istemci
 
 | Değişken | Varsayılan | Etkisi |
 |---|---|---|
-| `GATEWAY_CONNECTION_WORKERS` | çekirdek başına bir | İstemci bağlantılarına kaç tek iş parçacıklı işçinin hizmet vereceği. `0` onları ortak çalışma zamanında (runtime) sunar. |
+| `GATEWAY_CONNECTION_WORKERS` | çekirdek başına bir | İstemci bağlantılarına kaç tek iş parçacıklı işçinin hizmet vereceği. `0` onları ortak çalışma zamanında (runtime) sunar. Linux'ta her işçinin kendi dinleme soketi vardır; yeni bağlantıya geldiği yerde hizmet verilir. |
 | `GATEWAY_HTTP1_FAST` | açık | `0` veya `false`: HTTP/1.1 için gateway'in kendi döngüsü yerine hyper kullanılır. |
 | `GATEWAY_HTTP1_FLAT` | açık | `0` veya `false`: her istek genel istek zincirinden geçer. |
 

@@ -447,6 +447,8 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -525,8 +527,6 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 LimitNOFILE=1048576
 ReadWritePaths={STATE_DIR}
-ProtectProc=invisible
-ProcSubset=pid
 {HARDENING}
 [Install]
 WantedBy=multi-user.target
@@ -1174,6 +1174,8 @@ mod tests {
             assert_eq!(directive(&unit, on), ["yes"], "{on}");
         }
         assert_eq!(directive(&unit, "SystemCallArchitectures"), ["native"]);
+        assert_eq!(directive(&unit, "ProtectProc"), ["invisible"]);
+        assert_eq!(directive(&unit, "ProcSubset"), ["pid"]);
         // An ordinary service's calls, none of the privileged ones but
         // chown (added back last: later lines change earlier ones).
         assert_eq!(
@@ -1199,6 +1201,8 @@ mod tests {
         for unit in [gateway_unit(&panel()), admin_unit(&panel())] {
             assert_eq!(directive(&unit, "ProtectSystem"), ["strict"], "{unit}");
             assert_eq!(directive(&unit, "NoNewPrivileges"), ["yes"]);
+            assert_eq!(directive(&unit, "ProtectProc"), ["invisible"]);
+            assert_eq!(directive(&unit, "ProcSubset"), ["pid"]);
             assert_eq!(
                 directive(&unit, "SystemCallFilter"),
                 ["@system-service", "~@privileged @resources"]

@@ -23,6 +23,13 @@ export function contentState(n: NodeState): { tone: Tone; text: string; detail?:
   return { tone: 'ok', text: `${c.present} ${c.present === 1 ? 'release' : 'releases'} in sync` };
 }
 
+/** Whether a node's rate limits and quotas count together with the other gateways'; `null` when there are none. */
+export function limitsState(n: NodeState): { tone: Tone; text: string; detail?: string } | null {
+  if (!n.limits) return null;
+  if (n.limits.shared) return { tone: 'ok', text: 'Shared' };
+  return { tone: 'warn', text: 'On its own', detail: n.limits.problem };
+}
+
 /** One line about a sync. */
 export function syncSummary(steps: NodeStep[]): string {
   const count = (o: NodeStep['outcome']) => steps.filter((s) => s.outcome === o).length;
@@ -30,7 +37,9 @@ export function syncSummary(steps: NodeStep[]): string {
   const parts = [`${count('applied')} updated`, `${count('in_sync')} already in sync`];
   if (failed) parts.push(`${failed.name} failed: ${failed.error ?? 'unknown error'}`);
   if (count('not_tried')) parts.push(`${count('not_tried')} not tried`);
-  if (count('waiting')) parts.push(`${count('waiting')} waiting to retry`);
+  // Waiting: its releases are on their way, or it failed a moment ago.
+  const waiting = steps.find((s) => s.outcome === 'waiting');
+  if (waiting) parts.push(`${count('waiting')} waiting: ${waiting.error ?? 'tried again later'}`);
   // Held: nothing is sent while the running version has parts this build cannot serve.
   const held = steps.find((s) => s.outcome === 'held');
   if (held) parts.push(`${count('held')} held: ${held.error ?? 'the running version has parts this build cannot serve'}`);

@@ -161,6 +161,16 @@ pub struct Status {
     pub left_out_total: usize,
 }
 
+/// Runs what can take seconds (as building many expressions does) while the
+/// runtime's other tasks go on, new connections among them.
+fn beside_the_rest<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -356,10 +366,12 @@ struct ControlState {
     /// Pages read from routes' `errors.dir` at the last apply, by route id
     /// (kept for snapshots rebuilt between applies).
     error_files: HashMap<String, Arc<std::collections::BTreeMap<String, String>>>,
-    /// The country database read at the last apply (`geoip`); kept for
-    /// snapshots rebuilt between applies, and as the live one when a new
+    /// The databases read at the last apply (`geoip`); kept for
+    /// snapshots rebuilt between applies, and as the live ones when a new
     /// file is refused.
-    geoip: Option<Arc<crate::geoip::GeoDb>>,
+    geoip: crate::geoip::Databases,
+    /// The document's `blocklist` with the lists it keeps up to date.
+    blocklist: Option<Arc<crate::blocklist::Blocklist>>,
     /// Consumers and JWT providers of the live document (`api_gateway`);
     /// kept for snapshots rebuilt between applies.
     #[cfg(feature = "api-gateway")]
@@ -397,6 +409,7 @@ pub struct Gateway {
     #[cfg(feature = "acme")]
     label_orders: std::sync::Mutex<acme::OrderBudget>,
     access_log: std::sync::Mutex<Option<Arc<crate::access_log::AccessLog>>>,
+    recent: Arc<crate::recent::Recent>,
     /// Made by the first document with a cache, kept across reloads
     /// (sized by each document), dropped when the `http_cache` module is
     /// disabled.
@@ -413,6 +426,8 @@ pub struct Gateway {
     guards: crate::login_guard::Registry,
     /// Rate-limit buckets by tenant and route, kept across applies.
     rates: crate::middleware::RateStates,
+    /// The panel's exchange of counts with other gateways (ADR G0020).
+    shared_usage: crate::shared_usage::SharedUsage,
     /// Concurrency gates (routes, tenants, upstreams) across reloads.
     gates: crate::overload::Gates,
     /// Memory shedding's state (`limits.memory_shedding`).
@@ -422,7 +437,8 @@ pub struct Gateway {
     #[cfg(feature = "api-gateway")]
     jwks: crate::api_gateway::jwks::Registry,
     /// Quota counters, analytics, consumers' rate-limit buckets,
-    /// introspection caches and OIDC sessions: kept across reloads.
+    /// introspection caches, OIDC sessions and LDAP sign-ins: kept across
+    /// reloads.
     #[cfg(feature = "api-gateway")]
     api_shared: crate::api_gateway::Shared,
     /// Writes day and month quota counters to the state directory
@@ -696,6 +712,7 @@ impl Gateway {
             process_users: std::sync::Mutex::default(),
             guards: crate::login_guard::Registry::default(),
             rates: crate::middleware::RateStates::default(),
+            shared_usage: crate::shared_usage::SharedUsage::default(),
             gates: crate::overload::Gates::default(),
             pressure: Arc::default(),
             #[cfg(feature = "api-gateway")]
@@ -735,7 +752,8 @@ impl Gateway {
                 watched: Vec::new(),
                 cert_watch_task: None,
                 error_files: HashMap::new(),
-                geoip: None,
+                geoip: crate::geoip::Databases::default(),
+                blocklist: None,
                 #[cfg(feature = "api-gateway")]
                 api: None,
                 #[cfg(feature = "ai-gateway")]
@@ -754,6 +772,7 @@ impl Gateway {
             #[cfg(feature = "acme")]
             label_orders: std::sync::Mutex::default(),
             access_log: std::sync::Mutex::new(None),
+            recent: Arc::default(),
             node_id: std::sync::OnceLock::new(),
             config_owner: std::sync::OnceLock::new(),
             providers: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -984,6 +1003,11 @@ impl Gateway {
         .map_err(|e| format!("prune task failed: {e}"))?
     }
 
+    /// Requests as they are answered (`POST /requests`).
+    pub fn recent(&self) -> &Arc<crate::recent::Recent> {
+        &self.recent
+    }
+
     /// Writes the access log to `log` from the next applied document on;
     /// call it before the first apply.
     pub fn set_access_log(&self, log: Arc<crate::access_log::AccessLog>) {
@@ -1026,6 +1050,15 @@ impl Gateway {
             })
             .collect();
         serde_json::json!({ "consumers": consumers })
+    }
+
+    /// The blocklist's sources (`GET /blocklist`).
+    pub fn blocklist(&self) -> Vec<crate::blocklist::Status> {
+        let snap = self.plane.snapshot.load();
+        snap.blocklist
+            .as_ref()
+            .map(|b| b.statuses())
+            .unwrap_or_default()
     }
 
     /// Each JWT provider's keys and fetch state
@@ -1261,22 +1294,25 @@ impl Gateway {
         stored: bool,
     ) -> Result<Applied, ApplyError> {
         cfg.normalize();
-        if stored {
-            cfg.validate_stored()
-        } else {
-            cfg.validate()
-        }
+        beside_the_rest(|| match stored {
+            true => cfg.validate_stored(),
+            false => cfg.validate(),
+        })
         .map_err(ApplyError::Invalid)?;
         // A route that cannot be placed as written refuses a new write
         // here, before anything changes. A stored document is served with
         // such a route answering 503 on its hosts and path instead: at
         // start, refusing it would leave the gateway with nothing.
-        if !stored {
-            let unplaceable = crate::snapshot::unplaceable_routes(cfg);
+        let _expressions = if stored {
+            Vec::new()
+        } else {
+            let (unplaceable, expressions) =
+                beside_the_rest(|| crate::snapshot::unplaceable_routes(cfg));
             if !unplaceable.is_empty() {
                 return Err(ApplyError::Invalid(ValidationErrors(unplaceable)));
             }
-        }
+            expressions
+        };
         self.check_process_users(cfg)?;
         #[cfg(not(feature = "acme"))]
         if cfg
@@ -1410,27 +1446,60 @@ impl Gateway {
         } else {
             HashMap::new()
         };
-        // The country database is read now, once, on every apply (so a
-        // replaced file is picked up), never on the request path. A file
-        // that cannot be used refuses the apply and the previous database
-        // stays live.
-        let geoip = match &cfg.geoip {
+        // The databases are read now, once, on every apply (so a replaced
+        // file is picked up), never on the request path. A file that
+        // cannot be used refuses the apply and the previous databases stay
+        // live. The AS numbers only when a rule names one: they are the
+        // larger file.
+        let refuse = |path: &str, message: String| {
+            ApplyError::Invalid(ValidationErrors(vec![
+                ployrix_gateway_config::ConfigError {
+                    path: path.into(),
+                    message,
+                },
+            ]))
+        };
+        let of = |f: fn(&ployrix_gateway_config::GeoIp) -> &Option<PathBuf>| {
+            cfg.geoip.as_ref().and_then(|g| f(g).clone())
+        };
+        let mut geoip = crate::geoip::Databases::default();
+        if let Some(p) = of(|g| &g.database) {
+            let at = "geoip.database";
+            let db = tokio::task::spawn_blocking(move || crate::geoip::GeoDb::open(&p))
+                .await
+                .map_err(|e| refuse(at, format!("reading the database failed: {e}")))?
+                .map_err(|e| refuse(at, e))?;
+            geoip.country = Some(Arc::new(db));
+        }
+        if let Some(p) = of(|g| &g.asn_database).filter(|_| cfg.uses_asns()) {
+            let at = "geoip.asn_database";
+            let db = tokio::task::spawn_blocking(move || crate::geoip::AsnDb::open(&p))
+                .await
+                .map_err(|e| refuse(at, format!("reading the database failed: {e}")))?
+                .map_err(|e| refuse(at, e))?;
+            geoip.asn = Some(Arc::new(db));
+        }
+        // Files are read now, addresses fetched later by the lists' own
+        // tasks: a server that is down does not refuse a document.
+        let blocklist = match cfg.blocklist.clone() {
             None => None,
-            Some(g) => {
-                let path = g.database.clone();
-                let refuse = |message: String| {
-                    ApplyError::Invalid(ValidationErrors(vec![
-                        ployrix_gateway_config::ConfigError {
-                            path: "geoip.database".into(),
-                            message,
-                        },
-                    ]))
-                };
-                let db = tokio::task::spawn_blocking(move || crate::geoip::GeoDb::open(&path))
-                    .await
-                    .map_err(|e| refuse(format!("reading the database failed: {e}")))?
-                    .map_err(refuse)?;
-                Some(Arc::new(db))
+            Some(b) => {
+                let (before, dir) = (st.blocklist.clone(), self.state_dir.clone());
+                let (asn, metrics) = (geoip.asn.clone(), self.plane.metrics.clone());
+                let made = tokio::task::spawn_blocking(move || {
+                    crate::blocklist::Blocklist::prepare(
+                        &b,
+                        before.as_deref(),
+                        dir.as_deref(),
+                        asn,
+                        metrics,
+                        stored,
+                    )
+                })
+                .await
+                .map_err(|e| refuse("blocklist", format!("reading the lists failed: {e}")))?
+                .map_err(|(at, e)| refuse(&at, e))?;
+                Some(Arc::new(made))
             }
         };
         // Consumers and JWT providers: built now (a provider's CA bundle is
@@ -1523,7 +1592,7 @@ impl Gateway {
             // An address held by a listener that this apply removes or
             // replaces is released first only after the swap, so rebinding
             // the same address under a new name needs two applies.
-            let b = BoundListener::bind(l)
+            let b = BoundListener::bind(l, self.plane.workers.count())
                 .await
                 .map_err(|source| ApplyError::Bind {
                     name: l.name.clone(),
@@ -1560,6 +1629,10 @@ impl Gateway {
         self.plane.metrics.set_cert_file_failing(&[]);
         st.error_files = error_files;
         st.geoip = geoip;
+        if let Some(b) = &blocklist {
+            b.start();
+        }
+        st.blocklist = blocklist;
         #[cfg(feature = "api-gateway")]
         {
             st.api = api;
@@ -1727,7 +1800,7 @@ impl Gateway {
             &self.rates,
             &self.gates,
             &st.error_files,
-            st.geoip.as_ref(),
+            &st.geoip,
             #[cfg(feature = "api-gateway")]
             st.api.as_deref(),
             #[cfg(not(feature = "api-gateway"))]
@@ -1746,6 +1819,8 @@ impl Gateway {
         snapshot.config = cfg;
         snapshot.challenges = self.challenges.clone();
         snapshot.access_log = self.access_log.lock().ok().and_then(|l| l.clone());
+        snapshot.recent = self.recent.clone();
+        snapshot.blocklist.clone_from(&st.blocklist);
         snapshot.pressure = snapshot
             .config
             .limits
@@ -2144,6 +2219,33 @@ impl Gateway {
             Err(e) => tracing::warn!("saving API quota counters failed: {e}"),
             Ok(Ok(_)) => {}
         }
+    }
+
+    /// Counts what other gateways let through and says what this one did
+    /// (`POST /shared-usage`). Looks through the counters: for a blocking
+    /// thread.
+    pub fn exchange_usage(
+        &self,
+        ask: &ployrix_gateway_config::shared_usage::Ask,
+    ) -> ployrix_gateway_config::shared_usage::Answer {
+        self.shared_usage.answer(
+            ask,
+            #[cfg(feature = "api-gateway")]
+            &self.api_shared.quotas,
+            |incoming, x, out| {
+                let max = ployrix_gateway_config::shared_usage::MAX_ENTRIES;
+                let more = self.rates.exchange(incoming, x, out, max);
+                #[cfg(feature = "api-gateway")]
+                let more = self.api_shared.exchange_limits(incoming, x, out, max) | more;
+                more
+            },
+        )
+    }
+
+    /// How long ago a panel exchanged counts with this gateway; `None`:
+    /// not since it started.
+    pub fn usage_shared_since(&self) -> Option<Duration> {
+        self.shared_usage.since()
     }
 
     /// The `api_gateway` module's shared state (analytics, quotas,

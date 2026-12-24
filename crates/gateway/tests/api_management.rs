@@ -516,6 +516,18 @@ struct IdpState {
     /// code → claims merged into (or, when `null`, removed from) that
     /// code's ID token.
     extra_claims: HashMap<String, Value>,
+    /// Lifetime of the access tokens; given with a refresh token (`rt-0`,
+    /// then a new one with each use) when set.
+    expires_in: Option<u64>,
+    /// Refresh token → subject. Each is good once.
+    refresh_tokens: HashMap<String, String>,
+    refreshes: u64,
+    /// Claims merged into ID tokens of refreshes; `None`: no ID token.
+    refresh_claims: Option<Value>,
+    /// The token endpoint answers refreshes with this status.
+    refresh_fails: Option<(u16, &'static str)>,
+    /// The discovery document names an `end_session_endpoint`.
+    ends_sessions: bool,
     /// What the token endpoint received (form pairs and Authorization).
     token_requests: Vec<(HashMap<String, String>, Option<String>)>,
     /// Introspection calls per token.
@@ -678,6 +690,44 @@ impl Idp {
     }
 }
 
+fn idp_reply(status: u16, v: &Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(v.to_string())))
+        .expect("resp")
+}
+
+/// A refresh: the token is good once, and a new one comes with the answer.
+fn idp_refresh(
+    form: &HashMap<String, String>,
+    auth: Option<String>,
+    st: &Mutex<IdpState>,
+    issuer: &str,
+    signer: &Signer,
+) -> Response<Full<Bytes>> {
+    let mut s = st.lock().expect("lock");
+    s.token_requests.push((form.clone(), auth));
+    s.refreshes += 1;
+    if let Some((code, error)) = s.refresh_fails {
+        return idp_reply(code, &json!({"error": error}));
+    }
+    let Some(sub) = s.refresh_tokens.remove(&form["refresh_token"]) else {
+        return idp_reply(400, &json!({"error": "invalid_grant"}));
+    };
+    let token = format!("rt-next-{}", s.refreshes);
+    s.refresh_tokens.insert(token.clone(), sub.clone());
+    let mut answer = json!({"access_token": "at", "token_type": "Bearer",
+        "refresh_token": token, "expires_in": s.expires_in});
+    if let Some(Value::Object(extra)) = s.refresh_claims.clone() {
+        let mut claims = json!({"iss": issuer, "aud": "gw-web", "sub": sub,
+            "iat": now() - 5, "exp": now() + 300});
+        claims.as_object_mut().expect("claims").extend(extra);
+        answer["id_token"] = json!(signer.sign(&claims));
+    }
+    idp_reply(200, &answer)
+}
+
 async fn idp_answer(
     req: Request<Incoming>,
     st: &Mutex<IdpState>,
@@ -685,13 +735,7 @@ async fn idp_answer(
     discovery_hits: &AtomicU64,
     signer: &Signer,
 ) -> Response<Full<Bytes>> {
-    let reply = |status: u16, v: Value| {
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(v.to_string())))
-            .expect("resp")
-    };
+    let reply = |status: u16, v: Value| idp_reply(status, &v);
     let path = req.uri().path().to_owned();
     let auth = req
         .headers()
@@ -707,14 +751,18 @@ async fn idp_answer(
     match path.as_str() {
         "/.well-known/openid-configuration" => {
             discovery_hits.fetch_add(1, Ordering::SeqCst);
-            let claimed = st.lock().expect("lock").claimed_issuer.clone();
-            reply(
-                200,
-                json!({"issuer": claimed.unwrap_or_else(|| issuer.to_owned()),
+            let (claimed, ends) = {
+                let s = st.lock().expect("lock");
+                (s.claimed_issuer.clone(), s.ends_sessions)
+            };
+            let mut d = json!({"issuer": claimed.unwrap_or_else(|| issuer.to_owned()),
                        "jwks_uri": format!("{issuer}/certs"),
                        "authorization_endpoint": format!("{issuer}/authorize"),
-                       "token_endpoint": format!("{issuer}/token")}),
-            )
+                       "token_endpoint": format!("{issuer}/token")});
+            if ends {
+                d["end_session_endpoint"] = json!(format!("{issuer}/logout?ui=1"));
+            }
+            reply(200, d)
         }
         "/certs" => reply(200, json!({"keys": [signer.jwk]})),
         "/introspect" => {
@@ -732,6 +780,9 @@ async fn idp_answer(
         }
         "/token" => {
             let form = form_pairs(&body);
+            if form.get("grant_type").is_some_and(|g| g == "refresh_token") {
+                return idp_refresh(&form, auth, st, issuer, signer);
+            }
             let (entry, extra) = {
                 let mut s = st.lock().expect("lock");
                 s.token_requests.push((form.clone(), auth));
@@ -763,10 +814,16 @@ async fn idp_answer(
                 }
             }
             let id_token = signer.sign(&claims);
-            reply(
-                200,
-                json!({"access_token": "at", "token_type": "Bearer", "id_token": id_token}),
-            )
+            let mut answer =
+                json!({"access_token": "at", "token_type": "Bearer", "id_token": id_token});
+            let mut s = st.lock().expect("lock");
+            if let Some(e) = s.expires_in {
+                let token = format!("rt-{}", s.refresh_tokens.len());
+                s.refresh_tokens.insert(token.clone(), sub);
+                answer["expires_in"] = json!(e);
+                answer["refresh_token"] = json!(token);
+            }
+            reply(200, answer)
         }
         _ => reply(404, json!({})),
     }
@@ -1286,7 +1343,12 @@ async fn the_admin_api_serves_analytics_quotas_and_providers() {
     let (code, body) = get("/api-gateway/providers").await;
     assert_eq!(code, StatusCode::OK);
     let v: Value = serde_json::from_str(&body).expect("test value");
-    for k in ["jwt_providers", "introspection_providers", "oidc_clients"] {
+    for k in [
+        "jwt_providers",
+        "introspection_providers",
+        "oidc_clients",
+        "ldap_directories",
+    ] {
         assert!(v[k].is_array(), "{body}");
     }
     for bad in [
@@ -1305,7 +1367,8 @@ async fn the_admin_api_serves_analytics_quotas_and_providers() {
 // logout, `azp`, unverified e-mail, identities without a subject.
 
 /// A gateway serving `app.test` over HTTPS behind OIDC client `web` of
-/// `idp`, with `extra` merged into the client's settings.
+/// `idp`, with `extra` merged into the client's settings (`extra.route`:
+/// into the route's `oidc`).
 async fn oidc_app(
     idp: &Idp,
     dir: &TempDir,
@@ -1317,8 +1380,13 @@ async fn oidc_app(
         "client_id": "gw-web", "client_secret_file": idp.secret_file,
         "scopes": ["openid", "email"], "ca_bundle": idp.ca,
         "allow_private_addresses": true});
+    let mut on_route = json!({"client": "web", "consumer_header": "X-User",
+                              "email_header": "X-Email"});
     if let (Some(c), Some(e)) = (client.as_object_mut(), extra.as_object()) {
         c.extend(e.clone());
+        if let Some(Value::Object(r)) = c.remove("route") {
+            on_route.as_object_mut().expect("route").extend(r);
+        }
     }
     let gw = Gateway::new(None);
     gw.apply(config(json!({
@@ -1328,8 +1396,7 @@ async fn oidc_app(
                           "cert_path": cert.cert_path, "key_path": cert.key_path}],
         "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": up.addr.to_string()}]}],
         "routes": [{"id": "app", "tenant": "t", "listeners": ["websecure"], "hosts": ["app.test"],
-                    "middlewares": {"oidc": {"client": "web", "consumer_header": "X-User",
-                                             "email_header": "X-Email"}},
+                    "middlewares": {"oidc": on_route},
                     "action": {"type": "forward", "upstream": "u"}}],
         "api_gateway": {"oidc_clients": [client]}
     })))
@@ -1634,4 +1701,243 @@ async fn tokens_without_a_subject_are_still_limited() {
         send(&c, "opaque.test", "/", "longsub").await.0,
         StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+/// Answers of one browser to `n` requests sent at the same time.
+async fn at_once(addr: SocketAddr, cert: &TestCert, session: &str, n: usize) -> Vec<StatusCode> {
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..n {
+        let mut b = Browser::new(addr, cert).await;
+        let cookie = session.to_owned();
+        all.spawn(async move { b.get("/headers", &[cookie]).await.0 });
+    }
+    all.join_all().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_are_confirmed_with_the_refresh_token_and_end_when_the_provider_says_so() {
+    let idp = Idp::start().await;
+    idp.state.lock().expect("lock").expires_in = Some(1);
+    let dir = TempDir::new("oidc-refresh");
+    let (gw, cert, addr, _up) = oidc_app(&idp, &dir, json!({})).await;
+    let mut b = Browser::new(addr, &cert).await;
+    let session = login_as(&mut b, &idp, "alice", json!({})).await.unwrap();
+    let past = Duration::from_millis(1_100);
+    let refreshes = || idp.state.lock().expect("lock").refreshes;
+
+    // Not due: nobody is asked. Due: asked once, however many requests
+    // find out at the same time (the token is good only once).
+    assert!(signed_in(&mut b, &session).await);
+    assert_eq!(refreshes(), 0);
+    tokio::time::sleep(past).await;
+    let all = at_once(addr, &cert, &session, 8).await;
+    assert!(all.iter().all(|s| *s == StatusCode::OK), "{all:?}");
+    assert_eq!(refreshes(), 1);
+    {
+        let s = idp.state.lock().expect("lock");
+        let (form, auth) = s.token_requests.last().expect("refresh");
+        assert_eq!(form["refresh_token"], "rt-0");
+        assert!(auth.as_ref().is_some_and(|a| a.starts_with("Basic ")));
+        assert!(!form.contains_key("client_secret"));
+    }
+    // The next one goes with the new token.
+    tokio::time::sleep(past).await;
+    assert!(signed_in(&mut b, &session).await);
+    assert_eq!(refreshes(), 2);
+
+    // A provider that cannot say leaves the session, and is not asked again
+    // at once.
+    let fails = |f| idp.state.lock().expect("lock").refresh_fails = f;
+    fails(Some((503, "temporarily_unavailable")));
+    tokio::time::sleep(past).await;
+    assert!(signed_in(&mut b, &session).await && signed_in(&mut b, &session).await);
+    assert_eq!(refreshes(), 3);
+    // Nor does one that refuses the gateway's secret end it at once.
+    let mut b3 = Browser::new(addr, &cert).await;
+    let third = login_as(&mut b3, &idp, "carol", json!({})).await.unwrap();
+    for answer in [
+        (401, "invalid_client"),
+        (401, "unauthorized_client"),
+        (429, "slow_down"),
+    ] {
+        fails(Some(answer));
+        tokio::time::sleep(past).await;
+        assert!(signed_in(&mut b3, &third).await, "{answer:?}");
+    }
+    // What says the user is no longer let in does.
+    let mut b4 = Browser::new(addr, &cert).await;
+    let fourth = login_as(&mut b4, &idp, "dave", json!({})).await.unwrap();
+    fails(Some((400, "access_denied")));
+    tokio::time::sleep(past).await;
+    assert!(!signed_in(&mut b4, &fourth).await);
+    fails(None);
+
+    // The user is disabled there: the session is over, whatever the method.
+    let mut b2 = Browser::new(addr, &cert).await;
+    let other = login_as(&mut b2, &idp, "bob", json!({})).await.unwrap();
+    idp.state.lock().expect("lock").refresh_tokens.clear();
+    tokio::time::sleep(past).await;
+    let (code, _, _) = b2
+        .request(
+            http::Method::POST,
+            "/headers",
+            std::slice::from_ref(&other),
+            &[],
+        )
+        .await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    let (code, h, _) = b2.get("/headers", &[other]).await;
+    assert_eq!(code, StatusCode::FOUND);
+    assert!(h["location"].to_str().unwrap().starts_with(&idp.issuer));
+    let st = gw.api_shared().statuses();
+    let c = &st["oidc_clients"][0];
+    assert_eq!(
+        (&c["renewals"], &c["ended_by_provider"]),
+        (&json!(2), &json!(2)),
+        "{st}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewed_id_token_must_be_the_same_users_and_brings_the_groups() {
+    let idp = Idp::start().await;
+    let dir = TempDir::new("oidc-renewed");
+    let (_gw, cert, addr, _up) = oidc_app(&idp, &dir, json!({})).await;
+    let past = Duration::from_millis(1_100);
+    for (claims, stays) in [
+        (json!({}), true),
+        (json!({"sub": "mallory"}), false),
+        (json!({"nonce": "another"}), false),
+        (json!({"aud": "other"}), false),
+        (json!({"iss": "https://evil.test"}), false),
+        (json!({"exp": 1}), false),
+    ] {
+        {
+            let mut s = idp.state.lock().expect("lock");
+            s.expires_in = Some(1);
+            s.refresh_claims = Some(claims.clone());
+        }
+        let mut b = Browser::new(addr, &cert).await;
+        let session = login_as(&mut b, &idp, "alice", json!({})).await.unwrap();
+        tokio::time::sleep(past).await;
+        assert_eq!(signed_in(&mut b, &session).await, stays, "{claims}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_lets_only_its_groups_in_and_tells_the_application() {
+    let idp = Idp::start().await;
+    let dir = TempDir::new("oidc-groups");
+    let settings = json!({"groups_claim": "realm_access.roles",
+        "route": {"groups": ["staff", "Web Admins"], "groups_header": "X-Groups"}});
+    let (_gw, cert, addr, _up) = oidc_app(&idp, &dir, settings).await;
+    let roles = |r: Value| json!({"realm_access": {"roles": r}});
+    let mut b = Browser::new(addr, &cert).await;
+
+    let session = login_as(&mut b, &idp, "a", roles(json!(["staff", "x,admins"])))
+        .await
+        .unwrap();
+    let (code, _, body) = b
+        .request(
+            http::Method::GET,
+            "/headers",
+            &[session],
+            &[("x-groups", "admins"), ("x_groups", "admins")],
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(body.contains("x-groups: staff,x%2Cadmins\n"), "{body}");
+    assert!(!body.contains(": admins"), "{body}");
+
+    // A list longer than any other identity header may be.
+    let many: Vec<String> = (0..60).map(|i| format!("department-{i:02}")).collect();
+    let mut member = many.clone();
+    member.push("staff".into());
+    let s = login_as(&mut b, &idp, "m", roles(json!(member)))
+        .await
+        .unwrap();
+    let (code, _, body) = b.get("/headers", &[s]).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        body.contains(&format!("x-groups: {},staff\n", many.join(","))),
+        "{body}"
+    );
+
+    for extra in [
+        json!({}),
+        roles(json!([])),
+        roles(json!(["Staff", "staff ", 7])),
+        json!({"groups": ["staff"]}),
+        json!({"realm_access": "staff"}),
+    ] {
+        let s = login_as(&mut b, &idp, "b", extra.clone()).await.unwrap();
+        let code = b.get("/headers", &[s]).await.0;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{extra}");
+    }
+
+    // Leaving the group at the provider counts from the next renewal on.
+    {
+        let mut s = idp.state.lock().expect("lock");
+        s.expires_in = Some(1);
+        s.refresh_claims = Some(roles(json!(["guests"])));
+    }
+    let s = login_as(&mut b, &idp, "c", roles(json!(["staff"])))
+        .await
+        .unwrap();
+    assert!(signed_in(&mut b, &s).await);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(b.get("/headers", &[s]).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_logout_goes_on_to_the_provider() {
+    let idp = Idp::start().await;
+    idp.state.lock().expect("lock").ends_sessions = true;
+    let dir = TempDir::new("oidc-end");
+    let (_gw, cert, addr, _up) = oidc_app(&idp, &dir, json!({"post_logout_path": "/bye"})).await;
+    let mut b = Browser::new(addr, &cert).await;
+    let origin = ("origin", "https://app.test");
+    let logout = async |b: &mut Browser, session: &str, headers: &[(&str, &str)]| {
+        let (code, h, _) = b
+            .request(
+                http::Method::POST,
+                "/_oidc/logout",
+                &[session.to_owned()],
+                headers,
+            )
+            .await;
+        assert_eq!(code, StatusCode::SEE_OTHER);
+        assert!(
+            set_cookie(&h, "__Host-pgw_web").is_some_and(|(_, rest)| rest.contains("Max-Age=0"))
+        );
+        assert!(!signed_in(b, session).await);
+        h["location"].to_str().expect("location").to_owned()
+    };
+
+    // A page's form: the provider ends its session and sends the browser
+    // back.
+    let s = login_as(&mut b, &idp, "alice", json!({})).await.unwrap();
+    let to = logout(&mut b, &s, &[origin, ("sec-fetch-mode", "navigate")]).await;
+    assert!(
+        to.starts_with(&format!("{}/logout?ui=1&", idp.issuer)),
+        "{to}"
+    );
+    let q = query_of(&to);
+    assert_eq!(q["client_id"], "gw-web");
+    assert_eq!(q["post_logout_redirect_uri"], "https://app.test/bye");
+    assert_eq!(q["id_token_hint"].split('.').count(), 3);
+    // Without a session here there may still be one there.
+    let q = query_of(&logout(&mut b, "__Host-pgw_web=x.y", &[origin]).await);
+    assert!(q.contains_key("client_id") && !q.contains_key("id_token_hint"));
+
+    // A script cannot follow to another site: it stays here.
+    let s = login_as(&mut b, &idp, "alice", json!({})).await.unwrap();
+    let to = logout(&mut b, &s, &[origin, ("sec-fetch-mode", "cors")]).await;
+    assert_eq!(to, "/bye");
+    // Switched off.
+    let off = json!({"provider_logout": false});
+    let (_gw, cert, addr, _up) = oidc_app(&idp, &dir, off).await;
+    let mut b = Browser::new(addr, &cert).await;
+    let s = login_as(&mut b, &idp, "alice", json!({})).await.unwrap();
+    assert_eq!(logout(&mut b, &s, &[origin]).await, "/");
 }

@@ -24,10 +24,18 @@
 //!   user's session) and the browser is sent back to the path it first
 //!   asked for (a path on the same host, never a URL from a parameter).
 //!   The e-mail is kept only when `email_verified` is `true`.
+//! - A session whose provider gave a refresh token is confirmed with it each
+//!   time the access token runs out (at most an hour apart), before the
+//!   request that finds it due goes on: a provider that answers
+//!   `invalid_grant` ends the session, and a new ID token brings the
+//!   user's current groups. A provider that cannot be asked leaves it as it
+//!   is until a minute later. It never outlives `session_seconds`.
 //! - `logout_path`: POST only, from the site itself (`Origin` of the
 //!   request's own `https` origin, or, without `Origin`,
 //!   `Sec-Fetch-Site: same-origin`); the session ends and the browser goes
-//!   to `post_logout_path` (303). Anything else cannot log a user out.
+//!   to the provider's `end_session_endpoint`, when it has one, so that the
+//!   next visit asks who is there, or to `post_logout_path` (303). Anything
+//!   else cannot log a user out.
 //!
 //! Cookies are `__Host-` cookies (Secure, Path=/, no Domain), HttpOnly,
 //! SameSite=Lax (the provider's redirect back is a cross-site top-level
@@ -35,6 +43,11 @@
 //! HMAC-SHA256 tag of the gateway's key (`ring::hmac`); a tampered cookie
 //! is no session. The gateway's cookies are removed from the request sent
 //! upstream. Nothing here logs a code, a token or a cookie.
+
+mod sessions;
+
+pub use sessions::Session;
+use sessions::{Bounded, Sessions, Tokens};
 
 use super::jwks::{self, Provider};
 use super::jwt;
@@ -50,35 +63,39 @@ use ployrix_gateway_config::api_gateway::{ClientAuth, JwtProvider, OidcClient, i
 use ring::aead::{self, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long a login may take, from the redirect to the provider back to
 /// the callback.
 pub const LOGIN_TTL: Duration = Duration::from_secs(600);
+/// Longest time between two confirmations of a session at the provider.
+const MAX_CHECK_SECONDS: u64 = 3_600;
+/// A provider that could not be asked is asked again after this.
+const RECHECK_SECONDS: u64 = 60;
+/// How long a provider may refuse the gateway itself (a client secret being
+/// changed) before the sessions it no longer confirms end.
+const REFUSED_SECONDS: u64 = 15 * 60;
 /// The code exchange: connection, request and answer.
 const EXCHANGE_DEADLINE: Duration = Duration::from_secs(10);
 /// Largest token endpoint answer read.
-const MAX_TOKEN_ANSWER: usize = 64 * 1024;
+const MAX_TOKEN_ANSWER: usize = 128 * 1024;
+/// Largest ID token read: it comes from the provider itself, and 200 groups
+/// (as many as Entra ID puts in one) do not fit a request's header.
+const MAX_ID_TOKEN: usize = 32 * 1024;
 /// Largest cookie key file read.
 const MAX_KEY_FILE: u64 = 4_096;
 /// Largest sealed login (JSON) put in a cookie: with the nonce, the tag
 /// and base64 the cookie stays under the 4,096 bytes browsers keep.
-const MAX_LOGIN_PLAIN: usize = 2_900;
+const MAX_LOGIN_PLAIN: usize = 2_880;
+/// Random bytes in front of a sealed login that make its key.
+const LOGIN_SALT: usize = 16;
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-/// A logged-in browser.
-#[derive(Debug, Clone)]
-pub struct Session {
-    pub subject: Arc<str>,
-    pub email: Option<Arc<str>>,
-    expires: u64,
 }
 
 /// A login in progress, sealed in the browser's login cookie.
@@ -94,140 +111,34 @@ struct Login {
     redirect_uri: String,
 }
 
-/// Live sessions, with each subject's in the order they began.
-struct Sessions {
-    map: HashMap<[u8; 32], Session>,
-    by_subject: HashMap<Arc<str>, VecDeque<[u8; 32]>>,
-    max: usize,
-    per_subject: usize,
-}
-
-impl Sessions {
-    fn new(max: usize, per_subject: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            by_subject: HashMap::new(),
-            max,
-            per_subject: per_subject.max(1),
-        }
-    }
-
-    fn get(&self, id: &[u8; 32], now: u64) -> Option<Session> {
-        self.map.get(id).filter(|s| s.expires > now).cloned()
-    }
-
-    fn remove(&mut self, id: &[u8; 32]) {
-        let Some(s) = self.map.remove(id) else {
-            return;
-        };
-        if let Some(q) = self.by_subject.get_mut(&s.subject) {
-            q.retain(|x| x != id);
-            if q.is_empty() {
-                self.by_subject.remove(&s.subject);
-            }
-        }
-    }
-
-    /// Adds a session. The subject's expired sessions go, then, at its
-    /// cap, its oldest; when the store is still full, expired sessions of
-    /// everyone go. `Err`: full of live sessions of others (nobody else is
-    /// logged out to make room).
-    fn insert(&mut self, id: [u8; 32], s: Session, now: u64) -> Result<(), ()> {
-        let subject = s.subject.clone();
-        let own: Vec<[u8; 32]> = self
-            .by_subject
-            .get(&subject)
-            .map(|q| q.iter().copied().collect())
-            .unwrap_or_default();
-        for old in own {
-            if self.map.get(&old).is_none_or(|x| x.expires <= now) {
-                self.remove(&old);
-            }
-        }
-        while self.by_subject.get(&subject).map_or(0, VecDeque::len) >= self.per_subject {
-            let Some(oldest) = self
-                .by_subject
-                .get(&subject)
-                .and_then(|q| q.front().copied())
-            else {
-                break;
-            };
-            self.remove(&oldest);
-        }
-        if self.map.len() >= self.max {
-            self.map.retain(|_, x| x.expires > now);
-            let map = &self.map;
-            self.by_subject.retain(|_, q| {
-                q.retain(|x| map.contains_key(x));
-                !q.is_empty()
-            });
-        }
-        if self.map.len() >= self.max {
-            return Err(());
-        }
-        self.map.insert(id, s);
-        self.by_subject.entry(subject).or_default().push_back(id);
-        Ok(())
-    }
-}
-
-/// A map with a bound and oldest-first eviction.
-struct Bounded<V> {
-    map: HashMap<[u8; 32], V>,
-    order: VecDeque<[u8; 32]>,
-    max: usize,
-}
-
-impl<V> Bounded<V> {
-    fn new(max: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            max,
-        }
-    }
-
-    /// Inserts, first dropping what `expired` says is over and then the
-    /// oldest entries while full.
-    fn insert(&mut self, k: [u8; 32], v: V, expired: impl Fn(&V) -> bool) {
-        if self.map.len() >= self.max {
-            self.map.retain(|_, v| !expired(v));
-        }
-        while self.map.len() >= self.max {
-            match self.order.pop_front() {
-                Some(old) => {
-                    self.map.remove(&old);
-                }
-                None => break,
-            }
-        }
-        if self.order.len() > self.max.saturating_mul(2) {
-            let map = &self.map;
-            self.order.retain(|k| map.contains_key(k));
-        }
-        self.map.insert(k, v);
-        self.order.push_back(k);
-    }
-}
-
 /// One OpenID Connect client and its logins and sessions.
 pub struct Client {
     pub id: Box<str>,
     spec: OidcClient,
     provider: Arc<Provider>,
+    rules: jwt::ClaimRules,
     outbound: Outbound,
     secret: SecretFile,
     key: ring::hmac::Key,
     /// Seals the login cookie.
-    login_key: LessSafeKey,
+    login_keys: ring::hkdf::Prk,
     rng: SystemRandom,
     sessions: Mutex<Sessions>,
     /// States of logins already used (until their expiry).
     used: Mutex<Bounded<u64>>,
     cookie: String,
     login_cookie: String,
-    logins: std::sync::atomic::AtomicU64,
-    failures: std::sync::atomic::AtomicU64,
+    logins: AtomicU64,
+    failures: AtomicU64,
+    renewals: AtomicU64,
+    /// Sessions the provider ended.
+    ended: AtomicU64,
+    /// When a provider that cannot be asked was last logged.
+    warned: AtomicU64,
+    /// Since when the provider has refused this client (0: it does not).
+    refused_since: AtomicU64,
+    /// When it last did.
+    refused_last: AtomicU64,
 }
 
 impl std::fmt::Debug for Client {
@@ -251,6 +162,10 @@ pub struct ClientStatus {
     pub used_logins: usize,
     pub logins: u64,
     pub failed_logins: u64,
+    /// Sessions confirmed with a refresh token.
+    pub renewals: u64,
+    /// Sessions ended because the provider no longer confirms them.
+    pub ended_by_provider: u64,
     pub provider: jwks::ProviderStatus,
 }
 
@@ -277,13 +192,14 @@ pub fn provider_spec(c: &OidcClient) -> JwtProvider {
 }
 
 /// The cookie keys from the cookie key file's bytes (read like a secret
-/// file: no link, mode 0600 or 0400), or random per process: the session
-/// cookie's HMAC key, and the login cookie's AES-256-GCM key derived with
-/// HKDF-SHA256.
+/// file: no link, mode 0600 or 0400), or random per process. The bytes
+/// themselves are no key: HKDF-SHA256 makes one for each use from them, the
+/// session cookie's HMAC key here, and an AES-256-GCM key for every login
+/// cookie ([`login_key`]).
 fn cookie_keys(
     c: &OidcClient,
     rng: &SystemRandom,
-) -> Result<(ring::hmac::Key, LessSafeKey), String> {
+) -> Result<(ring::hmac::Key, ring::hkdf::Prk), String> {
     let bytes = match &c.cookie_key_file {
         Some(path) => {
             let buf = super::outbound::read_private_file(path, MAX_KEY_FILE)?;
@@ -293,19 +209,33 @@ fn cookie_keys(
             buf
         }
         None => {
-            let mut k = vec![0u8; 32];
+            let mut k = zeroize::Zeroizing::new(vec![0u8; 32]);
             rng.fill(&mut k)
                 .map_err(|_| "no random numbers".to_owned())?;
             k
         }
     };
-    let hmac = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &bytes);
     let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"ployrix-gateway oidc cookies")
         .extract(&bytes);
-    let okm = prk
-        .expand(&[b"login cookie aes-256-gcm v1"], &aead::AES_256_GCM)
+    let hmac = prk
+        .expand(&[b"session cookie hmac-sha256 v2"], ring::hmac::HMAC_SHA256)
         .map_err(|_| "cookie key derivation failed".to_owned())?;
-    Ok((hmac, LessSafeKey::new(UnboundKey::from(okm))))
+    Ok((hmac.into(), prk))
+}
+
+/// The key of one login cookie, made from its own random `salt`. Whoever
+/// asks can have as many logins sealed as they like, so one key for all of
+/// them would in time see a nonce twice.
+fn login_key(prk: &ring::hkdf::Prk, salt: &[u8; LOGIN_SALT]) -> Option<LessSafeKey> {
+    let info: [&[u8]; 2] = [b"login cookie aes-256-gcm v2", salt];
+    let okm = prk.expand(&info, &aead::AES_256_GCM).ok()?;
+    Some(LessSafeKey::new(UnboundKey::from(okm)))
+}
+
+/// Whether two texts are the same, in a time that says nothing about where
+/// they differ.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 /// What the route does with a request.
@@ -327,17 +257,21 @@ impl Client {
             message,
         };
         let rng = SystemRandom::new();
-        let (key, login_key) = cookie_keys(c, &rng).map_err(|e| err("cookie_key_file", e))?;
+        let (key, login_keys) = cookie_keys(c, &rng).map_err(|e| err("cookie_key_file", e))?;
         let outbound = Outbound::new(c.ca_bundle.as_deref(), c.allow_private_addresses)
             .map_err(|e| err("ca_bundle", e))?;
         Ok(Self {
             id: c.id.as_str().into(),
             spec: c.clone(),
+            rules: jwt::ClaimRules {
+                groups_claim: Some(c.groups_claim.clone()),
+                ..provider.rules.clone()
+            },
             provider,
             outbound,
             secret: SecretFile::default(),
             key,
-            login_key,
+            login_keys,
             rng,
             sessions: Mutex::new(Sessions::new(
                 c.max_sessions as usize,
@@ -346,8 +280,13 @@ impl Client {
             used: Mutex::new(Bounded::new(c.max_pending as usize)),
             cookie: format!("__Host-pgw_{}", c.id),
             login_cookie: format!("__Host-pgw_{}_login", c.id),
-            logins: Default::default(),
-            failures: Default::default(),
+            logins: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            renewals: AtomicU64::new(0),
+            ended: AtomicU64::new(0),
+            warned: AtomicU64::new(0),
+            refused_since: AtomicU64::new(0),
+            refused_last: AtomicU64::new(0),
         })
     }
 
@@ -364,7 +303,6 @@ impl Client {
     }
 
     pub fn status(&self) -> ClientStatus {
-        use std::sync::atomic::Ordering::Relaxed;
         ClientStatus {
             id: self.id.to_string(),
             issuer: self.spec.issuer.clone(),
@@ -373,6 +311,8 @@ impl Client {
             used_logins: self.used.lock().map_or(0, |s| s.map.len()),
             logins: self.logins.load(Relaxed),
             failed_logins: self.failures.load(Relaxed),
+            renewals: self.renewals.load(Relaxed),
+            ended_by_provider: self.ended.load(Relaxed),
             provider: self.provider.status(),
         }
     }
@@ -420,23 +360,26 @@ impl Client {
         aad
     }
 
-    /// `base64url(nonce || ciphertext || tag)` of the login; `None` when it
+    /// `base64url(salt || nonce || ciphertext || tag)` of the login; `None` when it
     /// is too long for a cookie.
     fn seal_login(&self, login: &Login) -> Option<String> {
         let mut buf = serde_json::to_vec(login).ok()?;
         if buf.len() > MAX_LOGIN_PLAIN {
             return None;
         }
+        let mut salt = [0u8; LOGIN_SALT];
         let mut n = [0u8; NONCE_LEN];
+        self.rng.fill(&mut salt).ok()?;
         self.rng.fill(&mut n).ok()?;
-        self.login_key
+        login_key(&self.login_keys, &salt)?
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(n),
                 Aad::from(self.login_aad()),
                 &mut buf,
             )
             .ok()?;
-        let mut out = Vec::with_capacity(NONCE_LEN + buf.len());
+        let mut out = Vec::with_capacity(LOGIN_SALT + NONCE_LEN + buf.len());
+        out.extend_from_slice(&salt);
         out.extend_from_slice(&n);
         out.extend_from_slice(&buf);
         Some(B64.encode(out))
@@ -448,14 +391,15 @@ impl Client {
             return None;
         }
         let raw = B64.decode(value).ok()?;
+        let (salt, raw) = raw.split_first_chunk::<LOGIN_SALT>()?;
         if raw.len() < NONCE_LEN + aead::AES_256_GCM.tag_len() {
             return None;
         }
         let (n, sealed) = raw.split_at(NONCE_LEN);
         let nonce = Nonce::try_assume_unique_for_key(n).ok()?;
         let mut sealed = sealed.to_vec();
-        let plain = self
-            .login_key
+        let key = login_key(&self.login_keys, salt)?;
+        let plain = key
             .open_in_place(nonce, Aad::from(self.login_aad()), &mut sealed)
             .ok()?;
         serde_json::from_slice(plain).ok()
@@ -469,7 +413,7 @@ impl Client {
     }
 
     /// Handles a request on an `oidc` route.
-    pub async fn step<B>(&self, req: &mut Request<B>) -> Step {
+    pub async fn step<B>(self: &Arc<Self>, req: &mut Request<B>) -> Step {
         let path = req.uri().path();
         if path == self.spec.redirect_path {
             return Step::Respond(self.callback(req).await);
@@ -480,7 +424,11 @@ impl Client {
         let now = now_unix();
         let session = cookie(req, &self.cookie)
             .and_then(|v| self.open(b's', &v))
-            .and_then(|id| self.sessions.lock().ok()?.get(&id, now));
+            .and_then(|id| Some((id, self.session(&id, now)?)));
+        let session = match session {
+            Some((id, s)) if s.check_at <= now => self.confirmed(id).await,
+            other => other.map(|(_, s)| s),
+        };
         if let Some(s) = session {
             strip_cookies(req, &[&self.cookie, &self.login_cookie]);
             return Step::Pass(s);
@@ -489,6 +437,139 @@ impl Client {
             return Step::Respond(status(StatusCode::UNAUTHORIZED));
         }
         Step::Respond(self.login(req).await)
+    }
+
+    fn session(&self, id: &[u8; 32], now: u64) -> Option<Session> {
+        self.store().get(id, now)
+    }
+
+    fn store(&self) -> std::sync::MutexGuard<'_, Sessions> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A session whose confirmation is due, once the provider has been
+    /// asked. It goes on when the browser leaves: a refresh token may be
+    /// good only once, and its successor must not get lost.
+    async fn confirmed(self: &Arc<Self>, id: [u8; 32]) -> Option<Session> {
+        let client = self.clone();
+        tokio::spawn(async move { client.confirm(&id).await })
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn confirm(&self, id: &[u8; 32]) -> Option<Session> {
+        let gate = self.session(id, now_unix())?.gate;
+        let _one = gate.lock().await;
+        // Another request may have been first, or the user logged out.
+        let now = now_unix();
+        let mut s = self.session(id, now)?;
+        if s.check_at > now {
+            return Some(s);
+        }
+        let why = match tokio::time::timeout(EXCHANGE_DEADLINE, self.renew(&s)).await {
+            Ok(Renewal::Stands(next)) => {
+                self.renewals.fetch_add(1, Relaxed);
+                return self.store().update(id, &next).then_some(*next);
+            }
+            Ok(Renewal::Ended(why)) => {
+                self.ended.fetch_add(1, Relaxed);
+                self.store().remove(id);
+                tracing::info!(client = %self.id, reason = why, "OIDC session ended");
+                return None;
+            }
+            Ok(Renewal::Later(why)) => why,
+            Err(_) => "token endpoint timed out",
+        };
+        if now.saturating_sub(self.warned.load(Relaxed)) >= RECHECK_SECONDS {
+            self.warned.store(now, Relaxed);
+            tracing::warn!(client = %self.id, reason = why, "OIDC sessions cannot be confirmed at the provider; they go on until it answers");
+        }
+        s.check_at = now.saturating_add(RECHECK_SECONDS);
+        self.store().update(id, &s).then_some(s)
+    }
+
+    /// What a refused refresh means for the session (RFC 6749 §5.2).
+    fn refusal(&self, error: &str, now: u64) -> Renewal {
+        match error {
+            // About the user or what they were given, not a mishap.
+            "invalid_grant" | "access_denied" | "unauthorized_client" => {
+                Renewal::Ended("the provider no longer confirms it")
+            }
+            "invalid_client" => match self.refused_since.load(Relaxed) {
+                since if since > 0 && now.saturating_sub(since) >= REFUSED_SECONDS => {
+                    Renewal::Ended("the provider no longer knows the gateway")
+                }
+                _ => Renewal::Later("the token endpoint refused the client secret"),
+            },
+            _ => Renewal::Later("the token endpoint refused the refresh"),
+        }
+    }
+
+    /// Notes whether the token endpoint takes this client's credentials.
+    fn known_to_provider(&self, known: bool, now: u64) {
+        if known {
+            self.refused_since.store(0, Relaxed);
+        } else {
+            // One long ago, with nobody there since, does not count.
+            let last = self.refused_last.swap(now, Relaxed);
+            if self.refused_since.load(Relaxed) == 0 || now.saturating_sub(last) >= REFUSED_SECONDS
+            {
+                self.refused_since.store(now.max(1), Relaxed);
+            }
+        }
+    }
+
+    /// Asks the provider for new tokens with the session's refresh token.
+    async fn renew(&self, s: &Session) -> Renewal {
+        let Some(refresh) = s.tokens.refresh.as_deref() else {
+            return Renewal::Later("no refresh token");
+        };
+        let pairs = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
+        let answer = match self.token_call(&pairs).await {
+            Ok(a) => a,
+            Err(TokenError::Refused(e)) => return self.refusal(&e, now_unix()),
+            Err(TokenError::Unavailable(why)) => return Renewal::Later(why),
+        };
+        let mut next = s.clone();
+        next.check_at = answer.check_at(now_unix());
+        next.tokens = Arc::new(Tokens::new(
+            answer
+                .refresh_token
+                .as_deref()
+                .or(s.tokens.refresh.as_deref()),
+            answer.id_token.as_deref().or(s.tokens.id_token.as_deref()),
+        ));
+        let Some(id_token) = answer.id_token.as_deref() else {
+            return Renewal::Stands(Box::new(next));
+        };
+        let claims = match self.verify(id_token).await {
+            Ok(c) => c,
+            Err(IdTokenError::NoKeys) => {
+                // The new refresh token is kept; the claims are read with
+                // the next one.
+                next.check_at = now_unix().saturating_add(RECHECK_SECONDS);
+                return Renewal::Stands(Box::new(next));
+            }
+            Err(IdTokenError::Bad(why)) => return Renewal::Ended(why),
+        };
+        // OpenID Connect Core §12.2.
+        if claims.subject.as_deref() != Some(&*s.subject) {
+            return Renewal::Ended("the new ID token is another user's");
+        }
+        if claims.nonce.as_deref().is_some_and(|n| n != &*s.nonce) {
+            return Renewal::Ended("the new ID token is another login's");
+        }
+        if claims.groups.is_none() && !s.groups.is_empty() {
+            // Out of every group, or a token without them: a new login
+            // tells.
+            return Renewal::Ended("the new ID token names no groups");
+        }
+        if claims.email.is_some() {
+            next.email = email_of(&claims);
+        }
+        next.groups = claims.groups.unwrap_or_default().into();
+        Renewal::Stands(Box::new(next))
     }
 
     async fn discovered(&self) -> Option<Arc<jwks::Discovered>> {
@@ -574,8 +655,7 @@ impl Client {
     }
 
     fn fail(&self, code: StatusCode, why: &str) -> Response<Body> {
-        self.failures
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.failures.fetch_add(1, Relaxed);
         tracing::info!(client = %self.id, reason = why, "OIDC login refused");
         let mut r = status(code);
         if let Some(c) = self.set_cookie(&self.login_cookie, "", 0) {
@@ -606,7 +686,7 @@ impl Client {
         if login.exp <= now {
             return self.fail(StatusCode::BAD_REQUEST, "expired login");
         }
-        if state != login.state {
+        if !same(state, &login.state) {
             return self.fail(
                 StatusCode::BAD_REQUEST,
                 "state does not match the login cookie",
@@ -639,11 +719,7 @@ impl Client {
         let Some(id) = self.random() else {
             return status(StatusCode::INTERNAL_SERVER_ERROR);
         };
-        let stored = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, session, now_unix());
+        let stored = self.store().insert(id, session, now_unix());
         if stored.is_err() {
             tracing::warn!(client = %self.id, max = self.spec.max_sessions, "OIDC session store full of live sessions; login refused");
             let mut r = self.fail(StatusCode::SERVICE_UNAVAILABLE, "session store full");
@@ -651,8 +727,7 @@ impl Client {
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
             return r;
         }
-        self.logins
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.logins.fetch_add(1, Relaxed);
         let Ok(location) = HeaderValue::try_from(login.return_to) else {
             return status(StatusCode::INTERNAL_SERVER_ERROR);
         };
@@ -671,12 +746,19 @@ impl Client {
         r
     }
 
-    /// Exchanges the code and verifies the ID token. The error is a fixed
-    /// reason (never a token or the provider's body).
-    async fn exchange(&self, code: &str, p: &Login) -> Result<Session, &'static str> {
-        let d = self.discovered().await.ok_or("provider not discovered")?;
-        let endpoint = d.token_endpoint.as_deref().ok_or("no token endpoint")?;
-        let target = Target::parse(endpoint).map_err(|_| "bad token endpoint")?;
+    /// Asks the token endpoint. Errors are fixed reasons (never a token or
+    /// the provider's text, but an OAuth error code).
+    async fn token_call(&self, grant: &[(&str, &str)]) -> Result<TokenAnswer, TokenError> {
+        use TokenError::Unavailable;
+        let d = self
+            .discovered()
+            .await
+            .ok_or(Unavailable("provider not discovered"))?;
+        let endpoint = d
+            .token_endpoint
+            .as_deref()
+            .ok_or(Unavailable("no token endpoint"))?;
+        let target = Target::parse(endpoint).map_err(|_| Unavailable("bad token endpoint"))?;
         let mut headers = vec![
             (
                 header::CONTENT_TYPE,
@@ -687,20 +769,16 @@ impl Client {
         let secret = match &self.spec.client_secret_file {
             Some(f) => Some(self.secret.get(f).await.map_err(|e| {
                 tracing::warn!(client = %self.id, error = %e, "OIDC client secret unreadable");
-                "client secret unreadable"
+                Unavailable("client secret unreadable")
             })?),
             None => None,
         };
-        let mut pairs: Vec<(&str, &str)> = vec![
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", &p.redirect_uri),
-            ("code_verifier", &p.verifier),
-        ];
+        let mut pairs = grant.to_vec();
         match (&secret, self.spec.client_auth) {
             (Some(s), ClientAuth::Basic) => headers.push((
                 header::AUTHORIZATION,
-                client_basic(&self.spec.client_id, s).map_err(|_| "bad client credentials")?,
+                client_basic(&self.spec.client_id, s)
+                    .map_err(|_| Unavailable("bad client credentials"))?,
             )),
             (Some(s), ClientAuth::Post) => {
                 pairs.push(("client_id", &self.spec.client_id));
@@ -716,60 +794,141 @@ impl Client {
             max_body: MAX_TOKEN_ANSWER,
         };
         let (status, body) = self.outbound.send(&req).await.map_err(|e| {
-            tracing::warn!(client = %self.id, error = %e, "OIDC token endpoint unreachable");
-            "token endpoint unreachable"
+            tracing::debug!(client = %self.id, error = %e, "OIDC token endpoint unreachable");
+            Unavailable("token endpoint unreachable")
         })?;
-        if status != StatusCode::OK {
-            return Err("the token endpoint refused the code");
+        if status == StatusCode::OK {
+            self.known_to_provider(true, now_unix());
+            return serde_json::from_slice(&body)
+                .map_err(|_| Unavailable("unreadable token answer"));
         }
-        let answer: serde_json::Value =
-            serde_json::from_slice(&body).map_err(|_| "unreadable token answer")?;
-        let id_token = answer
-            .get("id_token")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("no ID token")?;
-        let parsed = jwt::parse(id_token, &self.provider.algorithms).map_err(|_| "bad ID token")?;
+        if !status.is_client_error() {
+            return Err(Unavailable("the token endpoint failed"));
+        }
+        let error = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| Some(v.get("error")?.as_str()?.to_owned()))
+            .unwrap_or_default();
+        // Some providers say `unauthorized_client` of a wrong secret, with
+        // the status of a failed authentication.
+        let secret_refused = error == "invalid_client"
+            || status == StatusCode::UNAUTHORIZED && error == "unauthorized_client";
+        if secret_refused {
+            self.known_to_provider(false, now_unix());
+            return Err(TokenError::Refused("invalid_client".into()));
+        }
+        if error == "invalid_grant" {
+            // Said of a grant after the client was recognised; other
+            // refusals (too many requests) may come before that.
+            self.known_to_provider(true, now_unix());
+        }
+        Err(TokenError::Refused(error))
+    }
+
+    /// The claims of an ID token of this client: signature, issuer,
+    /// audience, times and `azp`.
+    async fn verify(&self, id_token: &str) -> Result<jwt::Verified, IdTokenError> {
+        use IdTokenError::Bad;
+        let parsed = jwt::parse_up_to(id_token, &self.provider.algorithms, MAX_ID_TOKEN)
+            .map_err(|_| Bad("bad ID token"))?;
         let jwks::Keys::Ready(set) = self.provider.keys_for(parsed.kid.as_deref()).await else {
-            return Err("provider keys unavailable");
+            return Err(IdTokenError::NoKeys);
         };
         if !set
             .candidates(parsed.kid.as_deref(), parsed.alg)
             .iter()
             .any(|k| k.verify(parsed.alg, parsed.signing_input, &parsed.signature))
         {
-            return Err("ID token signature");
+            return Err(Bad("ID token signature"));
         }
         let claims = parsed
-            .claims(&self.provider.rules, now_unix())
-            .map_err(|_| "ID token claims")?;
-        if claims.nonce.as_deref() != Some(p.nonce.as_str()) {
-            return Err("ID token nonce");
-        }
+            .claims(&self.rules, now_unix())
+            .map_err(|_| Bad("ID token claims"))?;
         // OpenID Connect Core §3.1.3.7: with several audiences `azp` is
         // needed, and when present it must be this client.
         if claims.audiences > 1 && claims.azp.is_none() {
-            return Err("ID token for several audiences without azp");
+            return Err(Bad("ID token for several audiences without azp"));
         }
         if claims
             .azp
             .as_deref()
             .is_some_and(|azp| azp != self.spec.client_id)
         {
-            return Err("ID token azp is another client");
+            return Err(Bad("ID token azp is another client"));
         }
+        Ok(claims)
+    }
+
+    /// Exchanges the code and verifies the ID token. The error is a fixed
+    /// reason.
+    async fn exchange(&self, code: &str, p: &Login) -> Result<Session, &'static str> {
+        let answer = self
+            .token_call(&[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", &p.redirect_uri),
+                ("code_verifier", &p.verifier),
+            ])
+            .await
+            .map_err(|e| match e {
+                TokenError::Refused(_) => "the token endpoint refused the code",
+                TokenError::Unavailable(why) => why,
+            })?;
+        let id_token = answer.id_token.as_deref().ok_or("no ID token")?;
+        let claims = self.verify(id_token).await.map_err(|e| match e {
+            IdTokenError::NoKeys => "provider keys unavailable",
+            IdTokenError::Bad(why) => why,
+        })?;
+        if claims.nonce.as_deref() != Some(p.nonce.as_str()) {
+            return Err("ID token nonce");
+        }
+        let email = email_of(&claims);
         let subject = claims
             .subject
             .filter(|s| !s.is_empty() && s.len() <= 256)
             .ok_or("ID token without subject")?;
+        let now = now_unix();
+        let tokens = Tokens::new(answer.refresh_token.as_deref(), Some(id_token));
         Ok(Session {
             subject: subject.into(),
-            // An address the provider has not verified could be anyone's.
-            email: claims
-                .email
-                .filter(|_| claims.email_verified)
-                .map(Into::into),
-            expires: now_unix().saturating_add(self.spec.session_seconds.into()),
+            email,
+            groups: claims.groups.unwrap_or_default().into(),
+            expires: now.saturating_add(self.spec.session_seconds.into()),
+            check_at: tokens
+                .refresh
+                .as_ref()
+                .map_or(u64::MAX, |_| answer.check_at(now)),
+            nonce: p.nonce.as_str().into(),
+            tokens: Arc::new(tokens),
+            gate: Arc::default(),
         })
+    }
+
+    /// Where a logout goes on: the provider ends its own session too
+    /// (OpenID Connect RP-Initiated Logout), or else the next visit would
+    /// log the same user in unasked. `None` when it has no such endpoint,
+    /// `provider_logout` is off, or a script asked, which cannot follow a
+    /// redirect to another site.
+    fn provider_logout<B>(&self, req: &Request<B>, ended: Option<&Session>) -> Option<HeaderValue> {
+        let page = req
+            .headers()
+            .get("sec-fetch-mode")
+            .is_none_or(|m| m.as_bytes() == b"navigate");
+        if !self.spec.provider_logout || !page {
+            return None;
+        }
+        let d = self.provider.discovered()?;
+        let endpoint = d.end_session_endpoint.as_deref()?;
+        let mut query = vec![format!("client_id={}", form_encode(&self.spec.client_id))];
+        if let Some(t) = ended.and_then(|s| s.tokens.id_token.as_deref()) {
+            query.push(format!("id_token_hint={}", form_encode(t)));
+        }
+        if let (Some(path), Some(host)) = (&self.spec.post_logout_path, authority(req)) {
+            let back = format!("https://{host}{path}");
+            query.push(format!("post_logout_redirect_uri={}", form_encode(&back)));
+        }
+        let sep = if endpoint.contains('?') { '&' } else { '?' };
+        HeaderValue::try_from(format!("{endpoint}{sep}{}", query.join("&"))).ok()
     }
 
     /// Ends the session: POST from the site itself only, so another site
@@ -784,14 +943,14 @@ impl Client {
         if !same_origin(req) {
             return status(StatusCode::FORBIDDEN);
         }
-        if let Some(id) = cookie(req, &self.cookie).and_then(|v| self.open(b's', &v)) {
-            self.sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-        }
-        let to = self.spec.post_logout_path.as_deref().unwrap_or("/");
-        let mut r = redirect(HeaderValue::try_from(to).unwrap_or(HeaderValue::from_static("/")));
+        let ended = cookie(req, &self.cookie)
+            .and_then(|v| self.open(b's', &v))
+            .and_then(|id| self.store().remove(&id));
+        let to = self
+            .provider_logout(req, ended.as_ref())
+            .or_else(|| HeaderValue::try_from(self.spec.post_logout_path.as_deref()?).ok())
+            .unwrap_or(HeaderValue::from_static("/"));
+        let mut r = redirect(to);
         *r.status_mut() = StatusCode::SEE_OTHER;
         if let Some(c) = self.set_cookie(&self.cookie, "", 0) {
             r.headers_mut().append(header::SET_COOKIE, c);
@@ -806,6 +965,82 @@ impl Client {
             self.used.lock().map_or(0, |s| s.map.len()),
         )
     }
+}
+
+/// What became of a session that was due.
+enum Renewal {
+    Stands(Box<Session>),
+    Ended(&'static str),
+    /// The provider could not say.
+    Later(&'static str),
+}
+
+/// The parts of a token endpoint's answer used here.
+#[derive(Deserialize)]
+struct TokenAnswer {
+    id_token: Option<String>,
+    refresh_token: Option<String>,
+    /// Seconds; some providers send it as text.
+    #[serde(default)]
+    expires_in: serde_json::Value,
+}
+
+impl TokenAnswer {
+    /// When the session is due again: as the access token runs out.
+    fn check_at(&self, now: u64) -> u64 {
+        let seconds = match &self.expires_in {
+            serde_json::Value::String(s) => s.parse().ok(),
+            v => v.as_u64(),
+        };
+        let seconds = seconds.unwrap_or(MAX_CHECK_SECONDS);
+        now.saturating_add(seconds.clamp(1, MAX_CHECK_SECONDS))
+    }
+}
+
+enum TokenError {
+    /// The provider said no, with this OAuth error code.
+    Refused(String),
+    Unavailable(&'static str),
+}
+
+enum IdTokenError {
+    NoKeys,
+    Bad(&'static str),
+}
+
+/// An address the provider has not verified could be anyone's.
+fn email_of(claims: &jwt::Verified) -> Option<Arc<str>> {
+    claims
+        .email
+        .as_deref()
+        .filter(|_| claims.email_verified)
+        .map(Into::into)
+}
+
+/// The groups for a header: separated by commas; `%`, commas and what is
+/// not printable ASCII in a name are percent-encoded, so that one name
+/// never reads as two. Names that no longer fit 8 KiB are left out.
+pub fn groups_header(groups: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for g in groups {
+        let from = out.len();
+        if from > 0 {
+            out.push(',');
+        }
+        for b in g.bytes() {
+            if (b' '..0x7f).contains(&b) && b != b'%' && b != b',' {
+                out.push(char::from(b));
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        if out.len() > 8_192 {
+            out.truncate(from);
+            break;
+        }
+    }
+    out
 }
 
 fn redirect(location: HeaderValue) -> Response<Body> {
@@ -954,6 +1189,40 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_refresh_ends_the_session_unless_the_provider_may_mean_something_else() {
+        let c = client();
+        let ends = |e: &str, now| matches!(c.refusal(e, now), Renewal::Ended(_));
+        for e in ["invalid_grant", "access_denied", "unauthorized_client"] {
+            assert!(ends(e, 1_000), "{e}");
+        }
+        for e in [
+            "",
+            "temporarily_unavailable",
+            "invalid_request",
+            "slow_down",
+        ] {
+            assert!(!ends(e, 1_000_000), "{e}");
+        }
+        // A secret being changed gets some time, one that stays wrong none.
+        let e = "invalid_client";
+        assert!(!ends(e, 1_000));
+        c.known_to_provider(false, 1_000);
+        c.known_to_provider(false, 1_600);
+        assert!(!ends(e, 1_000 + REFUSED_SECONDS - 1));
+        assert!(ends(e, 1_000 + REFUSED_SECONDS));
+        c.known_to_provider(true, 1_700);
+        c.known_to_provider(false, 1_800);
+        assert!(!ends(e, 1_000 + REFUSED_SECONDS));
+        // Nobody asked for days: the time begins with the next refusal.
+        let later = 1_800 + 100 * REFUSED_SECONDS;
+        c.known_to_provider(false, later);
+        assert!(!ends(e, later));
+        c.known_to_provider(false, later + REFUSED_SECONDS - 1);
+        assert!(!ends(e, later + REFUSED_SECONDS - 1));
+        assert!(ends(e, later + REFUSED_SECONDS));
+    }
+
+    #[test]
     fn cookies_verify_only_untampered_and_of_their_kind() {
         let c = client();
         let id = [7u8; 32];
@@ -1002,6 +1271,49 @@ mod tests {
             ..login
         };
         assert!(c.seal_login(&long).is_none(), "too long for a cookie");
+        // The longest that is sealed stays below what browsers keep, the
+        // longest name included.
+        let empty = serde_json::to_vec(&Login {
+            return_to: String::new(),
+            ..long
+        })
+        .expect("json")
+        .len();
+        let longest = Login {
+            return_to: "a".repeat(MAX_LOGIN_PLAIN - empty),
+            exp: 10,
+            state: "st".into(),
+            verifier: "v".into(),
+            nonce: "n".into(),
+            redirect_uri: "https://app.test/cb".into(),
+        };
+        let v = c.seal_login(&longest).expect("just fits");
+        assert!(c.open_login(&v).is_some());
+        let name = format!("__Host-pgw_{}_login", "i".repeat(64));
+        assert!(name.len() + 1 + v.len() <= 4_096, "{}", v.len());
+    }
+
+    /// Every use has a key of its own, and none is the file's bytes.
+    #[test]
+    fn cookie_keys_are_derived_for_each_use() {
+        let (hmac, prk) = cookie_keys(&client().spec, &SystemRandom::new()).expect("keys");
+        let seal = |salt: &[u8; LOGIN_SALT]| {
+            let mut b = b"text".to_vec();
+            login_key(&prk, salt)
+                .expect("key")
+                .seal_in_place_append_tag(
+                    Nonce::assume_unique_for_key([0; NONCE_LEN]),
+                    Aad::empty(),
+                    &mut b,
+                )
+                .expect("sealed");
+            b
+        };
+        assert_eq!(seal(&[1; LOGIN_SALT]), seal(&[1; LOGIN_SALT]));
+        assert_ne!(seal(&[1; LOGIN_SALT]), seal(&[2; LOGIN_SALT]));
+        assert_eq!(hmac.algorithm(), ring::hmac::HMAC_SHA256);
+        assert!(same("abc", "abc") && same("", ""));
+        assert!(!same("abc", "abd") && !same("abc", "ab") && !same("", "a"));
     }
 
     #[test]
@@ -1009,7 +1321,12 @@ mod tests {
         let s = |sub: &str, expires: u64| Session {
             subject: sub.into(),
             email: None,
+            groups: Arc::default(),
             expires,
+            check_at: u64::MAX,
+            nonce: "n".into(),
+            tokens: Arc::default(),
+            gate: Arc::default(),
         };
         let mut m = Sessions::new(4, 2);
         m.insert([1; 32], s("a", 100), 0).unwrap();
@@ -1027,6 +1344,36 @@ mod tests {
         m.remove(&[2; 32]);
         m.remove(&[3; 32]);
         assert!(!m.by_subject.contains_key("a"));
+    }
+
+    #[test]
+    fn group_names_stay_apart_in_a_header() {
+        let of = |g: &[&str]| groups_header(&g.iter().map(|g| (*g).to_owned()).collect::<Vec<_>>());
+        assert_eq!(of(&["/staff", "Web Admins"]), "/staff,Web Admins");
+        assert_eq!(
+            of(&["a,admins", "50%", "\u{e7}", "x\r\ny"]),
+            "a%2Cadmins,50%25,%C3%A7,x%0D%0Ay"
+        );
+        assert_eq!(of(&[]), "");
+        let long = "g".repeat(250);
+        let many = of(&vec![long.as_str(); 100]);
+        assert_eq!(many.len(), 32 * 251 - 1, "whole names only");
+    }
+
+    #[test]
+    fn a_session_is_due_when_the_access_token_runs_out() {
+        let at = |v: serde_json::Value| {
+            serde_json::from_value::<TokenAnswer>(v)
+                .expect("answer")
+                .check_at(100)
+        };
+        assert_eq!(at(serde_json::json!({"expires_in": 300})), 400);
+        assert_eq!(at(serde_json::json!({"expires_in": "300"})), 400);
+        assert_eq!(at(serde_json::json!({"expires_in": 86_400})), 3_700);
+        assert_eq!(at(serde_json::json!({"expires_in": 0})), 101);
+        for odd in [serde_json::json!({}), serde_json::json!({"expires_in": -5})] {
+            assert_eq!(at(odd), 3_700);
+        }
     }
 
     #[test]

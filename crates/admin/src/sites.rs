@@ -13,6 +13,7 @@
 //! <site>/releases/<id>.files    the content manifest: `<sha256> <size> <path>` per file
 //! <site>/releases/<id>.digest   `sha256:<hex>` of the manifest (the content digest)
 //! <site>/.staging-<id>/         an upload being unpacked
+//! .deleted-<site>/, <site>/releases/.deleted-<id>/   being deleted
 //! ```
 //!
 //! Unpacking is confined by file descriptor, never by path strings: each
@@ -73,6 +74,9 @@ pub enum SiteError {
     /// Refused in the current state (409): in use, limits reached.
     #[error("{0}")]
     Conflict(String),
+    /// The disk has no room for it (507).
+    #[error("{0}")]
+    Full(String),
     /// The disk refused (500).
     #[error("{0}")]
     Io(String),
@@ -80,6 +84,24 @@ pub enum SiteError {
 
 fn io_err(what: &str, e: impl std::fmt::Display) -> SiteError {
     SiteError::Io(format!("{what}: {e}"))
+}
+
+/// Bytes that may still be written below `dir`. Some of the disk is left
+/// free, 512 MiB or a twentieth of a small one: the panel's database and
+/// the gateway's logs are often on it too.
+pub fn room(dir: &Path) -> u64 {
+    let Ok(s) = rustix::fs::statvfs(dir) else {
+        return u64::MAX;
+    };
+    let all = s.f_blocks.saturating_mul(s.f_frsize);
+    let free = s.f_bavail.saturating_mul(s.f_frsize);
+    free.saturating_sub((all / 20).min(512 << 20))
+}
+
+pub fn full() -> SiteError {
+    SiteError::Full(
+        "The disk has no room for this release; delete old releases or make room first.".into(),
+    )
 }
 
 /// A site's name: lower-case letters, digits and `-`, 1-63 characters.
@@ -300,13 +322,19 @@ fn share(fd: impl AsFd, parent: impl AsFd, gid: u32, dir: bool) -> Result<(), Er
 /// Opens `name` below `parent`, creating it when missing, and gives it
 /// the folder mode and group ([`share`]).
 fn ensure_dir_at(parent: impl AsFd + Copy, name: &str, gid: u32) -> Result<OwnedFd, Errno> {
-    match rustix::fs::mkdirat(parent, name, DIR_MODE) {
-        Ok(()) | Err(Errno::EXIST) => {}
+    make_dir_at(parent, name, gid).map(|(fd, _)| fd)
+}
+
+/// The same, and whether it was missing.
+fn make_dir_at(parent: impl AsFd + Copy, name: &str, gid: u32) -> Result<(OwnedFd, bool), Errno> {
+    let made = match rustix::fs::mkdirat(parent, name, DIR_MODE) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
         Err(e) => return Err(e),
-    }
+    };
     let fd = open_dir_at(parent, name)?;
     share(&fd, parent, gid, true)?;
-    Ok(fd)
+    Ok((fd, made))
 }
 
 /// Gives what an earlier version wrote below `fd` (a release folder or
@@ -393,6 +421,31 @@ fn remove_tree(parent: impl AsFd, name: &str, depth: usize) -> Result<(), Errno>
     }
     drop(fd);
     rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR)
+}
+
+/// What is being deleted is called this and its name.
+const DELETED: &str = ".deleted-";
+
+/// Gives `name` below `parent` the name of something that is being deleted:
+/// that name.
+fn set_aside(parent: impl AsFd, name: &str) -> Result<String, Errno> {
+    let gone = format!("{DELETED}{name}");
+    match remove_tree(&parent, &gone, 0) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => return Err(e),
+    }
+    rustix::fs::renameat(&parent, name, &parent, gone.as_str())?;
+    Ok(gone)
+}
+
+/// Removes what a crash left of deletions below `parent`.
+fn finish_deletions(parent: impl AsFd) -> Result<(), Errno> {
+    for (name, _) in names_in(&parent)? {
+        if name.starts_with(DELETED) {
+            remove_tree(&parent, &name, 0)?;
+        }
+    }
+    Ok(())
 }
 
 fn names_in(fd: impl AsFd) -> Result<Vec<(String, FileType)>, Errno> {
@@ -488,6 +541,7 @@ impl Sites {
             Ok(()) | Err(Errno::NOENT) => {}
             Err(e) => return Err(io_err("remove unfinished uploads", e)),
         }
+        finish_deletions(&root).map_err(|e| io_err("remove deleted sites", e))?;
         for (site, kind) in names_in(&root).map_err(|e| io_err("list sites", e))? {
             if kind != FileType::Directory || check_name(&site).is_err() {
                 continue;
@@ -521,6 +575,7 @@ impl Sites {
                 }
             }
             if let Ok(rfd) = open_dir_at(&sfd, "releases") {
+                finish_deletions(&rfd).map_err(|e| io_err("remove deleted releases", e))?;
                 let entries = names_in(&rfd).map_err(|e| io_err("list releases", e))?;
                 for (n, kind) in &entries {
                     let orphan = [".json", ".files", ".digest"]
@@ -614,17 +669,32 @@ impl Sites {
         Ok(out)
     }
 
+    /// The folder for a caller that others wait for: not after an upload
+    /// that takes minutes to unpack.
+    async fn soon(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, SiteError> {
+        let soon = std::time::Duration::from_secs(2);
+        let lock = tokio::time::timeout(soon, self.lock.lock()).await;
+        lock.map_err(|_| {
+            SiteError::Conflict("an upload is being unpacked; try again when it is done".into())
+        })
+    }
+
+    /// How many sites there are.
+    fn sites_in(&self, root: &OwnedFd) -> Result<usize, SiteError> {
+        let all = names_in(root).map_err(|e| io_err("list sites", e))?;
+        let sites = all
+            .iter()
+            .filter(|(n, k)| *k == FileType::Directory && check_name(n).is_ok());
+        Ok(sites.count())
+    }
+
     /// Creates an empty site.
     pub async fn create(&self, site: &str) -> Result<(), SiteError> {
         check_name(site)?;
         let _g = self.lock.lock().await;
         let root = open_root(&self.dir)?;
         let gid = root_gid(&root)?;
-        let count = names_in(&root)
-            .map_err(|e| io_err("list sites", e))?
-            .iter()
-            .filter(|(n, k)| *k == FileType::Directory && check_name(n).is_ok())
-            .count();
+        let count = self.sites_in(&root)?;
         match rustix::fs::mkdirat(&root, site, DIR_MODE) {
             Ok(()) if count >= MAX_SITES => {
                 let _ = rustix::fs::unlinkat(&root, site, AtFlags::REMOVEDIR);
@@ -657,6 +727,11 @@ impl Sites {
             Err(SiteError::Missing(_)) => (0, true),
             Err(e) => return Err(e),
         };
+        if new_site && self.sites_in(&open_root(&self.dir)?)? >= MAX_SITES {
+            return Err(SiteError::Conflict(format!(
+                "at most {MAX_SITES} sites; delete one first"
+            )));
+        }
         if existing >= MAX_RELEASES {
             return Err(SiteError::Conflict(format!(
                 "site {site:?} has {MAX_RELEASES} releases; delete old ones first"
@@ -687,7 +762,7 @@ impl Sites {
     ) -> Result<(), SiteError> {
         check_name(site)?;
         check_release_id(id)?;
-        let _g = self.lock.lock().await;
+        let _g = self.soon().await?;
         let root = release_root(&self.dir, site, id);
         if in_use(&root) {
             return Err(SiteError::Conflict(format!(
@@ -704,12 +779,13 @@ impl Sites {
             Err(e) => return Err(io_err("release", e)),
             Ok(_) => {}
         }
-        // The stamp and records go first: a release without them is still
-        // listed, and a node never takes one without its stamp.
+        // Out of the way in one step: what a crash leaves of it is no
+        // release that would get a new stamp.
+        let gone = set_aside(&rfd, id).map_err(|e| io_err("remove release", e))?;
         for ext in ["digest", "files", "json"] {
             let _ = rustix::fs::unlinkat(&rfd, format!("{id}.{ext}").as_str(), AtFlags::empty());
         }
-        remove_tree(&rfd, id, 0).map_err(|e| io_err("remove release", e))
+        remove_tree(&rfd, &gone, 0).map_err(|e| io_err("remove release", e))
     }
 
     /// Deletes a site with no release `in_use` names.
@@ -719,7 +795,7 @@ impl Sites {
         in_use: impl Fn(&Path) -> bool,
     ) -> Result<(), SiteError> {
         check_name(site)?;
-        let _g = self.lock.lock().await;
+        let _g = self.soon().await?;
         let served = self.dir.join(site);
         if in_use(&served) {
             return Err(SiteError::Conflict(format!(
@@ -730,7 +806,9 @@ impl Sites {
         match rustix::fs::statat(&fd, site, AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => Err(SiteError::Missing(format!("no site {site:?}"))),
             Err(e) => Err(io_err("site", e)),
-            Ok(_) => remove_tree(&fd, site, 0).map_err(|e| io_err("remove site", e)),
+            Ok(_) => set_aside(&fd, site)
+                .and_then(|gone| remove_tree(&fd, &gone, 0))
+                .map_err(|e| io_err("remove site", e)),
         }
     }
 }
@@ -831,7 +909,10 @@ fn walk_release(
         } else {
             format!("{prefix}/{n}")
         };
-        if (n.starts_with('.') && n != ".well-known") || n.contains('\\') || n.contains('\n') {
+        if (n.starts_with('.') && n != ".well-known")
+            || n.contains('\\')
+            || n.chars().any(char::is_control)
+        {
             return Err(SiteError::Conflict(format!(
                 "the release holds {path:?}, which a node cannot take"
             )));
@@ -917,10 +998,40 @@ impl Sites {
     pub async fn manifest(&self, site: &str, id: &str) -> Result<Manifest, SiteError> {
         check_name(site)?;
         check_release_id(id)?;
-        let _g = self.lock.lock().await;
+        self.manifest_or(site, id, true).await
+    }
+
+    /// Makes the manifests of those releases that have none. Changes of the
+    /// configuration wait for the caller, so not after an upload that is
+    /// being unpacked.
+    pub async fn make_manifests(&self, releases: impl IntoIterator<Item = (String, String)>) {
+        for (site, id) in releases {
+            if let Err(e) = self.manifest(&site, &id).await {
+                tracing::warn!(site, id, error = %e, "no content manifest for a served release");
+                if matches!(e, SiteError::Conflict(_)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The stored manifest, read beside an upload that is unpacked; else one
+    /// made now, and kept with `write`.
+    async fn manifest_or(&self, site: &str, id: &str, write: bool) -> Result<Manifest, SiteError> {
         let dir = self.dir.clone();
         let (site, id) = (site.to_owned(), id.to_owned());
-        tokio::task::spawn_blocking(move || manifest_of(&dir, &site, &id, true))
+        let (d, s, i) = (dir.clone(), site.clone(), id.clone());
+        let stored = tokio::task::spawn_blocking(move || {
+            let site = open_dir_at(&open_root(&d).ok()?, &s).ok()?;
+            let releases = open_dir_at(&site, "releases").ok()?;
+            open_dir_at(&releases, &i).ok()?;
+            stored_manifest(&releases, &i)
+        });
+        if let Ok(Some(m)) = stored.await {
+            return Ok(m);
+        }
+        let _g = self.soon().await?;
+        tokio::task::spawn_blocking(move || manifest_of(&dir, &site, &id, write))
             .await
             .map_err(|e| io_err("manifest", e))?
     }
@@ -930,12 +1041,7 @@ impl Sites {
     pub async fn check_manifest(&self, site: &str, id: &str) -> Result<(), SiteError> {
         check_name(site)?;
         check_release_id(id)?;
-        let _g = self.lock.lock().await;
-        let dir = self.dir.clone();
-        let (site, id) = (site.to_owned(), id.to_owned());
-        tokio::task::spawn_blocking(move || manifest_of(&dir, &site, &id, false).map(drop))
-            .await
-            .map_err(|e| io_err("manifest", e))?
+        self.manifest_or(site, id, false).await.map(drop)
     }
 
     /// Opens a file of a release for reading, following no link.
@@ -971,6 +1077,18 @@ impl Sites {
     }
 }
 
+/// The manifest beside a release, when its digest is the stamped one.
+fn stored_manifest(releases: &OwnedFd, id: &str) -> Option<Manifest> {
+    let text = read_at(releases, &format!("{id}.files"), 32 << 20)?;
+    let digest = read_stamp(releases, id).filter(|d| *d == content_digest(&text))?;
+    let files = parse_own_manifest(&text)?;
+    Some(Manifest {
+        text,
+        digest,
+        files,
+    })
+}
+
 /// See [`Sites::manifest`] (called with the folder's lock held). With
 /// `write` false a missing manifest is made in memory only.
 fn manifest_of(dir: &Path, site: &str, id: &str, write: bool) -> Result<Manifest, SiteError> {
@@ -980,18 +1098,8 @@ fn manifest_of(dir: &Path, site: &str, id: &str, write: bool) -> Result<Manifest
     let sfd = open_dir_at(&root, site).map_err(|_| missing())?;
     let rfd = open_dir_at(&sfd, "releases").map_err(|_| missing())?;
     let release = open_dir_at(&rfd, id).map_err(|_| missing())?;
-    let limit = 32 << 20;
-    if let (Some(text), Some(stamp)) = (
-        read_at(&rfd, &format!("{id}.files"), limit),
-        read_stamp(&rfd, id),
-    ) && content_digest(&text) == stamp
-        && let Some(files) = parse_own_manifest(&text)
-    {
-        return Ok(Manifest {
-            text,
-            digest: stamp,
-            files,
-        });
+    if let Some(m) = stored_manifest(&rfd, id) {
+        return Ok(m);
     }
     let mut listed = Vec::new();
     walk_release(&release, "", 0, &mut listed)?;
@@ -1097,7 +1205,7 @@ fn unpack_release(dir: &Path, site: &str, archive: &Path, by: &str) -> Result<Re
         let got = read_full(&mut file, &mut head).map_err(|e| io_err("archive", e))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| io_err("archive", e))?;
-        let mut w = Writer::new(stage, gid);
+        let mut w = Writer::new(stage, gid, room(dir));
         if got >= 2 && head[..2] == [0x1f, 0x8b] {
             read_tar(&mut GzDecoder::new(io::BufReader::new(file)), &mut w)?;
         } else if got >= 4 && head[..4] == *b"PK\x03\x04" {
@@ -1218,6 +1326,12 @@ struct Writer {
     files: u64,
     bytes: u64,
     entries: usize,
+    /// Folders made, those an entry only names on its way included.
+    folders: usize,
+    /// Bytes of the archive passed, unpacked: files, headers and padding.
+    passed: u64,
+    /// Bytes the disk has room for.
+    room: u64,
     skipped: u64,
     /// Each written file: path below the staging folder, size, SHA-256.
     written: Vec<(String, u64, String)>,
@@ -1246,7 +1360,12 @@ fn entry_path(raw: &str) -> Result<Option<Vec<String>>, SiteError> {
     if raw.len() > MAX_PATH {
         return Err(bad("name too long"));
     }
-    if raw.contains('\0') || raw.contains('\\') {
+    // The file macOS keeps a folder's icon in: metadata, like those below.
+    if raw.rsplit('/').next() == Some("Icon\r") {
+        return Ok(None);
+    }
+    // The gateways refuse such names, so no node would take the release.
+    if raw.contains('\\') || raw.chars().any(char::is_control) {
         return Err(bad("unsupported character in the name"));
     }
     if raw.starts_with('/') {
@@ -1275,13 +1394,16 @@ fn entry_path(raw: &str) -> Result<Option<Vec<String>>, SiteError> {
 }
 
 impl Writer {
-    fn new(stage: OwnedFd, gid: u32) -> Self {
+    fn new(stage: OwnedFd, gid: u32, room: u64) -> Self {
         Self {
             stage,
             gid,
             files: 0,
             bytes: 0,
             entries: 0,
+            folders: 0,
+            passed: 0,
+            room,
             skipped: 0,
             written: Vec::new(),
         }
@@ -1297,20 +1419,38 @@ impl Writer {
         Ok(())
     }
 
+    /// Counts `n` bytes of the archive, whatever they are: a packed archive
+    /// can hold thousands of millions of bytes of headers and nothing else.
+    fn pass(&mut self, n: u64) -> Result<(), SiteError> {
+        self.passed = self.passed.saturating_add(n);
+        if self.passed > MAX_UNPACKED + MAX_UNPACKED / 4 {
+            return Err(SiteError::Bad(format!(
+                "the archive is larger than {} MiB unpacked",
+                (MAX_UNPACKED + MAX_UNPACKED / 4) >> 20
+            )));
+        }
+        Ok(())
+    }
+
     /// Opens (creating) the folders of `parts`.
-    fn folder(&self, parts: &[String]) -> Result<OwnedFd, SiteError> {
+    fn folder(&mut self, parts: &[String]) -> Result<OwnedFd, SiteError> {
         let mut fd = self
             .stage
             .try_clone()
             .map_err(|e| io_err("staging folder", e))?;
         for p in parts {
-            fd = ensure_dir_at(&fd, p, self.gid).map_err(|e| match e {
+            let made;
+            (fd, made) = make_dir_at(&fd, p, self.gid).map_err(|e| match e {
                 Errno::LOOP | Errno::NOTDIR => SiteError::Bad(format!(
                     "archive entry {}: a file and a folder share this name",
                     parts.join("/")
                 )),
                 e => io_err("create folder", e),
             })?;
+            self.folders += usize::from(made);
+            if self.folders > MAX_ENTRIES {
+                return Err(SiteError::Bad(format!("more than {MAX_ENTRIES} folders")));
+            }
         }
         Ok(fd)
     }
@@ -1344,6 +1484,11 @@ impl Writer {
                 "the files are larger than {} MiB together",
                 MAX_UNPACKED >> 20
             )));
+        }
+        // A file takes a block at least, a folder too.
+        let made = (self.written.len() + self.folders) as u64;
+        if self.bytes.saturating_add(made.saturating_mul(4_096)) > self.room {
+            return Err(full());
         }
         let Some(parts) = entry_path(raw)? else {
             self.skipped += 1;
@@ -1485,6 +1630,10 @@ fn read_tar(r: &mut impl Read, w: &mut Writer) -> Result<(), SiteError> {
             .div_ceil(512)
             .checked_mul(512)
             .ok_or_else(|| SiteError::Bad("an archive entry has an impossible size".into()))?;
+        w.pass(512)?;
+        if matches!(kind, b'x' | b'g' | b'L') {
+            w.pass(padded)?;
+        }
         let mut data_read = |w_size: u64| -> Result<Vec<u8>, SiteError> {
             if w_size > 1 << 20 {
                 return Err(SiteError::Bad("a tar extended header is too large".into()));
@@ -1535,16 +1684,19 @@ fn read_tar(r: &mut impl Read, w: &mut Writer) -> Result<(), SiteError> {
             .div_ceil(512)
             .checked_mul(512)
             .ok_or_else(|| SiteError::Bad("an archive entry has an impossible size".into()))?;
+        w.pass(padded)?;
         match kind {
             b'0' | 0 | b'7' => {
                 w.file(&name, size, r)?;
                 let pad = padded - size;
                 io::copy(&mut r.take(pad), &mut io::sink()).map_err(|e| io_err("archive", e))?;
             }
-            b'5' => {
-                w.dir(&name)?;
-                io::copy(&mut r.take(padded), &mut io::sink()).map_err(|e| io_err("archive", e))?;
+            b'5' if size > 0 => {
+                return Err(SiteError::Bad(format!(
+                    "archive entry {name:?}: a folder with contents of its own"
+                )));
             }
+            b'5' => w.dir(&name)?,
             b'1' | b'2' => {
                 return Err(SiteError::Bad(format!(
                     "archive entry {name:?}: links are refused"
@@ -1597,6 +1749,10 @@ fn read_zip(f: &mut File, len: u64, w: &mut Writer) -> Result<(), SiteError> {
     if u64::from(cd_offset) + u64::from(cd_size) > len {
         return Err(bad("damaged central directory"));
     }
+    // 20,000 of the longest names there are; read into memory.
+    if cd_size > 32 << 20 {
+        return Err(bad("the central directory is too large"));
+    }
     f.seek(SeekFrom::Start(u64::from(cd_offset)))
         .map_err(|e| io_err("archive", e))?;
     let mut cd = vec![0u8; cd_size as usize];
@@ -1642,6 +1798,11 @@ fn read_zip(f: &mut File, len: u64, w: &mut Writer) -> Result<(), SiteError> {
         let mode = external >> 16;
         let kind = mode & 0o170_000;
         let dir = name.ends_with('/');
+        if dir && size > 0 {
+            return Err(SiteError::Bad(format!(
+                "archive entry {name:?}: a folder with contents of its own"
+            )));
+        }
         if made_by == 3 && kind != 0 && kind != 0o100_000 && kind != 0o040_000 {
             return Err(SiteError::Bad(if kind == 0o120_000 {
                 format!("archive entry {name:?}: links are refused")
@@ -2262,10 +2423,58 @@ pub(crate) mod tests {
             .await
             .expect_err("in use");
         assert!(matches!(e, SiteError::Conflict(_)));
+        // An upload being unpacked: those who hold up others do not wait.
+        let unpacking = s.lock.lock().await;
+        let e = s.delete_release("x", &r.id, |_| false).await;
+        assert!(matches!(e, Err(SiteError::Conflict(_))), "{e:?}");
+        let e = s.delete_site("x", |_| false).await;
+        assert!(matches!(e, Err(SiteError::Conflict(_))), "{e:?}");
+        assert!(s.manifest("x", &r.id).await.is_ok(), "read all the same");
+        assert!(s.check_manifest("x", &r.id).await.is_ok());
+        let releases = dir.join("x/releases");
+        let stamp = releases.join(format!("{}.digest", r.id));
+        std::fs::remove_file(&stamp).expect("stamp");
+        let e = s.check_manifest("x", &r.id).await;
+        assert!(matches!(e, Err(SiteError::Conflict(_))), "{e:?}");
+        let e = s.manifest("x", &r.id).await;
+        assert!(matches!(e, Err(SiteError::Conflict(_))), "{e:?}");
+        s.make_manifests([("x".to_owned(), r.id.clone())]).await;
+        drop(unpacking);
+        s.check_manifest("x", &r.id).await.expect("can be made");
+        assert!(!stamp.exists(), "only looked at");
+        s.make_manifests([("x".to_owned(), r.id.clone())]).await;
+        assert!(stamp.exists());
+
+        // Stopped in the middle of deleting: what is left is no release, and
+        // goes when the panel starts. So does a site's.
+        let gone = releases.join(format!(".deleted-{}", r.id));
+        std::fs::rename(&root, &gone).expect("rename");
+        assert!(s.releases("x").expect("list").is_empty());
+        assert!(s.manifest("x", &r.id).await.is_err());
+        std::fs::create_dir_all(dir.join(".deleted-y/releases/deep")).expect("dir");
+        let names = |s: &Sites| -> Vec<_> {
+            let all = s.list().expect("list").into_iter();
+            all.map(|site| site.name).collect()
+        };
+        assert_eq!(names(&s), ["x"]);
+        let s = Sites::open(&dir).expect("open again");
+        assert!(!gone.exists() && !dir.join(".deleted-y").exists());
+        assert!(!stamp.exists(), "nor its records");
+
+        let archive = tar(&[("index.html", b'0', b"again")]);
+        let r = upload(&s, &t.0, "x", &archive).await.expect("upload");
+        // Left by a deletion that failed.
+        let gone = releases.join(format!(".deleted-{}", r.id));
+        std::fs::create_dir_all(gone.join("a")).expect("dir");
         s.delete_release("x", &r.id, |_| false)
             .await
             .expect("delete");
-        assert!(!root.exists());
+        assert!(!PathBuf::from(&r.root).exists() && !gone.exists());
+        assert!(
+            names_in(open_root(&releases).expect("dir"))
+                .expect("names")
+                .is_empty()
+        );
         s.delete_site("x", |_| false).await.expect("delete site");
         assert!(s.list().expect("list").is_empty());
     }
@@ -2342,5 +2551,66 @@ pub(crate) mod tests {
         assert_eq!(entry_path("__MACOSX/._a").expect("ok"), None);
         assert!(entry_path("a/../../b").is_err());
         assert!(entry_path("a\\b").is_err());
+        // What macOS puts in a folder with an icon; nothing else of the kind.
+        assert_eq!(entry_path("dist/Icon\r").expect("ok"), None);
+        for bad in ["a\nb", "a\0", "x\u{1b}[2J", "Icon\r/x", "a\u{85}"] {
+            assert!(entry_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn writer(t: &Tmp, room: u64) -> Writer {
+        let stage = open_root(&t.0).expect("folder");
+        let gid = root_gid(&stage).expect("group");
+        Writer::new(stage, gid, room)
+    }
+
+    #[test]
+    fn everything_in_an_archive_counts() {
+        let t = tmp("counts");
+        let read = |w: &mut Writer, a: &[u8]| read_tar(&mut &a[..], w).map_err(|e| e.to_string());
+        // Headers alone, with nothing to unpack.
+        for kind in *b"gxL" {
+            let one = (0..40).map(|_| ("h", kind, &b""[..])).collect::<Vec<_>>();
+            let mut w = writer(&t, u64::MAX);
+            w.passed = MAX_UNPACKED + MAX_UNPACKED / 4 - 20 * 512;
+            let e = read(&mut w, &tar(&one)).expect_err("too large");
+            assert!(e.contains("larger than"), "{e}");
+            assert_eq!(w.files, 0);
+        }
+        // Folders nobody listed.
+        let mut w = writer(&t, u64::MAX);
+        w.folders = MAX_ENTRIES - 5;
+        assert!(read(&mut w, &tar(&[("a/b/c/x", b'0', b"1")])).is_ok());
+        assert!(read(&mut w, &tar(&[("a/b/c/y", b'0', b"1")])).is_ok());
+        assert_eq!(w.folders, MAX_ENTRIES - 2, "each once");
+        let e = read(&mut w, &tar(&[("1/2/3/4/x", b'0', b"1")])).expect_err("too many");
+        assert!(e.contains("folders"), "{e}");
+        // Folders with contents.
+        let mut w = writer(&t, u64::MAX);
+        let e = read(&mut w, &tar(&[("d/", b'5', b"data")])).expect_err("contents");
+        assert!(e.contains("contents of its own"), "{e}");
+        // A full disk.
+        let mut w = writer(&t, 8_192);
+        assert!(read(&mut w, &tar(&[("f1", b'0', b"1")])).is_ok());
+        let all = [("f2", b'0', &b"1"[..]), ("f3", b'0', b"1")];
+        let e = read(&mut w, &tar(&all)).expect_err("full");
+        assert!(e.contains("no room"), "{e}");
+        assert!(room(&t.0) > 0);
+    }
+
+    #[tokio::test]
+    async fn an_upload_makes_no_more_sites_than_there_may_be() {
+        let t = tmp("many");
+        let dir = t.0.join("sites");
+        std::fs::create_dir(&dir).expect("dir");
+        let s = Sites::open(&dir).expect("open");
+        for i in 0..MAX_SITES {
+            s.create(&format!("s{i}")).await.expect("site");
+        }
+        let archive = tar(&[("index.html", b'0', b"x")]);
+        let e = upload(&s, &t.0, "one-more", &archive).await;
+        assert!(matches!(e, Err(SiteError::Conflict(_))), "{e:?}");
+        assert!(!dir.join("one-more").exists());
+        assert!(upload(&s, &t.0, "s7", &archive).await.is_ok());
     }
 }

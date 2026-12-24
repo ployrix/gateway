@@ -182,6 +182,16 @@ export type Failure =
   | { kind: 'invalid'; message: string; problems: ConfigProblem[] }
   | { kind: 'error'; message: string };
 
+/**
+ * A 403 about a value nobody may set, an owner included: a file path in a protected place or
+ * with `..` in it. `/api_gateway/oidc_clients/[web]/client_secret_file: … is a protected location`
+ * is that field's problem, not a missing permission. Null: the account is what is refused.
+ */
+export function refusedValue(message: string): ConfigProblem | null {
+  const m = /^(\/[^:]*): (.*(?:is a protected location|use an absolute path).*)$/s.exec(message);
+  return m ? { path: m[1]!, message: m[2]! } : null;
+}
+
 /** What the user should be told when the account lacks a permission. */
 export function deniedText(e: ApiError): string {
   if (/owner/i.test(e.message)) return `Only an owner can do this: ${e.message}.`;
@@ -195,7 +205,10 @@ export function failureOf(e: unknown): Failure {
     }
     // A taken id is also a 409, but it is the form's problem, not a stale page.
     if (e.status === 409 && /exists/.test(e.message)) return { kind: 'invalid', message: e.message, problems: [{ path: 'id', message: 'Another consumer already uses this id.' }] };
-    if (e.status === 403) return { kind: 'denied', message: deniedText(e) };
+    if (e.status === 403) {
+      const value = refusedValue(e.message);
+      return value ? { kind: 'invalid', message: e.message, problems: [value] } : { kind: 'denied', message: deniedText(e) };
+    }
     if (e.status === 422 || e.status === 400) return { kind: 'invalid', message: e.message, problems: configProblems(e.message) };
   }
   return { kind: 'error', message: errorMessage(e) };
@@ -491,13 +504,14 @@ export const canEditProviders = (role: string | null | undefined) => role === 'o
 
 // ---- route middlewares ---------------------------------------------------------------------
 
-export type AuthKind = 'none' | 'api_key' | 'jwt' | 'introspection' | 'oidc';
+export type AuthKind = 'none' | 'api_key' | 'jwt' | 'introspection' | 'oidc' | 'ldap';
 export const AUTH_KINDS: { id: AuthKind; label: string }[] = [
   { id: 'none', label: 'None' },
   { id: 'api_key', label: 'API key' },
   { id: 'jwt', label: 'JWT' },
   { id: 'introspection', label: 'Token introspection' },
   { id: 'oidc', label: 'Browser login (OIDC)' },
+  { id: 'ldap', label: 'LDAP password' },
 ];
 /** The route's `quota`: none of its own, exempt (`{}`), or its own windows per caller. */
 export type RouteQuotaMode = 'inherit' | 'exempt' | 'custom';
@@ -510,12 +524,18 @@ export interface ApiAuthForm {
   query_parameter: string;
   scopes: string;
   consumer_header: string;
-  /** The JWT or introspection provider, or the OIDC client. */
+  /** The JWT or introspection provider, the OIDC client or the LDAP directory. */
   provider: string;
   require_consumer: boolean;
   forward_token: boolean;
-  /** OIDC: the ID token's e-mail upstream. */
+  /** LDAP: the user's name upstream. */
+  user_header: string;
+  /** OIDC and LDAP: the user's e-mail upstream. */
   email_header: string;
+  /** OIDC and LDAP: groups that may pass, one per line; empty: everybody who can log in. */
+  groups: string;
+  /** OIDC and LDAP: the user's groups upstream. */
+  groups_header: string;
   quota_mode: RouteQuotaMode;
   quota: QuotaForm;
 }
@@ -525,19 +545,24 @@ export function apiAuthToForm(mws: Item | null): ApiAuthForm {
   const j = isObject(mws?.jwt) ? mws.jwt : null;
   const t = isObject(mws?.introspection) ? mws.introspection : null;
   const o = isObject(mws?.oidc) ? mws.oidc : null;
-  const m = k ?? j ?? t ?? o ?? {};
+  const l = isObject(mws?.ldap) ? mws.ldap : null;
+  const person = o ?? l;
+  const m = k ?? j ?? t ?? person ?? {};
   const q = isObject(mws?.quota) ? mws.quota : null;
   return {
-    kind: k ? 'api_key' : j ? 'jwt' : t ? 'introspection' : o ? 'oidc' : 'none',
+    kind: k ? 'api_key' : j ? 'jwt' : t ? 'introspection' : o ? 'oidc' : l ? 'ldap' : 'none',
     header_mode: k && str(k, 'header') ? 'custom' : 'default',
     header: k ? str(k, 'header') : '',
     query_parameter: k ? str(k, 'query_parameter') : '',
     scopes: strs(m, 'scopes').join('\n'),
     consumer_header: str(m, 'consumer_header'),
-    provider: o ? str(o, 'client') : j || t ? str(m, 'provider') : '',
+    provider: o ? str(o, 'client') : l ? str(l, 'directory') : j || t ? str(m, 'provider') : '',
     require_consumer: (j ?? t)?.require_consumer === true,
     forward_token: (j ?? t)?.forward_token === true,
-    email_header: o ? str(o, 'email_header') : '',
+    user_header: l ? str(l, 'user_header') : '',
+    email_header: person ? str(person, 'email_header') : '',
+    groups: person ? strs(person, 'groups').join('\n') : '',
+    groups_header: person ? str(person, 'groups_header') : '',
     quota_mode: q === null ? 'inherit' : Object.keys(q).length === 0 ? 'exempt' : 'custom',
     quota: quotaToForm(q as Quota | null),
   };
@@ -548,8 +573,12 @@ export interface ApiAuthFieldsOut extends Item {
   jwt: Item | undefined;
   introspection: Item | undefined;
   oidc: Item | undefined;
+  ldap: Item | undefined;
   quota: Item | undefined;
 }
+
+/** Group names, one per line: they may hold spaces and commas. */
+export const groupLines = (text: string): string[] => [...new Set(text.split('\n').map((g) => g.trim()).filter(Boolean))];
 
 /** The route's API entries (undefined removes one); other fields of the original are kept. */
 export function apiAuthFields(original: Item | null, f: ApiAuthForm): ApiAuthFieldsOut {
@@ -565,6 +594,11 @@ export function apiAuthFields(original: Item | null, f: ApiAuthForm): ApiAuthFie
           forward_token: f.forward_token ? true : undefined,
         })
       : undefined;
+  const person = {
+    email_header: f.email_header.trim() || undefined,
+    groups: groupLines(f.groups).length ? groupLines(f.groups) : undefined,
+    groups_header: f.groups_header.trim() || undefined,
+  };
   let quota: Item | undefined;
   if (f.kind !== 'none' && f.quota_mode === 'exempt') quota = {};
   else if (f.kind !== 'none' && f.quota_mode === 'custom') quota = (formToQuota(f.quota) as Item | null) ?? {};
@@ -582,15 +616,20 @@ export function apiAuthFields(original: Item | null, f: ApiAuthForm): ApiAuthFie
     introspection: token('introspection'),
     oidc:
       f.kind === 'oidc'
-        ? merge(orig('oidc'), { client: f.provider.trim(), consumer_header: f.consumer_header.trim() || undefined, email_header: f.email_header.trim() || undefined })
+        ? merge(orig('oidc'), {
+            client: f.provider.trim(),
+            consumer_header: f.consumer_header.trim() || undefined,
+            ...person,
+          })
         : undefined,
+    ldap: f.kind === 'ldap' ? merge(orig('ldap'), { directory: f.provider.trim(), user_header: f.user_header.trim() || undefined, ...person }) : undefined,
     quota,
   };
 }
 
 /** Whether a route's middlewares hold any of the API Gateway's settings. */
 export const hasApiSettings = (mws: Item | null | undefined) =>
-  !!mws && (['api_key', 'jwt', 'introspection', 'oidc', 'quota'].some((k) => isObject(mws[k])) || (isObject(mws.rate_limit) && !!mws.rate_limit.key && mws.rate_limit.key !== 'ip'));
+  !!mws && (['api_key', 'jwt', 'introspection', 'oidc', 'ldap', 'quota'].some((k) => isObject(mws[k])) || (isObject(mws.rate_limit) && !!mws.rate_limit.key && mws.rate_limit.key !== 'ip'));
 
 export interface AuthContext {
   action: string;
@@ -600,6 +639,7 @@ export interface AuthContext {
   providers: { id: string; tenant: string }[];
   introspection?: { id: string; tenant: string }[];
   oidc?: { id: string; tenant: string }[];
+  ldap?: { id: string; tenant: string }[];
   routeTenant: string;
   /** Whether the document has an `api_gateway` section (the API keeps one). */
   hasSection: boolean;
@@ -609,11 +649,12 @@ export interface AuthContext {
   rateKey?: RateLimitKey | null;
 }
 
-const KIND_TEXT: Record<Exclude<AuthKind, 'none'>, string> = { api_key: 'API keys', jwt: 'JWT', introspection: 'Token introspection', oidc: 'Browser login' };
-const LIST_HINT: Record<'jwt' | 'introspection' | 'oidc', { none: string; what: string }> = {
+const KIND_TEXT: Record<Exclude<AuthKind, 'none'>, string> = { api_key: 'API keys', jwt: 'JWT', introspection: 'Token introspection', oidc: 'Browser login', ldap: 'LDAP passwords' };
+const LIST_HINT: Record<Exclude<AuthKind, 'none' | 'api_key'>, { none: string; what: string }> = {
   jwt: { none: 'Add a JWT provider first (API Gateway → Identity providers; owners only).', what: 'provider' },
   introspection: { none: 'Add an introspection provider first (API Gateway → Identity providers; owners only).', what: 'provider' },
   oidc: { none: 'Add an OIDC client first (API Gateway → Identity providers; owners only).', what: 'client' },
+  ldap: { none: 'Add an LDAP directory first (API Gateway → Identity providers; owners only).', what: 'directory' },
 };
 
 /** The same refusals as the gateway's validation of the API middlewares on a route. */
@@ -638,29 +679,46 @@ export function validateApiAuth(f: ApiAuthForm, c: AuthContext): Record<string, 
     if (rk === 'subject') e.rl_key = 'Subject is for token routes; with API keys count by consumer or by key.';
   } else {
     const kind = f.kind;
-    const list = kind === 'jwt' ? c.providers : kind === 'introspection' ? (c.introspection ?? []) : (c.oidc ?? []);
+    const list = kind === 'jwt' ? c.providers : kind === 'introspection' ? (c.introspection ?? []) : kind === 'oidc' ? (c.oidc ?? []) : (c.ldap ?? []);
     const id = f.provider.trim();
     const p = list.find((x) => x.id === id);
     const hint = LIST_HINT[kind];
     if (!id) e.auth_provider = list.length ? `Choose a ${hint.what}.` : hint.none;
     else if (!p) e.auth_provider = `There is no ${hint.what} '${id}'.`;
-    else if (p.tenant && p.tenant !== c.routeTenant.trim()) e.auth_provider = `${hint.what === 'client' ? 'Client' : 'Provider'} '${id}' belongs to tenant ${p.tenant}; this route is tenant ${c.routeTenant || '(none)'}.`;
+    else if (p.tenant && p.tenant !== c.routeTenant.trim()) e.auth_provider = `The ${hint.what} '${id}' belongs to tenant ${p.tenant}; this route is tenant ${c.routeTenant || '(none)'}.`;
     if (rk === 'api_key') e.rl_key = 'Counting by key needs API key authentication; count by consumer or subject.';
     if (kind === 'oidc' && c.plainListeners?.length) e.auth = `Browser login needs HTTPS: listener${c.plainListeners.length > 1 ? 's' : ''} ${c.plainListeners.join(', ')} ${c.plainListeners.length > 1 ? 'are' : 'is'} not https (the session cookie is Secure).`;
   }
-  if (f.kind !== 'oidc') {
+  const person = f.kind === 'oidc' || f.kind === 'ldap';
+  if (!person) {
     const s = scopesProblem(splitList(f.scopes));
     if (s) e.auth_scopes = s;
   }
-  const ch = f.consumer_header.trim();
-  if (ch !== '') {
+  // The first header of a person's route: the consumer with OIDC, the user's name with LDAP.
+  const ch = (f.kind === 'ldap' ? f.user_header : f.consumer_header).trim();
+  if (f.kind === 'ldap' && ch !== '') {
+    const p = consumerHeaderProblem(ch);
+    if (p) e.auth_user_header = p.replace('consumer header', 'user header');
+  } else if (ch !== '') {
     const p = consumerHeaderProblem(ch, f.kind === 'api_key' && f.header_mode === 'custom' && f.header.trim() ? f.header.trim() : null);
     if (p) e.auth_consumer_header = p;
   }
-  if (f.kind === 'oidc' && f.email_header.trim() !== '') {
+  const first = f.kind === 'ldap' ? 'user' : 'consumer';
+  if (person && f.email_header.trim() !== '') {
     const p = consumerHeaderProblem(f.email_header.trim());
     if (p) e.auth_email_header = p.replace('consumer header', 'e-mail header');
-    else if (ch !== '' && ch.toLowerCase() === f.email_header.trim().toLowerCase()) e.auth_email_header = 'Must differ from the consumer header.';
+    else if (ch !== '' && ch.toLowerCase() === f.email_header.trim().toLowerCase()) e.auth_email_header = `Must differ from the ${first} header.`;
+  }
+  if (person) {
+    const gh = f.groups_header.trim();
+    if (gh !== '') {
+      const p = consumerHeaderProblem(gh);
+      if (p) e.auth_groups_header = p.replace('consumer header', 'groups header');
+      else if ([ch, f.email_header.trim()].some((h) => h.toLowerCase() === gh.toLowerCase())) e.auth_groups_header = `Must differ from the ${first} and the e-mail header.`;
+    }
+    const groups = groupLines(f.groups);
+    if (groups.length > 64) e.auth_groups = 'At most 64 groups.';
+    else if (groups.some((g) => new TextEncoder().encode(g).length > 256)) e.auth_groups = 'At most 256 bytes per group.';
   }
   if (f.quota_mode === 'custom') {
     Object.assign(e, quotaErrors(f.quota, 'route_quota_'));
@@ -681,17 +739,17 @@ export function routeAuthErrors(problems: readonly ConfigProblem[], index: numbe
     if (!e[k]) e[k] = m;
   };
   const map: Record<string, string> = {
-    header: 'auth_header', query_parameter: 'auth_query', scopes: 'auth_scopes', consumer_header: 'auth_consumer_header', provider: 'auth_provider', client: 'auth_provider', email_header: 'auth_email_header',
+    header: 'auth_header', query_parameter: 'auth_query', scopes: 'auth_scopes', consumer_header: 'auth_consumer_header', provider: 'auth_provider', client: 'auth_provider', directory: 'auth_provider', user_header: 'auth_user_header', email_header: 'auth_email_header', groups: 'auth_groups', groups_header: 'auth_groups_header',
   };
   for (const x of problems) {
     if (x.path !== p && !x.path.startsWith(`${p}.`)) continue;
     const rest = x.path.slice(p.length).replace(/^\./, '');
-    const field = rest.replace(/^(api_key|jwt|introspection|oidc)\.?/, '').replace(/\[\d+\]$/, '');
+    const field = rest.replace(/^(api_key|jwt|introspection|oidc|ldap)\.?/, '').replace(/\[\d+\]$/, '');
     if (rest === 'rate_limit.key') add('rl_key', x.message);
     else if (rest === 'quota' || rest.startsWith('quota.')) add('auth_quota', x.message);
-    else if (['', 'basic_auth', 'cache', 'api_key', 'jwt', 'introspection', 'oidc'].includes(rest)) {
-      if (rest === '' || rest === 'basic_auth' || rest === 'cache' || rest === 'oidc' || /api_key|jwt|introspection|oidc|api_gateway|module/.test(x.message)) add('auth', x.message);
-    } else if (/^(api_key|jwt|introspection|oidc)\./.test(rest)) {
+    else if (['', 'basic_auth', 'cache', 'api_key', 'jwt', 'introspection', 'oidc', 'ldap'].includes(rest)) {
+      if (rest === '' || rest === 'basic_auth' || rest === 'cache' || rest === 'oidc' || rest === 'ldap' || /api_key|jwt|introspection|oidc|ldap|api_gateway|module/.test(x.message)) add('auth', x.message);
+    } else if (/^(api_key|jwt|introspection|oidc|ldap)\./.test(rest)) {
       add(map[field] ?? 'auth', x.message);
     }
   }
@@ -705,5 +763,6 @@ export function authSummary(mws: unknown): string {
   if (isObject(mws.jwt)) return `JWT (${str(mws.jwt, 'provider')})`;
   if (isObject(mws.introspection)) return `Introspection (${str(mws.introspection, 'provider')})`;
   if (isObject(mws.oidc)) return `OIDC login (${str(mws.oidc, 'client')})`;
+  if (isObject(mws.ldap)) return `LDAP (${str(mws.ldap, 'directory')})`;
   return '';
 }

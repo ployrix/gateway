@@ -12,7 +12,7 @@ HTTPS üzerinden bir site sunan bir gateway'e ihtiyacınız var ([Siteyi HTTPS a
 | İstediğiniz | Kullanılacak | Sonuç |
 |---|---|---|
 | Aynı host'ta `http://...` adresinden `https://...` adresine | `redirect_https` eylemi | Varsayılan `308`. `status` değerini `301`, `302`, `307` ya da `308` yapabilirsiniz. |
-| Başka bir host ya da başka bir origin | `redirect` middleware'i | `to` yeni origin'i belirtir. Path ve sorgu korunur. |
+| Başka bir host ya da başka bir origin | `redirect` middleware'i | `to` yeni origin'i belirtir. Sorgu korunur, `path` değiştirmedikçe path de korunur. |
 | Tek bir path'ten başka bir yerdeki sabit bir adrese (bir indirme, taşınmış bir sayfa) | `redirect` eylemi | `to` tam adrestir. Varsayılan `302`; `keep_query` ile yalnızca sorgu eklenir. Bkz. [Yönlendirme](/tr/configure/routing/#yönlendirme-ve-sabit-cevaplar). |
 
 Durum kodları arasındaki farklar: `301` ve `308` kalıcıdır; tarayıcılar ve arama motorları bunları hatırlar. `302` ve `307` geçicidir. `307` ve `308` istek yöntemini korur (`POST` yine `POST` kalır); `301` ve `302` bazı tarayıcılarda `POST`'u `GET`'e çevirebilir. Emin değilseniz varsayılan `308`'i kullanın.
@@ -56,6 +56,12 @@ Bu ne yapar:
 - `site`: `example.com` için gelen HTTPS istekleri uygulamanıza ulaşır.
 
 `redirect` middleware'inin `to` alanı, path içermeyen bir `https://` ya da `http://` origin'i olmalıdır (`https://example.com`; `https://example.com/home` değil). `permanent: true` `301` demektir. `status` değerini kendiniz de verebilirsiniz (`301`, `302`, `307`, `308`). İkisini birbiriyle çelişecek şekilde vermek reddedilir.
+
+`{host}`, ziyaretçinin yazdığı host'un yerine geçer; `path` ise path'i yeniden yazım kuralı gibi değiştirir. Şu örnek, `"path_prefix": "/old"` olan bir rotada `/old/...` adreslerini aynı host'ta `/new/...` adresine gönderir:
+
+```json
+{"redirect": {"to": "https://{host}", "status": 308, "path": {"type": "replace_prefix", "with": "/new"}}}
+```
 
 Sertifika dosyaları, gateway'i çalıştıran hesap tarafından okunabilir olmalıdır; kurulum programıyla bu hesap `ployrix-gateway`'dir. Başka bir hesaba ait anahtar "Permission denied" ile reddedilir. Anahtarı gateway'e verin ve gizli tutun:
 

@@ -54,6 +54,8 @@ A route's `rate_limit` is a token bucket per client address. Think of a bucket t
 
 IPv6 clients are counted by their /64 network. A refused request gets `429 Too Many Requests`. A limit keyed by consumer, API key or subject also sends `Retry-After` (seconds) and the headers `RateLimit-Policy` and `RateLimit`. The default limit by client address does not.
 
+With several gateways under one panel, the limit holds for all of them together: see [Nodes](/manage/nodes/#rate-limits-and-quotas).
+
 If many visitors share one address (an office, a mobile network, or a proxy that hides the real address) they share one bucket. Behind a proxy, set `trusted_proxies` so the gateway sees the real client: see [Security settings](/configure/security/#trusted-proxies).
 
 ## IP allow list
@@ -70,7 +72,7 @@ A list of addresses or ranges (CIDR). Other clients get `403`. The client addres
 "middlewares": {"ip_denylist": ["198.51.100.7", "203.0.113.128/25"]}
 ```
 
-These clients get `403`, even if the allow list has them. Use it to shut out single addresses; for whole countries there is the [country filter](/configure/security/#country-filter).
+These clients get `403`, even if the allow list has them. Use it to shut out single addresses; for whole countries there is the [country filter](/configure/security/#country-filter), and for all routes at once the [blocklist](/configure/security/#block-visitors-everywhere).
 
 ## Connection and request limits
 

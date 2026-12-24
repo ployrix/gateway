@@ -174,6 +174,7 @@ fn plain_proxy(r: &Route) -> bool {
         && r.listeners.len() == 1
         && r.path_prefix == "/"
         && !r.path_exact
+        && r.path_regex.is_none()
         && r.methods.is_empty()
         && r.headers.is_empty()
         && r.query.is_empty()

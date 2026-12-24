@@ -58,7 +58,7 @@ HSTS bir tarayıcıya siteniz için verilen süre boyunca yalnızca HTTPS kullan
 
 ## Giriş koruması
 
-Giriş sayfaları için kaba kuvvet (brute force) koruması. Sayılan bir path'e yapılan her `POST` bir denemedir. Yanlış bir basic auth parolası da sayılır, doğru olanı sayacı sıfırlar.
+Giriş sayfaları için kaba kuvvet (brute force) koruması. Sayılan bir path'e yapılan her `POST` bir denemedir. Yanlış bir basic auth ya da LDAP parolası da sayılır. Doğru parola, o kullanıcı adının yanlışlarını siler. `ldap` kullanan rotalarda bu koruma her zaman çalışır ve aynı dizini kullanan rotalar tek bir sayacı paylaşır.
 
 ```json
 "middlewares": {"login_guard": {"paths": ["/login"], "max_failures": 10, "window_seconds": 300, "ban_seconds": 900}}
@@ -66,13 +66,13 @@ Giriş sayfaları için kaba kuvvet (brute force) koruması. Sayılan bir path'e
 
 | Alan | Varsayılan | Anlamı |
 |---|---|---|
-| `paths` | yok | `/login` gibi giriş path'leri. |
+| `paths` | yok | `/login` gibi giriş path'leri. `basic_auth` ya da `ldap` varsa gerekmez. |
 | `max_failures` | `10` | Pencere içinde izin verilen deneme. |
 | `window_seconds` | `300` | Pencerenin uzunluğu. |
 | `ban_seconds` | `900` | Sınıra ulaşan bir istemcinin ne kadar süre reddedileceği. |
 | `preset` | yok | `wordpress`, `/wp-login.php` adresini sayar ve reddedilen bir istemciyi `/xmlrpc.php` adresinden de uzak tutar. |
 
-Reddedilen bir istemci `429` alır. Koruma yalnızca başarısız olanları değil, path'e yapılan her `POST` isteğini sayar, çünkü gateway uygulamanızın içini göremez. `max_failures` değerini birkaç kez yanlış yazan normal bir kullanıcıya yetecek kadar yüksek ayarlayın. Bkz. [Giriş sayfasını koruma](/tr/guides/protect-login/).
+Reddedilen bir istemci `429` alır. Koruma yalnızca başarısız olanları değil, path'e yapılan her `POST` isteğini sayar, çünkü gateway uygulamanızın içini göremez. Parolalar denetlenmeden önce sayılır, bu yüzden aynı anda çok sayıda deneme göndermek işe yaramaz. `max_failures` değerini birkaç kez yanlış yazan normal bir kullanıcıya yetecek kadar yüksek ayarlayın. Bkz. [Giriş sayfasını koruma](/tr/guides/protect-login/).
 
 ## Güvenilen proxy'ler
 
@@ -173,6 +173,40 @@ Bütün alanlar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main
 ## Ülke filtresi
 
 `middlewares.countries` ülkeye göre izin verir ya da engeller. Bir MaxMind DB ülke veritabanıyla üst düzey `geoip` bölümünü gerektirir. Engellenen istemciler `403` alır. Ayrıntılar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#countries).
+
+## Ağ filtresi
+
+`middlewares.asn` aynısını ağ sahipleri için yapar: AS numarasıyla belirtilen bir internet sağlayıcısı ya da barındırma şirketi. `geoip.asn_database` gerektirir.
+
+```json
+"middlewares": {"asn": {"deny": [64496]}}
+```
+
+`deny` yerine `allow` yazarsanız yalnızca o ağlar girebilir. Bir ağın numarasını [bgp.tools](https://bgp.tools) sitesinde ya da `whois <adres>` komutuyla bulabilirsiniz. Bir barındırma şirketinin ağında, sitenizi arayan izleme servisleri ve webhook'lar gibi başkalarının sunucuları da bulunur.
+
+## Ziyaretçileri her yerde engelleme
+
+Üst düzey `blocklist`, istemcileri her route'ta, onlar için başka hiçbir şey yapılmadan reddeder. HTTP istemcileri `403` alır; TCP route'larında bağlantı kapatılır.
+
+```json
+"blocklist": {
+  "sources": ["spamhaus-drop"],
+  "addresses": ["203.0.113.0/24"],
+  "asns": [64496],
+  "except": ["203.0.113.7"]
+}
+```
+
+| Alan | Ne yapar |
+|---|---|
+| `sources` | Gateway'in güncel tuttuğu listeler. `spamhaus-drop`, Spamhaus'un suç örgütlerinin yönettiği ağlar listesidir ve ücretsizdir. Her satırında bir adres ya da aralık olan bir `https://` adresi (günde bir indirilir) ya da bir dosya (değişince yeniden okunur) da yazabilirsiniz. |
+| `addresses` | Kendi adresleriniz ve aralıklarınız. |
+| `asns` | Ağ sahipleri. `geoip.asn_database` gerektirir. |
+| `except` | Listeler ne derse desin asla reddedilmez. |
+
+Panelde: Settings, Blocked visitors. Her listede kaç kayıt olduğu ve ne zaman güncellendiği de orada görünür. Spamhaus listesi siz açana kadar kapalıdır, çünkü açıldığında gateway onu her gün spamhaus.org'dan indirir. Ziyaretçileriniz hakkında hiçbir şey gönderilmez.
+
+Bir indirme başarısız olursa son sağlam liste kullanılmaya devam eder. İndirilen bir liste özel adresleri asla engellemez. Bütün kurallar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#11a-2-blocklist).
 
 ## Web uygulaması güvenlik duvarı
 

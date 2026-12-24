@@ -1,6 +1,7 @@
 // The only place that calls fetch. The session cookie is httpOnly; the CSRF token lives in this
 // module variable only (never in storage, URLs or the DOM).
 import type { ConsumerList, ConsumerPatch, IssueBody, IssuedKey, KeyPatch, NewConsumer } from './apigw';
+import type { RequestsAnswer, RequestsQuestion } from './requests';
 import type { TrafficSample } from './traffic';
 import type { AnalyticsReport } from './apianalytics';
 import type { DomainPlan, DomainRequest } from './domains';
@@ -18,31 +19,36 @@ import type { PolicyList, SyncStatus, WafEndpoint, WafEvent, WafPolicy, WafStatu
 import type { HostCacheStats, PurgeBody } from './cache';
 import type { DoctorRun, FixRequest, FixPreview } from './doctor';
 import type { Schema } from './completion';
+import type { BlocklistStatus } from './blocklist';
 import type { GeoipOutcome, GeoipStatus } from './geoip';
 import type { ModuleDryRun, ModuleSwitched, ModulesReport } from './modules';
 import type {
+  Alerts,
+  AlertSettings,
+  AlertSettingsView,
+  AlertTest,
   ApiToken,
   AuditEntry,
+  AuthState,
   BackupInfo,
   BackupList,
   BackupVerify,
-  AuthState,
   ConfigCurrent,
   EmailSettings,
   Enrollment,
+  GatewayDoc,
   GatewayStatus,
   Me,
-  Permission,
-  Role,
-  SessionInfo,
-  User,
-  Versions,
-  GatewayDoc,
   PasskeyList,
+  Permission,
   RemoveUnavailableResult,
+  Role,
   RouteSources,
+  SessionInfo,
   SystemInfo,
   UpdateCheck,
+  User,
+  Versions,
   WebauthnOptions,
 } from './types';
 
@@ -215,6 +221,8 @@ export const api = {
 
   gatewayStatus: () => get<GatewayStatus>('/gateway/status'),
   trafficRoutes: () => get<TrafficSample>('/traffic/routes'),
+  /** Requests answered since the last question; asking is what makes the gateway keep them. */
+  requests: (q: RequestsQuestion) => post<RequestsAnswer>('/requests', q),
   doctorRun: (domain?: string) => post<DoctorRun>('/doctor/run', domain ? { domain } : {}),
   doctorPreview: (fix: FixRequest) => post<FixPreview>('/doctor/preview', fix),
   doctorApply: (fix: FixRequest, digest: string) => post<{ version: number }>('/doctor/apply', { ...fix, digest, confirm: true }),
@@ -282,7 +290,9 @@ export const api = {
   },
   /** Drops pages from the gateway's cache; how many entries went. */
   cachePurge: (body: PurgeBody) => post<{ purged: number }>('/cache/purge', body),
-  /** Country database: automatic updates from DB-IP Lite. */
+  /** How the lists of the document's `blocklist` are doing. */
+  blocklistStatus: () => get<BlocklistStatus>('/blocklist/status'),
+  /** Country and network databases: automatic updates from DB-IP Lite. */
   geoipStatus: () => get<GeoipStatus>('/geoip/status'),
   saveGeoipAuto: (enabled: boolean) => request<{ enabled: boolean }>('PUT', '/settings/geoip', { enabled }),
   geoipUpdateNow: () => post<GeoipOutcome>('/geoip/update-now'),
@@ -313,7 +323,7 @@ export const api = {
   apiQuotas: (consumer: string | null) => get<QuotaReport>(`/api-gateway/quotas${consumer === null ? '' : `?consumer=${encodeURIComponent(consumer)}`}`),
   /** Usage analytics; `query` is built by `analyticsQuery`. */
   apiAnalytics: (query: string) => get<AnalyticsReport>(`/api-gateway/analytics?${query}`),
-  /** Live state of JWT and introspection providers and OIDC clients (no secret). */
+  /** Live state of JWT and introspection providers, OIDC clients and LDAP directories (no secret). */
   apiProviders: () => get<ProvidersReport>('/api-gateway/providers'),
   /** The AI Gateway section of the current version (key files are named, never read). */
   aiConfig: () => get<AiConfig>('/ai-gateway'),
@@ -370,6 +380,11 @@ export const api = {
   saveEmail: (s: EmailSettings) => request<unknown>('PUT', '/settings/email', s),
   testEmail: () => post<{ sent_to: string }>('/settings/email/test'),
 
+  alerts: () => get<Alerts>('/alerts'),
+  alertSettings: () => get<AlertSettingsView>('/settings/alerts'),
+  saveAlertSettings: (s: AlertSettings) => request<unknown>('PUT', '/settings/alerts', s),
+  testAlerts: () => post<AlertTest>('/settings/alerts/test'),
+
   backups: () => get<BackupList>('/backups'),
   createBackup: () => post<BackupInfo>('/backups'),
   saveBackupPolicy: (interval_hours: number, keep: number) => request<unknown>('PUT', '/backups/policy', { interval_hours, keep }),
@@ -403,6 +418,7 @@ export interface InspectRoute {
   hosts: string[];
   path_prefix: string;
   path_exact: boolean;
+  path_regex?: string | null;
   methods: string[];
   /** Names only: values can be shared secrets. */
   header_names: string[];
@@ -500,6 +516,8 @@ export interface NodeState {
   warnings: string[];
   /** Static site releases the running version needs on this node (absent: none). */
   content?: NodeContent;
+  /** Whether its rate limits and quotas count with the other gateways' (absent: the running version has none). */
+  limits?: { shared: boolean; problem?: string };
 }
 
 /** Whether a node holds the site releases the running version serves. */

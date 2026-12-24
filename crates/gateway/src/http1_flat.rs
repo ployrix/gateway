@@ -252,6 +252,7 @@ pub(crate) fn claim<'s>(
         rewrite,
         retry: None,
         mirror: None,
+        behind: _,
     } = &*route.action
     else {
         return Claimed::Route;
@@ -402,7 +403,8 @@ where
     let cors = crate::cors::ask(route, req.headers());
     let mut answer: proxy::Outcome<'_> = 'route: {
         // `on_route`.
-        let entered = match proxy::route_entry(&mut req, conn, origin.ip, snap, route) {
+        // The host is for redirects, which do not get here (`flat_ok`).
+        let entered = match proxy::route_entry(&mut req, conn, origin.ip, snap, route, "") {
             Ok(entered) => entered,
             Err(resp) => break 'route proxy::refusal(resp, route),
         };
@@ -555,7 +557,7 @@ where
                 Ok(Err(e)) => {
                     let code = proxy::attempt_broken(up, &mut attempt, nothing_sent.get(), true);
                     tracing::debug!(upstream = %up.id, target = %addr, error = %e, status = code.as_u16(), "upstream request failed");
-                    (proxy::status(code), Some(addr))
+                    (proxy::undelivered(code), Some(addr))
                 }
                 Err(()) => {
                     let kind = if total.is_some_and(|t| Instant::now() >= t) {
@@ -564,7 +566,7 @@ where
                         UpstreamError::Timeout
                     };
                     let code = proxy::attempt_timed_out(up, &mut attempt, kind);
-                    (proxy::status(code), Some(addr))
+                    (proxy::undelivered(code), Some(addr))
                 }
             }
         };
@@ -945,7 +947,12 @@ mod tests {
             let rule: ployrix_gateway_config::Middlewares =
                 serde_json::from_value(rule).expect("a rule");
             let compiled = crate::middleware::CompiledMiddlewares::compile(
-                &rule, None, None, None, None, "r", "t",
+                &rule,
+                None,
+                None,
+                None,
+                None,
+                &crate::middleware::a_route("r"),
             )
             .expect("compiles")
             .expect("some");
@@ -955,7 +962,12 @@ mod tests {
         let rule: ployrix_gateway_config::Middlewares =
             serde_json::from_value(json!({"request_headers": {"x-added": "x"}})).expect("a rule");
         let compiled = crate::middleware::CompiledMiddlewares::compile(
-            &rule, None, None, None, None, "r", "t",
+            &rule,
+            None,
+            None,
+            None,
+            None,
+            &crate::middleware::a_route("r"),
         )
         .expect("compiles")
         .expect("some");

@@ -48,6 +48,7 @@ Only containers with `ployrix.gateway.enable=true` are read. Every other `ployri
 | `hosts` | comma-separated host names, up to 16; `*.example.com` needs `tls=off` or `tls=file` | required |
 | `port` | the container port | the only exposed TCP port |
 | `path` | path prefix, e.g. `/api` | whole host |
+| `path_regex` | A regular expression the path must match too, such as `^/users/[0-9]+$` | none |
 | `strip_path` | `true`: the prefix is removed before forwarding | `false` |
 | `tls` | `auto`: HTTPS with ACME when every host is a public name, else plain HTTP; `acme`; `file` (a certificate of `--config`); `off` | `auto` |
 | `priority` | -10000 to 10000 | 0 |

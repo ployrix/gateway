@@ -13,6 +13,7 @@ use super::auth::Actor;
 use super::{ApiError, ApiResult, Shared};
 use crate::rbac::Permission;
 use crate::sites::{self, SiteError, Sites};
+use crate::versions;
 use actix_web::{HttpResponse, web};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -45,6 +46,7 @@ fn site_error(e: SiteError) -> ApiError {
         SiteError::Bad(m) => ApiError::bad(m),
         SiteError::Missing(m) => ApiError::new(404, m),
         SiteError::Conflict(m) => ApiError::new(409, m),
+        SiteError::Full(m) => ApiError::new(507, m),
         SiteError::Io(m) => {
             tracing::error!(error = %m, "static sites");
             ApiError::new(500, format!("The sites folder could not be changed: {m}"))
@@ -53,12 +55,17 @@ fn site_error(e: SiteError) -> ApiError {
 }
 
 /// The document roots the running configuration serves (empty when none
-/// is applied yet).
-async fn served(st: &Shared) -> Vec<PathBuf> {
-    match super::api::running_document(st).await {
-        Ok((_, doc)) => sites::served_roots(&doc),
-        Err(_) => Vec::new(),
-    }
+/// is applied yet), for a caller that holds the apply lock. An error when
+/// that cannot be found out: nothing is deleted on a guess.
+async fn served(st: &Shared) -> ApiResult<Vec<PathBuf>> {
+    let running = versions::adopt_running_locked(&st.store, &st.gateway).await;
+    let Some(id) = running.map_err(super::api::apply_error)? else {
+        return Ok(Vec::new());
+    };
+    let text = st.store.version_document(id).await?;
+    let doc = text.and_then(|t| serde_json::from_str(&t).ok());
+    let doc = doc.ok_or_else(|| ApiError::new(409, "The current configuration cannot be read."))?;
+    Ok(sites::served_roots(&doc))
 }
 
 /// `GET /sites`: whether uploads are on, the folder, and every site with
@@ -68,7 +75,10 @@ async fn list(st: Shared, a: Actor) -> ApiResult<HttpResponse> {
     let Some(s) = st.panel.sites.clone() else {
         return Ok(HttpResponse::Ok().json(json!({"enabled": false, "sites": []})));
     };
-    let roots = served(&st).await;
+    let roots = {
+        let _lock = st.store.lock_apply().await;
+        served(&st).await.unwrap_or_default()
+    };
     let list = tokio::task::spawn_blocking(move || s.list())
         .await
         .map_err(|e| ApiError::new(500, e.to_string()))?
@@ -161,10 +171,14 @@ async fn upload(
             .open(&tmp.0)
             .await
             .map_err(|e| ApiError::new(500, e.to_string()))?;
+        let room = sites::room(s.dir());
         let mut total: u64 = 0;
         while let Some(chunk) = payload.next().await {
             let chunk = chunk.map_err(|e| ApiError::bad(format!("upload: {e}")))?;
             total += chunk.len() as u64;
+            if total > room {
+                return Err(site_error(sites::full()));
+            }
             if total > sites::MAX_ARCHIVE {
                 return Err(ApiError::new(
                     413,
@@ -238,10 +252,14 @@ async fn delete_release(
     a.need(Permission::ConfigWrite)?;
     let s = folder(&st)?;
     let (site, id) = path.into_inner();
-    let roots = served(&st).await;
-    s.delete_release(&site, &id, |p| roots.iter().any(|r| r == p))
-        .await
-        .map_err(site_error)?;
+    {
+        // No configuration that serves it is applied meanwhile.
+        let _lock = st.store.lock_apply().await;
+        let roots = served(&st).await?;
+        s.delete_release(&site, &id, |p| roots.iter().any(|r| r == p))
+            .await
+            .map_err(site_error)?;
+    }
     // Nodes that hold a copy drop it too, unless they still serve it.
     let nodes = crate::nodes::prune_content(&st.store, &[(site.clone(), id.clone())]).await;
     st.store
@@ -262,7 +280,8 @@ async fn delete_site(st: Shared, a: Actor, path: web::Path<String>) -> ApiResult
     a.need(Permission::ConfigWrite)?;
     let s = folder(&st)?;
     let site = path.into_inner();
-    let roots = served(&st).await;
+    let lock = st.store.lock_apply().await;
+    let roots = served(&st).await?;
     let ids: Vec<(String, String)> = s
         .list()
         .unwrap_or_default()
@@ -274,6 +293,7 @@ async fn delete_site(st: Shared, a: Actor, path: web::Path<String>) -> ApiResult
     s.delete_site(&site, |p| roots.iter().any(|r| r.starts_with(p)))
         .await
         .map_err(site_error)?;
+    drop(lock);
     let nodes = crate::nodes::prune_content(&st.store, &ids).await;
     st.store
         .audit_best_effort(

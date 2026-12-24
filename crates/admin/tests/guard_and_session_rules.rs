@@ -736,6 +736,7 @@ async fn start(trusted_proxies: Vec<IpAddr>) -> Env {
             sites: None,
             root_socket: None,
             tcp: true,
+            own_ports: vec![],
             web: true,
         },
         assets: None,
@@ -746,6 +747,7 @@ async fn start(trusted_proxies: Vec<IpAddr>) -> Env {
         geoip: ployrix_gateway_admin::geoip::Updater::off(),
         // No name is ever looked up outside this process.
         resolver: knows_nothing(),
+        watching: Default::default(),
     });
     // The listener that chose the port is the one the server accepts on:
     // let go and bound again, another test's listener could be given it.
@@ -1059,6 +1061,175 @@ async fn an_operator_cannot_publish_a_local_target_another_upstream_has() {
          it: {:?} :: {v2}",
         reached.lines().last()
     );
+}
+
+/// The panel behind the gateway, its listener on every address of this
+/// machine: an Operator may not have the gateway answer its visitors with
+/// an application of theirs, by a second listener on the same port or by
+/// taking the place of the first.
+#[actix_web::test]
+async fn an_operator_cannot_answer_where_the_panels_visitors_arrive() {
+    let panel = marker_upstream("THE-PANEL").await;
+    let mine = marker_upstream("NOT-THE-PANEL").await;
+    let env = start(vec![]).await;
+    let (mut o, _) = owner(&env).await;
+    let (_, v) = o.get("/api/v1/config").await;
+    let free = || {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+        l.local_addr().expect("address").port()
+    };
+    let (port, other) = (free(), free());
+    let listener =
+        |name: &str, at: String| json!({"name": name, "address": at, "protocol": "http"});
+    let mut d = doc("a.test");
+    d["listeners"] = json!([listener("web", format!("0.0.0.0:{port}"))]);
+    push(
+        &mut d,
+        "upstreams",
+        json!({"id": "panel", "tenant": "system", "targets": [{"address": panel.to_string()}]}),
+    );
+    push(
+        &mut d,
+        "upstreams",
+        json!({"id": "mine", "tenant": "t", "targets": [{"address": mine.to_string()}]}),
+    );
+    push(
+        &mut d,
+        "routes",
+        json!({"id": "panel", "tenant": "system", "listeners": ["web"], "hosts": ["panel.test"],
+               "action": {"type": "forward", "upstream": "panel"}}),
+    );
+    let (s, v) = o
+        .put(
+            "/api/v1/config",
+            json!({"document": d, "base": v["version"], "note": "owner"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let at = SocketAddr::from(([127, 0, 0, 1], port));
+    assert!(
+        through_gateway(at, "panel.test")
+            .await
+            .contains("THE-PANEL")
+    );
+
+    let mut op = member(&env, "op@example.com", Role::Operator).await;
+    let everybody = json!({"id": "mine", "tenant": "t", "listeners": ["mine"], "hosts": ["*"],
+                           "action": {"type": "forward", "upstream": "mine"}});
+    let mut beside = d.clone();
+    push(
+        &mut beside,
+        "listeners",
+        listener("mine", format!("127.0.0.1:{port}")),
+    );
+    push(&mut beside, "routes", everybody.clone());
+    let mut moved = d.clone();
+    moved["listeners"][0]["address"] = json!(format!("127.0.0.1:{other}"));
+    let mut instead = moved.clone();
+    push(
+        &mut instead,
+        "listeners",
+        listener("mine", format!("0.0.0.0:{port}")),
+    );
+    push(&mut instead, "routes", everybody.clone());
+    for (what, steps) in [
+        ("beside it", vec![&beside]),
+        ("in its place", vec![&moved, &instead]),
+    ] {
+        for step in steps {
+            let (_, v) = op.get("/api/v1/config").await;
+            let sent = json!({"document": step, "base": v["version"], "note": what});
+            let (s, v) = op.put("/api/v1/config", sent).await;
+            let answer = through_gateway(at, "panel.test").await;
+            let who = answer.lines().last().map(str::to_owned);
+            assert_eq!(s, StatusCode::FORBIDDEN, "{what}: {who:?} answers: {v}");
+            assert_eq!(who.as_deref(), Some("THE-PANEL"), "{what}");
+        }
+    }
+    // Another port is theirs, but not the panel's name on it: a browser
+    // sends the panel's cookie to every port of its host.
+    let theirs = free();
+    let mut elsewhere = d.clone();
+    push(
+        &mut elsewhere,
+        "listeners",
+        listener("mine", format!("127.0.0.1:{theirs}")),
+    );
+    push(&mut elsewhere, "routes", everybody);
+    let (_, v) = op.get("/api/v1/config").await;
+    let sent = json!({"document": elsewhere, "base": v["version"], "note": "elsewhere"});
+    let (s, v) = op.put("/api/v1/config", sent).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let at = SocketAddr::from(([127, 0, 0, 1], theirs));
+    let answer = through_gateway(at, "shop.test").await;
+    assert!(answer.contains("NOT-THE-PANEL"), "{answer}");
+    for name in ["panel.test", "PANEL.test."] {
+        let answer = through_gateway(at, name).await;
+        assert!(answer.starts_with("HTTP/1.1 404"), "{name}: {answer}");
+    }
+}
+
+/// A local target and a system folder written by position instead of by
+/// name: the rules would not see them.
+#[actix_web::test]
+async fn nothing_can_be_written_past_the_guard_by_position() {
+    let env = start(vec![]).await;
+    let (mut o, _) = owner(&env).await;
+    let (_, v) = o.get("/api/v1/config").await;
+    let (s, v) = o
+        .put(
+            "/api/v1/config",
+            json!({"document": doc("a.test"), "base": v["version"], "note": "owner"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mut op = member(&env, "op@example.com", Role::Operator).await;
+    let mut target = doc("a.test");
+    push(
+        &mut target,
+        "upstreams",
+        json!({"id": "mine", "tenant": "t", "targets": [["127.0.0.1:9901"]]}),
+    );
+    let mut folder = doc("a.test");
+    push(
+        &mut folder,
+        "routes",
+        json!({"id": "mine", "tenant": "t", "listeners": ["web"], "hosts": ["open.test"],
+               "action": ["static", "/etc"]}),
+    );
+    for (d, at) in [
+        (target, "upstreams[1].targets[0]"),
+        (folder, "routes[1].action"),
+    ] {
+        for (owner, dry_run) in [(false, false), (true, false), (true, true)] {
+            let (s, r) = if owner { &mut o } else { &mut op }
+                .put(
+                    "/api/v1/config",
+                    json!({"document": d, "base": v["version"], "note": "x", "dry_run": dry_run}),
+                )
+                .await;
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{at}: {r}");
+            let said = r["error"].as_str().unwrap_or("");
+            assert!(said.starts_with(at), "{at}: {said}");
+        }
+    }
+    let (_, now) = o.get("/api/v1/config").await;
+    assert_eq!(now["version"], v["version"], "nothing was applied");
+    // One that an earlier release stored is told at the start.
+    let store = Store::open(&env.store_dir).await.expect("store");
+    let stored = || ployrix_gateway_admin::versions::stored_by_position(&store);
+    assert_eq!(stored().await.expect("reads"), None);
+    let mut old = doc("a.test");
+    old["upstreams"][0]["targets"] = json!([["127.0.0.1:9901"]]);
+    sqlx::query("UPDATE config_versions SET document = ? WHERE id = ?")
+        .bind(old.to_string())
+        .bind(v["version"].as_i64())
+        .execute(&store.pool)
+        .await
+        .expect("update");
+    let (version, _, place) = stored().await.expect("reads").expect("told");
+    assert_eq!(Some(version), v["version"].as_i64());
+    assert!(place.starts_with("upstreams[0].targets[0]"), "{place}");
 }
 
 // ------------------------------------------- an owner's API tokens

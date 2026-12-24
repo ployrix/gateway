@@ -184,8 +184,9 @@ async fn repeated_failed_logins_are_refused_for_a_while() {
         .0,
         StatusCode::OK
     );
-    for _ in 0..3 {
-        let wrong = cred("wrong");
+    // A device with an old password guesses once, however often it asks.
+    let guesses = ["old", "old", "old", "old", "wrong", "wrong again"];
+    for wrong in guesses.map(cred) {
         let code = c
             .send(
                 "admin.test",
@@ -196,7 +197,7 @@ async fn repeated_failed_logins_are_refused_for_a_while() {
             )
             .await
             .0;
-        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert_eq!(code, StatusCode::UNAUTHORIZED, "{wrong}");
     }
     assert_eq!(
         c.send(

@@ -35,7 +35,7 @@ pub fn handoff(args: &[String]) -> Option<Handoff> {
         "status" | "config" | "route" | "domain" | "app" | "middleware" | "container"
         | "certificate" | "cache" | "doctor" | "backup" | "user" | "security" | "rollout"
         | "migrate" | "site" | "node" | "diagnostics" | "traffic" | "upstream" | "topology"
-        | "settings" => to(ADMIN, vec![first.clone()]),
+        | "alert" | "settings" => to(ADMIN, vec![first.clone()]),
         _ => None,
     }
 }

@@ -71,6 +71,7 @@ Her Gateway listener'ının portu pod'da açılır. Manifestteki Service, Gatewa
 ClusterRole şunları verir:
 
 - Gateway API nesneleri, Service'ler, Namespace'ler ve EndpointSlice'lar üzerinde `get`, `list` ve `watch`.
+- ConfigMap'ler üzerinde `get`, `list` ve `watch`. Yalnızca adlarını izler ve bir BackendTLSPolicy'nin yetkili olarak gösterdiklerini okur.
 - Gateway API nesnelerinin durumu (status) üzerinde `patch`. Başka hiçbir şey yazılmaz.
 - **Tüm kümenin Secret'ları** üzerinde `list` ve `watch`.
 
@@ -85,12 +86,32 @@ Son madde önemlidir. Herhangi bir namespace'teki bir Gateway bir TLS Secret'ı 
 | Nesne | Desteklenen | Durumda bir nedenle reddedilen |
 |---|---|---|
 | GatewayClass | `controllerName` eşleşmesi. | |
-| Gateway | HTTP, HTTPS (Terminate, Secret sertifikalarıyla, ReferenceGrant ile namespace'ler arası), TLS Passthrough ve TCP listener'ları. `allowedRoutes`. | `spec.addresses`, UDP (listener `UDP listeners are not supported; use HTTP, HTTPS (TLS mode Terminate), TLS (TLS mode Passthrough) or TCP` ile reddedilir), `TLS` listener'larında TLS Terminate, port veya host çakışmaları. |
-| HTTPRoute | `PathPrefix` ve `Exact` path, tam başlık, sorgu parametresi ve metot eşleşmeleri, istek ve yanıt başlığı değiştiricileri, yönlendirmeler, path yeniden yazma, ağırlıklı Service arka uçları. | Düzenli ifadeler, `RequestMirror`, `ExtensionRef`, CORS, host yeniden yazma, arka uç filtreleri, kural zaman aşımları. |
-| GRPCRoute | Tam servis ve metot eşleşmeleri, başlık eşleşmeleri, h2c üzerinden arka uçlar. | Düzenli ifade metotları, diğer filtreler. |
+| Gateway | HTTP, HTTPS (Terminate, Secret sertifikalarıyla, ReferenceGrant ile namespace'ler arası), TLS Passthrough ve TCP listener'ları. `allowedRoutes`. | `spec.addresses`, `spec.tls` ve `tls.frontendValidation` (istemci sertifikaları), UDP (listener `UDP listeners are not supported; use HTTP, HTTPS (TLS mode Terminate), TLS (TLS mode Passthrough) or TCP` ile reddedilir), `TLS` listener'larında TLS Terminate, port veya host çakışmaları. |
+| HTTPRoute | `PathPrefix`, `Exact` ve `RegularExpression` path (ifade path'in tamamına uymalıdır), başlık eşleşmeleri (tam ya da değerin tamamına uyan bir düzenli ifade), tam sorgu parametresi ve metot eşleşmeleri, istek ve yanıt başlığı değiştiricileri, yönlendirmeler, path yeniden yazma, `CORS`, `RequestMirror`, `timeouts`, `retry`, ağırlıklı Service arka uçları. | Sorgu parametresi için düzenli ifadeler, `ExtensionRef`, arka uç filtreleri, kimlik bilgileriyle birlikte `*` için CORS. |
+| GRPCRoute | Tam ya da düzenli ifadeli servis ve metot eşleşmeleri, başlık eşleşmeleri, h2c üzerinden arka uçlar. | Diğer filtreler. |
 | TLSRoute, TCPRoute | Tek kural, ağırlıklı arka uçlar. | Birden fazla kural. |
+| BackendTLSPolicy | Bir Service'e HTTPS; sertifikası her zaman denetlenir (aşağıya bakın). | Secret'lardan yetkililer, host adının kendisini içermeyen `subjectAltNames`. |
 
 Arka uçlar yalnızca Service'lerdir (`ExternalName` değil) ve hazır uç noktalarıyla (endpoint) adreslenir. `appProtocol: kubernetes.io/h2c` h2c seçer. Arka uçları çözümlenemeyen bir kural `500` cevabı verir. Arka uçlarının hiç hazır uç noktası olmayan bir kural `503` cevabı verir.
+
+## Uygulamalarınıza HTTPS
+
+Varsayılan olarak istekler gateway'den pod'lara şifresiz gider. BackendTLSPolicy bir Service için HTTPS'i açar ve sertifikasının nasıl denetleneceğini söyler. Gateway API 1.4 (`v1`) ya da 1.2 veya 1.3'ün deneysel CRD'leri (`v1alpha3`) gerekir.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata: {name: shop-tls, namespace: apps}
+spec:
+  targetRefs: [{group: "", kind: Service, name: shop}]
+  validation:
+    hostname: shop.apps.svc
+    caCertificateRefs: [{group: "", kind: ConfigMap, name: shop-authority}]
+```
+
+`hostname`, sertifikanın ait olması gereken addır. ConfigMap, yetkilinin sertifikasını aynı ad alanında `ca.crt` altında tutar. Herkesin tanıdığı bir yetkilinin sertifikası için `caCertificateRefs` yerine `wellKnownCACertificates: System` yazın.
+
+Politika uygulanamıyorsa, örneğin ConfigMap yoksa, istekler `500` alır. Hiçbir zaman TLS'siz gönderilmezler. Nedenini `kubectl -n apps describe backendtlspolicy shop-tls` söyler.
 
 ## Çalıştığını kontrol etme
 
@@ -100,7 +121,7 @@ kubectl -n apps get gateway web
 kubectl -n apps describe httproute shop
 ```
 
-`kubectl get gatewayclass` çıktısında `ACCEPTED True`, `kubectl get gateway` çıktısında `PROGRAMMED True` görünür; Gateway'in ve rotanın `Accepted` koşulu `describe` çıktısındadır (ya da `.status` içinde). Bir rota reddedilirse `describe` nedenini yazar, örneğin `path match type RegularExpression is not supported`. Var olmayan bir Service'e giden rota `ResolvedRefs=False` (`BackendNotFound`) ile kabul edilir. Sonra bir istek gönderin:
+`kubectl get gatewayclass` çıktısında `ACCEPTED True`, `kubectl get gateway` çıktısında `PROGRAMMED True` görünür; Gateway'in ve rotanın `Accepted` koşulu `describe` çıktısındadır (ya da `.status` içinde). Bir rota reddedilirse `describe` nedenini yazar, örneğin `rules[0]: filter ExtensionRef is not supported`. Var olmayan bir Service'e giden rota `ResolvedRefs=False` (`BackendNotFound`) ile kabul edilir. Sonra bir istek gönderin:
 
 ```bash
 curl -H 'Host: shop.example.com' http://<service external address>/
@@ -118,13 +139,16 @@ Bu, namespace'i, Deployment'ı, Service'i, RBAC'ı ve GatewayClass'ı kaldırır
 
 ## Bilinmesi gereken davranışlar
 
-- Bir host adı, onu ilk talep eden rotanın namespace'ine aittir. Diğer namespace'lerin o host için rotaları kabul edilmez.
+- Bir host adı, rotası ona zaten sahip olan namespace'e aittir; yeni rotalar arasında en eskisi alır. Diğer namespace'lerin o host için rotaları kabul edilmez.
+- Yayında olan yerinde kalır: sonradan değiştirilen daha eski bir Gateway ya da rota, yayında olandan port, host adı veya sertifika alamaz; o geçici olarak bozukken de (örneğin Secret'ı yokken) alamaz. Denetleyici bunu kendi yazdığı durumlardan okur; bu yüzden kiracılara `gateways/status` veya rotaların `status` alanını yazma izni vermeyin.
 - Desteklenmeyen rota eşleşmeleri ya da filtreleri rotanın tamamını reddettirir. Hiçbir zaman yok sayılmazlar.
 - İstemciler adreslerini korusun diye `externalTrafficPolicy: Local` ayarlanır.
 - Bu kipte `SIGHUP`, `--config` dosyasını yeniden okumaz. Dosya yalnızca sınırlar, çözümleyici (resolver), önbellek ve ACME için bir şablondur.
-- Tüm Gateway'ler için toplamda en fazla 32 port; yönetim API'sinin portu asla. Bunun ötesindeki listener'lar reddedilir (`PortUnavailable`).
+- Tüm Gateway'ler için toplamda en fazla 32 port; yönetim API'sinin portu asla. Bunun ötesindeki listener'lar reddedilir (`PortUnavailable`); önce yayında olanlar, sonra en eski Gateway'ler gelir.
 - `*.example.com` tam olarak bir etikete (label) uyar.
-- `RequestHeaderModifier.add` var olan bir değere eklemek yerine onu değiştirir.
+- `timeouts` yanıt başlayana kadar sayar; bu yüzden uzun bir indirme yarıda kesilmez. `0s` bir sınırı kapatır.
+- `RequestMirror` kopyaları hiçbir zaman çerez, `Authorization` ya da API anahtarı taşımaz. 64 KiB'a kadar gövdeler kopyalanır; daha büyük gövdeli bir istek kopyalanmaz.
+- `retry` yalnızca GET, HEAD ve OPTIONS isteklerini yineler.
 - İzlenen her tür bir kez listelenene kadar hiçbir şey uygulanmaz. O zamana kadar son geçerli belge sunulur. Bu 2 dakikadan uzun sürerse nedeni günlüğe yazılır ve başlangıç yeniden denenir; son geçerli belge yoksa pod o zamana kadar hazır sayılmaz.
 - Yüklenemeyen bir TLS Secret, o listener'ı `ResolvedRefs=False` ile kapalı bırakır. 256 KiB'tan büyük TLS Secret'lar dışarıda bırakılır.
 - Birkaç kopya aynı durumu hesaplar; başka bir denetleyicinin yaptığı değişiklik yeniden okunur, hiçbir zaman üzerine yazılmaz.
@@ -140,5 +164,6 @@ Desteklenen nesneler ve alanlar [COMPATIBILITY.md](https://github.com/ployrix/ga
 | Bir rota kabul edilmiyor | Yukarıda reddedilenlerden birini kullanıyor ya da host'un sahibi zaten başka bir namespace. |
 | Bir host için `404` | Rotanın `parentRefs` ya da `allowedRoutes` ayarları eşleşmiyor. |
 | Bir portta hiçbir şey dinlemiyor | Service o portu listelemiyor. |
-| `503` | Service'in hazır uç noktası yok. |
+| `500` | Bir arka uç yok ya da BackendTLSPolicy'si uygulanamıyor. Rota ve politika için `describe` çalıştırın. |
+| `503` | Service'in hazır uç noktası yok. BackendTLSPolicy varsa: pod'un sertifikası `hostname` için değil ya da o yetkiliden değil. |
 | Pod'lar hazır olmuyor | Küme okunamıyor. Günlük nedenini yazar (`Kubernetes controller could not start`): API sunucusu cevap vermiyor, manifestteki RBAC uygulanmamış ya da CRD'ler eksik. |

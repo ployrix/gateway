@@ -21,8 +21,9 @@ pub trait Runner: Send + Sync {
 /// inherit (see [`System`]).
 pub const IGNORE_CHROOT: &str = "SYSTEMD_IGNORE_CHROOT";
 
-/// The real system: `PATH` limited to the system directories, the rest of
-/// the environment cleared, nothing read from the terminal.
+/// The real system: `PATH` limited to the system directories, those the
+/// distribution fills first (`/usr/local` may belong to a group), the rest
+/// of the environment cleared, nothing read from the terminal.
 #[derive(Debug, Default)]
 pub struct System;
 
@@ -33,7 +34,7 @@ impl Runner for System {
             .env_clear()
             .env(
                 "PATH",
-                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin",
             )
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null());

@@ -44,7 +44,7 @@ if cmd == "setup":
          "email": "owner@ha.test", "password": password})
     v = call("POST", "/api/v1/auth/enroll/begin", {})
     call("POST", "/api/v1/auth/enroll/confirm", {"code": totp(v["secret"])})
-    v = call("POST", "/api/v1/tokens", {"name": "ha-test", "scopes": ["read", "config_write", "certificates"], "days": 1})
+    v = call("POST", "/api/v1/tokens", {"name": "ha-test", "scopes": ["read", "config_write", "certificates", "settings"], "days": 1})
     with open(out, "w") as f: f.write(v["token"])
     with open(out + ".session", "w") as f: json.dump(state, f)
 else:

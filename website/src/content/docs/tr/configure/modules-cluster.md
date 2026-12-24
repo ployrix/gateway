@@ -49,7 +49,7 @@ Modül, gateway'in bir parçası için bir anahtardır. Kullanılabilen her iste
 |---|---|---|
 | `load_balancing` | Birden çok target'ı (hedef) olan bir upstream, `health_check`, `passive_health`, `fallback`. | Aktif sağlık kontrollerini. |
 | `http_cache` | Üst düzey `cache` ve bir route'un `cache` ayarı. | Önbelleği. `/cache/*` uç noktaları `404` cevabı verir. |
-| `api_gateway` | `api_gateway`, `api_key`, `jwt`, `introspection`, `oidc`, `quota`. | Consumer'ları, JWKS yenilemesini, kotaları, analitiği. |
+| `api_gateway` | `api_gateway`, `api_key`, `jwt`, `introspection`, `oidc`, `ldap`, `quota`. | Consumer'ları, JWKS yenilemesini, kotaları, analitiği. |
 | `ai_gateway` | `ai_gateway` ve `ai` eylemi. `api_gateway` gerektirir. Önizleme: beta derlemelerinde yoktur; bu derlemeler `"enabled": true` değerini ve onu kullanan her şeyi reddeder. | AI sağlayıcılarını ve bütçeleri. |
 | `waf` | `waf`. `load_balancing` gerektirir. | WAF adımları derlenmez. |
 | `advanced_auth` | `basic_auth`, `login_guard`. | Giriş koruması sayaçlarını. |
@@ -86,11 +86,12 @@ Bir alternatif, sertifikaları bir düğümün sipariş etmesi ve diğerlerine k
 
 | Alan | Varsayılan | Kural |
 |---|---|---|
-| `database` | zorunlu | En fazla 128 MiB'lık normal bir MaxMind DB (`.mmdb`) dosyasına giden, en fazla 1.024 baytlık mutlak bir yol. Yolun son parçası sembolik bağsa izlenmez, FIFO hemen reddedilir. Birçok sağlayıcının ülke veritabanları çalışır, şehir veritabanları da. Ülke `country.iso_code` alanından okunur. |
+| `asn_database` | yok | Aynısı, ağ sahiplerinin (AS numaraları) veritabanı için; [ağ filtresi](/tr/configure/security/#ağ-filtresi) ve `blocklist.asns` kullanır. Yalnızca bir kural numara belirttiği sürece okunur. |
+| `database` | yok | En fazla 128 MiB'lık normal bir MaxMind DB (`.mmdb`) dosyasına giden, en fazla 1.024 baytlık mutlak bir yol. Yolun son parçası sembolik bağsa izlenmez, FIFO hemen reddedilir. Birçok sağlayıcının ülke veritabanları çalışır, şehir veritabanları da. Ülke `country.iso_code` alanından okunur. |
 
 Dosya, belge değişmemiş olsa bile her yapılandırma uygulandığında belleğe okunur; dolayısıyla yeni verileri yüklemek için dosyayı değiştirip yeniden uygulayın. Dosya açılamıyorsa, geçerli bir MaxMind DB değilse ya da ülke kaydı içermiyorsa uygulama reddedilir ve önceki veritabanı çalışmaya devam eder; hata `geoip.database` konumunda bildirilir. Üst düzey `geoip` olmadan `countries` kullanan bir route reddedilir. `geoip` özelliği olmadan derlenmiş bir gateway, `geoip` içeren her belgeyi reddeder. Özellik programa yaklaşık 49 KB ekler.
 
-Yönetim paneliyle, Settings'teki bir ayar ücretsiz bir DB-IP Lite ülke dosyasını sizin için güncel tutabilir. Panel onu kendi `--geoip-dir` klasöründe tutar (kurulum programınınki `/var/lib/ployrix-gateway-geoip`) ve `geoip.database` değerini ona yöneltir. Panelde ya da `PUT /api/v1/config` ile kaydedilen bir yapılandırma, `geoip.database` olarak tam da oradaki bu dosyaları (`dbip-country-lite-YYYY-MM.mmdb`, bağ değil) gösterebilir, böylece ülke kuralları eklenebilir; o klasördeki başka bir dosya ve aynı dosyanın başka bir anahtarda kullanılması korunan konum (protected location) olarak yine reddedilir.
+Yönetim paneliyle, Settings'teki bir ayar ücretsiz DB-IP Lite ülke ve ağ dosyalarını sizin için güncel tutabilir. Panel onları kendi `--geoip-dir` klasöründe tutar (kurulum programınınki `/var/lib/ployrix-gateway-geoip`) ve `geoip.database` ile `geoip.asn_database` değerlerini onlara yöneltir. Panelde ya da `PUT /api/v1/config` ile kaydedilen bir yapılandırma, tam da oradaki bu dosyaları (`dbip-country-lite-YYYY-MM.mmdb` ve `dbip-asn-lite-YYYY-MM.mmdb`, bağ değil) gösterebilir, böylece ülke ve ağ kuralları eklenebilir; o klasördeki başka bir dosya ve aynı dosyanın başka bir anahtarda kullanılması korunan konum (protected location) olarak yine reddedilir.
 
 ## Çalışmıyorsa
 
@@ -98,5 +99,5 @@ Yönetim paneliyle, Settings'teki bir ayar ücretsiz bir DB-IP Lite ülke dosyas
 |---|---|
 | `... is disabled but the configuration uses it` | Route'ların ya da bölümlerin hâlâ kullandığı bir modülü kapattınız. Önce onları kaldırın. |
 | `built without country filtering` | Derlemede `geoip` özelliği yok. |
-| Bir uygulama `geoip.database` konumunda reddediliyor | Dosya eksik, okunamıyor ya da bir ülke veritabanı değil. |
+| Bir uygulama `geoip.database` ya da `geoip.asn_database` konumunda reddediliyor | Dosya eksik, okunamıyor ya da böyle bir veritabanı değil. |
 | Sertifikalar bazı düğümlerde başarısız oluyor | `challenge_peers` eksik ya da HTTP portundan ulaşılamayan bir düğümü listeliyor. |

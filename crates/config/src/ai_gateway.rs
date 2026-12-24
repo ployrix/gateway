@@ -573,7 +573,7 @@ impl Validator {
                 }
             }
             match &p.api_key_file {
-                Some(f) => self.ai_file(&format!("{at}.api_key_file"), f),
+                Some(f) => self.file_path(&format!("{at}.api_key_file"), f),
                 None if p.kind.needs_key() => self.err(
                     format!("{at}.api_key_file"),
                     format!("{} providers need an API key file", p.kind.name()),
@@ -581,7 +581,7 @@ impl Validator {
                 None => {}
             }
             if let Some(f) = &p.ca_bundle {
-                self.ai_file(&format!("{at}.ca_bundle"), f);
+                self.file_path(&format!("{at}.ca_bundle"), f);
             }
             for (v, lo, hi, f) in [
                 (p.connect_timeout_ms, 100, 60_000, "connect_timeout_ms"),
@@ -828,7 +828,7 @@ impl Validator {
             if !r.middlewares.api_auth() {
                 self.err(
                     format!("{p}.middlewares"),
-                    "AI routes need api_key, jwt, introspection or oidc (an open endpoint spends the operator's money for anyone)",
+                    "AI routes need api_key, jwt, introspection, oidc or ldap (an open endpoint spends the operator's money for anyone)",
                 );
             }
             if r.middlewares.cache.is_some() {
@@ -862,13 +862,6 @@ impl Validator {
                     Some(_) => {}
                 }
             }
-        }
-    }
-
-    /// An absolute path of at most 1024 bytes.
-    fn ai_file(&mut self, at: &str, path: &std::path::Path) {
-        if !path.is_absolute() || path.as_os_str().len() > 1_024 {
-            self.err(at, "must be an absolute path of at most 1024 bytes");
         }
     }
 }

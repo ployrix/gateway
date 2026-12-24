@@ -9,7 +9,7 @@
   import { api, errorMessage, type NodeState } from '../../lib/api';
   import { confirmAction, toast } from '../../lib/dialogs.svelte';
   import { Loader } from '../../lib/loader.svelte';
-  import { addressProblem, certificate, contentState, nodeState, remoteNameProblem, syncSummary } from '../../lib/nodes';
+  import { addressProblem, certificate, contentState, limitsState, nodeState, remoteNameProblem, syncSummary } from '../../lib/nodes';
   import { session } from '../../lib/session.svelte';
   import type { Column } from '../../lib/table';
 
@@ -41,6 +41,7 @@
     { id: 'state', label: 'State' },
     { id: 'revision', label: 'Runs' },
     { id: 'content', label: 'Site content' },
+    { id: 'limits', label: 'Limits' },
     { id: 'cert', label: 'Certificate' },
     { id: 'actions', label: '', end: true },
   ];
@@ -136,6 +137,12 @@
             {#if cs}
               <StatusBadge tone={cs.tone} text={cs.text} />
               {#if cs.detail}<div class="mono text-[13px] text-muted">{cs.detail}</div>{/if}
+            {:else}<span class="text-muted">—</span>{/if}
+          {:else if c.id === 'limits'}
+            {const ls = $derived(limitsState(r))}
+            {#if ls}
+              <span title="Whether rate limits and quotas are counted together with the other gateways"><StatusBadge tone={ls.tone} text={ls.text} /></span>
+              {#if ls.detail}<div class="text-[13px] text-muted">{ls.detail}</div>{/if}
             {:else}<span class="text-muted">—</span>{/if}
           {:else if c.id === 'cert'}
             {const cert = $derived(certificate(r))}

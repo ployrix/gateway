@@ -108,7 +108,7 @@ impl ConnInfo {
                 headers
                     .get_all(X_FORWARDED_FOR)
                     .iter()
-                    .filter_map(|v| v.to_str().ok()),
+                    .map(HeaderValue::as_bytes),
             ),
         }
     }
@@ -164,6 +164,22 @@ pub(crate) fn folds(name: &str) -> bool {
 fn is_forwarding_alias(name: &HeaderName) -> bool {
     let n = name.as_str();
     folds(n) && CLIENT_FORWARDING_HEADERS.iter().any(|h| fold_eq(n, h))
+}
+
+/// A list as text: without the entries that are not. One a client made up
+/// must not take the address with it that its proxy added to the line.
+fn readable(v: &HeaderValue) -> Option<std::borrow::Cow<'_, str>> {
+    if let Ok(s) = v.to_str() {
+        return Some(s.into());
+    }
+    let kept: Vec<&str> = v
+        .as_bytes()
+        .split(|c| *c == b',')
+        .filter_map(|e| std::str::from_utf8(e).ok())
+        .filter(|e| e.is_ascii())
+        .map(str::trim)
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(", ").into())
 }
 
 struct OptTarget<'a>(Option<&'a EndpointAddr>);
@@ -240,7 +256,7 @@ where
         Err(_) => {
             conn.metrics.client_limited("requests");
             (
-                status(StatusCode::TOO_MANY_REQUESTS),
+                status_for(StatusCode::TOO_MANY_REQUESTS, "client_requests"),
                 None,
                 None,
                 None,
@@ -287,6 +303,7 @@ pub(crate) struct Identity {
         Version,
         u64,
     )>,
+    version: Version,
     pub(crate) trusted: bool,
     pub(crate) client: IpAddr,
 }
@@ -336,6 +353,7 @@ pub(crate) fn identify<B>(
         method: req.method().clone(),
         uri,
         logged,
+        version: req.version(),
         trusted: trusted.is_some(),
         client,
     }
@@ -369,6 +387,7 @@ pub(crate) fn conclude(
         method,
         uri,
         logged,
+        version,
         trusted: _,
         client,
     } = id;
@@ -388,6 +407,35 @@ pub(crate) fn conclude(
     #[cfg(feature = "api-gateway")]
     if let Some(call) = resp.extensions().get::<crate::api_gateway::ApiCall>() {
         call.record(status, elapsed);
+    }
+    // One atomic load unless somebody is watching.
+    if snap.recent.watched(started) {
+        #[cfg(feature = "api-gateway")]
+        let consumer = resp
+            .extensions()
+            .get::<crate::api_gateway::ApiCall>()
+            .and_then(|c| c.caller().0);
+        #[cfg(not(feature = "api-gateway"))]
+        let consumer = None;
+        snap.recent.note(&crate::recent::Answered {
+            started,
+            elapsed,
+            client,
+            method: &method,
+            ask,
+            path,
+            version,
+            tls: conn.tls,
+            listener: &conn.listener,
+            status,
+            why: crate::recent::why(&resp),
+            route: route.as_ref(),
+            upstream: upstream.as_ref(),
+            target: target.as_ref(),
+            cache: resp.headers().get("x-cache").and_then(|v| v.to_str().ok()),
+            consumer,
+            request_id: request_id.as_deref(),
+        });
     }
     tracing::info!(
         target: "access",
@@ -571,10 +619,22 @@ pub(crate) fn pre_route<'a, 'h, B>(
     };
     let unmatched = Some(&table.unmatched);
     let Ok(host) = parsed_host else {
-        return Err((status(StatusCode::BAD_REQUEST), None, None, None, unmatched));
+        return Err((
+            status_for(StatusCode::BAD_REQUEST, "bad_host"),
+            None,
+            None,
+            None,
+            unmatched,
+        ));
     };
     if !path_is_safe(req.uri().path()) || ambiguous_framing(req.headers()) {
-        return Err((status(StatusCode::BAD_REQUEST), None, None, None, unmatched));
+        return Err((
+            status_for(StatusCode::BAD_REQUEST, "unsafe_request"),
+            None,
+            None,
+            None,
+            unmatched,
+        ));
     }
     // No tunnels, and no echo of a request the gateway has added the
     // operator's headers to: neither method is handed to an upstream, on
@@ -583,7 +643,7 @@ pub(crate) fn pre_route<'a, 'h, B>(
     let method = req.method().as_str();
     if method.eq_ignore_ascii_case("CONNECT") || method.eq_ignore_ascii_case("TRACE") {
         return Err((
-            status(StatusCode::METHOD_NOT_ALLOWED),
+            status_for(StatusCode::METHOD_NOT_ALLOWED, "method"),
             None,
             None,
             None,
@@ -595,7 +655,7 @@ pub(crate) fn pre_route<'a, 'h, B>(
         // connection reuse or a forged Host): refuse rather than let one
         // tenant's TLS session reach another tenant's route.
         return Err((
-            status(StatusCode::MISDIRECTED_REQUEST),
+            status_for(StatusCode::MISDIRECTED_REQUEST, "other_certificate"),
             None,
             None,
             None,
@@ -676,7 +736,7 @@ pub(crate) fn refusal(resp: Response<Body>, route: &crate::router::CompiledRoute
 
 /// The first steps on a matched route, none of which waits: memory
 /// shedding, how the response will be shaped, and the route's access
-/// checks (allowlist, countries, rate limit, login guard, redirect). A
+/// checks (IP lists, countries, networks, rate limit, login guard, redirect). A
 /// refusal is the answer.
 pub(crate) fn route_entry<'a, B>(
     req: &mut Request<B>,
@@ -684,6 +744,7 @@ pub(crate) fn route_entry<'a, B>(
     client: IpAddr,
     snap: &Snapshot,
     route: &'a crate::router::CompiledRoute,
+    host: &str,
 ) -> Result<Entered<'a>, Response<Body>> {
     // Memory shedding, before any work is done for the request. Only
     // matched routes get here: ACME challenges are answered before routing
@@ -694,6 +755,11 @@ pub(crate) fn route_entry<'a, B>(
             "memory",
             std::time::Duration::from_secs(1),
         ));
+    }
+    if let Some(b) = &snap.blocklist
+        && b.refuses(client)
+    {
+        return Err(status_for(StatusCode::FORBIDDEN, "blocklist"));
     }
     let shape = Shape {
         #[cfg(feature = "compression")]
@@ -720,7 +786,7 @@ pub(crate) fn route_entry<'a, B>(
         .and_then(|m| m.browser_cache.as_deref())
         .map(|p| (p, p.ask(req)));
     if let Some(mw) = &route.middlewares
-        && let Some(resp) = mw.check_sync(req, client)
+        && let Some(resp) = mw.check_sync(req, client, host)
     {
         return Err(resp);
     }
@@ -732,7 +798,7 @@ pub(crate) fn route_entry<'a, B>(
         .and_then(|m| m.client_certificate.as_deref())
         && let Some(resp) = c.check(req, conn)
     {
-        return Err(resp);
+        return Err(crate::recent::because(resp, "client_certificate"));
     }
     Ok(Entered { shape, browser })
 }
@@ -800,7 +866,7 @@ async fn on_route<'a>(
     host: &str,
     client: IpAddr,
 ) -> Outcome<'a> {
-    let entered = match route_entry(&mut req, conn, client, snap, route) {
+    let entered = match route_entry(&mut req, conn, client, snap, route, host) {
         Ok(entered) => entered,
         Err(resp) => return refusal(resp, route),
     };
@@ -824,7 +890,7 @@ async fn on_route<'a>(
             Err(resp) => return refusal(resp, route),
         };
         if let Some(resp) = Box::pin(auth.check(&mut req, conn, origin, host)).await {
-            return refusal(resp, route);
+            return refusal(crate::recent::because(resp, "forward_auth"), route);
         }
     }
     // The route's in-flight limit: checked after the cheap refusals above,
@@ -970,7 +1036,7 @@ async fn act<'a>(
         Action::Static(site) => {
             let mut resp = Box::pin(site.serve(&req)).await;
             if let Some(mw) = &route.middlewares {
-                mw.apply_response_headers(resp.headers_mut());
+                mw.apply_response_headers(&mut resp);
             }
             #[cfg(feature = "compression")]
             if route.middlewares.as_ref().is_some_and(|m| m.compress) {
@@ -1145,6 +1211,8 @@ pub(crate) async fn execute(
             rewrite,
             retry,
             mirror,
+            // Only for finding the route.
+            behind: _,
         } => {
             let mut req = req;
             if let Some(m) = mirror.as_deref() {
@@ -1186,7 +1254,7 @@ fn with_response_headers(
     route: &crate::router::CompiledRoute,
 ) -> Response<Body> {
     if let Some(mw) = &route.middlewares {
-        mw.apply_response_headers(resp.headers_mut());
+        mw.apply_response_headers(&mut resp);
     }
     resp
 }
@@ -1203,7 +1271,7 @@ fn route_finish(
     // before anything (headers, compression, the cache) sees them.
     let mut resp = crate::error_page::intercept(resp, mw.and_then(|m| m.errors.as_deref()), head);
     if let Some(mw) = mw {
-        mw.apply_response_headers(resp.headers_mut());
+        mw.apply_response_headers(&mut resp);
         #[cfg(feature = "compression")]
         if mw.compress && !shape.defer {
             resp = crate::compress::apply(resp, shape.coding, shape.head);
@@ -1304,10 +1372,10 @@ async fn mirror_copy(
             let bytes = match read {
                 Ok(Ok(c)) => c.to_bytes(),
                 Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
-                    return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
+                    return Err(undelivered(StatusCode::PAYLOAD_TOO_LARGE));
                 }
-                Ok(Err(_)) => return Err(status(StatusCode::BAD_REQUEST)),
-                Err(_) => return Err(status(StatusCode::REQUEST_TIMEOUT)),
+                Ok(Err(_)) => return Err(undelivered(StatusCode::BAD_REQUEST)),
+                Err(_) => return Err(undelivered(StatusCode::REQUEST_TIMEOUT)),
             };
             rt.send(
                 up,
@@ -2022,7 +2090,7 @@ pub(crate) async fn forward(
     if let Some(len) = content_length(req.headers())
         && len > limits.max_bytes
     {
-        return (status(StatusCode::PAYLOAD_TOO_LARGE), None);
+        return (undelivered(StatusCode::PAYLOAD_TOO_LARGE), None);
     }
     let upgrade = upgrade_protocol(&req);
     let client_upgrade = upgrade.as_ref().map(|_| hyper::upgrade::on(&mut req));
@@ -2118,7 +2186,7 @@ pub(crate) async fn forward(
     for round in 0..rounds {
         if total.is_some_and(|t| std::time::Instant::now() >= t) {
             up_error(up, UpstreamError::TotalTimeout);
-            return (status(StatusCode::GATEWAY_TIMEOUT), tried);
+            return (undelivered(StatusCode::GATEWAY_TIMEOUT), tried);
         }
         let picked = match first.take() {
             Some(attempt) => Some(attempt),
@@ -2144,7 +2212,14 @@ pub(crate) async fn forward(
                 break;
             }
             up_error(up, UpstreamError::NoHealthyTarget);
-            return (status(StatusCode::SERVICE_UNAVAILABLE), tried);
+            let code = StatusCode::SERVICE_UNAVAILABLE;
+            // Without a policy only a failed connection leads to a second look.
+            let answer = if policy.is_none() && tried.is_some() {
+                status_for(code, "upstream_connect")
+            } else {
+                status_for(code, "no_healthy_target")
+            };
+            return (answer, tried);
         };
         if !bodyless {
             attempt.sends_body();
@@ -2306,17 +2381,17 @@ pub(crate) async fn forward(
             Ok(Err(e)) => {
                 let code = attempt_broken(up, &mut attempt, sent.get(), bodyless);
                 tracing::debug!(upstream = %up.id, target = %addr, error = %e, status = code.as_u16(), "upstream request failed");
-                return (status(code), Some(addr));
+                return (undelivered(code), Some(addr));
             }
             Err(_) if total.is_some_and(|t| std::time::Instant::now() >= t) => {
                 // The total budget ran out. While the client is still
                 // sending its body the time is the client's: 408, and the
                 // target is not blamed.
                 if !bodyless && sent.get() == BodyEnd::Sending {
-                    return (status(StatusCode::REQUEST_TIMEOUT), Some(addr));
+                    return (undelivered(StatusCode::REQUEST_TIMEOUT), Some(addr));
                 }
                 let code = attempt_timed_out(up, &mut attempt, UpstreamError::TotalTimeout);
-                return (status(code), Some(addr));
+                return (undelivered(code), Some(addr));
             }
             Err(_) => {
                 let code = attempt_timed_out(up, &mut attempt, UpstreamError::Timeout);
@@ -2328,11 +2403,14 @@ pub(crate) async fn forward(
                     backoff(policy, round, total).await;
                     continue;
                 }
-                return (status(code), Some(addr));
+                return (undelivered(code), Some(addr));
             }
         }
     }
-    (status(StatusCode::BAD_GATEWAY), tried)
+    (
+        status_for(StatusCode::BAD_GATEWAY, "upstream_connect"),
+        tried,
+    )
 }
 
 /// The wait before the next attempt of a retry policy, cut short by the
@@ -3049,16 +3127,12 @@ pub(crate) fn prepare_upstream_headers(
     let chain = if trusted {
         let mut buf = String::new();
         let mut any_xff = false;
-        for s in h
-            .get_all(X_FORWARDED_FOR)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-        {
+        for s in h.get_all(X_FORWARDED_FOR).iter().filter_map(readable) {
             if any_xff {
                 buf.push_str(", ");
             }
             any_xff = true;
-            buf.push_str(s);
+            buf.push_str(&s);
         }
         if !any_xff {
             Some(peer.clone())
@@ -3177,18 +3251,43 @@ pub fn status(code: StatusCode) -> Response<Body> {
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if code.as_u16() >= 400 {
-        r.extensions_mut()
-            .insert(crate::error_page::GatewayError { no_route: false });
+        r.extensions_mut().insert(crate::error_page::GatewayError {
+            no_route: false,
+            why: None,
+        });
     }
     r
+}
+
+/// [`status`] with the reason people who watch requests are shown
+/// ([`crate::recent`]).
+pub(crate) fn status_for(code: StatusCode, why: &'static str) -> Response<Body> {
+    crate::recent::because(status(code), why)
+}
+
+/// The answer to a request that could not be delivered, from the code its
+/// attempt ended with ([`attempt_broken`], [`attempt_timed_out`]).
+pub(crate) fn undelivered(code: StatusCode) -> Response<Body> {
+    status_for(
+        code,
+        match code {
+            StatusCode::PAYLOAD_TOO_LARGE => "body_too_large",
+            StatusCode::REQUEST_TIMEOUT => "body_too_slow",
+            StatusCode::BAD_REQUEST => "body_broken",
+            StatusCode::GATEWAY_TIMEOUT => "upstream_timeout",
+            _ => "upstream_broken",
+        },
+    )
 }
 
 /// The 404 for a request no route matches: always the built-in page (no
 /// tenant's page answers for a host it does not own).
 fn no_route() -> Response<Body> {
     let mut r = status(StatusCode::NOT_FOUND);
-    r.extensions_mut()
-        .insert(crate::error_page::GatewayError { no_route: true });
+    r.extensions_mut().insert(crate::error_page::GatewayError {
+        no_route: true,
+        why: Some("no_route"),
+    });
     r
 }
 
@@ -3488,8 +3587,8 @@ mod tests {
             incoming
                 .get_all(X_FORWARDED_FOR)
                 .iter()
-                .filter_map(|v| v.to_str().ok())
-                .map(str::to_owned)
+                .filter_map(readable)
+                .map(|v| v.into_owned())
                 .collect()
         } else {
             Vec::new()

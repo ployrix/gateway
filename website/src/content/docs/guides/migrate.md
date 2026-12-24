@@ -29,15 +29,15 @@ The report has two parts: items to review (with where they are and why), and set
 
 | Source | What becomes what |
 |---|---|
-| NGINX | `upstream` blocks (weights, `least_conn`, `ip_hash`, `hash` by one variable), `server_name`, `listen ... ssl`, `location` prefixes and `=` locations, `proxy_pass` (with a path: a prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin), `root` and `index`, `try_files ... /index.html`, fixed `proxy_set_header` and `add_header`, `allow ...; deny all`, `gzip on`, `limit_req` per client address |
-| Traefik | `Host`, `PathPrefix`, `Path` and `Method` rules, load-balancer services with their `healthCheck`, `redirectScheme`, a `redirectRegex` from www to the bare name, `stripPrefix`, custom `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address, `forwardAuth`, `chain` |
-| Caddy | host and path matchers, `reverse_proxy` (with `lb_policy` and active health checks), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt), and the HTTP to HTTPS redirect for servers on 443 |
+| NGINX | `upstream` blocks (weights, `least_conn`, `ip_hash`, `hash` by one variable), `server_name`, `listen ... ssl`, `location` prefixes, `=` and regular-expression locations, `proxy_pass` (with a path: a prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin), `root` and `index`, `try_files ... /index.html`, fixed `proxy_set_header` and `add_header`, `proxy_hide_header`, `allow ...; deny all`, `gzip on`, `limit_req` per client address |
+| Traefik | `Host`, `PathPrefix`, `Path`, `PathRegexp` and `Method` rules, load-balancer services with their `healthCheck`, `redirectScheme`, a `redirectRegex` from www to the bare name, `stripPrefix`, custom `headers`, `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address, `forwardAuth`, `chain` |
+| Caddy | host, `path` and `path_regexp` matchers, `reverse_proxy` (with `lb_policy` and active health checks), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt), and the HTTP to HTTPS redirect for servers on 443 |
 
-Always reported, never converted: regular expressions, conditions (`if`), named locations, variables and placeholders in addresses or headers, password files, forward authentication in NGINX and Caddy, and TCP and UDP.
+Always reported, never converted: regular expressions in rewrites and host names, conditions (`if`), named locations, variables and placeholders in addresses or headers, password files, forward authentication in NGINX and Caddy, and TCP and UDP. A request header built from a variable or placeholder is removed, so that an application does not believe what a visitor sends in it.
 
 ## 3. Nothing opens by accident
 
-A conversion never serves what the source refused. Where something that may restrict access cannot be converted, the route it covered answers `403` (or `404` for an NGINX `internal` location) instead of being left out. A handler with no counterpart answers `503`. This means a first import can be stricter than your old setup. The report says where. Fix those items by hand, then apply.
+A conversion never serves what the source refused. Where something that may restrict access cannot be converted, the route it covered answers `403` (or `404` for an NGINX `internal` location) instead of being left out. A handler with no counterpart answers `503`. An NGINX directive the import does not know, for example one of a sign-in module, closes the block it is in. Routes behind Caddy's `forward_auth` answer `403` until you add `forward_auth` to them by hand. This means a first import can be stricter than your old setup. The report says where. Fix those items by hand, then apply.
 
 ## 4. Apply and compare
 
@@ -61,11 +61,15 @@ None of these opens something the source refused:
 | Difference | Details |
 |---|---|
 | HTTPS backends | The gateway always checks the backend's certificate. NGINX does so only with `proxy_ssl_verify on`, and Traefik and Caddy can skip it. For a private or self-signed certificate, set `tls` on the upstream ([HTTPS to the application](/configure/upstreams/#https-to-the-application)); the report names the places. |
-| `Host` header | The gateway sends the client's `Host` to the backend. NGINX sends the upstream's name unless `proxy_set_header Host` is set. |
+| `Host` header | The gateway sends the client's `Host` to the backend. NGINX sends the upstream's name unless `proxy_set_header Host` is set; an import keeps that for a fixed `Host`, `$proxy_host` and a `proxy_pass https://` to another site, as it does Traefik's `passHostHeader: false`. Redirects of the backend to that name are not rewritten. |
 | Over the rate limit | The gateway answers `429`. NGINX's default for `limit_req` is `503`. |
 | Unknown host | The gateway answers `404` to a host no route names. NGINX's default server or Caddy's HTTP to HTTPS redirect would answer differently. |
-| Response headers | Headers of a route are added to the backend's answers, not to the gateway's own refusals (`403`, `401`, `429`). |
-| Prefix matching | NGINX prefixes match inside names (`/admin` also covers `/admin.php`). The gateway matches whole path segments. |
+| Response headers | Headers of a route are set on the backend's answers, not on the gateway's own refusals (`403`, `401`, `429`). One the backend sends too is replaced, where NGINX sends both; `Set-Cookie`, `Link`, `Vary`, `Server-Timing`, `Cache-Control` and `Content-Security-Policy` are added beside the backend's. |
+| Prefix matching | Prefixes of NGINX and Traefik match inside names (`/admin` also covers `/admin.php`). The gateway matches whole path segments, so a restricted prefix becomes a path expression that covers the same paths. |
+| A name beside a wildcard | `a.example.com` with a server of its own beside `*.example.com` answers `404` for paths its own server has nothing for. The wildcard's server does not take over. |
+| Hosts with your own routes | A restricted prefix stays a prefix there, so that it takes nothing from your routes. The report names the other spellings to look at (`/admin.php` for `/admin`). |
+| Several servers for one name | The source can have one on each port. One is converted, that on 80 or 443 first, and the report names the others. |
+| Letter case | Caddy does not look at letter case in paths: `/Shop` and `/shop` are one there. The gateway serves a path as it is written; one that restricts access holds for every letter case. |
 | Double slash | A double slash in a redirected path is kept. Traefik merges it. |
 | Rate limits | A limit the source counted once for several routes is counted per route. |
 
@@ -74,7 +78,8 @@ None of these opens something the source refused:
 | Symptom | Likely cause |
 |---|---|
 | The input is refused as too large | It is over 256 KiB. Split it per site. |
-| A site answers `403` after the import | A restricting rule could not be converted. Look in the report for the path. |
+| The input is refused as too much work | Very many names, locations or expressions in one file. Split it per site. |
+| A site answers `403` after the import | A restricting rule, or an NGINX directive the import does not know, could not be converted. Look in the report for the place. If the directive restricts nothing, remove it from the text and import again. |
 | A site answers `503` | A handler had no counterpart (for example `fastcgi_pass` for PHP). Use a `php` action ([Static sites and PHP](/configure/static-php/)). |
 | Nothing is converted for Traefik | The input is YAML. Convert it to JSON. |
 

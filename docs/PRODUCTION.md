@@ -42,6 +42,7 @@ the server you provide, in this order:
 - With Docker or catalog labels and ACME: labelled services share 60 certificate orders an hour (one service at most 10 of them); a first start with more labelled HTTPS services than that issues the rest in the following hours (`GET /providers`, `docker.acme_orders`).
 - Backups: automatic in the panel, or `ployrix-gateway-admin backup create` (sealed); keep the key file apart from the backups ([admin/BACKUP.md](admin/BACKUP.md)).
 - Upgrades: from the panel's System page once an update source (release URL and key) is set (`ployrix-gateway-installer update-source`), or by hand: run the new release's installer with `upgrade` (it verifies the folder's signature and hashes first and refuses an older release). Either way, if the new version is not healthy, the previous binaries are restored and restarted.
+- Alerts: set up mail or a webhook in the panel (Settings, Alerts) and send a test; watch one site from outside too, the panel cannot report its own death ([admin/MANAGE.md](admin/MANAGE.md#alerts)).
 - Watch: `/metrics` (Prometheus), the access log, `journalctl -u ployrix-gateway -u ployrix-gateway-admin`, certificate expiry in the panel.
 
 ## Hardening checklist
