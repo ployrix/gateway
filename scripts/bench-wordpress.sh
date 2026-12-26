@@ -282,7 +282,7 @@ for r in $(seq 1 "$rounds"); do
     start_stack "$st"
     wait_for 60 sh -c "docker run --rm --network $run --entrypoint curl $WP_CLI_IMAGE -fs -o /dev/null -H 'Host: wp.test' http://$addr/"
     cookie=$(login_cookie "$addr")
-    echo "$cookie" | grep -q 'wordpress_logged_in_' || { echo "sign-in on $st failed" >&2; exit 1; }
+    echo "$cookie" | grep 'wordpress_logged_in_' >/dev/null || { echo "sign-in on $st failed" >&2; exit 1; }
     for sc in hit miss logged; do
       path=/; envs=(-e "LOADGEN_HEADERS=Accept-Encoding: br, gzip"); conns=$PHP_CONNS; ck=""
       case "$sc" in

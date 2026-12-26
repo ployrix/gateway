@@ -14,7 +14,7 @@
 use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::nfa::thompson;
 use regex_automata::{Anchored, Input, MatchKind};
-use regex_syntax::hir::{Hir, HirKind, Look};
+use regex_syntax::hir::{Class, Hir, HirKind, Look};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -30,10 +30,15 @@ const MAX_BUILD: usize = 256 * 1024;
 /// counted once: a few seconds.
 pub const MAX_STEPS: usize = 4_000_000_000;
 /// What reading an expression counts, however small its table.
-const LEAST_STEPS: usize = 500_000;
+pub(crate) const LEAST_STEPS: usize = 500_000;
 /// Longest header value an expression is looked for in, in bytes: many
 /// routes may each look at the same one.
 pub const MAX_VALUE: usize = 8 * 1024;
+
+/// `text` as an expression that matches it and nothing else.
+pub fn quoted(text: &str) -> String {
+    regex_syntax::escape(text)
+}
 
 /// How many expressions are remembered with the size of their table.
 const REMEMBERED: usize = 16_384;
@@ -65,6 +70,7 @@ static IN_USE: Mutex<Option<HashMap<Box<str>, Weak<PathRegex>>>> = Mutex::new(No
 pub struct PathRegex {
     pattern: Box<str>,
     fixed: Box<str>,
+    begins: usize,
     table: dense::DFA<Vec<u32>>,
     steps: usize,
 }
@@ -151,6 +157,7 @@ impl PathRegex {
         let hir = parse(pattern)?;
         let mut fixed = Vec::new();
         beginning(&hir, &mut fixed);
+        let begins = beginning_len(&hir);
         let too_large =
             || "needs too much memory: use fewer or smaller repetitions such as {1,100}".to_owned();
         let nfa = thompson::Compiler::new()
@@ -177,6 +184,7 @@ impl PathRegex {
         Ok(Self {
             pattern: pattern.into(),
             fixed: String::from_utf8(fixed).unwrap_or_default().into(),
+            begins,
             steps: steps.max(LEAST_STEPS),
             table,
         })
@@ -190,6 +198,13 @@ impl PathRegex {
     /// so plainly: `/api/v` for `^/api/v[0-9]+`, nothing for `\.php$`.
     pub fn fixed(&self) -> &str {
         &self.fixed
+    }
+
+    /// How closely it describes a path: the length of the text every match
+    /// begins with. Unlike in [`Self::fixed`] the letters of that text may
+    /// be of either case: 4 for `(?i)^/api`.
+    pub fn closeness(&self) -> usize {
+        self.begins
     }
 
     pub fn is_match(&self, path: &str) -> bool {
@@ -260,6 +275,14 @@ fn of_paths(pattern: &str) -> Result<(), String> {
         )),
         None => Ok(()),
     }
+}
+
+/// Reads an expression for paths.
+pub(crate) fn parse_path(pattern: &str) -> Result<Hir, String> {
+    if !pattern.is_empty() {
+        of_paths(pattern)?;
+    }
+    parse(pattern)
 }
 
 fn parse(pattern: &str) -> Result<Hir, String> {
@@ -338,22 +361,76 @@ fn reason(e: &regex_syntax::Error) -> String {
     }
 }
 
+/// How many parts in `(…)` an expression for paths has.
+pub fn parts(pattern: &str) -> Result<usize, String> {
+    Ok(parse_path(pattern)?.properties().explicit_captures_len())
+}
+
+/// What stands after a `^` at the beginning.
+fn after_start(hir: &Hir) -> &[Hir] {
+    match hir.kind() {
+        HirKind::Concat(parts) => match parts.split_first() {
+            Some((first, rest)) if matches!(first.kind(), HirKind::Look(Look::Start)) => rest,
+            _ => &[],
+        },
+        _ => &[],
+    }
+}
+
 /// Appends the literal text right after a `^` at the beginning.
 fn beginning(hir: &Hir, out: &mut Vec<u8>) {
-    let HirKind::Concat(parts) = hir.kind() else {
-        return;
-    };
-    if !matches!(
-        parts.first().map(Hir::kind),
-        Some(HirKind::Look(Look::Start))
-    ) {
-        return;
-    }
-    for part in &parts[1..] {
+    for part in after_start(hir) {
         if !literal(part, out) {
             break;
         }
     }
+}
+
+/// The length of that text, letters of either case included.
+fn beginning_len(hir: &Hir) -> usize {
+    /// Counts what `hir` begins with; `true` when that is all of it.
+    fn count(hir: &Hir, n: &mut usize) -> bool {
+        match hir.kind() {
+            HirKind::Class(c) => {
+                let mut any = Vec::new();
+                match c {
+                    Class::Bytes(c) => {
+                        any.extend(
+                            c.ranges()
+                                .iter()
+                                .map(|r| (r.start().into(), r.end().into())),
+                        );
+                    }
+                    Class::Unicode(c) => {
+                        any.extend(c.ranges().iter().map(|r| (r.start(), r.end())));
+                    }
+                }
+                let letter = matches!(any[..], [(a, b), (c, d)]
+                    if a == b && c == d && a.is_ascii_uppercase() && a.to_ascii_lowercase() == c);
+                *n += usize::from(letter);
+                letter
+            }
+            HirKind::Capture(c) => count(&c.sub, n),
+            HirKind::Concat(parts) => parts.iter().all(|p| count(p, n)),
+            HirKind::Repetition(r) if r.min > 0 => {
+                count(&r.sub, n);
+                false
+            }
+            _ => {
+                let mut text = Vec::new();
+                let all = literal(hir, &mut text);
+                *n += text.len();
+                all
+            }
+        }
+    }
+    let mut n = 0;
+    for part in after_start(hir) {
+        if !count(part, &mut n) {
+            break;
+        }
+    }
+    n
 }
 
 /// Appends what `hir` begins with; `true` when that is all of it.
@@ -454,6 +531,33 @@ mod tests {
         ] {
             assert_eq!(fixed(none), "", "{none}");
         }
+    }
+
+    #[test]
+    fn letters_of_either_case_are_as_close_as_plain_ones() {
+        for (pattern, len) in [
+            ("^/api/v[0-9]+/x", 6),
+            ("(?i)^/api/v[0-9]+/x", 6),
+            ("(?i)^/api", 4),
+            ("(?i)^(?:/api(/|$)(.*))", 4),
+            ("(?i)^/a(b/)c", 5),
+            ("^/a[bB]c", 4),
+            ("^/a[bc]d", 2),
+            ("^/a[b-c]d", 2),
+            ("^/a[bB]?c", 2),
+            ("(?i)^/api/?$", 4),
+            ("(?i)/api", 0),
+            ("(?i)^/a|^/b", 1),
+            ("^", 0),
+        ] {
+            assert_eq!(
+                PathRegex::new(pattern).expect(pattern).closeness(),
+                len,
+                "{pattern}"
+            );
+        }
+        assert_eq!(parts("^/a(/|$)(?:x)(.*)"), Ok(2));
+        assert!(parts("(").is_err());
     }
 
     #[test]

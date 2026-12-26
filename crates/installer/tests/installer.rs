@@ -3,11 +3,15 @@
 //! touched with a test root (`Host::live` is false); the Linux end-to-end
 //! run is `scripts/installer-e2e.sh`.
 
+#[path = "../../gateway/tests/common/ports.rs"]
+mod ports;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ployrix_gateway_installer::apply::{self, Live, Secrets, Trust};
 use ployrix_gateway_installer::plan::{self, Answers, Mode};
 use ployrix_gateway_installer::sys::{Host, System};
 use ployrix_gateway_installer::tui::{Action, App, Step};
+use ports::free_port;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -69,6 +73,20 @@ fn typed(app: &mut App, text: &str) {
 
 fn enter(app: &mut App, expect: Step) {
     key(app, KeyCode::Enter);
+    assert_eq!(app.step, expect, "error: {:?}", app.error);
+}
+
+/// [`enter`] after a port was let go. A program that another test starts has
+/// a copy of the socket until it runs, so the port is free a moment later.
+fn enter_once_free(app: &mut App, expect: Step) {
+    for _ in 0..500 {
+        key(app, KeyCode::Enter);
+        let why = app.error.as_deref().unwrap_or_default();
+        if !why.contains("in use by") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert_eq!(app.step, expect, "error: {:?}", app.error);
 }
 
@@ -510,6 +528,7 @@ async fn kept_data_that_cannot_be_reused_is_refused_with_a_command_that_works() 
     assert!(
         err.contains(plan::ADMIN_DATA_DIR)
             && err.contains(FRESH)
+            && err.contains("| sudo sh -s -- install --fresh")
             && err.contains("Nothing was changed"),
         "{err}"
     );
@@ -590,6 +609,74 @@ async fn kept_data_that_cannot_be_reused_is_refused_with_a_command_that_works() 
         err.contains("--answers") && !err.contains("unknown option"),
         "{err}"
     );
+}
+
+/// `ployrix-gateway update` runs the installed installer. No release lies
+/// beside that one, so it names what brings one to a server.
+#[tokio::test]
+async fn an_upgrade_with_no_release_beside_it_names_the_way() {
+    let root = tmp("upgrade-installed");
+    apply::install(
+        &host(&root),
+        &headless(),
+        &Secrets::default(),
+        &bundle("v1"),
+        &unverified(),
+        &Live,
+        &mut |_| {},
+    )
+    .await
+    .expect("install");
+    let bin = root.join(plan::BIN_INSTALLER.trim_start_matches('/'));
+    std::fs::copy(env!("CARGO_BIN_EXE_ployrix-gateway-installer"), &bin).expect("copy");
+    let said = |more: &[&str]| {
+        let o = std::process::Command::new(&bin)
+            .args(["upgrade", "--root"])
+            .arg(&root)
+            .args(more)
+            .output()
+            .expect("runs");
+        assert!(!o.status.success());
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    };
+    let err = said(&[]);
+    for part in [apply::ONE_LINE, "--bundle <folder>", "Nothing was changed"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    // A folder that is given is looked at.
+    let err = said(&["--bundle", "/nowhere"]);
+    assert!(!err.contains("--bundle <folder>"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The terminal and a log are no place for a password given by mistake.
+#[test]
+fn a_password_on_the_command_line_is_refused_and_not_repeated() {
+    for (given, says) in [
+        ("--admin-password=s3cret", "--admin-password-file"),
+        ("--smtp-password=s3cret", "--smtp-password-file"),
+        ("--no-such=s3cret", "unknown option --no-such=…"),
+        ("--public-key=s3cret", "as in `--public-key <value>`"),
+        ("--on=s3cret", "--on takes no value"),
+        (
+            "https://me:s3cret@panel.example",
+            "unexpected argument https://***@panel.example",
+        ),
+    ] {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_ployrix-gateway-installer"))
+            .args(["install", given])
+            .output()
+            .expect("run");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains(says), "{given}: {err}");
+        assert!(!err.contains("s3cret"), "{given}: {err}");
+    }
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_ployrix-gateway-installer"))
+        .arg("https://me:s3cret@panel.example")
+        .output()
+        .expect("run");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && !err.contains("s3cret"), "{err}");
 }
 
 #[tokio::test]
@@ -706,6 +793,25 @@ async fn purge_after_a_plain_uninstall_removes_what_it_kept() {
                 .contains("sudo ./ployrix-gateway-installer-linux-$(uname -m) uninstall --purge")),
         "the note points to purge from the release folder (the installed copy is gone): {notes:?}"
     );
+    // Whoever installed with the one line has no release folder: the same
+    // line purges, and installs again with what was kept.
+    for command in [
+        "curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- uninstall --purge`",
+        "curl -fsSL https://get.ployrix.com/gateway | sudo sh`",
+        "curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- install --fresh",
+    ] {
+        assert!(
+            notes.iter().any(|n| n.contains(command)),
+            "{command}: {notes:?}"
+        );
+    }
+    let status = apply::status_not_installed(&h);
+    assert!(
+        status.contains(
+            "curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- install --fresh --answers"
+        ),
+        "{status}"
+    );
     assert!(!p(plan::BIN_INSTALLER).exists(), "{notes:?}");
     assert!(p(plan::STATE_DIR).exists() && p(plan::GATEWAY_CONFIG).exists());
     assert!(apply::read_manifest(&h).expect("read").is_none());
@@ -719,6 +825,115 @@ async fn purge_after_a_plain_uninstall_removes_what_it_kept() {
     // Nothing left: a second purge says so.
     let err = apply::uninstall(&h, true, &mut |_| {}).expect_err("nothing left");
     assert!(err.contains("nothing to purge"), "{err}");
+}
+
+/// The requests' log is data like the rest: an uninstall keeps it and says
+/// where it is, a purge removes it, at once or later.
+#[tokio::test]
+async fn the_requests_log_is_kept_by_an_uninstall_and_goes_with_a_purge() {
+    for later in [false, true] {
+        let root = tmp("log-kept");
+        let h = host(&root);
+        let p = |s: &str| root.join(s.trim_start_matches('/'));
+        apply::install(
+            &h,
+            &headless(),
+            &Secrets::default(),
+            &bundle("v1"),
+            &unverified(),
+            &Live,
+            &mut |_| {},
+        )
+        .await
+        .expect("install");
+        let unit = std::fs::read_to_string(p(plan::UNIT_GATEWAY)).expect("unit");
+        assert!(unit.contains(plan::ACCESS_LOG), "{unit}");
+        // systemd makes the folder, the gateway the files.
+        std::fs::create_dir_all(p(plan::LOG_DIR)).expect("folder");
+        for file in ["access.log", "access.log.1"] {
+            std::fs::write(p(plan::LOG_DIR).join(file), "{}\n").expect("log");
+        }
+        if later {
+            let notes = apply::uninstall(&h, false, &mut |_| {}).expect("uninstall");
+            assert!(p(plan::ACCESS_LOG).exists());
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("kept") && n.contains(plan::LOG_DIR)),
+                "{notes:?}"
+            );
+            // An older installer refuses a record with a folder it does not
+            // know among the data, so the log is not named there.
+            let left = std::fs::read(p(plan::LEFTOVERS)).expect("record");
+            let left: serde_json::Value = serde_json::from_slice(&left).expect("json");
+            assert!(!left["dirs"].to_string().contains(plan::LOG_DIR), "{left}");
+        }
+        let mut said = Vec::new();
+        apply::uninstall(&h, true, &mut |s| said.push(s.to_owned())).expect("purge");
+        assert!(!p(plan::LOG_DIR).exists(), "purge after uninstall: {later}");
+        assert!(
+            said.iter().any(|s| s.contains(plan::LOG_DIR)),
+            "it says so: {said:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// systemd as it starts the gateway: it makes the service's folders. The
+/// gateway writes a line and ends.
+struct EndsAtOnce(PathBuf);
+
+impl ployrix_gateway_installer::sys::Runner for EndsAtOnce {
+    fn run(&self, _: &str, args: &[&str]) -> ployrix_gateway_installer::sys::Output {
+        let starts = args == ["enable", "--now", "ployrix-gateway.service"];
+        if starts {
+            for dir in [plan::STATE_DIR, plan::LOG_DIR] {
+                let dir = self.0.join(dir.trim_start_matches('/'));
+                std::fs::create_dir_all(&dir).expect("folder");
+                std::fs::write(dir.join("of-this-start"), "").expect("file");
+            }
+        }
+        ployrix_gateway_installer::sys::Output {
+            ok: !starts,
+            stdout: "991\n".into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// A failed installation leaves no folder that systemd made for it, and
+/// keeps a log that was there before.
+#[tokio::test]
+async fn a_failed_start_leaves_no_folder_of_the_service_behind() {
+    for earlier in [false, true] {
+        let root = tmp("log-undone");
+        let p = |s: &str| root.join(s.trim_start_matches('/'));
+        if earlier {
+            std::fs::create_dir_all(p(plan::LOG_DIR)).expect("folder");
+            std::fs::write(p(plan::ACCESS_LOG), "{}\n").expect("log");
+        }
+        let h = Host {
+            root: root.clone(),
+            runner: Box::new(EndsAtOnce(root.clone())),
+            live: true,
+        };
+        let err = apply::install(
+            &h,
+            &headless(),
+            &Secrets::default(),
+            &bundle("v1"),
+            &unverified(),
+            &Live,
+            &mut |_| {},
+        )
+        .await
+        .expect_err("it does not start");
+        assert!(err.contains("ployrix-gateway.service"), "{err}");
+        assert!(!p(plan::STATE_DIR).exists(), "{err}");
+        assert_eq!(p(plan::ACCESS_LOG).exists(), earlier, "{err}");
+        assert_eq!(p(plan::LOG_DIR).exists(), earlier, "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// A unit the operator edited is not overwritten without a word: repair
@@ -1709,6 +1924,243 @@ fn the_wizard_offers_to_keep_the_kept_accounts_or_start_fresh() {
         );
         s.pool.close().await;
     });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A kept panel is served on the ports it had. A program that has one of
+/// them since is named before the installation begins, and a fresh start has
+/// the ports that were chosen.
+#[test]
+fn a_kept_panel_needs_the_ports_it_had() {
+    let had = Answers {
+        http_port: free_port().port(),
+        https_port: free_port().port(),
+        panel_port: free_port().port(),
+        ..panel()
+    };
+    let Ok(held) = std::net::TcpListener::bind(("0.0.0.0", had.http_port)) else {
+        eprintln!("cannot bind a test port; skipped");
+        return;
+    };
+    let root = tmp("kept-ports");
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(install_kept(
+            &host(&root),
+            &had,
+            &with_password(PW),
+            apply::Kept::Reuse,
+        ))
+        .0
+        .expect("install");
+    gateway_state(&root, 0);
+    apply::uninstall(&host(&root), false, &mut |_| {}).expect("uninstall");
+
+    let mut app = App::new(host(&root), bundle("v1"));
+    app.trust = unverified();
+    app.answers.http_port = 8181;
+    enter(&mut app, Step::Ports);
+    enter(&mut app, Step::Mode);
+    enter(&mut app, Step::Kept);
+    app.host.live = true;
+    key(&mut app, KeyCode::Enter);
+    let why = app.error.clone().unwrap_or_default();
+    for said in [&had.http_port.to_string(), "in use by", "Start fresh"] {
+        assert!(why.contains(said), "{said}: {why:?}");
+    }
+    assert_eq!((app.step, app.answers.http_port), (Step::Kept, 8181));
+    // Free again, it is as it was.
+    drop(held);
+    enter_once_free(&mut app, Step::Dirs);
+    assert_eq!(app.answers.http_port, had.http_port);
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Right);
+    enter(&mut app, Step::Dirs);
+    assert_eq!(app.answers.http_port, 8181);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Runs nothing, and says that the services' accounts are the one this test
+/// runs as.
+#[cfg(unix)]
+struct OwnAccount;
+
+#[cfg(unix)]
+impl ployrix_gateway_installer::sys::Runner for OwnAccount {
+    fn run(&self, program: &str, args: &[&str]) -> ployrix_gateway_installer::sys::Output {
+        let stdout = match (program, args.first()) {
+            ("id", Some(&"-u")) => rustix::process::geteuid().as_raw().to_string(),
+            ("id", Some(&"-g")) => rustix::process::getegid().as_raw().to_string(),
+            ("id", Some(&"-gn")) => "own".to_owned(),
+            _ => String::new(),
+        };
+        ployrix_gateway_installer::sys::Output {
+            // Nobody else has an account's number.
+            ok: program != "getent",
+            stdout,
+            ..Default::default()
+        }
+    }
+}
+
+/// An installation in `mode` whose port for HTTP was changed afterwards, and
+/// an uninstall that kept its data: the ports of the first day and those of
+/// the kept configuration.
+fn kept_on_another_port(root: &Path, mode: Mode) -> (Answers, Answers) {
+    let first = Answers {
+        mode,
+        http_port: free_port().port(),
+        https_port: free_port().port(),
+        panel_port: free_port().port(),
+        ..panel()
+    };
+    let now = Answers {
+        http_port: free_port().port(),
+        ..first.clone()
+    };
+    let secrets = if mode == Mode::Panel {
+        with_password(PW)
+    } else {
+        Secrets::default()
+    };
+    tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(install_kept(
+            &host(root),
+            &first,
+            &secrets,
+            apply::Kept::Reuse,
+        ))
+        .0
+        .expect("install");
+    gateway_state_serving(root, &now);
+    #[cfg(unix)]
+    let known = Host {
+        runner: Box::new(OwnAccount),
+        live: true,
+        ..host(root)
+    };
+    #[cfg(not(unix))]
+    let known = host(root);
+    apply::uninstall(&known, false, &mut |_| {}).expect("uninstall");
+    (first, now)
+}
+
+/// The kept configuration listens where it was moved to, whatever the record
+/// says of the first day. The wizard asks for that port in every mode that
+/// keeps one, and shows no other.
+#[test]
+fn a_kept_configuration_needs_the_ports_it_was_moved_to() {
+    let hold = |port| std::net::TcpListener::bind(("0.0.0.0", port));
+    for mode in [Mode::Panel, Mode::Terminal] {
+        let root = tmp("moved-ports");
+        let (first, now) = kept_on_another_port(&root, mode);
+        let (Ok(_other), Ok(held)) = (hold(first.http_port), hold(now.http_port)) else {
+            eprintln!("cannot bind a test port; skipped");
+            return;
+        };
+        let mut app = App::new(host(&root), bundle("v1"));
+        app.trust = unverified();
+        enter(&mut app, Step::Ports);
+        enter(&mut app, Step::Mode);
+        if mode == Mode::Terminal {
+            key(&mut app, KeyCode::Down);
+        }
+        enter(&mut app, Step::Kept);
+        let shows_now = |app: &App| {
+            let shown = screen(app);
+            assert!(shown.contains(&now.http_port.to_string()), "{shown}");
+            assert!(!shown.contains(&first.http_port.to_string()), "{shown}");
+        };
+        shows_now(&app);
+        app.host.live = true;
+        key(&mut app, KeyCode::Enter);
+        let why = app.error.clone().unwrap_or_default();
+        for said in [&now.http_port.to_string(), "in use by", "Start fresh"] {
+            assert!(why.contains(said), "{mode:?}, {said}: {why:?}");
+        }
+        // Where it was on the first day is in nobody's way.
+        drop(held);
+        enter_once_free(&mut app, Step::Dirs);
+        app.host.live = false;
+        enter(&mut app, Step::Hostname);
+        typed(&mut app, "gw1");
+        if mode == Mode::Panel {
+            enter(&mut app, Step::Sites);
+        }
+        enter(&mut app, Step::Firewall);
+        shows_now(&app);
+        enter(&mut app, Step::Install);
+        shows_now(&app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// The gateway starts with the kept configuration, so nothing is installed
+/// while another program has a port of it. An installation that asks nothing
+/// names the ports it will have.
+#[cfg(unix)]
+#[test]
+fn a_taken_port_of_the_kept_configuration_stops_the_installation_first() {
+    let root = tmp("moved-taken");
+    let (first, now) = kept_on_another_port(&root, Mode::Panel);
+    let Ok(held) = std::net::TcpListener::bind(("0.0.0.0", now.http_port)) else {
+        eprintln!("cannot bind a test port; skipped");
+        return;
+    };
+    if rustix::process::geteuid().is_root() {
+        eprintln!("the services' accounts are never root; skipped");
+        return;
+    }
+    let live = Host {
+        runner: Box::new(OwnAccount),
+        live: true,
+        ..host(&root)
+    };
+    let e = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(install_kept(
+            &live,
+            &first,
+            &Secrets::default(),
+            apply::Kept::Reuse,
+        ))
+        .0
+        .expect_err("the port is taken");
+    for said in [
+        &now.http_port.to_string(),
+        "in use by",
+        "--fresh",
+        "Nothing was changed",
+    ] {
+        assert!(e.contains(said), "{said}: {e}");
+    }
+    let program = root.join(plan::BIN_GATEWAY.trim_start_matches('/'));
+    assert!(!program.exists(), "{e}");
+    drop(held);
+
+    let answers = root.join("answers.json");
+    std::fs::write(
+        &answers,
+        br#"{"mode": "panel", "hostname": "gw1", "admin_email": "o@example.com"}"#,
+    )
+    .expect("answers");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_ployrix-gateway-installer"))
+        .args(["install", "--allow-unsigned", "--root"])
+        .arg(&root)
+        .arg("--bundle")
+        .arg(bundle("v1"))
+        .arg("--answers")
+        .arg(&answers)
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{said}{:?}", o.stderr);
+    assert!(
+        said.contains(&format!("{} (HTTP)", now.http_port)),
+        "{said}"
+    );
+    assert!(!said.contains(&first.http_port.to_string()), "{said}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

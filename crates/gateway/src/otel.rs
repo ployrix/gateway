@@ -56,12 +56,17 @@ pub struct Settings {
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &shown(&self.endpoint))
             .field("service_name", &self.service_name)
             .field("sample_ratio", &self.sample_ratio)
             .field("headers", &self.headers.len())
             .finish_non_exhaustive()
     }
+}
+
+/// The endpoint without its query, which can be a key.
+fn shown(endpoint: &str) -> std::borrow::Cow<'_, str> {
+    ployrix_gateway_config::without_credentials(endpoint)
 }
 
 /// Checks an endpoint URL: `http` or `https`, a host, no credentials.
@@ -113,13 +118,14 @@ fn parse_headers(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// Flushes and stops the exporter when dropped.
+/// Flushes and stops the exporter when dropped, within two seconds: with all
+/// that ends after the grace period it has to fit into what systemd waits.
 #[derive(Debug)]
 pub struct Guard(SdkTracerProvider);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Err(e) = self.0.shutdown_with_timeout(Duration::from_secs(5)) {
+        if let Err(e) = self.0.shutdown_with_timeout(Duration::from_secs(2)) {
             tracing::warn!(error = %e, "trace export did not flush");
         }
     }
@@ -166,7 +172,7 @@ pub fn install(s: Settings) -> Result<Guard, String> {
     TRACER
         .set(provider.tracer("ployrix-gateway"))
         .map_err(|_| "trace export is already set up".to_owned())?;
-    tracing::info!(endpoint = %s.endpoint, ratio = s.sample_ratio, "trace export on");
+    tracing::info!(endpoint = %shown(&s.endpoint), ratio = s.sample_ratio, "trace export on");
     Ok(Guard(provider))
 }
 
@@ -331,6 +337,9 @@ mod tests {
     fn endpoints_and_header_files_are_checked() {
         assert!(check_endpoint("http://collector:4318/v1/traces").is_ok());
         assert!(check_endpoint("https://otlp.example/v1/traces").is_ok());
+        let key = "https://otlp.example/v1/traces?key=secret";
+        assert!(check_endpoint(key).is_ok());
+        assert_eq!(shown(key), "https://otlp.example/v1/traces?…");
         for bad in [
             "collector:4318",
             "ftp://x/v1/traces",

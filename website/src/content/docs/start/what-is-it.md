@@ -20,12 +20,12 @@ Without a proxy, every application needs its own public port, its own certificat
 
 ## What it does
 
-- Proxies HTTP/1.1 and HTTP/2. HTTP/3 is a build option.
+- Proxies HTTP/1.1, HTTP/2 and HTTP/3.
 - Balances the load across several copies (targets) of an application and checks that they are alive.
 - Ends TLS and gets certificates from an ACME certificate authority such as Let's Encrypt. See [TLS and ACME](/configure/tls-acme/).
 - Serves static files and PHP (through FastCGI).
 - Caches responses, limits rates and connections, and adds security headers.
-- Can read routes from Docker labels, Swarm, Consul, Nomad and the Kubernetes Gateway API.
+- Can read routes from Docker labels, Swarm, Consul, Nomad and Kubernetes (Gateway API and Ingress).
 - Exposes Prometheus metrics and JSON access logs.
 
 ## What it does not do

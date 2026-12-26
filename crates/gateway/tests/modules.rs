@@ -266,13 +266,16 @@ async fn disabling_observability_closes_metrics_and_flags_keep_it_on() {
     let (code, _, _) = a.get("admin", "/metrics").await;
     assert_eq!(code, StatusCode::OK);
 
-    gw.add_process_user(ModuleId::Observability, "--access-log-file");
+    gw.add_process_user(ModuleId::Observability, "--otlp-endpoint");
     let err = apply(&gw, without(doc(app.addr), &["observability"]))
         .await
         .expect_err("refused");
-    assert!(err.contains("because of --access-log-file"), "{err}");
+    assert!(err.contains("because of --otlp-endpoint"), "{err}");
     let o = module(&a, "observability").await;
-    assert_eq!(o["runtime"]["storage"], json!(["access log file"]));
+    assert_eq!(
+        o["runtime"],
+        json!({"tasks": 1, "clients": 1, "storage": []})
+    );
 }
 
 #[cfg(feature = "cache")]

@@ -75,13 +75,26 @@ pub struct Store {
 /// chose) holding copies of a database and its write-ahead log; removed
 /// with everything in it when dropped.
 #[derive(Debug)]
-struct PrivateCopy(PathBuf);
+pub(crate) struct PrivateCopy(PathBuf);
 
 /// The start of the name of each [`PrivateCopy`] folder, so a caller that
 /// gives the folder can recognise copies a crash left behind.
 pub const READ_COPY_PREFIX: &str = "pgw-admin-read-";
 
 impl PrivateCopy {
+    /// A copy in `scratch` of the database `db` and its log `wal`, judged
+    /// as [`Store::open_read_only_in`] does; answers it and the path of the
+    /// database's copy (its log's is beside it).
+    pub(crate) fn judged(
+        db: &Path,
+        wal: &Path,
+        scratch: &Path,
+        owners: &[u32],
+    ) -> Result<(Self, PathBuf)> {
+        let (data, log) = open_judged(db, wal, Some(owners))?;
+        Self::of((db, data), log.map(|l| (wal, l)), scratch)
+    }
+
     /// Copies the database at `db`, already opened as `data`, and its
     /// write-ahead log at `wal`, already opened as `log` when there is one,
     /// into a new private folder in `scratch`; answers it and the copy of
@@ -226,6 +239,31 @@ fn open_regular_if_there(path: &Path) -> Result<Option<std::fs::File>> {
     Ok(Some(f))
 }
 
+/// Opens the database `db` and its write-ahead log `wal` (`None`: there is
+/// none, or an empty one) to read them, each judged through the descriptor
+/// it is then read from ([`Store::open_read_only_in`] says how).
+fn open_judged(
+    db: &Path,
+    wal: &Path,
+    owners: Option<&[u32]>,
+) -> Result<(std::fs::File, Option<std::fs::File>)> {
+    let judged = |p: &Path, f: &std::fs::File| -> Result<u64> {
+        let m = f
+            .metadata()
+            .map_err(|e| StoreError::Other(format!("{}: {e}", p.display())))?;
+        check_opened(p, &m, MAX_READ_DB_BYTES, owners)?;
+        Ok(m.len())
+    };
+    let data = open_regular(db)?;
+    check_private_open(db, &data)?;
+    judged(db, &data)?;
+    let log = match open_regular_if_there(wal)? {
+        Some(f) if judged(wal, &f)? > 0 => Some(f),
+        _ => None,
+    };
+    Ok((data, log))
+}
+
 /// [`open_regular_if_there`] for a file that must be there.
 fn open_regular(path: &Path) -> Result<std::fs::File> {
     open_regular_if_there(path)?
@@ -265,6 +303,35 @@ fn ensure_dir(dir: &Path) -> Result<()> {
         rustix::fs::fchmod(&d, Mode::RWXU).map_err(|e| shown(&e))?;
     }
     Ok(())
+}
+
+/// Refuses `dir`, which has no database, when files of one are there (its
+/// log, a copy): an undone upgrade or a restore was cut off after it took
+/// the one away and before it put the other in its place. An empty
+/// database there would be a panel without accounts, and SQLite would
+/// remove the log, which can hold nearly all of the lost one.
+fn refuse_beside_another(dir: &Path) -> Result<()> {
+    let shown = |e: std::io::Error| StoreError::Other(format!("{}: {e}", dir.display()));
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(shown)? {
+        let name = e.map_err(shown)?.file_name();
+        // (`-shm` holds nothing of its own.)
+        if let Some(n) = name.to_str().filter(|n| n.starts_with(DB_FILE))
+            && n != DB_FILE
+            && !n.ends_with("-shm")
+        {
+            files.push(n.to_owned());
+        }
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    files.sort();
+    Err(StoreError::Other(format!(
+        "{} is missing, but files of a database are there ({}): an upgrade or a restore was cut off, or it was removed by hand. No empty one is made in its place. After an upgrade, `sudo ployrix-gateway-installer repair` puts it back; after a restore, restore the backup again. To begin with an empty panel, remove these files first",
+        dir.join(DB_FILE).display(),
+        files.join(", ")
+    )))
 }
 
 /// Writes `data` to a new file only the owner can read.
@@ -422,7 +489,7 @@ fn open_nofollow_nonblocking(
 
 /// One schema object as [`Store::foreign_schema`] compares it: type, name,
 /// table and its text with every run of white space made one space. Rows of
-/// `pragma_table_list` come as type `table_list`, with SQLite's own kind
+/// SQLite's list of tables come as type `table_list`, with its own kind
 /// (`table`, `view`, `virtual`, `shadow`) in place of the table.
 type SchemaRow = (String, String, String, String);
 
@@ -432,8 +499,7 @@ fn normalised(sql: &str) -> String {
 }
 
 /// Every object of the main schema (sorted): each row of `sqlite_master`,
-/// and each entry of `pragma_table_list`, which names virtual and shadow
-/// tables whatever their text looks like.
+/// and each entry of [`tables_of`].
 async fn schema_of(pool: &SqlitePool) -> Result<Vec<SchemaRow>> {
     let rows: Vec<(String, String, String, Option<String>)> =
         sqlx::query_as("SELECT type, name, tbl_name, sql FROM sqlite_master")
@@ -443,17 +509,28 @@ async fn schema_of(pool: &SqlitePool) -> Result<Vec<SchemaRow>> {
         .into_iter()
         .map(|(kind, name, table, sql)| (kind, name, table, normalised(&sql.unwrap_or_default())))
         .collect();
-    let listed: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, type FROM pragma_table_list WHERE schema = 'main'")
-            .fetch_all(pool)
-            .await?;
     out.extend(
-        listed
+        tables_of(pool)
+            .await?
             .into_iter()
             .map(|(name, kind)| ("table_list".to_owned(), name, kind, String::new())),
     );
     out.sort();
     Ok(out)
+}
+
+/// Every table with SQLite's own kind for it, which tells a virtual or
+/// shadow table and a view whatever their text looks like. Asked by the
+/// statement: a view could have the name of the function that lists them,
+/// and to read a view is to run what its maker wrote, for as long as that
+/// likes.
+async fn tables_of(pool: &SqlitePool) -> Result<Vec<(String, String)>> {
+    let rows = sqlx::query("PRAGMA main.table_list")
+        .fetch_all(pool)
+        .await?;
+    rows.iter()
+        .map(|r| Ok((r.try_get("name")?, r.try_get("type")?)))
+        .collect()
 }
 
 /// A database in memory, as the panel opens its own.
@@ -492,6 +569,55 @@ async fn own_schemas() -> Result<Vec<(Vec<i64>, Vec<SchemaRow>)>> {
     }
     pool.close().await;
     Ok(out)
+}
+
+/// Whether the database `pool` has open has the table `name`. A view or a
+/// virtual table in its place is none ([`tables_of`]).
+pub(crate) async fn has_table(pool: &SqlitePool, name: &str) -> Result<bool> {
+    let tables = tables_of(pool).await?;
+    Ok(tables.iter().any(|(n, kind)| n == name && kind == "table"))
+}
+
+/// [`Store::foreign_schema`] of the database `pool` has open.
+pub(crate) async fn foreign_schema_of(pool: &SqlitePool) -> Result<Vec<String>> {
+    let kept = schema_of(pool).await?;
+    let applied: Vec<i64> = if has_table(pool, "_sqlx_migrations").await? {
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let own = own_schemas().await?;
+    let Some((_, want)) = own.iter().find(|(v, _)| *v == applied) else {
+        return Ok(vec![format!(
+            "a record of applied migrations ({}) that no release of the panel makes",
+            applied
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )]);
+    };
+    let key = |r: &SchemaRow| (r.0.clone(), r.1.clone());
+    let mut found: Vec<String> = Vec::new();
+    let mut push = |s: String| {
+        if !found.contains(&s) {
+            found.push(s);
+        }
+    };
+    for r in &kept {
+        if !want.contains(r) {
+            push(shown_object(r));
+        }
+    }
+    for r in want {
+        if !kept.contains(r) && !kept.iter().any(|k| key(k) == key(r)) {
+            push(format!("{} (missing)", shown_object(r)));
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// How a schema object is named to people: `view x`, `virtual table x`.
@@ -557,12 +683,14 @@ pub(crate) async fn audit_in(
 
 impl Store {
     /// Opens (creating on first use) the database and key in `dir`, and
-    /// brings the schema up to date.
+    /// brings the schema up to date. No new database is made beside files
+    /// of another one ([`refuse_beside_another`]).
     pub async fn open(dir: &Path) -> Result<Self> {
         ensure_dir(dir)?;
         let keys = keyring(dir)?;
         let db: PathBuf = dir.join(DB_FILE);
         if !db.exists() {
+            refuse_beside_another(dir)?;
             write_private(&db, b"")?;
         }
         // SQLite opens by path. A link in the database's place is refused
@@ -652,22 +780,8 @@ impl Store {
             Keyring::generate().map_err(|e| StoreError::Other(e.to_string()))?
         };
         let db: PathBuf = dir.join(DB_FILE);
-        // Judged through the descriptor that is then copied from.
-        let data = open_regular(&db)?;
-        check_private_open(&db, &data)?;
-        let judged = |p: &Path, f: &std::fs::File| -> Result<u64> {
-            let m = f
-                .metadata()
-                .map_err(|e| StoreError::Other(format!("{}: {e}", p.display())))?;
-            check_opened(p, &m, MAX_READ_DB_BYTES, owners)?;
-            Ok(m.len())
-        };
-        judged(&db, &data)?;
         let wal = dir.join(format!("{DB_FILE}-wal"));
-        let log = match open_regular_if_there(&wal)? {
-            Some(f) if judged(&wal, &f)? > 0 => Some(f),
-            _ => None,
-        };
+        let (data, log) = open_judged(&db, &wal, owners)?;
         let (copy, read) = if always_copy || log.is_some() {
             let (c, at) = PrivateCopy::of((&db, data), log.map(|l| (wal.as_path(), l)), scratch)?;
             (Some(c), at)
@@ -706,49 +820,12 @@ impl Store {
     /// A database that differs came from somewhere else: whoever opens it
     /// (root, in the installer) could run code its author chose, in a
     /// trigger, a view or a virtual table. Every object of `sqlite_master`
-    /// (type, name, table and text, white space aside) and of
-    /// `pragma_table_list` is compared with what the migrations it records
-    /// as applied leave when replayed in memory; migrations it records that
-    /// no release makes in that order are a difference too.
+    /// (type, name, table and text, white space aside) and of SQLite's list
+    /// of tables is compared with what the migrations it records as applied
+    /// leave when replayed in memory; migrations it records that no release
+    /// makes in that order are a difference too.
     pub async fn foreign_schema(&self) -> Result<Vec<String>> {
-        let kept = schema_of(&self.pool).await?;
-        let applied: Vec<i64> = if kept.iter().any(|r| r.1 == "_sqlx_migrations") {
-            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&self.pool)
-                .await?
-        } else {
-            Vec::new()
-        };
-        let own = own_schemas().await?;
-        let Some((_, want)) = own.iter().find(|(v, _)| *v == applied) else {
-            return Ok(vec![format!(
-                "a record of applied migrations ({}) that no release of the panel makes",
-                applied
-                    .iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )]);
-        };
-        let key = |r: &SchemaRow| (r.0.clone(), r.1.clone());
-        let mut found: Vec<String> = Vec::new();
-        let mut push = |s: String| {
-            if !found.contains(&s) {
-                found.push(s);
-            }
-        };
-        for r in &kept {
-            if !want.contains(r) {
-                push(shown_object(r));
-            }
-        }
-        for r in want {
-            if !kept.contains(r) && !kept.iter().any(|k| key(k) == key(r)) {
-                push(format!("{} (missing)", shown_object(r)));
-            }
-        }
-        found.sort();
-        Ok(found)
+        foreign_schema_of(&self.pool).await
     }
 
     /// Sets the sites folder (once, when the panel starts serving).
@@ -967,7 +1044,7 @@ mod tests {
     /// record of applied migrations no release makes.
     #[tokio::test]
     async fn any_difference_from_the_migrations_schema_is_named() {
-        let cases: [(&str, &str, &[&str]); 4] = [
+        let cases: [(&str, &str, &[&str]); 6] = [
             (
                 "vtab",
                 "CREATE  VIRTUAL\tTABLE notes_fts USING fts5(body)",
@@ -983,6 +1060,17 @@ mod tests {
                 "history",
                 "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (999, 'planted', 1, x'00', 0)",
                 &["no release of the panel makes"],
+            ),
+            // Neither is run to see what it says: it would fail.
+            (
+                "history-view",
+                "DROP TABLE _sqlx_migrations; CREATE VIEW _sqlx_migrations AS SELECT abs(-9223372036854775808) AS version",
+                &["view _sqlx_migrations"],
+            ),
+            (
+                "list-view",
+                "CREATE VIEW pragma_table_list AS SELECT abs(-9223372036854775808) AS name, 'table' AS type, 'main' AS schema",
+                &["view pragma_table_list"],
             ),
         ];
         for (tag, sql, want) in cases {

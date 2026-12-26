@@ -1,7 +1,7 @@
 // The gateway's certificate inventory (`GET /certificates`) and PEM imports
 // (`POST /certificates/import`, a plan applied with `base` like the domain wizard).
 import { DIRECTORIES } from './acme';
-import type { DomainPlan } from './domains';
+import type { ConfigPlan } from './domains';
 
 export interface ParsedCertificate {
   names: string[];
@@ -35,7 +35,7 @@ export interface ImportRequest {
   default?: boolean;
 }
 
-export interface ImportPlan extends DomainPlan {
+export interface ImportPlan extends ConfigPlan {
   certificate: ParsedCertificate;
 }
 
@@ -67,7 +67,14 @@ export function directoryName(url: string): string {
 }
 
 const NAME = /^[a-z0-9_-][a-z0-9._-]{0,63}$/;
-const MAX_PEM = 64 * 1024;
+export const MAX_PEM = 64 * 1024;
+
+/** What is said at the field for the private key. `gone`: the gateway has it, and the page dropped it. */
+export function keyHint(gone: boolean): string {
+  return gone
+    ? 'The gateway has the key now, and it is gone from this page. After a change, paste or choose it again.'
+    : 'Sent once to the gateway over this session; it is never shown again.';
+}
 
 /** The request, or a message saying what is wrong. The server checks the pair itself. */
 export function importRequest(f: { name: string; certPem: string; keyPem: string; hosts: string; isDefault: boolean }): ImportRequest | string {

@@ -28,15 +28,17 @@
 //!   is no going back: a refusal is answered here with the nested path's
 //!   own answer, and a first attempt that cannot be made here (the
 //!   upstream's limit is full, no target, no kept connection) is handed
-//!   to [`crate::proxy::forward`] with what was already taken for it.
+//!   to [`crate::proxy::forward`] with what was already taken for it. So
+//!   is a request that was lost with the kept connection it was sent on
+//!   ([`NoAnswer`]): connecting is `forward`'s, and so is another target.
 
 use crate::balancer::{Attempt, HashKey, Sent, Tried};
-use crate::client::{ProxyClient, RawLease, empty};
+use crate::client::{NoAnswer, ProxyClient, RawLease, empty, goes_again};
 use crate::conn_watch::ConnWatch;
 use crate::http1_server::client_gone;
 use crate::metrics::UpstreamError;
 use crate::park::ParkIo;
-use crate::proxy::{self, ConnInfo, Resume};
+use crate::proxy::{self, ConnInfo, Lost, Resume};
 use crate::router::Action;
 use crate::snapshot::{Snapshot, UpstreamRt};
 use arc_swap::ArcSwap;
@@ -258,15 +260,15 @@ pub(crate) fn claim<'s>(
         return Claimed::Route;
     };
     // `execute`. An upstream that is not there is its 502.
-    let Some(up) = proxy::serving_upstream(snap, upstream, resolved.as_ref(), fallback.as_ref())
-        .filter(|up| upstream_ok(up))
-    else {
+    let up = proxy::serving_upstream(snap, upstream, resolved.as_ref(), fallback.as_ref(), true);
+    let Some(up) = up.filter(|up| upstream_ok(up)) else {
         return Claimed::Route;
     };
     let id = proxy::identify(req, Some(host), conn, snap, started);
     // The per-client request limit; over it, the nested path answers 429
     // (and counts it, once).
     let Ok(slot) = conn
+        .on
         .requests
         .acquire(id.client, snap.limits.effective_max_requests_per_client())
     else {
@@ -342,7 +344,13 @@ fn first_attempt(up: &UpstreamRt, key: HashKey, now: Instant, total: Option<Inst
             None => return First::Chain(None),
         },
     };
-    let rest = |place, attempt| First::Chain(Some(Box::new(Resume { place, attempt })));
+    let rest = |place, attempt| {
+        First::Chain(Some(Box::new(Resume {
+            place,
+            attempt,
+            lost: None,
+        })))
+    };
     if total.is_some_and(|t| now >= t) {
         return rest(place, None);
     }
@@ -445,7 +453,7 @@ where
         // come back while the request was queued, so it is made again, and
         // answered as `execute` answers when the upstream is not there.
         if queued {
-            match proxy::serving_upstream(snap, upstream, resolved, fallback) {
+            match proxy::serving_upstream(snap, upstream, resolved, fallback, true) {
                 Some(again) => up = again,
                 None => {
                     break 'route proxy::leave_route(
@@ -464,7 +472,7 @@ where
         }
         // `forward`.
         let (resp, target) = 'forward: {
-            let limits = proxy::body_limits(snap);
+            let limits = proxy::body_limits(snap, route.max_body);
             let pq = match proxy::upstream_path(req.uri(), rewrite) {
                 Ok(pq) => pq,
                 Err(resp) => break 'forward (resp, None),
@@ -550,13 +558,44 @@ where
                     let resp = lease.into_response(upstream_head);
                     attempt.answered(resp.status(), Sent::NoBody);
                     (
-                        proxy::accepted(resp, parts.version, attempt, up, place),
+                        proxy::accepted(resp, parts.version, attempt, up, place, None),
                         Some(addr),
                     )
                 }
-                Ok(Err(e)) => {
+                Ok(Err(NoAnswer { unheard, source })) => {
+                    // The connection was a kept one, and the request is a
+                    // `GET` or a `HEAD`: it may be repeated.
+                    if let Some(again) = unheard.then(|| lease.request_again()).flatten() {
+                        goes_again(&addr, &source);
+                        let since = forward_start;
+                        let resume = Box::new(Resume {
+                            place,
+                            attempt: Some(attempt),
+                            lost: Some(Lost { key, since }),
+                        });
+                        // Its path and headers are the upstream's already.
+                        // (Who asks and the limits are looked up again: those
+                        // who wait for an answer need not hold them.)
+                        let mut rest = Box::pin(proxy::forward(
+                            again,
+                            conn,
+                            id.origin(),
+                            &mut slot,
+                            up,
+                            None,
+                            None,
+                            None,
+                            proxy::body_limits(snap, route.max_body),
+                            proxy::tunnel_idle(snap),
+                            Some(resume),
+                        ));
+                        match unless_gone(io, buf, rest.as_mut()).await {
+                            Some(answer) => break 'forward answer,
+                            None => return None,
+                        }
+                    }
                     let code = proxy::attempt_broken(up, &mut attempt, nothing_sent.get(), true);
-                    tracing::debug!(upstream = %up.id, target = %addr, error = %e, status = code.as_u16(), "upstream request failed");
+                    tracing::debug!(upstream = %up.id, target = %addr, error = %source, status = code.as_u16(), "upstream request failed");
                     (proxy::undelivered(code), Some(addr))
                 }
                 Err(()) => {
@@ -565,7 +604,8 @@ where
                     } else {
                         UpstreamError::Timeout
                     };
-                    let code = proxy::attempt_timed_out(up, &mut attempt, kind);
+                    // (Asked at once, it had all of either time.)
+                    let code = proxy::attempt_timed_out(up, &mut attempt, kind, true);
                     (proxy::undelivered(code), Some(addr))
                 }
             }
@@ -613,18 +653,9 @@ mod tests {
 
     fn conn(listener: &tokio::net::TcpListener) -> Arc<ConnInfo> {
         Arc::new(ConnInfo {
-            listener: "web".into(),
             peer: listener.local_addr().expect("addr"),
             tls: false,
-            sni: None,
-            client_cert: Default::default(),
-            trusted: None,
-            slot: None,
-            places: None,
-            requests: Arc::default(),
-            metrics: Arc::new(crate::metrics::Metrics::new()),
-            peer_header: OnceLock::new(),
-            timers: std::sync::Mutex::new(Vec::new()),
+            ..ConnInfo::for_tests()
         })
     }
 
@@ -769,18 +800,9 @@ mod tests {
         // the path's: it says nothing about the connection's routes.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let info = Arc::new(ConnInfo {
-            listener: "web".into(),
             peer: listener.local_addr().expect("addr"),
             tls: false,
-            sni: None,
-            client_cert: Default::default(),
-            trusted: None,
-            slot: None,
-            places: None,
-            requests: Arc::default(),
-            metrics: Arc::new(crate::metrics::Metrics::new()),
-            peer_header: OnceLock::new(),
-            timers: std::sync::Mutex::new(Vec::new()),
+            ..ConnInfo::for_tests()
         });
         let empty = Snapshot::empty();
         assert!(matches!(claim(&body, &info, &empty), Claimed::Shape));

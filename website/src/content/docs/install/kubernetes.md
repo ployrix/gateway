@@ -3,15 +3,11 @@ title: Kubernetes
 description: "Run the gateway as a Kubernetes Gateway API controller, route with Gateway and HTTPRoute objects, and understand what it is allowed to read."
 ---
 
-Kubernetes runs your containers on a cluster of servers. The Gateway API is its standard way to say "this host name goes to that service": you write `Gateway` and `HTTPRoute` objects, and a controller turns them into real routing. With the `kubernetes` build feature, Ployrix Gateway is such a controller. It watches the cluster, builds one gateway document from the objects, and writes the status back, so `kubectl` shows whether a route is accepted.
+Kubernetes runs your containers on a cluster of servers. The Gateway API is its standard way to say "this host name goes to that service": you write `Gateway` and `HTTPRoute` objects, and a controller turns them into real routing. Ployrix Gateway is such a controller; its image is `ghcr.io/ployrix/gateway:<version>-kubernetes`. It watches the cluster, builds one gateway document from the objects, and writes the status back, so `kubectl` shows whether a route is accepted.
 
-Use this page if your applications run on Kubernetes and you want this gateway as the entry point. At the end you have the controller installed and one site routed. You need `kubectl` access to a cluster and a built image that contains the feature. Words used here: [route](/start/concepts/#host-path-and-route), [upstream](/start/concepts/#upstream-and-target).
+If your applications have `Ingress` objects, the gateway serves those too: see [Kubernetes Ingress](/install/kubernetes-ingress/).
 
-## Build the image
-
-```bash
-GATEWAY_FEATURES=kubernetes scripts/build-image.sh <tag>
-```
+Use this page if your applications run on Kubernetes and you want this gateway as the entry point. At the end you have the controller installed and one site routed. You need `kubectl` access to a cluster. Words used here: [route](/start/concepts/#host-path-and-route), [upstream](/start/concepts/#upstream-and-target).
 
 ## Install
 
@@ -23,13 +19,13 @@ kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/downloa
 
 `TLSRoute` and `TCPRoute` from the experimental channel (`experimental-install.yaml` of the same release) are used when present; without them the controller logs that they are not served and goes on.
 
-The cluster must be able to pull your image: push it to a registry, or load it into the cluster (for a kind cluster, `kind load docker-image <tag>`). Edit the image in the manifest, then apply it:
+The manifest names the released image, `ghcr.io/ployrix/gateway:<version>-kubernetes`. Apply it:
 
 ```bash
 kubectl apply -f deploy/kubernetes/ployrix-gateway.yaml
 ```
 
-The manifest creates a namespace, a service account, RBAC, a `GatewayClass` named `ployrix`, a Deployment (2 replicas), a PodDisruptionBudget and a LoadBalancer Service. The GatewayClass uses the controller name `ployrix.dev/gateway`. The pods run:
+The manifest creates a namespace, a service account, RBAC, a `GatewayClass` and an `IngressClass` named `ployrix`, a ConfigMap for [Ingresses](/install/kubernetes-ingress/#who-may-do-what), a Deployment (2 replicas), a PodDisruptionBudget and a LoadBalancer Service. The GatewayClass uses the controller name `ployrix.dev/gateway`. The pods run:
 
 ```text
 --kubernetes-controller ployrix.dev/gateway --state-dir /var/lib/ployrix-gateway --admin 127.0.0.1:9901 --log-format json
@@ -70,12 +66,12 @@ Each Gateway listener port is opened in the pod. The Service in the manifest mus
 
 The ClusterRole grants:
 
-- `get`, `list` and `watch` on Gateway API objects, Services, Namespaces and EndpointSlices.
+- `get`, `list` and `watch` on Gateway API objects, Ingresses, IngressClasses, Services, Namespaces and EndpointSlices.
 - `get`, `list` and `watch` on ConfigMaps. It watches their names only and reads those a BackendTLSPolicy names as an authority.
-- `patch` on the status of Gateway API objects. Nothing else is written.
+- `patch` on the status of Gateway API objects and Ingresses, and `create` and `patch` on Events, which say what is wrong with an Ingress. In its own namespace it may also `patch` the ConfigMap `ployrix-gateway-ingress`. Nothing else is written.
 - `list` and `watch` on **Secrets of the whole cluster**.
 
-The last point matters. A Gateway in any namespace may name a TLS Secret, and RBAC cannot grant "only TLS Secrets" for a cluster-wide watch. The controller asks the API server for `kubernetes.io/tls` Secrets only and keeps only those named by its own Gateways. But the service account's token could list every Secret. Treat it like a cluster-admin credential for secrets:
+The last point matters. A Gateway or Ingress in any namespace may name a TLS Secret, and RBAC cannot grant "only TLS Secrets" for a cluster-wide watch. The controller asks the API server for `kubernetes.io/tls` Secrets only and keeps only those named by its own Gateways and Ingresses. But the service account's token could list every Secret. Treat it like a cluster-admin credential for secrets:
 
 - Keep the gateway in its own namespace, with no other workload.
 - Let nobody but cluster operators create pods or use `pods/exec` there.
@@ -135,7 +131,7 @@ Delete your Gateways and routes first if you want them gone, then the controller
 kubectl delete -f deploy/kubernetes/ployrix-gateway.yaml
 ```
 
-This removes the namespace, the Deployment, the Service, the RBAC and the GatewayClass. Gateways and routes you created stay in the cluster, with the last status the controller wrote (it is not cleared). The Gateway API CRDs stay too; deleting them (`kubectl delete -f <the standard-install.yaml you applied>`) deletes every Gateway and route with them.
+This removes the namespace, the Deployment, the Service, the RBAC, the GatewayClass and the IngressClass. Gateways, routes and Ingresses you created stay in the cluster, with the last status the controller wrote (it is not cleared). The Gateway API CRDs stay too; deleting them (`kubectl delete -f <the standard-install.yaml you applied>`) deletes every Gateway and route with them.
 
 ## Behavior to know
 

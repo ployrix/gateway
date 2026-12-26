@@ -18,11 +18,11 @@
 #   and none of the built programs; nothing is published by a job that does
 #   not come after `sign`; the `publish` job checks that install.sh carries
 #   the release key (scripts/stamp-install.sh --check) before the release is
-#   created, and publishes as the latest release only final versions
-#   (vX.Y.Z) and betas (vX.Y.Z-beta.N), which releases/latest/download/
-#   resolves to; every other tag (-rc., -alpha, -dev, anything) is a
-#   pre-release with --latest=false. The tag test is run here on sample
-#   tags, so a looser pattern fails the check.
+#   created, and lets scripts/release-kind.sh say whether it becomes the
+#   latest one, which releases/latest/download/ resolves to; the `image` job
+#   comes after `publish` and gives the image's moving tags (`latest`, X.Y)
+#   only where the same script says so. (What the script answers is checked
+#   by scripts/test-release-kind.sh.)
 #
 #   scripts/check-workflows.sh [repository root]
 set -Eeuo pipefail
@@ -75,8 +75,9 @@ r="$dir/release.yml"
 if [ -f "$r" ]; then
   for j in $(jobs_of "$r"); do
     [ "$j" = sign ] && continue
-    job "$r" "$j" | grep -vE '^[[:space:]]*#' | grep -qE 'secrets\.' && no "release.yml: job '$j' reads a secret; only 'sign' may"
-    job "$r" "$j" | grep -qE '^    environment:' && no "release.yml: job '$j' is bound to an environment; only 'sign' is"
+    body="$(job "$r" "$j" | grep -vE '^[[:space:]]*#' || true)"
+    grep -qE 'secrets\.' <<<"$body" && no "release.yml: job '$j' reads a secret; only 'sign' may"
+    grep -qE '^    environment:' <<<"$body" && no "release.yml: job '$j' is bound to an environment; only 'sign' is"
   done
   sign="$(job "$r" sign | grep -vE '^[[:space:]]*#' || true)"
   if [ -z "$sign" ]; then
@@ -107,35 +108,43 @@ if [ -f "$r" ]; then
   [ -n "$check_at" ] && [ -n "$create_at" ] && [ "$check_at" -lt "$create_at" ] \
     || no "release.yml: 'publish' does not check that install.sh carries the release key (scripts/stamp-install.sh --check) before the release is created"
   # releases/latest/download/ (install.sh, the update check) serves the
-  # latest release: only vX.Y.Z and vX.Y.Z-beta.N may become it. The
-  # publish step has one shape: `if [[ "$TAG" =~ <pattern> ]]; then
-  # kind=(--latest) else kind=(--prerelease --latest=false) fi`, and the
-  # pattern is tried on sample tags.
-  latest_if="$(grep -nE '^[[:space:]]+if \[\[ "\$TAG" =~ \^.*\$ \]\]; then[[:space:]]*$' <<<"$publish" || true)"
-  if [ "$(grep -c . <<<"$latest_if")" != 1 ]; then
-    no "release.yml: 'publish' must choose the release kind with one test: if [[ \"\$TAG\" =~ ^...\$ ]]; then"
-  else
-    at="${latest_if%%:*}"
-    shape="$(sed -n "$((at + 1)),$((at + 4))p" <<<"$publish" | sed -E 's/^[[:space:]]+//')"
-    [ "$shape" = $'kind=(--latest)\nelse\nkind=(--prerelease --latest=false)\nfi' ] \
-      || no "release.yml: 'publish' must pass kind=(--latest) when the tag matches and kind=(--prerelease --latest=false) otherwise"
-    [ "$(grep -cE 'kind=\(--latest\)' <<<"$publish")" = 1 ] \
-      || no "release.yml: 'publish' sets kind=(--latest) in more than one place"
-    pattern="${latest_if#*=~ }"; pattern="${pattern%% ]]*}"
-    for t in v0.1.0 v1.2.3 v10.0.20 v0.1.0-beta.1 v2.3.4-beta.12; do
-      [[ "$t" =~ $pattern ]] || no "release.yml: 'publish' does not publish $t as the latest release"
-    done
-    for t in v0.1.0-rc.1 v0.1.0-alpha v0.1.0-alpha.1 v0.1.0-dev v0.1.0-beta v0.1.0-beta.1.1 \
-      v0.1.0-beta.1-dev v0.1.0-beta.01 v0.1.0-betax.1 v0.1.0-nightly v0.1.0+build v01.1.0 v0.1 x0.1.0; do
-      [[ "$t" =~ $pattern ]] && no "release.yml: 'publish' would publish $t as the latest release; only vX.Y.Z and vX.Y.Z-beta.N may be"
-    done
-  fi
-  # Publishing jobs (a release, a package) come after `sign`.
+  # latest release, and `docker run` without a version the tag `latest`:
+  # scripts/release-kind.sh alone says what may become either.
+  published='published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '"'.[] | select(.draft | not) | .tag_name'"')"'
+  shape="$(grep -nE '^[[:space:]]+published=' <<<"$publish" | head -1 | cut -d: -f1 || true)"
+  shape="$([ -z "$shape" ] || sed -n "${shape},$((shape + 6))p" <<<"$publish" | sed -E 's/^[[:space:]]+//')"
+  [ "$shape" = "$published"$'\n''kind="$(scripts/release-kind.sh "$TAG" <<<"$published")"
+case "$kind" in
+latest) flags=(--latest) ;;
+older) flags=(--latest=false) ;;
+*) flags=(--prerelease --latest=false) ;;
+esac' ] || no "release.yml: 'publish' must let scripts/release-kind.sh choose between --latest and --latest=false"
+  [ "$(grep -cE -- '--latest([^=]|$)' <<<"$publish")" = 1 ] && [ "$(grep -cE '(flags|published|kind|TAG)\+?=' <<<"$publish")" = 5 ] \
+    && grep -qE '^[[:space:]]+--title "\$TAG" "\$\{flags\[@\]\}" release/\*$' <<<"$publish" \
+    || no "release.yml: 'publish' may make a release the latest in one place only, where the script says so"
+  image="$(job "$r" image | grep -vE '^[[:space:]]*#' || true)"
+  grep -qF "$published" <<<"$image" \
+    && grep -qE '^[[:space:]]+scripts/release-kind\.sh --image "\$TAG" <<<"\$published" >> "\$GITHUB_OUTPUT"$' <<<"$image" \
+    && [ "$(grep -cE 'GITHUB_OUTPUT' <<<"$image")" = 1 ] \
+    || no "release.yml: 'image' must let scripts/release-kind.sh --image choose the tags 'latest' and X.Y"
+  [ "$(grep -cE 'value=latest' <<<"$image")" = 1 ] \
+    && grep -qF 'type=raw,value=latest,enable=${{ steps.kind.outputs.latest }}' <<<"$image" \
+    && [ "$(grep -cE '^[[:space:]]+(flavor: )?latest=false$' <<<"$image")" = 2 ] \
+    && [ "$(grep -cE 'latest=' <<<"$image")" = 2 ] \
+    || no "release.yml: 'image' may give the tag 'latest' in one place only, when the script says so"
+  [ "$(grep -cF 'pattern={{major}}' <<<"$image")" \
+    = "$(grep -cF 'type=semver,pattern={{major}}.{{minor}},enable=${{ steps.kind.outputs.minor }}' <<<"$image")" ] \
+    || no "release.yml: 'image' may give the tag X.Y only when the script says so"
+  grep -qE '^    needs: \[build, publish\]$' <<<"$image" \
+    || no "release.yml: 'image' does not wait for 'publish', so it cannot know the latest release"
+  # Publishing jobs (a release, a package) come after `sign`, or after
+  # `publish`, for which this is checked too.
   for j in $(jobs_of "$r"); do
     body="$(job "$r" "$j" | grep -vE '^[[:space:]]*#' || true)"
     if grep -qE '^      (contents|packages): write' <<<"$body"; then
       needs="$(grep -E '^    needs:' <<<"$body" | head -1 || true)"
       [[ "$needs" =~ (\[|,|:)[[:space:]]*sign([[:space:]]*(\]|,)|[[:space:]]*$) ]] \
+        || { [ "$j" != publish ] && [[ "$needs" =~ (\[|,|:)[[:space:]]*publish([[:space:]]*(\]|,)|[[:space:]]*$) ]]; } \
         || no "release.yml: job '$j' can publish but does not wait for 'sign'"
     fi
   done

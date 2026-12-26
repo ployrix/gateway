@@ -572,8 +572,13 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// A regular file's text and the time it was written.
+/// A regular file's text and the time it was written. Storage that does not
+/// answer is not waited for longer than [`crate::waiting::PATIENCE`].
 fn read_bounded(path: &Path) -> Result<(String, u64), String> {
+    crate::waiting::within(path, read_bounded_here).map_err(|e| e.to_string())?
+}
+
+fn read_bounded_here(path: &Path) -> Result<(String, u64), String> {
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);

@@ -233,7 +233,7 @@ for r in $(seq 1 "$ROUNDS"); do
     ok=0
     for _ in $(seq 1 120); do
       if docker run --rm --label "$label" --network "$run" ployrix-gateway-bench:dev \
-           /loadgen gw:8000 bench.test / 1 1 0 2>/dev/null | grep -q '"errors":0'; then ok=1; break; fi
+           /loadgen gw:8000 bench.test / 1 1 0 2>/dev/null | grep '"errors":0' >/dev/null; then ok=1; break; fi
       sleep 0.5
     done
     if [ "$ok" != 1 ]; then

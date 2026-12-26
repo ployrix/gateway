@@ -5,6 +5,8 @@ description: Gateway'i kurulum programıyla, panelden ya da elle yükseltin ve b
 
 Bir güncelleme gateway'in programlarını daha yeni bir sürümle değiştirir. Sonunda yeni sürümü çalıştırırsınız ve eskisine nasıl döneceğinizi bilirsiniz. Güncelleme yapılandırmanıza ve sertifikalarınıza dokunmaz. Başlamadan önce, panel modunu kullanıyorsanız panelin verilerinin bir [yedeğini](/tr/manage/backup/) alın.
 
+0.1.0-beta.1'den mi geçiyorsunuz? Önce değişiklik listesindeki [Coming from beta.1](https://github.com/ployrix/gateway/blob/main/docs/CHANGELOG.md#coming-from-beta1) bölümünü okuyun (İngilizce). Güncellemeden önce ne yapacağınızı ve sonrasında nelere bakacağınızı anlatır, örneğin beta.1'in içe aktardığı sitelere.
+
 ## Kurulum programıyla
 
 1. Yeni sürüm klasörünü indirip doğrulayın; [Kurulum](/tr/install/#sürümü-doğrulama) sayfasındaki gibi.
@@ -17,7 +19,15 @@ chmod +x ployrix-gateway-installer-linux-$(uname -m)
 sudo ./ployrix-gateway-installer-linux-$(uname -m) upgrade
 ```
 
-Ne olur: `upgrade` önce klasörü doğrular. Sonra servisleri yeniden başlatır ve sağlıklarını kontrol eder. Ayağa kalkmazlarsa önceki programlar geri konur ve yeniden başlatılır. Kurulu olandan eski bir sürümü reddeder. Bilerek daha eski bir sürüm kurmak için `--allow-downgrade` ekleyin.
+Ne olur: `upgrade` önce klasörü doğrular ve kurulu olandan eski bir sürümü reddeder. Panel varsa onu durdurur ve veritabanını kopyalar. Sonra programları kurar, servisleri yeniden başlatır ve sağlıklarını kontrol eder.
+
+- Ayağa kalkarlarsa kopya durur; böylece [geri dönebilirsiniz](#önceki-sürüme-dönme).
+- Ayağa kalkmazlarsa önceki programlar ve panelin veritabanı geri konur ve yeniden başlatılır. Kontrol sırasında panelde değiştirilenler o zaman panelden gider, ama gateway kendisine uygulananı korur. Panelin sonraki değişikliği reddedilirse ("a second controller") onu yeniden uygulayın.
+- Yükseltme yarıda kesilirse (elektrik kesintisi, öldürülen bir süreç) aynı komutu yeniden çalıştırın ya da [geri dönün](#önceki-sürüme-dönme). O zamana kadar panel durmuş olabilir; `sudo systemctl start ployrix-gateway-admin` onu başlatır. `sudo ployrix-gateway-installer status` geride kalan kopyayı söyler.
+
+Ctrl-C ya da kapanan bir terminal, sunucuyu değiştirmeye başlamış bir yükseltmeyi durdurmaz.
+
+Yeni bir sürümün yeni ayarları olabileceği için servislerin systemd birimleri de yeniden yazılır. Gateway'in sizin değiştirdiğiniz birimi olduğu gibi kalır; çıktı onda eksik olan ayarları adlarıyla bildirir. Kendi ayarlarınızın yeri, yükseltmenin hiç dokunmadığı bir ek dosyadır (drop-in): `sudo systemctl edit ployrix-gateway`.
 
 3. Kontrol edin:
 
@@ -30,7 +40,9 @@ Tek satırlık kurulum komutu da aynısını yapar: gateway kurulu bir sunucuda 
 
 ## Panelden
 
-Bir sahip (owner), panelin System sayfasından bir güncelleme kurabilir. Panel imzayı, sürümü ve her özeti denetler. Değişikliği küçük bir root servisi yapar. Ele geçirilmiş bir panel yalnızca belirli türde eylemler isteyebilir ve sürüm anahtarının imzalamadığı hiçbir şeyi kuramaz.
+Bir sahip (owner), panelin System sayfasından bir güncelleme kurabilir. Panel imzayı, sürümü ve her özeti denetler. Değişikliği küçük bir root servisi yapar. Ele geçirilmiş bir panel yalnızca belirli türde eylemler isteyebilir ve sürüm anahtarının imzalamadığı hiçbir şeyi kuramaz. Panel güncelleme için durur ve kendiliğinden yeniden başlar; güncelleme yarıda kesilse de.
+
+İşi kurulu olan sürüm yapar ve 0.1.0-beta.1 panelin veritabanının kopyasını saklamaz: onun panelinde başlattığınız bir güncellemeden ancak bir yedekle geri dönebilirsiniz. beta.1'den yukarıdaki gibi komut satırında güncelleyin. Güncellemeyi panelde başlattıysanız sonrasında bir kez `sudo ployrix-gateway-installer repair` çalıştırın: servisleri yeni sürümün yazdığı biçimde yazar ve beta.1 panelin sertifika dosyasında bir özel anahtar bıraktıysa onu oradan çıkarır.
 
 ```bash
 sudo ployrix-gateway-installer update-source        # göster
@@ -71,9 +83,33 @@ Yeniden başlatma, dinleyen soketleri yeni sürecin başlaması için gereken s�
 
 ## Geri alma
 
+### Önceki sürüme dönme
+
+Eski bir panel daha yeni bir veritabanını açmaz; bu yüzden bir yükseltme, panelin veritabanını önceki sürümün bıraktığı hâliyle saklar. Kopya `admin.db` kadar büyüktür ve onun yanında, `/var/lib/ployrix-gateway-admin` içinde durur. Sonraki yükseltme onun yerine yenisini koyar.
+
+Önceki sürümün numarasını verin:
+
+```bash
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version X.Y.Z --allow-downgrade
+```
+
+O sürümün doğruladığınız bir klasörü zaten varsa kurulu olan kurulum programını çalıştırın: `sudo ployrix-gateway-installer upgrade --bundle <klasör> --allow-downgrade`.
+
+Yükseltmeden beri panelde değiştirilenleri kaybedersiniz: hesaplar, parolalar, ikinci doğrulama adımları, API belirteçleri, ayarlar ve geçmiş. Herkes yeniden oturum açar. O zamandan beri sildiğiniz bir hesap ya da API belirteci yeniden geçerli olur, eski bir parola da: onları bir kez daha silin ya da değiştirin. Siteleriniz olduğu gibi kalır, çünkü gateway yapılandırmasını korur. Eski gateway o yapılandırmayı okuyamazsa her şey geri konur ve yeni sürüm kalır.
+
+Yeni veritabanı da saklanır. Onunla yeniden ileri gitmek için bunu yeni sürümün klasöründe çalıştırın:
+
+```bash
+sudo ./ployrix-gateway-installer-linux-$(uname -m) upgrade --allow-downgrade
+```
+
+`sudo ployrix-gateway-installer status` saklanan veritabanını söyler. Saklanan yoksa geri dönme, hiçbir şey durdurulmadan reddedilir. Bunun yerine bir yedekle nasıl başlanacağını [Going back without a kept database](https://github.com/ployrix/gateway/blob/main/docs/admin/INSTALLER.md#going-back-without-a-kept-database) anlatır (İngilizce). Kurulum programı o zaman yeni sürümün veritabanını saklamaz: onu kendiniz taşımış olursunuz ve aynı bölüm nasıl geri koyacağınızı anlatır. Headless kipte veritabanı yoktur: eski sürümün kurulum programını kendi klasöründe `--allow-downgrade` ile çalıştırın.
+
+### Başka bir şey ters gittiyse
+
 | Ne ters gitti | Ne yapılır |
 |---|---|
-| Yeni sürüm çalışmıyor | Önceki programı geri koyup yeniden başlatın: `install -m 0755 /usr/local/bin/ployrix-gateway.previous /usr/local/bin/ployrix-gateway`, sonra `systemctl restart ployrix-gateway`. Eski bir program yalnızca daha yeni bir programın bildiği alanları reddeder: dosyayı önce eski programla denetleyin ve o alanları kaldırın. Kurulum programıyla, sağlık kontrolü başarısız olursa `upgrade` önceki programları zaten geri koyar. |
+| Yeni sürüm çalışmıyor ve onu elle kurdunuz | Önceki programı geri koyup yeniden başlatın: `install -m 0755 /usr/local/bin/ployrix-gateway.previous /usr/local/bin/ployrix-gateway`, sonra `systemctl restart ployrix-gateway`. Eski bir program yalnızca daha yeni bir programın bildiği alanları reddeder: dosyayı önce eski programla denetleyin ve o alanları kaldırın. |
 | Bir yapılandırma değişikliği bir siteyi bozdu | Panelde History kullanın. CLI ile: `ployrix-gateway config history`, sonra `ployrix-gateway config rollback <version> --yes`. Terminal arayüzünde: History ekranı, `R` tuşu ya da son değişikliği geri almak için `Z`. |
 | Panelin verileri bozuldu | Bir yedeği geri yükleyin. Bkz. [Yedekleme ve geri yükleme](/tr/manage/backup/). |
 | Kurulum bozuldu | `sudo ployrix-gateway-installer repair` (headless kipte sürüm klasöründeki kurulum programı) |

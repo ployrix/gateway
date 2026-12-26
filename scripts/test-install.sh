@@ -24,6 +24,8 @@
 # architecture, another system, a missing openssl or curl (wget alone
 # downloads nothing), no systemd, no terminal. A download ends at its size
 # limit whatever the server sends; text of unsigned files is not shown raw.
+# repair, uninstall and status go to the release that is installed, however
+# old it is, and a repair to no other.
 # Then: scripts/verify-release.sh holds no rule of its own and passes its
 # own tests (scripts/test-verify-release.sh) under the same shell.
 #
@@ -410,6 +412,39 @@ EOF
   grep -qF -- "--allow-downgrade" "$w/err" || fail "the refusal of a downgrade does not name --allow-downgrade"
   accepted "an older release with --allow-downgrade" "Would run: ployrix-gateway-installer-linux-$M upgrade --bundle" "$I" --from "$r" --allow-downgrade --dry-run
   grep -q -- "--allow-downgrade\$" "$w/out" || fail "--allow-downgrade is not given to the installer: $(cat "$w/out")"
+  # The installed installer has the panel's database of before; a link or
+  # something that is no program in its place is not run.
+  kept=/usr/local/bin/ployrix-gateway-installer
+  cat > "$kept" <<'PROGRAM'
+#!/bin/sh
+echo "installed one: $*"
+PROGRAM
+  accepted "an older release, with something in the installer's place that is no program" "Would run: ployrix-gateway-installer-linux-$M upgrade --bundle" "$I" --from "$r" --allow-downgrade --dry-run
+  chmod 755 "$kept"
+  accepted "an older release, by the installed installer" "Would run: $kept upgrade --bundle" "$I" --from "$r" --allow-downgrade --dry-run
+  # Nobody else may be able to write what runs as root.
+  chmod 775 "$kept"
+  refused "an installed installer its group can write" "$kept, which puts the panel's database of before back, can be written by other accounts" "$I" --from "$r" --allow-downgrade --dry-run
+  chmod 755 "$kept"; chown 1234 "$kept"
+  refused "an installed installer of another account" "belongs to another account (uid 1234)" "$I" --from "$r" --allow-downgrade --dry-run
+  chown 0 "$kept"; chmod g+w /usr/local/bin
+  refused "an installed installer in a directory others can write" "/usr/local/bin, which it is in, can be written by other accounts" "$I" --from "$r" --allow-downgrade --dry-run
+  chmod g-w /usr/local/bin
+  # Looked at, and run, is what the way with its links leads to.
+  mkdir -p /srv/u; mv /usr/local/bin /srv/u/bin; ln -s /srv/u/bin /usr/local/bin; chown 1234 /srv/u
+  refused "an installed installer behind a link, in a directory of another account" "/srv/u, which it is in, belongs to another account (uid 1234)" "$I" --from "$r" --allow-downgrade --dry-run
+  chown 0 /srv/u; mkdir -p /run/systemd/system
+  accepted "an older release, by the installed installer behind a link" "installed one: upgrade --bundle" "$I" --from "$r" --allow-downgrade
+  rmdir /run/systemd/system
+  case "$(ls -ld /srv/u/bin/ployrix-gateway-installer)" in -rwxr-xr-x*) ;; *) fail "the installed installer's permissions were changed" ;; esac
+  rm /usr/local/bin; mv /srv/u/bin /usr/local/bin; rmdir /srv/u
+  accepted "an older release, by the installed installer: its command" "Would run: ployrix-gateway-installer-linux-$M status" "$I" --from "$r" --allow-downgrade --dry-run status
+  record 1.2.2
+  accepted "a newer release, by its own installer" "Would run: ployrix-gateway-installer-linux-$M upgrade --bundle" "$I" --from "$r" --allow-downgrade --dry-run
+  record 2.0.0
+  mv "$kept" "$w/elsewhere"; ln -s "$w/elsewhere" "$kept"
+  accepted "an older release, with a link in the installer's place" "Would run: ployrix-gateway-installer-linux-$M upgrade --bundle" "$I" --from "$r" --allow-downgrade --dry-run
+  rm -f "$kept" "$w/elsewhere"
   record 1.2.3
   accepted "the installed release again (upgrade)" "Would run: ployrix-gateway-installer-linux-$M upgrade --bundle" "$I" --from "$r" --dry-run
   grep -qF "is installed on this server (release 1.2.3): upgrading" "$w/out" || fail "a second run does not say that it upgrades"
@@ -461,7 +496,7 @@ EOF
   nothing_ran "an unsigned dry run"; clean "an unsigned dry run"; pass
   refused "--allow-unsigned on a script with a key" "always verifies" "$I" --from "$r" --allow-unsigned check
   refused "--bundle" "--bundle is set by this script" "$I" --from "$r" check --bundle /x
-  refused "a command that is not an installation" "is not done by this script" "$I" --from "$r" uninstall --purge
+  refused "a command this script does not pass on" "is not done by this script" "$I" --from "$r" update-source --off
   refused "an unknown option" "unknown option --frm" "$I" --frm "$r"
 
   # Cut off: every byte of the last line, and places before it. Nothing is
@@ -609,7 +644,7 @@ LS
   # shellcheck disable=SC2016
   printf '#!/bin/sh\ncase "${1:-}" in -m) echo arm64 ;; *) echo Darwin ;; esac\n' > "$p/uname"
   refused_with_path "another system" "is installed on Linux; this is Darwin" "$p" "$I" --from "$r" check
-  # No systemd in this container: everything but `check` and a dry run stops.
+  # No systemd in this container: everything but `check`, `status` and a dry run stops.
   [ ! -d /run/systemd/system ] || fail "this container runs systemd; the suite expects none"
   refused "an install without systemd" "systemd is not running" "$I" --from "$r" install --answers /a.json
   # With systemd (its directory, for this one check) and no terminal, the
@@ -621,6 +656,60 @@ LS
     fail "without a terminal the unattended form is not shown: $(cat "$w/err")"
   fi
   nothing_ran "no terminal"; clean "no terminal"; pass
+  # What is installed is repaired, shown and removed by the installer of its
+  # own release, fetched and verified like any other: headless mode keeps no
+  # installer on the server, and an uninstall removes the one that was kept.
+  # The curl here answers for the project's releases: 1.2.3 is the latest.
+  p="$(path_without releases curl)"
+  cat > "$p/curl" <<STANDIN
+#!/bin/sh
+for u in "\$@"; do :; done
+case "\$u" in
+  https://github.com/ployrix/gateway/releases/latest/download/*) exec cat "$r/\${u##*/}" ;;
+  https://github.com/ployrix/gateway/releases/download/v1.2.3/*) exec cat "$r/\${u##*/}" ;;
+  https://github.com/ployrix/gateway/releases/download/v0.9.0/*) exec cat "$w/old/\${u##*/}" ;;
+esac
+exit 22
+STANDIN
+  chmod 755 "$p/curl"
+  # handed_on <what> <release that must do it> <arguments the installer gets> [arguments]
+  handed_on() {
+    ho_what="$1" ho_release="$2" ho_args="$3"
+    shift 3
+    with_path "$p" "$I" "$@"
+    [ "$st" = 0 ] || fail "$ho_what was refused: $(cat "$w/err")"
+    grep -qxF "Running the installer of release $ho_release" "$w/out" || fail "$ho_what: not by release $ho_release: $(cat "$w/out")"
+    case "$(sed -n '2p' "$ran")" in "$ho_args --bundle $w/tmp/ployrix-gateway-install."*"/release") ;; *) fail "$ho_what: the installer was run as: $(cat "$ran")" ;; esac
+    clean "$ho_what"
+    pass
+  }
+  mkdir -p /etc/ployrix-gateway /run/systemd/system
+  record 0.9.0
+  handed_on "status" 0.9.0 "status" status
+  handed_on "repair" 0.9.0 "repair" repair
+  handed_on "uninstall" 0.9.0 "uninstall" uninstall
+  # An upgrade goes to the latest, as before.
+  handed_on "a run without a command" 1.2.3 "upgrade"
+  # After a plain uninstall there is no record of a release: the latest
+  # reads what was left.
+  rm -f /etc/ployrix-gateway/install.json
+  handed_on "uninstall --purge after an uninstall" 1.2.3 "uninstall --purge" uninstall --purge
+  # Another release may show and remove what is installed when it is newer,
+  # and never repairs it: it would write the services of its own programs.
+  record 1.2.2
+  handed_on "status by a newer release" 1.2.3 "status" --version 1.2.3 status
+  handed_on "uninstall by a newer release" 1.2.3 "uninstall" --version 1.2.3 uninstall
+  refused_with_path "repair by another release" "repair is done by the release that is installed (1.2.2), and the source holds 1.2.3" "$p" "$I" --from "$r" repair
+  record 2.0.0
+  refused_with_path "uninstall by an older release" "release 1.2.3 is older than the installed 2.0.0" "$p" "$I" --from "$r" uninstall
+  # The release is still verified first.
+  record 1.2.3
+  refused_with_path "uninstall with a changed program" "SHA-256" "$p" "$I" --from "$w/a" uninstall
+  rmdir /run/systemd/system
+  # status changes nothing and asks for no systemd; the others do.
+  handed_on "status without systemd" 1.2.3 "status" status
+  refused_with_path "uninstall without systemd" "systemd is not running" "$p" "$I" uninstall
+  rm -rf /etc/ployrix-gateway
   if [ "$(id -u)" = 0 ] && setpriv --reuid 65534 --regid 65534 --clear-groups true 2>/dev/null; then
     rm -f "$ran"; st=0
     chmod -R a+rX "$w"; chmod 1777 "$w/tmp"

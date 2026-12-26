@@ -305,6 +305,67 @@ async fn unavailable_parts_block_edits_until_the_operator_removes_them() {
     assert!(out.contains("applied"), "{out}");
 }
 
+/// The module's switch is not everybody's to change. Who may not remove it
+/// still sees the parts, and a dry run ends as the removal does.
+#[actix_web::test]
+async fn a_dry_run_is_refused_where_the_removal_is() {
+    if ModuleId::AiGateway.built() {
+        return;
+    }
+    let env = start().await;
+    let (mut o, _, _) = owner(&env).await;
+    o.me().await;
+    let dir = tmpdir("cli-unavailable-refused");
+    let operator = super::cli_e2e::token(&mut o, &dir, "operator", &["read", "config_write"]).await;
+    let scopes = ["read", "config_write", "settings"];
+    let full = super::cli_e2e::token(&mut o, &dir, "full", &scopes).await;
+    let id = upgraded(&env, None).await;
+    let command =
+        |more: &[&'static str]| -> Vec<&str> { [&["config", "remove-unavailable"], more].concat() };
+    let why = "changing `modules` (capability switches) needs the Settings permission";
+    for (more, code) in [
+        (&["--yes"][..], 6),
+        (&["--dry-run"][..], 6),
+        (&["--dry-run", "--yes"][..], 6),
+        (&[][..], 0),
+    ] {
+        let (got, out) = cli(&env, &operator, &command(more)).await;
+        assert_eq!(got, Some(code), "{more:?}: {out}");
+        assert!(out.contains(why), "{more:?}: {out}");
+        assert!(!out.contains("add --yes"), "{more:?}: {out}");
+        for part in PARTS {
+            assert!(out.contains(part), "{more:?}: {part}: {out}");
+        }
+    }
+    let (code, out) = cli(&env, &operator, &command(&["--dry-run", "--json"])).await;
+    let v: Value = serde_json::from_str(&out).expect(&out);
+    assert_eq!(
+        (code, &v["exit"], &v["ok"]),
+        (Some(6), &json!(6), &json!(false))
+    );
+    let (code, out) = cli(&env, &operator, &command(&["--json"])).await;
+    let v: Value = serde_json::from_str(&out).expect(&out);
+    assert_eq!((code, &v["applied"]), (Some(0), &json!(false)), "{v}");
+    assert_eq!(v["refused"], why, "{v}");
+    assert_eq!(v["removed"].as_array().map(Vec::len), Some(3), "{v}");
+
+    // One that may remove them is told what only the removal finds out.
+    let (code, out) = cli(&env, &full, &command(&["--dry-run"])).await;
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("only the real apply finds out"), "{out}");
+    let (code, out) = cli(&env, &full, &command(&["--dry-run", "--json"])).await;
+    let v: Value = serde_json::from_str(&out).expect(&out);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["permissions_checked"], true, "{v}");
+    assert_eq!(v["not_checked"], json!(["gateway_activation"]), "{v}");
+    assert_eq!(v["warnings"], json!([]), "{v}");
+    assert_eq!(v.get("refused"), None, "{v}");
+    assert_eq!(
+        env.state.store.current_version().await.expect("v"),
+        Some(id)
+    );
+}
+
 /// A document the gateway refuses is recorded before it is sent, so it is
 /// in the history: marked as refused with the reason, never as applied,
 /// and never the current version.

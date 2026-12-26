@@ -53,6 +53,7 @@ jobs:
       - run: docker compose -f deploy/docker/compose.yaml config --quiet
       - run: scripts/test-check-workflows.sh
       - run: scripts/test-check-release-ref.sh
+      - run: scripts/test-release-kind.sh
       - run: scripts/test-verify-release.sh
       # The one-line installer (scripts/install.sh) under dash and busybox
       # ash, in two containers; verify-release.sh under the same shells.
@@ -102,6 +103,13 @@ jobs:
       - name: Test (all features)
         if: matrix.features == 'all'
         run: cargo test --workspace --all-features --locked
+      # Only root can give files to another account: this test does nothing
+      # in the runs above.
+      - name: Test (as root)
+        if: matrix.features == 'all'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        run: cargo test --workspace --all-features --locked --lib the_owner_stays_when_root_copies
 
   panel:
     runs-on: ubuntu-24.04

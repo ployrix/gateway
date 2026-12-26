@@ -47,6 +47,8 @@ struct Origin {
     queries: Mutex<Vec<String>>,
     /// An upstream request carried `Accept-Encoding`.
     saw_encoding: AtomicBool,
+    /// The lists of codings the pages that go by them were asked with.
+    asked_codings: Mutex<Vec<String>>,
     /// Answer like a logged-in WordPress: the page echoes the request's
     /// cookies, is `no-store` and asks for the private tier.
     private_mode: AtomicBool,
@@ -357,6 +359,25 @@ async fn answer(
                 .header("vary", "Accept-Language")
                 .body(Full::new(Bytes::from(format!("{lang} v{n}"))))
                 .expect("resp"));
+        }
+        // Compresses by itself, as the client's list allows.
+        "/coded" | "/coded-short" => {
+            let sent = req.headers().get("accept-encoding");
+            let list = sent.map_or("", |v| v.to_str().unwrap_or(""));
+            let has = |name: &str| list.split(',').any(|c| c.trim() == name);
+            o.asked_codings.lock().expect("lock").push(list.to_owned());
+            let age = if path == "/coded" { 60 } else { 1 };
+            b = b
+                .header(
+                    "cache-control",
+                    format!("max-age={age}, stale-while-revalidate=60"),
+                )
+                .header("vary", "accept-encoding")
+                .header("x-ployrix-cache-tags", "coded");
+            let codings = ["zstd", "br", "gzip", "deflate"];
+            if let Some(c) = codings.into_iter().find(|c| has(c)) {
+                b = b.header("content-encoding", c);
+            }
         }
         "/aliased" => {
             b = b
@@ -1095,6 +1116,165 @@ async fn the_disk_tier_answers_after_a_restart() {
     assert_eq!(get(&c, "/tagged", &[]).await.2, "MISS");
     assert_eq!(o.hits("/tagged"), 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An application that compresses by itself, behind a cache.
+#[cfg(feature = "compression")]
+mod coded_by_the_application {
+    use super::*;
+
+    const CHROME: &str = "gzip, deflate, br, zstd";
+    const SAFARI: &str = "gzip, deflate, br";
+
+    /// The coding a client got, and whether from the cache.
+    async fn coded(c: &HttpClient, path: &str, accept: &str) -> (String, String) {
+        let sent = [("accept-encoding", accept)];
+        let sent = if accept.is_empty() { &[][..] } else { &sent };
+        let (code, _, h) = c.send_bytes("h.test", path, sent).await;
+        assert_eq!(code, StatusCode::OK);
+        let of = |name| h.get(name).map_or("", |v| v.to_str().expect("text"));
+        let coding = of("content-encoding").to_owned();
+        let taken = coding.is_empty() || accept.split(',').any(|c| c.trim() == coding);
+        assert!(taken, "{accept:?} was sent {coding}");
+        (coding, of("x-cache").to_owned())
+    }
+
+    fn got(coding: &str, from: &str) -> (String, String) {
+        (coding.to_owned(), from.to_owned())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nobody_gets_a_coding_they_do_not_take() {
+        let (addr, o) = origin().await;
+        let (_gw, c) = start(addr, json!({})).await;
+        for (accept, first) in [(CHROME, "zstd"), (SAFARI, "br"), ("gzip", "gzip"), ("", "")] {
+            assert_eq!(coded(&c, "/coded", accept).await, got(first, "MISS"));
+        }
+        assert_eq!(o.hits("/coded"), 4);
+        // Others with the same choice share what is there.
+        for (accept, first) in [
+            ("br, zstd, gzip", "zstd"),
+            ("br,gzip;q=0.5", "br"),
+            ("gzip, compress", "gzip"),
+            ("identity", ""),
+        ] {
+            assert_eq!(coded(&c, "/coded", accept).await, got(first, "HIT"));
+        }
+        assert_eq!(o.hits("/coded"), 4);
+        // One that takes something else, then one that does not.
+        assert_eq!(coded(&c, "/coded", "deflate").await, got("", "HIT"));
+        gw_purge(&_gw);
+        assert_eq!(coded(&c, "/coded", "deflate").await, got("deflate", "MISS"));
+        assert_eq!(coded(&c, "/coded", "").await.0, "");
+        assert_eq!(coded(&c, "/coded", "").await.0, "");
+    }
+
+    /// One list after another, in between the visits of everybody else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_with_many_lists_pushes_nobody_out() {
+        let (addr, o) = origin().await;
+        let (_gw, c) = start(addr, json!({})).await;
+        let mut missed = 0;
+        for _ in 0..20 {
+            for (accept, coding) in [(CHROME, "zstd"), (SAFARI, "br"), ("gzip", "gzip"), ("", "")] {
+                let (got, from) = coded(&c, "/coded", accept).await;
+                assert_eq!(got, coding);
+                missed += usize::from(from != "HIT");
+            }
+            for accept in ["br", "zstd", "br, zstd", "gzip, zstd", "deflate", "x, gzip"] {
+                coded(&c, "/coded", accept).await;
+            }
+        }
+        assert!(missed <= 4, "{missed} of 80");
+        assert!(o.hits("/coded") <= 8, "{}", o.hits("/coded"));
+    }
+
+    fn gw_purge(gw: &Gateway) {
+        gw.purge_cache("t", &filter(None, None, &[], &["coded"]));
+    }
+
+    /// The gateway fetches the next one with the choice of those who will
+    /// get it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refresh_asks_for_the_same_codings() {
+        let (addr, o) = origin().await;
+        let (_gw, c) = start(addr, json!({})).await;
+        for (accept, coding) in [(SAFARI, "br"), ("gzip", "gzip"), ("", "")] {
+            assert_eq!(coded(&c, "/coded-short", accept).await, got(coding, "MISS"));
+        }
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        // (One refresh of a page at a time.)
+        for (n, (accept, coding)) in [(SAFARI, "br"), ("gzip", "gzip"), ("", "")]
+            .into_iter()
+            .enumerate()
+        {
+            let from = coded(&c, "/coded-short", accept).await;
+            assert_eq!(from, got(coding, "STALE"));
+            let done = || o.hits("/coded-short") == 4 + n;
+            assert!(eventually(Duration::from_secs(5), done).await, "{accept}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let from = coded(&c, "/coded-short", accept).await;
+            assert_eq!(from, got(coding, "HIT"));
+        }
+        let asked = o.asked_codings.lock().expect("lock").clone();
+        assert_eq!(asked[..3], asked[3..]);
+    }
+
+    /// The gateway fetches purged pages without a visitor: with the codings
+    /// of those who had them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_page_fetched_after_a_purge_is_for_those_who_had_it() {
+        let (addr, o) = origin().await;
+        let (_gw, c) = start(addr, json!({"soft_purge": true})).await;
+        for (accept, coding) in [(SAFARI, "br"), ("gzip", "gzip")] {
+            assert_eq!(coded(&c, "/coded", accept).await, got(coding, "MISS"));
+        }
+        let purge = [("x-purge", "coded")];
+        c.send_bytes("h.test", "/nostore", &purge).await;
+        assert!(eventually(Duration::from_secs(5), || o.hits("/coded") > 2).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for (accept, coding) in [(SAFARI, "br"), ("gzip", "gzip"), ("", ""), (CHROME, "zstd")] {
+            assert_eq!(coded(&c, "/coded", accept).await.0, coding);
+        }
+    }
+
+    /// What an earlier process left on the disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_disk_tier_goes_by_the_client_too() {
+        let (addr, o) = origin().await;
+        let dir = std::env::temp_dir().join(format!("ployrix-gw-coded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut doc = cfg(addr, json!({}));
+        doc["cache"]["disk"] = json!({"path": dir, "max_bytes": 16 * 1024 * 1024});
+        let started = async |doc: &serde_json::Value| {
+            let gw = Gateway::new(None);
+            gw.apply(config(doc.clone())).await.expect("apply");
+            let c = HttpClient::new(gw.listener_addr("web").await.expect("addr"));
+            (gw, c)
+        };
+        let on_disk = async |gw: &Gateway| {
+            for _ in 0..250 {
+                let cache = gw.status().await.cache.expect("cache");
+                if cache.disk_bytes.unwrap_or(0) > 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("nothing on the disk");
+        };
+        let (gw, c) = started(&doc).await;
+        assert_eq!(coded(&c, "/coded", "deflate").await, got("deflate", "MISS"));
+        on_disk(&gw).await;
+        gw.drain(Duration::from_secs(1)).await;
+
+        // Another process: the same list, and one that only looks the same.
+        let (gw, c) = started(&doc).await;
+        on_disk(&gw).await;
+        assert_eq!(coded(&c, "/coded", "").await, got("", "MISS"));
+        assert_eq!(o.hits("/coded"), 2);
+        gw.drain(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

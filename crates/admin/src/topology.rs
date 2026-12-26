@@ -56,6 +56,8 @@ struct Upstream {
     /// Each target with its state ([`target_health`]); `None` when the
     /// gateway did not report it.
     targets: Vec<(String, Option<&'static str>)>,
+    /// The upstream that takes the traffic while no target of this one may.
+    fallback: Option<String>,
 }
 
 impl Upstream {
@@ -113,6 +115,38 @@ pub fn health_counts<'a>(states: impl Iterator<Item = Option<&'a str>>) -> Strin
     }
 }
 
+/// Where the `redirect` of a route sends every request, and with which
+/// status. One that looks for something in the path is only for the paths
+/// that have it: the route's action answers the others.
+pub fn away(route: &Value) -> Option<(&str, u64)> {
+    let middlewares = &route["middlewares"];
+    let redirect = &middlewares["redirect"];
+    let to = redirect["to"].as_str()?;
+    if redirect["path"]["type"] == "replace_regex" {
+        return None;
+    }
+    if arr(&middlewares["disabled"]).any(|name| name == "redirect") {
+        return None;
+    }
+    let usual = if redirect["permanent"] == true {
+        301
+    } else {
+        302
+    };
+    Some((to, redirect["status"].as_u64().unwrap_or(usual)))
+}
+
+/// The paths a route answers: what they begin with, and what more they have
+/// to be.
+pub fn shown_path(route: &Value) -> String {
+    let prefix = sanitize(route["path_prefix"].as_str().unwrap_or("/"));
+    match route["path_regex"].as_str() {
+        Some(x) => format!("{prefix} ~ {}", sanitize(x)),
+        None if route["path_exact"] == true => format!("{prefix} (exact)"),
+        None => prefix,
+    }
+}
+
 /// The middlewares a route sets, by name; switched-off ones marked.
 fn middlewares(r: &Value) -> Vec<String> {
     let off: HashSet<&str> = arr(&r["middlewares"]["disabled"])
@@ -142,8 +176,15 @@ fn middlewares(r: &Value) -> Vec<String> {
         .collect()
 }
 
-fn upstream_lines(out: &mut Vec<Line>, depth: usize, id: &str, u: Option<&Upstream>, live: bool) {
-    let Some(u) = u else {
+fn upstream_lines(
+    out: &mut Vec<Line>,
+    depth: usize,
+    id: &str,
+    all: &BTreeMap<String, Upstream>,
+    live: bool,
+) {
+    let states = |u: &Upstream| format!("  {}", health_counts(u.targets.iter().map(|t| t.1)));
+    let Some(u) = all.get(id) else {
         out.push(Line {
             depth,
             text: format!("upstream {} (not in the configuration)", sanitize(id)),
@@ -158,7 +199,7 @@ fn upstream_lines(out: &mut Vec<Line>, depth: usize, id: &str, u: Option<&Upstre
         let h = u.count("healthy");
         let bad = u.count("unhealthy") + u.count("failing");
         (
-            format!("  {}", health_counts(u.targets.iter().map(|t| t.1))),
+            states(u),
             if n > 0 && h == n {
                 Tone::Ok
             } else if bad == 0 {
@@ -198,6 +239,18 @@ fn upstream_lines(out: &mut Vec<Line>, depth: usize, id: &str, u: Option<&Upstre
                 }
             ),
             tone,
+        });
+    }
+    if let Some(spare) = &u.fallback {
+        let count = all.get(spare).filter(|_| live).map(states);
+        out.push(Line {
+            depth: depth + 1,
+            text: format!(
+                "if all are down: upstream {}{}",
+                sanitize(spare),
+                count.unwrap_or_default()
+            ),
+            tone: Tone::Muted,
         });
     }
 }
@@ -252,7 +305,8 @@ pub fn lines(v: &Value) -> Vec<Line> {
             .filter_map(|t| t["address"].as_str())
             .map(|a| (a.to_owned(), h.and_then(|h| h.get(a).copied())))
             .collect();
-        upstreams.insert(id.to_owned(), Upstream { targets });
+        let fallback = u["fallback"].as_str().map(str::to_owned);
+        upstreams.insert(id.to_owned(), Upstream { targets, fallback });
     }
     let cert_names: Vec<&str> = arr(&doc["certificates"])
         .chain(arr(&doc["acme"]["certificates"]))
@@ -292,7 +346,10 @@ pub fn lines(v: &Value) -> Vec<Line> {
         let tcp: Vec<&Value> = arr(&doc["tcp_routes"])
             .filter(|t| arr(&t["listeners"]).any(|x| x.as_str() == Some(name)))
             .collect();
-        if hosts.is_empty() && tcp.is_empty() {
+        let udp = arr(&doc["udp_routes"])
+            .filter(|t| arr(&t["listeners"]).any(|x| x.as_str() == Some(name)));
+        let udp: Vec<&Value> = udp.collect();
+        if hosts.is_empty() && tcp.is_empty() && udp.is_empty() {
             out.push(Line {
                 depth: 1,
                 text: "no routes on this listener".into(),
@@ -346,35 +403,34 @@ pub fn lines(v: &Value) -> Vec<Line> {
                 }
                 let a = &r["action"];
                 let kind = text(&a["type"]);
+                let away = away(r);
                 out.push(Line {
                     depth: 2,
                     text: format!(
-                        "{}{}{}  → {}  (route {})",
-                        sanitize(&path(r)),
-                        match r["path_regex"].as_str() {
-                            Some(x) => format!(" ~ {}", sanitize(x)),
-                            None if r["path_exact"] == true => " (exact)".to_owned(),
-                            None => String::new(),
-                        },
+                        "{}{}  → {}  (route {})",
+                        shown_path(r),
                         if needs.is_empty() {
                             String::new()
                         } else {
                             format!("  {}", needs.join(" · "))
                         },
-                        match kind.as_str() {
-                            "forward" => "forward".to_owned(),
-                            "static" | "php" => format!("{kind} {}", text(&a["root"])),
-                            "respond" | "redirect_https" => match a["status"].as_u64() {
+                        match (away, kind.as_str()) {
+                            (Some((to, status)), _) => {
+                                format!("redirect {status} {}/…", sanitize(to))
+                            }
+                            (None, "forward") => "forward".to_owned(),
+                            (None, "static" | "php") => format!("{kind} {}", text(&a["root"])),
+                            (None, "respond" | "redirect_https") => match a["status"].as_u64() {
                                 Some(s) => format!("{kind} {s}"),
                                 None => kind.clone(),
                             },
-                            "redirect" => format!(
+                            (None, "redirect") => format!(
                                 "redirect {} {}",
                                 a["status"].as_u64().unwrap_or(302),
                                 text(&a["to"])
                             ),
-                            "" => "?".into(),
-                            _ => kind.clone(),
+                            (None, "") => "?".into(),
+                            (None, _) => kind.clone(),
                         },
                         text(&r["id"])
                     ),
@@ -397,7 +453,9 @@ pub fn lines(v: &Value) -> Vec<Line> {
                     && let Some(id) = a["upstream"].as_str()
                 {
                     used.insert(id.to_owned());
-                    upstream_lines(&mut out, 3, id, upstreams.get(id), live);
+                    if away.is_none() {
+                        upstream_lines(&mut out, 3, id, &upstreams, live);
+                    }
                 }
                 if let Some(a) = r["middlewares"]["forward_auth"]["upstream"].as_str() {
                     used.insert(a.to_owned());
@@ -423,24 +481,47 @@ pub fn lines(v: &Value) -> Vec<Line> {
         }
         for t in tcp {
             let sni: Vec<String> = arr(&t["sni"]).map(text).collect();
+            let ends = t["tls"].is_object();
+            let mut names = arr(&t["sni"]).filter_map(Value::as_str);
+            let bare = ends && names.any(|h| !cert_names.iter().any(|n| covers(n, h)));
             out.push(Line {
                 depth: 1,
                 text: format!(
-                    "TLS name {}  (TCP route {})",
+                    "TLS name {}  (TCP route {}{}){}",
                     if sni.is_empty() {
                         "catch-all".to_owned()
                     } else {
                         sni.join(", ")
                     },
-                    text(&t["id"])
+                    text(&t["id"]),
+                    if ends { ", TLS ends here" } else { "" },
+                    if bare {
+                        "  ! no certificate names it"
+                    } else {
+                        ""
+                    }
                 ),
-                tone: Tone::Plain,
+                tone: if bare { Tone::Warn } else { Tone::Plain },
             });
             let id = t["upstream"].as_str().unwrap_or_default();
             used.insert(id.to_owned());
-            upstream_lines(&mut out, 2, id, upstreams.get(id), live);
+            upstream_lines(&mut out, 2, id, &upstreams, live);
+        }
+        for r in udp {
+            out.push(Line {
+                depth: 1,
+                text: format!("every datagram  (UDP route {})", text(&r["id"])),
+                tone: Tone::Plain,
+            });
+            let id = r["upstream"].as_str().unwrap_or_default();
+            used.insert(id.to_owned());
+            upstream_lines(&mut out, 2, id, &upstreams, live);
         }
     }
+    // What stands in for one that is used is used as well.
+    let spares = used.iter().filter_map(|id| upstreams.get(id));
+    let spares: Vec<String> = spares.filter_map(|u| u.fallback.clone()).collect();
+    used.extend(spares);
     let unused: Vec<&String> = upstreams.keys().filter(|k| !used.contains(*k)).collect();
     if !unused.is_empty() {
         out.push(Line {
@@ -449,7 +530,7 @@ pub fn lines(v: &Value) -> Vec<Line> {
             tone: Tone::Plain,
         });
         for id in unused {
-            upstream_lines(&mut out, 1, id, upstreams.get(id), live);
+            upstream_lines(&mut out, 1, id, &upstreams, live);
         }
     }
     out
@@ -541,6 +622,34 @@ mod tests {
         assert!(all[unused + 1].contains("upstream old  1 not reported"));
     }
 
+    /// It takes the traffic while the other one is down.
+    #[test]
+    fn a_fallback_is_in_use() {
+        let mut v = answer(json!({"upstreams": [
+            {"id": "app", "targets": [{"address": "10.0.0.1:80", "healthy": false}]},
+            {"id": "spare", "targets": [{"address": "10.0.0.3:80", "healthy": true}]}]}));
+        v["config"]["document"]["upstreams"] = json!([
+            {"id": "app", "fallback": "spare", "targets": [{"address": "10.0.0.1:80"}]},
+            {"id": "spare", "targets": [{"address": "10.0.0.3:80"}]},
+            {"id": "old", "fallback": "older", "targets": [{"address": "10.0.0.8:80"}]},
+            {"id": "older", "targets": [{"address": "10.0.0.9:80"}]}]);
+        let all: Vec<String> = lines(&v).iter().map(indented).collect();
+        let text = all.join("\n");
+        let (tree, unused) = text.split_once("upstreams no route uses").unwrap();
+        assert!(!unused.contains("spare"), "{text}");
+        // What stands in for one that nothing uses is not used either.
+        assert!(
+            unused.contains("upstream old  ") && unused.contains("upstream older  "),
+            "{text}"
+        );
+        assert!(
+            tree.contains(
+                "✕ 10.0.0.1:80  unhealthy\n      └ if all are down: upstream spare  1 healthy"
+            ),
+            "{text}"
+        );
+    }
+
     #[test]
     fn targets_without_a_health_check_are_unchecked_not_healthy() {
         let l = lines(&answer(json!({"upstreams": [{"id": "app", "targets": [
@@ -579,6 +688,44 @@ mod tests {
             none.iter()
                 .any(|x| x.tone == Tone::Bad && x.text.contains("forbidden"))
         );
+    }
+
+    /// The routes of a name that leads to another, as the domain wizard
+    /// makes them: nothing reaches the upstream behind such a redirect.
+    #[test]
+    fn a_route_that_only_redirects_says_where_to() {
+        let mut v = answer(json!({}));
+        let doc = &mut v["config"]["document"];
+        doc["routes"] = json!([
+            {"id": "alias", "hosts": ["www.example.com"], "listeners": ["web"],
+             "middlewares": {"redirect": {"to": "https://example.com", "permanent": true, "status": 308}},
+             "action": {"type": "forward", "upstream": "app"}}]);
+        let text = |v: &Value| lines(v).iter().map(indented).collect::<Vec<_>>().join("\n");
+        let all = text(&v);
+        assert!(
+            all.contains("/  → redirect 308 https://example.com/…  (route alias)"),
+            "{all}"
+        );
+        assert!(!all.contains("upstream app"), "{all}");
+        // Turned off, the action answers.
+        let route = &mut v["config"]["document"]["routes"][0];
+        route["middlewares"]["disabled"] = json!(["redirect"]);
+        assert_eq!(away(route), None);
+        let all = text(&v);
+        assert!(all.contains("forward  (route alias)"), "{all}");
+        assert!(all.contains("upstream app"), "{all}");
+        for (redirect, status) in [
+            (json!({"to": "https://a.test"}), 302),
+            (json!({"to": "https://a.test", "permanent": true}), 301),
+            (json!({"to": "https://a.test", "status": 307}), 307),
+        ] {
+            let route = json!({"middlewares": {"redirect": redirect}});
+            assert_eq!(away(&route), Some(("https://a.test", status)));
+        }
+        // One for some paths alone leaves the others to the action.
+        let some = json!({"middlewares": {"redirect": {"to": "https://a.test",
+            "path": {"type": "replace_regex", "regex": "^/old/", "with": "/new/"}}}});
+        assert_eq!(away(&some), None);
     }
 
     #[test]

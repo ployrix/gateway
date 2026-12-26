@@ -76,13 +76,13 @@ content-type: text/html; charset=utf-8
 | Headers per map | At most 32. |
 | Names | HTTP header-name characters, 1 to 64, unique ignoring case. |
 | Values | At most 1,024 characters of space, tab or printable ASCII. |
-| Cannot be set or removed | `host` in responses (and removed or added in requests), `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`, `x-forwarded-prefix`. |
+| Cannot be set or removed | `host` in responses (and removed or added in requests), `x-forwarded-prefix` in responses, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`. |
 
 If you set a reserved name, `--check-config` refuses the document and names the path. Response headers apply to the backend's answers, not to the gateway's own refusals (`403`, `401`, `429`).
 
 ## Compression
 
-`"compress": true` compresses text-like responses with Brotli, Zstandard (builds with the `zstd` feature) or gzip, preferring them in that order at equal weight. The visitor must ask for it (`Accept-Encoding`). Very small bodies are not worth compressing and may be left as they are.
+`"compress": true` compresses text-like responses with Zstandard, Brotli or gzip. The visitor must ask for it (`Accept-Encoding`). Where the visitor takes several equally, an answer that is compressed as it passes gets Zstandard, the quickest; a file or page that the gateway keeps in its compressed form gets Brotli, the smallest. Under heavy load the gateway compresses more lightly by itself, so that answers do not wait. Very small bodies are not worth compressing and may be left as they are.
 
 It is off by default, because compression can leak a secret: a page that reflects visitor input next to a secret lets an attacker guess the secret from the compressed size (an attack called BREACH). Turn it on for static content and pages without secrets. On a route that also has `cache`, the cache stores one uncompressed copy and compresses it once per coding.
 

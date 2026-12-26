@@ -116,15 +116,87 @@ fn a_port_in_use_fails_a_live_check() {
     assert!(checks::blocking(&list));
 }
 
+/// Who has the port is what the operator has to know first.
+#[test]
+fn the_program_that_has_a_port_is_named() {
+    let r = root("holder");
+    let Ok(held) = std::net::TcpListener::bind(("0.0.0.0", 0)) else {
+        eprintln!("cannot bind a test port; skipped");
+        return;
+    };
+    let port = held.local_addr().expect("addr").port();
+    let detail = |said: &'static str| {
+        let fake = Fake {
+            ok: vec![("ss ", said)],
+            ..Fake::default()
+        };
+        let list = checks::ports(&host(&r, &fake, true), &[(port, "HTTP")]);
+        let asked = format!("ss -Hltnp sport = :{port}");
+        assert!(fake.calls.lock().expect("calls").contains(&asked));
+        find(&list, &format!("Port {port} (HTTP)")).detail.clone()
+    };
+    assert_eq!(
+        detail(
+            "LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"nginx\",pid=812,fd=6),(\"nginx\",pid=811,fd=6))\n"
+        ),
+        "in use by nginx (process 812)"
+    );
+    // A program chooses its own name: none reaches the terminal as it is.
+    assert_eq!(
+        detail("LISTEN 0 1 *:80 *:* users:((\"a\u{1b}[31mb\",pid=7,fd=3))\n"),
+        "in use by a[31mb (process 7)"
+    );
+    // Without root the names are left out, and older systems lack `ss`.
+    for said in ["LISTEN 0 511 0.0.0.0:80 0.0.0.0:*\n", ""] {
+        assert_eq!(detail(said), "in use by another program");
+    }
+}
+
+/// A kept configuration may listen on UDP too, and that is another port.
+#[test]
+fn a_port_for_datagrams_is_looked_at_as_one() {
+    let r = root("udp");
+    let Ok(held) = std::net::UdpSocket::bind(("0.0.0.0", 0)) else {
+        eprintln!("cannot bind a test port; skipped");
+        return;
+    };
+    let at = held.local_addr().expect("addr");
+    let dns = checks::Place {
+        at,
+        udp: true,
+        what: "UDP",
+    };
+    let fake = Fake::default();
+    let name = format!("Port {} (UDP)", at.port());
+    let list = checks::places(&host(&r, &fake, true), &[dns]);
+    assert_eq!(find(&list, &name).level, Level::Fail, "{list:?}");
+    let asked = format!("ss -Hlunp sport = :{}", at.port());
+    assert!(fake.calls.lock().expect("calls").contains(&asked));
+    drop(held);
+    // A program that another test starts has a copy of the socket until it
+    // runs, so the port is free a moment later.
+    let mut list = Vec::new();
+    for _ in 0..500 {
+        list = checks::places(&host(&r, &fake, true), &[dns]);
+        if find(&list, &name).level == Level::Ok {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(find(&list, &name).level, Level::Ok, "{list:?}");
+}
+
 #[test]
 fn the_firewall_is_described_never_changed() {
     let r = root("fw");
     let ports = [80, 443];
     // Nothing active.
     let fake = Fake::default();
-    let list = checks::firewall(&host(&r, &fake, false), &ports);
+    let list = checks::firewall(&host(&r, &fake, false), &ports, &[]);
     assert_eq!(list.len(), 1);
     assert_eq!(find(&list, "Firewall").level, Level::Ok);
+    // No port to open, nothing to say.
+    assert!(checks::firewall(&host(&r, &fake, false), &[], &[]).is_empty());
 
     // ufw and firewalld: the commands to run are shown.
     let fake = Fake {
@@ -135,7 +207,7 @@ fn the_firewall_is_described_never_changed() {
         ],
         ..Fake::default()
     };
-    let list = checks::firewall(&host(&r, &fake, false), &ports);
+    let list = checks::firewall(&host(&r, &fake, false), &ports, &[]);
     let ufw = find(&list, "ufw");
     assert_eq!(ufw.level, Level::Warn);
     assert!(
@@ -152,6 +224,19 @@ fn the_firewall_is_described_never_changed() {
         !list.iter().any(|c| c.name == "nftables"),
         "nftables is named only when nothing else is"
     );
+    // A kept configuration can have HTTP/3 too.
+    let list = checks::firewall(&host(&r, &fake, false), &ports, &[443]);
+    let ufw = find(&list, "ufw");
+    assert!(
+        ufw.detail.contains("TCP 80,443 and UDP 443")
+            && ufw
+                .detail
+                .contains("ufw allow 80,443/tcp; ufw allow 443/udp"),
+        "{}",
+        ufw.detail
+    );
+    let fwd = find(&list, "firewalld");
+    assert!(fwd.detail.contains("--add-port=443/udp"), "{}", fwd.detail);
 
     // An inactive ufw and loaded nftables rules.
     let fake = Fake {
@@ -161,7 +246,7 @@ fn the_firewall_is_described_never_changed() {
         ],
         ..Fake::default()
     };
-    let list = checks::firewall(&host(&r, &fake, false), &ports);
+    let list = checks::firewall(&host(&r, &fake, false), &ports, &[]);
     assert_eq!(list.len(), 1);
     assert_eq!(find(&list, "nftables").level, Level::Warn);
     assert!(!checks::blocking(&list));
@@ -232,4 +317,49 @@ fn a_missing_ca_bundle_is_a_warning_when_acme_is_on() {
             .detail
             .contains("ca-certificates.crt")
     );
+}
+
+/// A check that names a taken port says that an answers file can name
+/// others: with that file it is about those.
+#[test]
+fn a_check_with_an_answers_file_is_about_the_ports_it_names() {
+    let r = root("answers");
+    let answers = r.0.join("answers.json");
+    let given =
+        br#"{"mode": "headless", "hostname": "gw1", "http_port": 8080, "https_port": 8443}"#;
+    std::fs::write(&answers, given).expect("answers");
+    let check = |more: &[&std::ffi::OsStr]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_ployrix-gateway-installer"))
+            .args(["check".as_ref(), "--root".as_ref(), r.0.as_os_str()])
+            .args(more)
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
+        let ports = said.lines().filter(|l| l.contains("] Port ")).count();
+        (ports, said.into_owned())
+    };
+    let (ports, said) = check(&[]);
+    assert!(ports == 3 && said.contains("Port 80 (HTTP)"), "{said}");
+    let (ports, said) = check(&["--answers".as_ref(), answers.as_os_str()]);
+    assert!(
+        ports == 2 && said.contains("Port 8080 (HTTP)") && said.contains("Port 8443 (HTTPS)"),
+        "{said}"
+    );
+    // Answers that the installation refuses are none that pass, and a
+    // mistyped key is named.
+    let given = br#"{"mode": "headless", "hostname": "gw1", "http_port": 8080,
+        "https_port": 8080, "htp_port": false, "site_uploads": false, "_note": "x"}"#;
+    std::fs::write(&answers, given).expect("answers");
+    let (_, said) = check(&["--answers".as_ref(), answers.as_os_str()]);
+    let wrong = |l: &str| l.starts_with("[FAIL] Answers") && l.ends_with("port 8080 is used twice");
+    assert!(said.lines().any(wrong), "{said}");
+    assert!(said.contains("there is no key \"htp_port\""), "{said}");
+    assert!(
+        !said.contains("_note") && !said.contains("site_uploads"),
+        "{said}"
+    );
+    // A file that cannot be read as answers is no reason to check others.
+    std::fs::write(&answers, b"{").expect("answers");
+    let (ports, said) = check(&["--answers".as_ref(), answers.as_os_str()]);
+    assert!(ports == 0 && said.contains("answers.json: "), "{said}");
 }

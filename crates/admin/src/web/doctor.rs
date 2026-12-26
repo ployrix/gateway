@@ -9,6 +9,7 @@ use ployrix_gateway_config::GatewayConfig;
 use ployrix_gateway_doctor::{self as doctor, Inputs, host, net, probe};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::Path;
 
 pub fn routes(cfg: &mut web::ServiceConfig) {
     cfg.service(
@@ -50,14 +51,13 @@ async fn run(st: Shared, a: Actor, body: web::Json<Scan>) -> ApiResult<HttpRespo
     {
         return Err(ApiError::bad("Choose a domain served by this gateway."));
     }
+    let mut folders = vec![("panel state".into(), st.store.dir().to_owned())];
+    folders.extend(crate::doctor::access_log_dir(Path::new("/")));
     let inputs = Inputs {
         live: Some(live),
         live_document: Some(bytes),
         domains: body.domain.iter().cloned().collect(),
-        host: Some(host::HostFacts::collect(&[(
-            "panel state".into(),
-            st.store.dir().to_owned(),
-        )])),
+        host: Some(host::HostFacts::collect(&folders)),
         ..Inputs::default()
     };
     let admin_api = st.gateway.addr().to_string();

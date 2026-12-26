@@ -1,11 +1,17 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Field from '../../components/Field.svelte';
   import Modal from '../../components/Modal.svelte';
-  import { api, errorMessage, type MigratePlan, type MigrateSource } from '../../lib/api';
+  import { api, type MigratePlan, type MigrateSource } from '../../lib/api';
   import { toast } from '../../lib/dialogs.svelte';
   import { opSign } from '../../lib/domains';
   import type { ConfigDraft } from '../../lib/draft.svelte';
+  import { chosenText } from '../../lib/files';
+  import { isObject } from '../../lib/gwconfig';
   import { MAX_TEXT, migrateProblem, SOURCES, splitReport } from '../../lib/migrate';
+  import { Preview } from '../../lib/preview.svelte';
+  import { session } from '../../lib/session.svelte';
+  import AgreeToTerms from './AgreeToTerms.svelte';
 
   // "Import from another proxy": the server reads the configuration (never executes or follows
   // it), plans upstreams and routes, and reports what it did not convert. Applied as one version.
@@ -14,91 +20,74 @@
   let source = $state<MigrateSource>('nginx');
   let text = $state('');
   let tenant = $state('');
-  let plan = $state.raw<MigratePlan | null>(null);
-  let problem = $state('');
-  let busy = $state(false);
+  let agreed = $state(false);
+  const preview = new Preview<MigratePlan>(onDestroy);
+  const plan = $derived(preview.plan);
 
   const hint = $derived(SOURCES.find((s) => s.value === source)?.hint ?? '');
   const report = $derived(plan ? splitReport(plan.report.not_converted) : null);
-
-  function changed() {
-    plan = null;
-    problem = '';
-  }
+  /** Sites with HTTPS need certificates, which nobody has set up yet. */
+  const first = $derived(draft.saved !== null && !isObject(draft.saved.acme));
+  // Only owners may set them up, or import what is on this machine (the server checks both).
+  const owner = $derived(session.me?.user.role === 'owner');
 
   async function choose(e: Event & { currentTarget: HTMLInputElement }) {
-    const file = e.currentTarget.files?.[0];
-    e.currentTarget.value = '';
-    if (!file) return;
-    changed();
-    if (file.size > MAX_TEXT) {
-      problem = `${file.name} is larger than 256 KiB.`;
-      return;
-    }
-    text = await file.text();
+    const chosen = await chosenText(e.currentTarget, MAX_TEXT);
+    if (chosen === null) return;
+    preview.changed();
+    if (typeof chosen === 'string') void preview.ask(chosen);
+    else text = chosen.text;
   }
 
-  async function preview(e: SubmitEvent) {
+  function ask(e: SubmitEvent) {
     e.preventDefault();
-    changed();
-    const p = migrateProblem(text);
-    if (p) {
-      problem = p;
-      return;
-    }
-    busy = true;
-    try {
-      plan = await api.migratePlan({ source, text, ...(tenant.trim() ? { tenant: tenant.trim() } : {}) });
-      if (!plan.valid) problem = plan.error ?? 'The result is not a valid configuration.';
-    } catch (err) {
-      problem = errorMessage(err);
-    } finally {
-      busy = false;
-    }
+    const r = { source, text, ...(tenant.trim() ? { tenant: tenant.trim() } : {}), ...(first && agreed ? { acme: { agree_to_terms: true, email: '', staging: false } } : {}) };
+    void preview.ask(migrateProblem(text) ?? (() => api.migratePlan(r)));
   }
 
-  async function apply() {
-    if (!plan?.valid || busy) return;
-    busy = true;
-    try {
-      const label = SOURCES.find((s) => s.value === source)?.label ?? source;
-      const r = await api.apply(plan.document as never, plan.version, `import from ${label}`);
-      await draft.load();
-      open = false;
-      toast(`Imported ${plan.report.routes} route(s) as version ${r.version}. Roll back from Versions if needed.`);
-    } catch (err) {
-      problem = errorMessage(err);
-      plan = null;
-    } finally {
-      busy = false;
-    }
+  function apply() {
+    const label = SOURCES.find((s) => s.value === source)?.label ?? source;
+    const routes = plan?.report.routes ?? 0;
+    void preview.apply(`import from ${label}`, draft, (version) => {
+      if (!preview.left) open = false;
+      toast(`Imported ${routes} route(s) as version ${version}. If needed, go back under History and rollback.`);
+    });
   }
 </script>
 
-<Modal bind:open size="lg" dirty={!!text.trim()} title="Import from another proxy" description="Reads an NGINX, Traefik or Caddy configuration and plans the same upstreams and routes. Nothing changes until you apply; routes you made are never changed.">
+<Modal bind:open size="lg" dirty={preview.touched} dismissable={!preview.applying} title="Import from another proxy" description="Reads an NGINX, Traefik or Caddy configuration and plans the same upstreams and routes. Nothing changes until you apply; routes you made are never changed.">
   {#if draft.dirty}
     <p class="text-sm text-warn" role="alert">The configuration has unapplied edits. Apply or discard them first: an import is applied to the running version.</p>
   {:else}
-    <form class="flex flex-col gap-3.5" onsubmit={preview} novalidate>
+    <form class="flex flex-col gap-3.5" onsubmit={ask} oninput={() => preview.changed()} novalidate>
       <div class="grid gap-3.5 sm:grid-cols-[12rem_1fr]">
         <Field id="mg-src" label="From">
-          <select id="mg-src" class="input" bind:value={source} onchange={changed}>
+          <select id="mg-src" class="input" bind:value={source}>
             {#each SOURCES as s (s.value)}<option value={s.value}>{s.label}</option>{/each}
           </select>
         </Field>
         <Field id="mg-tenant" label="Tenant (optional)" hint="Owner of the imported upstreams and routes; empty: the first upstream's.">
-          <input id="mg-tenant" class="input mono" bind:value={tenant} oninput={changed} autocomplete="off" spellcheck="false" autocapitalize="off" />
+          <input id="mg-tenant" class="input mono" bind:value={tenant} autocomplete="off" spellcheck="false" autocapitalize="off" />
         </Field>
       </div>
       <Field id="mg-text" label="Configuration" {hint}>
-        <textarea id="mg-text" class="input mono h-56 text-xs" bind:value={text} oninput={changed} spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+        <textarea id="mg-text" class="input mono h-56 text-xs" bind:value={text} spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
       </Field>
       <label class="text-sm">
         <span class="text-muted">or read a file:</span>
         <input type="file" class="ml-2 text-sm" accept=".conf,.json,.txt,text/plain,application/json" onchange={choose} />
       </label>
-      {#if problem}<p class="text-sm text-bad" role="alert">{problem}</p>{/if}
-      {#if plan?.valid && report}
+      {#if !owner}
+        <p class="text-sm text-muted">Only an owner can import sites that run on the gateway's own machine, or whose files are outside /srv and /var/www.</p>
+        {#if first}<p class="text-sm text-muted">Automatic certificates are off, and only an owner can turn them on. Until then only plain HTTP is imported, except for names that have a certificate.</p>{/if}
+      {:else if first}
+        <div class="flex flex-col gap-1">
+          <AgreeToTerms bind:agreed />
+          <p class="pl-6 text-xs text-muted">Sites with HTTPS need this: without it only plain HTTP is imported.</p>
+        </div>
+      {/if}
+      {#if preview.problem}<p class="text-sm text-bad" role="alert">{preview.problem}</p>{/if}
+      {#if plan && report}
         <div class="flex flex-col gap-2 rounded-[10px] border border-line bg-sunken p-3 text-sm" aria-label="Import plan">
           <p><strong>{plan.report.routes}</strong> route(s) and <strong>{plan.report.upstreams}</strong> upstream(s) converted.</p>
           <ul class="list-disc pl-5">{#each plan.notes as n, i (i)}<li class="mono text-xs">{n}</li>{/each}</ul>
@@ -128,9 +117,9 @@
         </div>
       {/if}
       <div class="flex justify-end gap-2">
-        <button type="button" class="btn" onclick={() => (open = false)}>Cancel</button>
-        <button type="submit" class="btn" disabled={busy}>Preview</button>
-        <button type="button" class="btn btn-primary" disabled={busy || !plan?.valid} onclick={apply}>Apply</button>
+        <button type="button" class="btn" disabled={preview.applying} onclick={() => (open = false)}>Cancel</button>
+        <button type="submit" class="btn" aria-disabled={preview.busy}>Preview</button>
+        <button type="button" class="btn btn-primary" aria-disabled={!preview.ready} onclick={apply}>Apply</button>
       </div>
     </form>
   {/if}

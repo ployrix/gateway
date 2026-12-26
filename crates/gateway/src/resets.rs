@@ -30,6 +30,9 @@ pub(crate) struct Resets {
     /// that was worked out.
     recent: Mutex<Option<(f64, Instant)>>,
     limit: tokio::sync::Notify,
+    /// Requests without an answer now, and the most there were.
+    open: AtomicU32,
+    most_open: AtomicU32,
 }
 
 /// A request without an answer so far.
@@ -45,6 +48,8 @@ impl Resets {
         if self.asked.fetch_add(1, Ordering::Relaxed) >= WINDOW {
             self.start_anew();
         }
+        let open = self.open.fetch_add(1, Ordering::Relaxed) + 1;
+        self.most_open.fetch_max(open, Ordering::Relaxed);
         Unanswered {
             of: self.clone(),
             since: Instant::now(),
@@ -55,6 +60,11 @@ impl Resets {
     /// Resolves when the client has taken back too many, each time anew.
     pub(crate) async fn too_many(&self) {
         self.limit.notified().await;
+    }
+
+    /// The most requests that waited for their answers together.
+    pub(crate) fn most_at_once(&self) -> usize {
+        self.most_open.load(Ordering::Relaxed) as usize
     }
 
     fn start_anew(&self) {
@@ -91,6 +101,7 @@ impl Unanswered {
 
 impl Drop for Unanswered {
     fn drop(&mut self) {
+        self.of.open.fetch_sub(1, Ordering::Relaxed);
         let now = Instant::now();
         if !self.answered && now.saturating_duration_since(self.since) < AT_ONCE {
             self.of.took_back(now);
@@ -130,6 +141,19 @@ mod tests {
         // A map being dragged for hours.
         assert!(!after(100 * WINDOW, 4, 120));
         assert!(!after(100 * WINDOW, 0, 100_000));
+    }
+
+    #[test]
+    fn requests_at_once_are_counted() {
+        let resets = Arc::new(Resets::default());
+        resets.asked().answered();
+        resets.asked().answered();
+        assert_eq!(resets.most_at_once(), 1);
+        let (a, b) = (resets.asked(), resets.asked());
+        drop(a);
+        b.answered();
+        resets.asked().answered();
+        assert_eq!(resets.most_at_once(), 2);
     }
 
     /// Requests that are answered in between buy nothing.

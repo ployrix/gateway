@@ -16,6 +16,8 @@ Bir sürüm, bir dosya klasörü ve bu dosyaların imzalı tek bir listesidir:
 - `SHA256SUMS`,
 - `install.sh`, sürüm açık anahtarı içine yazılmış tek satırlık kurulum programı. Manifest onu da listeler.
 
+İş akışı bu kaynaklardan yapılan iki kapsayıcı imajı da yayınlar: `ghcr.io/ployrix/gateway:<sürüm>` ve Kubernetes denetleyicisini içeren `<sürüm>-kubernetes`. Her birinde ne olduğunu `scripts/features.sh` söyler.
+
 Manifest her programı SHA-256 özetiyle listeler. Onun imzası tek güven köküdür. `SHA256SUMS` kolaylık içindir.
 
 ## Sürüm nasıl yapılır
@@ -29,7 +31,7 @@ scripts/release.sh --assemble-only
 scripts/release.sh --sign-only
 ```
 
-Yalnızca son sürümler (`vX.Y.Z`) ve betalar (`vX.Y.Z-beta.N`) en son GitHub sürümü olarak yayımlanır. Diğer her etiket (`-rc.N`, `-alpha`, `-dev`, başka herhangi bir ek) `--latest=false` ile ön sürüm olarak yayımlanır; `scripts/check-workflows.sh` bunu denetler. Tek satırlık kurulum programı (`releases/latest/download/install.sh`) ve kurulu gateway'lerin güncelleme denetimi `releases/latest/` adresini okur; GitHub bu adresi asla bir ön sürüme yöneltmez. Sürümler SemVer'in sıraladığı gibi karşılaştırılır; böylece `0.1.0-beta.1` üzerindeki bir gateway'e `0.1.0-beta.2`, daha sonra da `0.1.0` önerilir.
+En yeni kararlı sürüm (`vX.Y.Z`), hiç kararlı sürüm yokken de en yeni beta (`vX.Y.Z-beta.N`) en son GitHub sürümü olarak yayımlanır. Daha eski bir kararlı sürüm (eski bir sürüm hattına düzeltme) onun yerini almaz. Diğer her etiket (bir kararlı sürüm çıktıktan sonraki betalar, `-rc.N`, `-alpha`, `-dev`, başka herhangi bir ek) `--latest=false` ile ön sürüm olarak yayımlanır. Buna ve imajın `latest` ile `X.Y` etiketlerinin hangi sürümü göstereceğine `scripts/release-kind.sh` karar verir. Tek satırlık kurulum programı (`releases/latest/download/install.sh`) ve kurulu gateway'lerin güncelleme denetimi `releases/latest/` adresini okur; GitHub bu adresi asla bir ön sürüme yöneltmez. Sürümler SemVer'in sıraladığı gibi karşılaştırılır; böylece `0.1.0-beta.1` üzerindeki bir gateway'e `0.1.0-beta.2`, daha sonra da `0.1.0` önerilir.
 
 Seçenekler için `scripts/release.sh --help` çalıştırın. Tekrarlanabilir bir test için imzalama zamanını sabitlemek üzere `SOURCE_DATE_EPOCH` ayarlayın.
 

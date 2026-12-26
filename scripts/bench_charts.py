@@ -58,7 +58,8 @@ def medians(path):
         med = lambda f: statistics.median(f(r) for r in rs)
         out[key] = {
             "rps": med(lambda r: r["result"]["ok_rps"]),
-            "cpu": med(lambda r: r["cpu_user_us_per_req"]),
+            "cpu": med(lambda r: r["cpu_us_per_req"]),
+            "user": med(lambda r: r["cpu_user_us_per_req"]),
             "mem": med(lambda r: r["mem_peak_mib"]),
             "p99": Decimal(med(lambda r: r["result"]["p99_us"])) / 1000,
             "errors": sum(r["result"]["errors"] for r in rs),
@@ -66,7 +67,7 @@ def medians(path):
     return out
 
 
-FIELDS = (("rps", 0), ("cpu", 1), ("mem", 1), ("p99", 1))
+FIELDS = (("rps", 0), ("cpu", 1), ("user", 1), ("mem", 1), ("p99", 1))
 
 
 def rounded(v, decimals, mode=None):
@@ -79,7 +80,8 @@ def rounded(v, decimals, mode=None):
 
 
 def table_cell(m, mode=None):
-    s = " / ".join(f"{rounded(m[k], d, mode):,}" for k, d in FIELDS)
+    rps, cpu, user, mem, p99 = (f"{rounded(m[k], d, mode):,}" for k, d in FIELDS)
+    s = f"{rps} / {cpu} ({user}) / {mem} / {p99}"
     if m["errors"]:
         s += f" ({m['errors']:,} errors)"
     return s
@@ -224,13 +226,13 @@ def main():
     data = medians(sys.argv[1])
     rows, ties = cross_check(data, sys.argv[2])
     # What the README must not hide: from 512 connections up the gateway
-    # and NGINX are level, and the gateway spends more CPU per request.
-    cpu_more = [data[("minimal", "gateway", c)]["cpu"] / data[("minimal", "nginx", c)]["cpu"] - 1
-                for c in (512, 1024, 2048, 4096)]
+    # and NGINX are level, also in what a request costs.
+    apart = max(abs(data[("minimal", "gateway", c)]["cpu"] / data[("minimal", "nginx", c)]["cpu"] - 1)
+                for c in (512, 1024, 2048, 4096))
     level = ("From 512 connections up, the gateway and NGINX are equal within the "
              "spread between rounds (about ±6 %).")
-    cpu_note = (f"From 512 connections up, the gateway uses {min(cpu_more):.0%}–{max(cpu_more):.0%} "
-                "more user CPU per request than NGINX.")
+    cpu_note = (f"From 512 connections up, what a request costs the gateway is within {apart:.0%} "
+                "of what it costs NGINX.")
     mem_more = [(c, data[("minimal", "gateway", c)]["mem"], data[("minimal", "nginx", c)]["mem"])
                 for c in CONNS
                 if data[("minimal", "gateway", c)]["mem"] > data[("minimal", "nginx", c)]["mem"]]
@@ -241,8 +243,8 @@ def main():
     charts = [
         ("rps", "rps", "Successful requests per second (higher is better)",
          "Requests that failed are not counted.", 0, False, level),
-        ("cpu", "cpu", "User CPU per request (lower is better)",
-         "Microseconds of user CPU time per successful request.", 1, False, cpu_note),
+        ("cpu", "cpu", "CPU time per request (lower is better)",
+         "Microseconds per successful request, in the program and in the kernel.", 1, False, cpu_note),
         ("memory", "mem", "Peak memory (lower is better)",
          "MiB, the proxy's highest resident memory during the run.", 1, False, mem_note),
         ("p99", "p99", "p99 latency (lower is better)",

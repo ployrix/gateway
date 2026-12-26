@@ -21,10 +21,11 @@ tokio = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 
 [features]
 # The controller that watches a cluster (kube client, rustls with ring).
-controller = ["dep:thiserror", "dep:tracing", "dep:tokio", "dep:futures", "dep:kube", "dep:k8s-openapi"]
+controller = ["dep:thiserror", "dep:tracing", "dep:tokio", "dep:futures", "dep:kube", "dep:k8s-openapi", "dep:flate2"]
 
 [dev-dependencies]
 rustls.workspace = true

@@ -60,7 +60,7 @@ Engineering rules: inspect before building; extend instead of duplicating; reuse
 | Advanced authentication | partial: basic auth (bcrypt), login guard, API keys, JWT, token introspection and browser OIDC login and LDAP passwords (api_gateway module), forward authentication |
 | AI Gateway | partial, preview (not in the beta binaries and images; cargo feature `ai-gateway`, off by default): one OpenAI-compatible endpoint over OpenAI, Anthropic, Gemini, Ollama and compatible servers; aliases, weights, capability-checked fallbacks, token accounting, budgets with reservations, versioned prices, usage analytics, panel screens (ADR G0012); Responses API, more providers, governance missing |
 | MCP Gateway | missing (step 7) |
-| Service discovery | have: DNS names, Docker, Swarm, Consul, Nomad, Kubernetes Gateway API |
+| Service discovery | have: DNS names, Docker, Swarm, Consul, Nomad, Kubernetes Gateway API and Ingress |
 | Distributed gateway cluster | partial: ACME challenge peers, certificate export, node id; remote nodes over mutual TLS (ADR G0013); distribution by a control plane (ADR G0010) |
 | Observability | have: Prometheus, JSON and Traefik-format access log, OpenTelemetry traces (feature `otel`) |
 | Request debugging | have: live requests with the reason of every refusal (ADR G0023), the inspector for which route and middlewares a request would get, request ids in error pages and logs |
@@ -141,7 +141,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 **19. Several nodes** — partial. Have: standalone mode; several nodes fed the same document by a control plane through the admin API; `--node-id` in status; revision tracking (the document's `revision` in `/status`); last known good document on every node; Kubernetes replicas with a disruption budget. In Ployrix: enrollment with single-use tokens, one identity per node, pinned CA and mutual TLS, health, typed commands. Missing in the gateway: environments, regions and several clusters, draining a node, rolling configuration and software updates, cluster-wide alerts, central observability. Consensus: none needed for whole-document distribution (ADR G0010); no new consensus algorithm; no mandatory infrastructure for standalone use; consistency and partition behaviour documented in the ADR.
 
-**20. Distributed Let's Encrypt** — partial: HTTP-01 challenge peers (any node answers), certificate export for the control plane to copy, DNS-01 with wildcards, expiry metrics and status. Missing: shared certificate state and leader-based issuance without a control plane, coordinated renewals, keys encrypted at rest (files are 0600 today), a certificate inventory screen. Alerts for certificates that run out or cannot be issued — have. Keys never appear in logs; the export endpoint needs the admin token and is off when the cluster module is disabled.
+**20. Distributed Let's Encrypt** — partial: HTTP-01 challenge peers (any node answers), certificate export for the control plane to copy, DNS-01 with wildcards, TLS-ALPN-01 on a single node, expiry metrics and status. Missing: shared certificate state and leader-based issuance without a control plane, coordinated renewals, keys encrypted at rest (files are 0600 today), a certificate inventory screen. Alerts for certificates that run out or cannot be issued — have. Keys never appear in logs; the export endpoint needs the admin token and is off when the cluster module is disabled.
 
 **21. Distributed rate limiting** — have for limits by address, consumer, API key and subject, and for quotas: counted over all gateways of a panel, each on its own when the panel is away (ADR G0020). Missing: AI tokens and budgets, MCP tools, Kubernetes replicas (no panel there).
 
@@ -149,7 +149,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 ### Part VII — Service discovery and secrets
 
-**23. Discovery** — have: Docker, Swarm, Consul, Nomad, Kubernetes Gateway API, DNS names, file configuration; label-based configuration, provider status (`GET /providers`), reconciliation, source attribution, conflict detection (file routes win, then the oldest service), disappearing workloads handled, explicit exposure (`ployrix.gateway.enable`, host allow list), read-only Docker access. Missing: AWS ECS, ELB, AWS service discovery, Nutanix Prism Central; a provider screen in the panel.
+**23. Discovery** — have: Docker, Swarm, Consul, Nomad, Kubernetes Gateway API and Ingress, DNS names, file configuration; label-based configuration, provider status (`GET /providers`), reconciliation, source attribution, conflict detection (file routes win, then the oldest service), disappearing workloads handled, explicit exposure (`ployrix.gateway.enable`, host allow list), read-only Docker access. Missing: AWS ECS, ELB, AWS service discovery, Nutanix Prism Central; a provider screen in the panel.
 
 **24. Secrets** — partial: file-based secrets (DNS provider and catalog tokens, certificate keys) and sealed secrets in the panel's store (SMTP password). Missing: secret references in the document, environment-variable references, Vault and OpenBao, Kubernetes and Docker secrets, AWS Secrets Manager, rotation, versions, access history, reference validation, expiry notifications, provider monitoring. No plaintext secrets in exports, logs or diffs today (the panel redacts basic-auth hashes for readers).
 
@@ -161,7 +161,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 ### Part IX — Unified admin panel
 
-**27. Information architecture** — partial: the panel has Overview, Traffic, Cache, Configuration (routes, upstreams, certificates, ACME, listeners, TCP, settings, JSON, versions), Security (users, sessions, tokens, audit) and Settings (email, backups, system, account). The specification's groups (Overview, Traffic, API Gateway, AI Gateway, MCP Gateway, Security, Observability, Cache, Cluster, Configuration, Settings) are adopted as their modules land; menus of disabled modules are hidden with each module's `navigation` hint (P0 API); no duplicate screens for shared capabilities.
+**27. Information architecture** — partial: the panel has Overview, Traffic, Routing (routes, upstreams, containers, static sites, certificates, listeners), Changes (history and rollback, gateway settings), Diagnose (live requests, Doctor, cache), the pages of the modules, Users and access (users, sessions, tokens, audit) and Settings (email, alerts, backups, system, account). The specification's groups (Overview, Traffic, API Gateway, AI Gateway, MCP Gateway, Security, Observability, Cache, Cluster, Configuration, Settings) are adopted as their modules land; menus of disabled modules are hidden with each module's `navigation` hint (P0 API); no duplicate screens for shared capabilities.
 
 **28. Module management screen** — backend in P0 (name, description, status, health, resources, dependencies, version, configuration users, docs link, navigation; toggling through a versioned apply; a dry run that previews the impact). The screen is in the panel (Settings, Modules).
 

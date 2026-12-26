@@ -46,6 +46,9 @@ rustix = { version = "1.1", default-features = false, features = ["event", "fs",
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 base64.workspace = true
+# In the tree through the admin crate: an older panel, which knows fewer
+# migrations, played in the upgrade tests.
+sqlx = { version = "0.9", default-features = false, features = ["migrate", "sqlite", "runtime-tokio"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1", default-features = false, features = ["event", "pty"] }

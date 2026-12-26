@@ -190,7 +190,15 @@ async fn start_all_in(
         host: host_ops,
         previews: Default::default(),
         geoip,
-        resolver: Default::default(),
+        // No name server is asked: `invalid` names have no address, the
+        // others one elsewhere.
+        resolver: ployrix_gateway_admin::guard::Resolver::custom(|host, _| async move {
+            match host.as_str() {
+                "localhost" => Ok(vec![std::net::Ipv4Addr::LOCALHOST.into()]),
+                name if name.ends_with(".invalid") => Err(std::io::ErrorKind::NotFound.into()),
+                _ => Ok(vec![std::net::IpAddr::from([203, 0, 113, 7])]),
+            }
+        }),
         watching: Default::default(),
     });
     // The listener that chose the port is the one the server accepts on.
@@ -6231,6 +6239,8 @@ mod health;
 
 #[path = "api/alerts.rs"]
 mod alerts_e2e;
+#[path = "api/apply.rs"]
+mod apply_e2e;
 #[path = "api/certs.rs"]
 mod certs_e2e;
 #[path = "api/cli.rs"]
@@ -6241,6 +6251,10 @@ mod client_e2e;
 mod containers_e2e;
 #[path = "api/content.rs"]
 mod content_e2e;
+#[path = "api/domain_remove.rs"]
+mod domain_remove_e2e;
+#[path = "api/folders.rs"]
+mod folders_e2e;
 #[path = "api/host_users.rs"]
 mod host_users_e2e;
 #[path = "api/inspect.rs"]
@@ -6251,6 +6265,10 @@ mod middleware_sets_e2e;
 mod migrate_e2e;
 #[path = "api/nodes.rs"]
 mod nodes_e2e;
+#[path = "api/pages.rs"]
+mod pages_e2e;
+#[path = "api/plans.rs"]
+mod plans_e2e;
 #[path = "api/posture.rs"]
 mod posture_e2e;
 #[path = "api/presets.rs"]

@@ -75,7 +75,7 @@
           <div class="flex flex-wrap items-center gap-2">
             <span class="font-medium">{l.listener}</span>
             <span class="chip">{l.protocol}</span>
-            {#if l.protocol === 'tcp'}
+            {#if l.protocol === 'tcp' || l.protocol === 'udp'}
               <span class="text-sm text-muted">{l.note}</span>
             {:else if l.chosen}
               <StatusBadge tone="ok" text="route {l.chosen.id}" />

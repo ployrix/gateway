@@ -33,6 +33,12 @@ impl ConnTracker {
         ConnGuard(self.clone())
     }
 
+    fn leave(&self) {
+        if self.open.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle.notify_waiters();
+        }
+    }
+
     pub fn open(&self) -> usize {
         self.open.load(Ordering::Acquire)
     }
@@ -49,13 +55,12 @@ impl ConnTracker {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct ConnGuard(Arc<ConnTracker>);
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        if self.0.open.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.idle.notify_waiters();
-        }
+        self.0.leave();
     }
 }
 
@@ -68,6 +73,10 @@ pub struct DataPlane {
     /// Flips to true when the process starts draining.
     pub draining: watch::Receiver<bool>,
     pub tls_provider: Arc<rustls::crypto::CryptoProvider>,
+    /// TLS that ends here on TCP routes.
+    pub relayed_tls: Arc<tls::RelayedTls>,
+    /// What UDP listeners share.
+    pub(crate) udp: Arc<crate::udp::Shared>,
     /// Which handshakes ask for a client certificate (set just before the
     /// snapshot whose routes want one; a connection made in between is
     /// refused by those routes, never let in).
@@ -98,10 +107,13 @@ pub struct DataPlane {
 #[derive(Debug)]
 pub struct BoundListener {
     pub spec: Listener,
-    socket: TcpListener,
-    /// Further sockets on the same address, so that every connection
-    /// worker has one of its own (Linux).
-    further: Vec<TcpListener>,
+    address: SocketAddr,
+    /// Where connections are accepted; none for `udp`. There are several on
+    /// the same address, so that every connection worker has one of its own
+    /// (Linux).
+    sockets: Vec<TcpListener>,
+    /// The same for the datagrams of a `udp` listener.
+    datagrams: Vec<std::net::UdpSocket>,
     /// HTTP/3's UDP socket, on the same port.
     #[cfg(feature = "http3")]
     udp: Option<std::net::UdpSocket>,
@@ -146,6 +158,17 @@ impl BoundListener {
     }
 
     fn bind_once(spec: &Listener, workers: usize) -> std::io::Result<Self> {
+        if spec.protocol == ListenerProtocol::Udp {
+            let datagrams = crate::udp::bind(spec.address, workers.min(MAX_SOCKETS))?;
+            return Ok(Self {
+                spec: spec.clone(),
+                address: datagrams[0].local_addr()?,
+                sockets: Vec::new(),
+                datagrams,
+                #[cfg(feature = "http3")]
+                udp: None,
+            });
+        }
         let sock = Self::new_socket(spec.address)?;
         // Alone at first: an address another program listens on, or another
         // gateway, is an error and not shared with it.
@@ -162,7 +185,8 @@ impl BoundListener {
         }
         let socket = Self::listen(sock)?;
         let address = socket.local_addr()?;
-        let mut others = Vec::with_capacity(further);
+        let mut sockets = Vec::with_capacity(further + 1);
+        sockets.push(socket);
         for _ in 0..further {
             let one_more = Self::new_socket(address).and_then(|s| {
                 s.set_reuseport(true)?;
@@ -170,7 +194,7 @@ impl BoundListener {
                 Self::listen(s)
             });
             match one_more {
-                Ok(s) => others.push(s),
+                Ok(s) => sockets.push(s),
                 Err(e) => {
                     // Fewer sockets than workers: those without one are
                     // given connections by the others.
@@ -186,8 +210,9 @@ impl BoundListener {
         };
         Ok(Self {
             spec: spec.clone(),
-            socket,
-            further: others,
+            address,
+            sockets,
+            datagrams: Vec::new(),
             #[cfg(feature = "http3")]
             udp,
         })
@@ -213,8 +238,8 @@ impl BoundListener {
         sock.listen(TCP_LISTEN_BACKLOG)
     }
 
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.socket.local_addr()
+    pub fn local_addr(&self) -> SocketAddr {
+        self.address
     }
 }
 
@@ -294,9 +319,9 @@ pub fn start(
     plane: DataPlane,
     max_connections: u32,
 ) -> Result<RunningListener, rustls::Error> {
-    let local_addr = bound.socket.local_addr().unwrap_or(bound.spec.address);
+    let local_addr = bound.address;
     let acceptor = match bound.spec.protocol {
-        ListenerProtocol::Http | ListenerProtocol::Tcp => None,
+        ListenerProtocol::Http | ListenerProtocol::Tcp | ListenerProtocol::Udp => None,
         ListenerProtocol::Https => Some(TlsAcceptor::from(Arc::new(tls::server_config(
             plane.snapshot.clone(),
             plane.tls_provider.clone(),
@@ -307,11 +332,12 @@ pub fn start(
     tracing::info!(listener = %name, address = %local_addr, protocol = ?bound.spec.protocol, "listening");
     let h3_port = Arc::new(AtomicU16::new(0));
     let slots = crate::overload::Gate::new(max_connections as usize, 0, Duration::ZERO);
+    let not_waited_on = |e: std::io::Error| {
+        rustls::Error::General(format!("the listening socket cannot be waited on: {e}"))
+    };
+    crate::udp::start(&name, bound.datagrams, &plane, &slots, &stop_rx).map_err(not_waited_on)?;
     let own_socket = cfg!(target_os = "linux");
-    for (i, socket) in std::iter::once(bound.socket)
-        .chain(bound.further)
-        .enumerate()
-    {
+    for (i, socket) in bound.sockets.into_iter().enumerate() {
         // Where it is waited on: its worker's event loop, if it has one.
         let runtime = plane.workers.runtime(i).filter(|_| own_socket).cloned();
         let here = runtime.is_some().then_some(i);
@@ -320,18 +346,24 @@ pub fn start(
             let _on = runtime.enter();
             Accepting::new(socket)
         }
-        .map_err(|e| {
-            rustls::Error::General(format!("the listening socket cannot be waited on: {e}"))
-        })?;
+        .map_err(not_waited_on)?;
+        let listening = Arc::new(Listening {
+            on: Arc::new(crate::proxy::ConnShared {
+                listener: name.clone(),
+                requests: plane.client_requests.clone(),
+                metrics: plane.metrics.clone(),
+            }),
+            plane: plane.clone(),
+            acceptor: acceptor.clone(),
+            gauge: plane.metrics.connections(&name),
+            h3_port: h3_port.clone(),
+        });
         runtime.spawn(accept_loop(
             socket,
             here,
-            name.clone(),
-            acceptor.clone(),
-            plane.clone(),
+            listening,
             slots.clone(),
             stop_rx.clone(),
-            h3_port.clone(),
         ));
     }
     #[allow(unused_mut)]
@@ -368,12 +400,19 @@ impl Accepting {
         TcpStream::from_std(socket.into()).map(Self)
     }
 
-    /// The next connection. Its socket blocks until it is told not to.
+    /// The next connection. Its socket does not block.
     async fn accept(&self) -> std::io::Result<(std::net::TcpStream, SocketAddr)> {
         let (stream, peer) = self
             .0
             .async_io(Interest::READABLE, || {
-                socket2::SockRef::from(&self.0).accept()
+                let socket = socket2::SockRef::from(&self.0);
+                #[cfg(target_os = "linux")]
+                return socket.accept4(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC);
+                #[cfg(not(target_os = "linux"))]
+                socket.accept().and_then(|new| {
+                    new.0.set_nonblocking(true)?;
+                    Ok(new)
+                })
             })
             .await?;
         let peer = peer
@@ -383,20 +422,48 @@ impl Accepting {
     }
 }
 
+/// What the connections of one accept loop share. A connection holds it as
+/// one thing, counted in memory that is this loop's own: a [`DataPlane`] is
+/// two dozen things that all loops count in, and doing so for every
+/// connection was a thirtieth of the work of one with a single request.
+struct Listening {
+    on: Arc<crate::proxy::ConnShared>,
+    plane: DataPlane,
+    acceptor: Option<TlsAcceptor>,
+    gauge: prometheus_client::metrics::gauge::Gauge,
+    /// HTTP/3's port on this listener; `0`: none.
+    h3_port: Arc<AtomicU16>,
+}
+
+/// An open connection, counted for as long as it is.
+struct Open(Arc<Listening>);
+
+impl Open {
+    fn new(on: &Arc<Listening>) -> Self {
+        on.plane.tracker.open.fetch_add(1, Ordering::AcqRel);
+        on.gauge.inc();
+        Self(on.clone())
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.gauge.dec();
+        self.0.plane.tracker.leave();
+    }
+}
+
 /// Accepts from `socket`; `here`: on this connection worker.
-#[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     socket: Accepting,
     here: Option<usize>,
-    name: Arc<str>,
-    acceptor: Option<TlsAcceptor>,
-    plane: DataPlane,
+    listening: Arc<Listening>,
     slots: Arc<crate::overload::Gate>,
     mut stop: watch::Receiver<bool>,
-    h3_port: Arc<AtomicU16>,
 ) {
+    let plane = &listening.plane;
+    let name = &listening.on.listener;
     let mut draining = plane.draining.clone();
-    let gauge = plane.metrics.connections(&name);
     let mut told: Option<tokio::time::Instant> = None;
     loop {
         let (stream, peer) = tokio::select! {
@@ -439,32 +506,18 @@ async fn accept_loop(
         };
         #[cfg(not(target_os = "linux"))]
         let _ = stream.set_nodelay(true);
-        let plane = plane.clone();
-        let name = name.clone();
-        let acceptor = acceptor.clone();
-        let gauge = gauge.clone();
-        let guard = plane.tracker.enter();
-        let h3_port = h3_port.load(Ordering::Acquire);
-        let workers = plane.workers.clone();
-        match acceptor {
-            None => {
-                workers.serve(stream, here, move |stream| async move {
-                    gauge.inc();
-                    // The places go with the connection: an upgraded tunnel
-                    // (WebSocket) outlives `serve_plain` and keeps them while it is open.
-                    serve_plain(stream, peer, name, plane, (permit, global)).await;
-                    gauge.dec();
-                    drop(guard);
-                });
-            }
-            Some(acc) => {
-                workers.serve(stream, here, move |stream| async move {
-                    gauge.inc();
-                    serve_tls(stream, peer, name, acc, plane, h3_port, (permit, global)).await;
-                    gauge.dec();
-                    drop(guard);
-                });
-            }
+        // The places go with the connection: an upgraded tunnel (WebSocket)
+        // outlives what serves it here, and keeps them while it is open.
+        let places = (permit, global);
+        let open = Open::new(&listening);
+        if listening.acceptor.is_some() {
+            plane.workers.serve(stream, here, move |stream| async move {
+                serve_tls(stream, peer, &open.0, places).await;
+            });
+        } else {
+            plane.workers.serve(stream, here, move |stream| async move {
+                serve_plain(stream, peer, &open.0, places).await;
+            });
         }
     }
     if here.unwrap_or(0) == 0 {
@@ -528,14 +581,15 @@ async fn resolve_peer(
 async fn serve_plain(
     mut stream: TcpStream,
     peer: SocketAddr,
-    name: Arc<str>,
-    plane: DataPlane,
+    listening: &Arc<Listening>,
     places: crate::proxy::ConnPlaces,
 ) {
+    let plane = &listening.plane;
+    let name = &listening.on.listener;
     let (limits, trusted, proxy_protocol, tcp) = {
         let snap = plane.snapshot.load();
         let (trusted, proxy_protocol, tcp) =
-            snap.listeners.get(&name).map_or((None, false, false), |t| {
+            snap.listeners.get(name).map_or((None, false, false), |t| {
                 (
                     t.trusted.clone(),
                     t.proxy_protocol,
@@ -547,8 +601,8 @@ async fn serve_plain(
     let Some((peer, trusted, slot)) = resolve_peer(
         &mut stream,
         peer,
-        &name,
-        &plane,
+        name,
+        plane,
         &limits,
         trusted,
         proxy_protocol,
@@ -559,11 +613,11 @@ async fn serve_plain(
     };
     if tcp {
         let _held = (slot, places);
-        Box::pin(crate::tcp::serve(stream, peer, name, plane)).await;
+        Box::pin(crate::tcp::serve(stream, peer, name.clone(), plane.clone())).await;
         return;
     }
     let info = ConnInfo {
-        listener: name,
+        on: listening.on.clone(),
         peer,
         tls: false,
         sni: None,
@@ -571,8 +625,6 @@ async fn serve_plain(
         trusted,
         slot,
         places: Some(places),
-        requests: plane.client_requests.clone(),
-        metrics: plane.metrics.clone(),
         peer_header: std::sync::OnceLock::new(),
         timers: std::sync::Mutex::new(Vec::new()),
     };
@@ -592,7 +644,10 @@ async fn serve_plain(
     match read {
         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {}
         Ok(Ok(_)) if !PREFACE.starts_with(&first[..first.len().min(4)]) => {
-            serve_http_h1(stream, info, plane, &limits, None, first, head_due).await;
+            serve_http_h1(
+                stream, info, plane, &limits, None, first, head_due, draining,
+            )
+            .await;
         }
         Ok(Ok(_)) => {
             Box::pin(serve_by_first_bytes(
@@ -604,6 +659,7 @@ async fn serve_plain(
                 first,
                 head_due,
                 AlpnProto::Auto,
+                draining,
             ))
             .await;
         }
@@ -623,16 +679,16 @@ const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 async fn serve_by_first_bytes<IO>(
     mut io: IO,
     info: ConnInfo,
-    plane: DataPlane,
+    plane: &DataPlane,
     limits: &ployrix_gateway_config::Limits,
     alt_svc: Option<http::HeaderValue>,
     mut first: bytes::BytesMut,
     head_due: tokio::time::Instant,
     alpn: AlpnProto,
+    mut draining: watch::Receiver<bool>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
 {
-    let mut draining = plane.draining.clone();
     first.reserve(4096);
     let http2 = loop {
         let n = first.len().min(PREFACE.len());
@@ -664,25 +720,28 @@ async fn serve_by_first_bytes<IO>(
     // (Anything else on a connection that agreed on `h2` is hyper's to
     // refuse.)
     if http2 || alpn == AlpnProto::H2 {
-        serve_http_h2(io, info, plane, limits, alt_svc, first.freeze()).await;
+        serve_http_h2(io, info, plane, limits, alt_svc, first.freeze(), draining).await;
     } else {
-        serve_http_h1(io, info, plane, limits, alt_svc, first, head_due).await;
+        serve_http_h1(io, info, plane, limits, alt_svc, first, head_due, draining).await;
     }
 }
 
 async fn serve_tls(
     mut stream: TcpStream,
     peer: SocketAddr,
-    name: Arc<str>,
-    acc: TlsAcceptor,
-    plane: DataPlane,
-    h3_port: u16,
+    listening: &Arc<Listening>,
     places: crate::proxy::ConnPlaces,
 ) {
+    let plane = &listening.plane;
+    let name = &listening.on.listener;
+    let Some(acc) = &listening.acceptor else {
+        return;
+    };
+    let h3_port = listening.h3_port.load(Ordering::Acquire);
     let (limits, trusted, proxy_protocol, alt_svc) = {
         let snap = plane.snapshot.load();
         let (trusted, proxy_protocol, advertise) =
-            snap.listeners.get(&name).map_or((None, false, None), |t| {
+            snap.listeners.get(name).map_or((None, false, None), |t| {
                 (t.trusted.clone(), t.proxy_protocol, t.h3_advertise_port)
             });
         // HTTP/3 on the same port (or the advertised one), valid for a day.
@@ -696,8 +755,8 @@ async fn serve_tls(
     let Some((peer, trusted, slot)) = resolve_peer(
         &mut stream,
         peer,
-        &name,
-        &plane,
+        name,
+        plane,
         &limits,
         trusted,
         proxy_protocol,
@@ -710,19 +769,42 @@ async fn serve_tls(
     let handshake = tokio::time::timeout(
         Duration::from_millis(limits.tls_handshake_timeout_ms),
         async {
-            let asking = plane.client_certs.load_full().filter(|a| a.on(&name));
+            let asking = plane.client_certs.load_full().filter(|a| a.on(name));
             let Some(asking) = asking else {
                 return acc.accept(stream).await.map(|tls| (tls, false));
             };
             let start = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream).await?;
-            let ask = asking.config(&name, start.client_hello().server_name());
+            let hello = start.client_hello();
+            #[cfg(feature = "acme")]
+            let validates = crate::tls_alpn::validates(&hello);
+            #[cfg(not(feature = "acme"))]
+            let validates = false;
+            let ask = if validates {
+                None
+            } else {
+                asking.config(name, hello.server_name())
+            };
             let asked = ask.is_some();
             let config = ask.unwrap_or_else(|| acc.config().clone());
             start.into_stream(config).await.map(|tls| (tls, asked))
         },
     )
-    .await;
+    .await
+    // Boxed: a session is a kilobyte, handed on some twenty times.
+    .map(|done| done.map(|(tls, asked)| (Box::new(tls), asked)));
     match handshake {
+        #[cfg(feature = "acme")]
+        Ok(Ok((mut tls, _)))
+            if tls.get_ref().1.alpn_protocol() == Some(crate::tls_alpn::PROTOCOL) =>
+        {
+            // The handshake was the answer; nothing is served here.
+            tracing::debug!(listener = %name, peer = %peer, host = ?tls.get_ref().1.server_name(), "TLS-ALPN-01 validation answered");
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::io::AsyncWriteExt::shutdown(&mut tls),
+            )
+            .await;
+        }
         Ok(Ok((tls, asked))) => {
             let (_, session) = tls.get_ref();
             let client_cert = if asked {
@@ -737,7 +819,7 @@ async fn serve_tls(
             };
             let sni = session.server_name().map(str::to_ascii_lowercase);
             let info = ConnInfo {
-                listener: name,
+                on: listening.on.clone(),
                 peer,
                 tls: true,
                 sni,
@@ -745,34 +827,35 @@ async fn serve_tls(
                 trusted,
                 slot,
                 places: Some(places),
-                requests: plane.client_requests.clone(),
-                metrics: plane.metrics.clone(),
                 peer_header: std::sync::OnceLock::new(),
                 timers: std::sync::Mutex::new(Vec::new()),
             };
             // From the end of the handshake, which has a timeout of its own.
             let head_due = tokio::time::Instant::now()
                 + Duration::from_millis(limits.request_header_timeout_ms);
+            let first = bytes::BytesMut::new();
+            let draining = plane.draining.clone();
             match alpn {
                 AlpnProto::H1 => {
-                    let first = bytes::BytesMut::new();
-                    serve_http_h1(tls, info, plane, &limits, alt_svc, first, head_due).await;
+                    serve_http_h1(
+                        tls, info, plane, &limits, alt_svc, first, head_due, draining,
+                    )
+                    .await;
                 }
                 AlpnProto::H2 | AlpnProto::Auto => {
-                    let first = bytes::BytesMut::new();
                     Box::pin(serve_by_first_bytes(
-                        tls, info, plane, &limits, alt_svc, first, head_due, alpn,
+                        tls, info, plane, &limits, alt_svc, first, head_due, alpn, draining,
                     ))
                     .await;
                 }
             }
         }
         Ok(Err(e)) => {
-            plane.metrics.tls_failures(&name).inc();
+            plane.metrics.tls_failures(name).inc();
             tracing::debug!(listener = %name, peer = %peer, error = %e, "TLS handshake failed");
         }
         Err(_) => {
-            plane.metrics.tls_failures(&name).inc();
+            plane.metrics.tls_failures(name).inc();
             tracing::debug!(listener = %name, peer = %peer, "TLS handshake timed out");
         }
     }
@@ -796,12 +879,8 @@ enum AlpnProto {
 }
 
 /// Counts and logs why a connection is dropped for its client's reading.
-fn note_slow(
-    plane: &DataPlane,
-    listener: &str,
-    peer: SocketAddr,
-    expiry: crate::conn_watch::Expiry,
-) {
+fn note_slow(plane: &DataPlane, info: &ConnInfo, expiry: crate::conn_watch::Expiry) {
+    let (listener, peer) = (&info.on.listener, info.peer);
     match expiry {
         crate::conn_watch::Expiry::Idle => {
             tracing::debug!(listener = %listener, "idle connection closed");
@@ -834,10 +913,8 @@ pub(crate) fn stops(draining: &watch::Receiver<bool>) -> bool {
 }
 
 struct PreparedHttpConn<IO> {
-    listener: Arc<str>,
-    peer: SocketAddr,
     watch: Option<Arc<crate::conn_watch::ConnWatch>>,
-    io: TokioIo<crate::malformed::Malformed<IO>>,
+    io: crate::malformed::Malformed<IO>,
     state: Arc<HttpConnState>,
 }
 
@@ -852,13 +929,10 @@ fn prepare_http_conn<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
 {
-    let listener = info.listener.clone();
-    let peer = info.peer;
+    let info = Arc::new(info);
     let ctx = crate::malformed::ReplyContext {
-        listener: info.listener.clone(),
-        peer: info.peer,
+        conn: info.clone(),
         snapshot: plane.snapshot.clone(),
-        metrics: info.metrics.clone(),
     };
     let lookalikes = crate::malformed::Lookalikes::default();
     let watch = crate::conn_watch::ConnWatch::new(
@@ -867,7 +941,7 @@ where
         limits.min_response_rate,
     );
     let state = Arc::new(HttpConnState {
-        info: Arc::new(info),
+        info,
         snapshot: plane.snapshot.clone(),
         seen: lookalikes.clone(),
         tracked: watch.clone(),
@@ -881,27 +955,46 @@ where
     if let Some(park) = park {
         wrapped = wrapped.parkable(park);
     }
-    let wrapped_io = TokioIo::new(wrapped);
     PreparedHttpConn {
-        listener,
-        peer,
         watch,
-        io: wrapped_io,
+        io: wrapped,
         state,
+    }
+}
+
+/// What a connection asks: hyper's, or a request of the gateway's own loop,
+/// without a body or with one read whole.
+enum Asked {
+    Hyper(hyper::Request<hyper::body::Incoming>),
+    Whole(http::Request<bytes::Bytes>),
+}
+
+/// The requests of TCP and TLS connections (`crate::request_slots`).
+struct Requests;
+
+impl crate::request_slots::Serve for Requests {
+    type Request = (Asked, Arc<HttpConnState>);
+    type Answer = hyper::Response<crate::conn_watch::ConnBody>;
+
+    async fn serve((asked, state): Self::Request) -> Self::Answer {
+        match asked {
+            Asked::Hyper(req) => handle_http_request(req, state).await,
+            Asked::Whole(req) => handle_plain_request(req, state).await,
+        }
     }
 }
 
 async fn handle_http_request(
     req: hyper::Request<hyper::body::Incoming>,
     state: Arc<HttpConnState>,
-) -> Result<hyper::Response<crate::conn_watch::ConnBody>, std::convert::Infallible> {
+) -> hyper::Response<crate::conn_watch::ConnBody> {
     let busy = state
         .tracked
         .as_ref()
         .map(crate::conn_watch::ConnWatch::request);
     let (in_guard, mut out_guard) = state.park.as_ref().map(|p| p.exchange(&req)).unzip();
     let req = req.map(|body| crate::park::TrackedIn::new(body, in_guard));
-    let resp = crate::proxy::handle_ref(req, &state.info, &state.snapshot).await?;
+    let Ok(resp) = crate::proxy::handle_ref(req, &state.info, &state.snapshot).await;
     if let Some(guard) = &mut out_guard {
         guard.response(&resp);
     }
@@ -918,7 +1011,7 @@ async fn handle_http_request(
     if let Some(v) = state.alt_svc.clone() {
         resp.headers_mut().entry(http::header::ALT_SVC).or_insert(v);
     }
-    Ok(resp)
+    resp
 }
 
 /// What `handle_http_request` does, for a request served by the gateway's
@@ -932,10 +1025,7 @@ async fn handle_plain_request(
         .as_ref()
         .map(crate::conn_watch::ConnWatch::request);
     let req = req.map(crate::park::TrackedIn::whole);
-    let resp = match crate::proxy::handle_ref(req, &state.info, &state.snapshot).await {
-        Ok(resp) => resp,
-        Err(never) => match never {},
-    };
+    let Ok(resp) = crate::proxy::handle_ref(req, &state.info, &state.snapshot).await;
     plain_answer(resp, busy, state.alt_svc.as_ref())
 }
 
@@ -966,11 +1056,9 @@ async fn serve_plain_requests<IO, E>(
     limits: &ployrix_gateway_config::Limits,
     state: &Arc<HttpConnState>,
     park: &Arc<crate::park::ParkState>,
-    draining: &mut watch::Receiver<bool>,
+    drain_wait: &mut watch::Receiver<bool>,
     expiry: Pin<&mut E>,
     plane: &DataPlane,
-    listener: &Arc<str>,
-    peer: SocketAddr,
 ) -> Option<(bytes::Bytes, tokio::time::Instant)>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
@@ -983,7 +1071,7 @@ where
         Duration::from_millis(limits.request_header_timeout_ms),
         state.tracked.as_ref(),
         limits.max_request_headers as usize,
-        |req| handle_plain_request(req, state.clone()),
+        |req| crate::request_slots::serve::<Requests>((Asked::Whole(req), state.clone())),
         plane
             .http1_flat
             .load(Ordering::Relaxed)
@@ -996,7 +1084,8 @@ where
                 answer: plain_answer,
             }),
         park,
-        draining,
+        &plane.draining,
+        drain_wait,
         expiry,
     )
     .await;
@@ -1009,7 +1098,7 @@ where
         }
         crate::http1_server::Outcome::Closed => None,
         crate::http1_server::Outcome::Expired(e) => {
-            note_slow(plane, listener, peer, e);
+            note_slow(plane, &state.info, e);
             None
         }
     }
@@ -1021,31 +1110,85 @@ where
 /// Two deadlines, never both for one wait: a head that has begun (and a
 /// connection's first one, begun or not) has `request_header_timeout_ms`;
 /// a connection between two requests has `idle_connection_timeout_ms`.
+#[allow(clippy::too_many_arguments)]
 async fn serve_http_h1<IO>(
     io: IO,
     info: ConnInfo,
-    plane: DataPlane,
+    plane: &DataPlane,
     limits: &ployrix_gateway_config::Limits,
     alt_svc: Option<http::HeaderValue>,
     first: bytes::BytesMut,
     first_due: tokio::time::Instant,
+    mut draining: watch::Receiver<bool>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
 {
     let park = crate::park::ParkState::new(plane.parker.clone());
     let PreparedHttpConn {
-        listener,
-        peer,
         watch,
-        io: wrapped_io,
+        mut io,
         state,
-    } = prepare_http_conn(io, info, &plane, limits, alt_svc, Some(park.clone()));
+    } = prepare_http_conn(io, info, plane, limits, alt_svc, Some(park.clone()));
+    let mut due = first_due;
+    if plane.http1_fast.load(Ordering::Relaxed) {
+        // The gateway's own loop first; hyper from the first request that
+        // is not of its shape.
+        let expiry = expired(watch.as_deref(), Duration::ZERO);
+        tokio::pin!(expiry);
+        let Some((rest, rest_due)) = serve_plain_requests(
+            &mut io,
+            first,
+            Some(first_due),
+            limits,
+            &state,
+            &park,
+            &mut draining,
+            expiry,
+            plane,
+        )
+        .await
+        else {
+            return;
+        };
+        io.replay(rest);
+        park.resumed();
+        due = rest_due;
+    } else {
+        io.replay(first.freeze());
+    }
+    // Most connections never come here. Boxed, what hyper needs is not in
+    // the memory of all the others.
+    Box::pin(serve_by_hyper(
+        io, state, park, watch, plane, limits, due, draining,
+    ))
+    .await;
+}
+
+/// Serves HTTP/1.1 by hyper, and by the gateway's own loop again when the
+/// connection has rested. The head hyper starts with is due by `due`.
+#[allow(clippy::too_many_arguments)]
+async fn serve_by_hyper<IO>(
+    io: crate::malformed::Malformed<IO>,
+    state: Arc<HttpConnState>,
+    park: Arc<crate::park::ParkState>,
+    watch: Option<Arc<crate::conn_watch::ConnWatch>>,
+    plane: &DataPlane,
+    limits: &ployrix_gateway_config::Limits,
+    due: tokio::time::Instant,
+    mut draining: watch::Receiver<bool>,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
+{
     let own = plane
         .http1_fast
         .load(Ordering::Relaxed)
         .then(|| state.clone());
-    let svc = service_fn(move |req| handle_http_request(req, state.clone()));
-    let mut draining = plane.draining.clone();
+    let info = state.info.clone();
+    let (listener, peer) = (&info.on.listener, info.peer);
+    let svc = service_fn(move |req| {
+        let answer = crate::request_slots::serve::<Requests>((Asked::Hyper(req), state.clone()));
+        async move { Ok::<_, std::convert::Infallible>(answer.await) }
+    });
     let mut h1 = hyper::server::conn::http1::Builder::new();
     // hyper's own header timer runs from the end of an exchange, idle or
     // not: heads are timed below instead.
@@ -1057,7 +1200,7 @@ async fn serve_http_h1<IO>(
         h1.max_buf_size(b as usize);
     }
     let head_timeout = Duration::from_millis(limits.request_header_timeout_ms);
-    // One deadline future for the connection's whole life, serving or parked.
+    // One deadline future from here on, serving or parked.
     let expiry = expired(watch.as_deref(), Duration::ZERO);
     tokio::pin!(expiry);
     let nudged = park.nudged();
@@ -1065,37 +1208,8 @@ async fn serve_http_h1<IO>(
     // When the head hyper is receiving is due, and the count of heads
     // before it: the connection's first, one that began while hyper held
     // the resting connection, or one that ended a park.
-    let mut head_due = Some((first_due, park.mark().0));
-    let mut conn = if let Some(state) = &own {
-        // The gateway's own loop first; hyper from the first request that
-        // is not of its shape.
-        let mut io = wrapped_io.into_inner();
-        let Some((rest, due)) = serve_plain_requests(
-            &mut io,
-            first,
-            Some(first_due),
-            limits,
-            state,
-            &park,
-            &mut draining,
-            expiry.as_mut(),
-            &plane,
-            &listener,
-            peer,
-        )
-        .await
-        else {
-            return;
-        };
-        io.replay(rest);
-        park.resumed();
-        head_due = Some((due, park.mark().0));
-        h1.serve_connection(TokioIo::new(io), svc).with_upgrades()
-    } else {
-        let mut io = wrapped_io.into_inner();
-        io.replay(first.freeze());
-        h1.serve_connection(TokioIo::new(io), svc).with_upgrades()
-    };
+    let mut head_due = Some((due, park.mark().0));
+    let mut conn = h1.serve_connection(TokioIo::new(io), svc).with_upgrades();
     // Stopping, the connection closes after what is under way; and it does
     // for having been idle, with the time a slow reader has.
     let (mut stopping, mut closing) = (false, false);
@@ -1210,7 +1324,7 @@ async fn serve_http_h1<IO>(
                 continue;
             }
             reason = expiry.as_mut() => {
-                note_slow(&plane, &listener, peer, reason);
+                note_slow(plane, &info, reason);
                 if reason != crate::conn_watch::Expiry::Idle || closing {
                     // Dropping the connection drops its requests' bodies, and
                     // with them the upstream connections they were reading.
@@ -1276,9 +1390,7 @@ async fn serve_http_h1<IO>(
                 &park,
                 &mut draining,
                 expiry.as_mut(),
-                &plane,
-                &listener,
-                peer,
+                plane,
             )
             .await
             else {
@@ -1436,38 +1548,38 @@ fn head_awaited(
 async fn serve_http_h2<IO>(
     io: IO,
     info: ConnInfo,
-    plane: DataPlane,
+    plane: &DataPlane,
     limits: &ployrix_gateway_config::Limits,
     alt_svc: Option<http::HeaderValue>,
     first: bytes::Bytes,
+    mut draining: watch::Receiver<bool>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + crate::park::ParkIo + 'static,
 {
     let PreparedHttpConn {
-        listener,
-        peer,
         watch,
-        io: wrapped_io,
+        mut io,
         state,
-    } = prepare_http_conn(io, info, &plane, limits, alt_svc, None);
-    let mut wrapped_io = wrapped_io.into_inner();
-    wrapped_io.replay(first);
-    let wrapped_io = TokioIo::new(wrapped_io);
+    } = prepare_http_conn(io, info, plane, limits, alt_svc, None);
+    io.replay(first);
+    let info = state.info.clone();
+    let (listener, peer) = (&info.on.listener, info.peer);
     let resets = Arc::new(crate::resets::Resets::default());
     let svc = {
         let resets = resets.clone();
         service_fn(move |req| {
             // Dropped with the request when the client takes it back.
             let unanswered = resets.asked();
-            let answer = handle_http_request(req, state.clone());
+            let answer =
+                crate::request_slots::serve::<Requests>((Asked::Hyper(req), state.clone()));
             async move {
                 let answer = answer.await;
                 unanswered.answered();
-                answer
+                Ok::<_, std::convert::Infallible>(answer)
             }
         })
     };
-    let mut draining = plane.draining.clone();
+    let _shrinks = Shrinks(resets.clone());
     let mut h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
     h2.timer(TokioTimer::new())
         .max_concurrent_streams(H2_MAX_STREAMS)
@@ -1479,7 +1591,7 @@ async fn serve_http_h2<IO>(
         .max_send_buf_size(H2_SEND_BUFFER)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
-    let conn = h2.serve_connection(wrapped_io, svc);
+    let conn = h2.serve_connection(TokioIo::new(io), svc);
     tokio::pin!(conn);
     let expiry = expired(watch.as_deref(), Duration::ZERO);
     tokio::pin!(expiry);
@@ -1510,7 +1622,7 @@ async fn serve_http_h2<IO>(
                 conn.as_mut().graceful_shutdown();
             }
             reason = expiry.as_mut() => {
-                note_slow(&plane, &listener, peer, reason);
+                note_slow(plane, &info, reason);
                 if reason != crate::conn_watch::Expiry::Idle || closing {
                     // Dropping the connection drops its requests' bodies, and
                     // with them the upstream connections they were reading.
@@ -1526,6 +1638,16 @@ async fn serve_http_h2<IO>(
     }
 }
 
+/// With an HTTP/2 connection go as many of the thread's free slots as it
+/// had requests at once.
+struct Shrinks(Arc<crate::resets::Resets>);
+
+impl Drop for Shrinks {
+    fn drop(&mut self) {
+        crate::request_slots::drop_free(self.0.most_at_once());
+    }
+}
+
 /// Concurrent streams per HTTP/2 connection: nginx's default, and what
 /// browsers expect (RFC 9113 recommends no fewer than 100). Lower than
 /// hyper's default so one connection holds fewer requests in the shared
@@ -1534,8 +1656,10 @@ const H2_MAX_STREAMS: u32 = 100;
 
 /// What is kept of an answer for each HTTP/2 stream until the socket takes
 /// it. A client may ask for a hundred large files, open every window and
-/// read nothing: this times [`H2_MAX_STREAMS`] is what it can make a
-/// connection hold (hyper's own default is 400 KiB for each).
+/// read nothing: this and a piece read ahead, times [`H2_MAX_STREAMS`], is
+/// what it can make a connection hold (hyper's own default is 400 KiB for
+/// each). What compresses an answer has a bound of its own
+/// ([`crate::compress`]).
 const H2_SEND_BUFFER: usize = 64 * 1024;
 
 /// Most header list bytes per HTTP/2 stream, whatever the HTTP/1 head
@@ -1602,10 +1726,10 @@ mod keepalive_tests {
         }))
         .expect("listener");
         let bound = BoundListener::bind(&spec, 4).await.expect("bind");
-        let sockets = 1 + bound.further.len();
+        let sockets = bound.sockets.len();
         assert_eq!(sockets, if cfg!(target_os = "linux") { 4 } else { 1 });
-        spec.address = bound.local_addr().expect("address");
-        for s in &bound.further {
+        spec.address = bound.local_addr();
+        for s in &bound.sockets {
             assert_eq!(s.local_addr().expect("address"), spec.address);
         }
         let again = BoundListener::bind(&spec, 4).await.expect_err("in use");
@@ -1614,13 +1738,13 @@ mod keepalive_tests {
         // Nothing of it stays: the address can be had again at once.
         drop(bound);
         let bound = BoundListener::bind(&spec, 2).await.expect("free again");
-        assert_eq!(bound.local_addr().expect("address"), spec.address);
+        assert_eq!(bound.local_addr(), spec.address);
         // Never more sockets than the bound, and one without workers.
         spec.address.set_port(0);
         let many = BoundListener::bind(&spec, 1000).await.expect("bind");
-        assert!(many.further.len() < MAX_SOCKETS);
+        assert!(many.sockets.len() <= MAX_SOCKETS);
         let none = BoundListener::bind(&spec, 0).await.expect("bind");
-        assert!(none.further.is_empty());
+        assert_eq!(none.sockets.len(), 1);
     }
 
     #[tokio::test]
@@ -1630,8 +1754,8 @@ mod keepalive_tests {
         }))
         .expect("listener");
         let bound = BoundListener::bind(&spec, 1).await.expect("bind");
-        let addr = bound.local_addr().expect("address");
-        let (client, accepted) = tokio::join!(TcpStream::connect(addr), bound.socket.accept());
+        let addr = bound.local_addr();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), bound.sockets[0].accept());
         let _client = client.expect("connect");
         let (accepted, _) = accepted.expect("accept");
         let socket = socket2::SockRef::from(&accepted);

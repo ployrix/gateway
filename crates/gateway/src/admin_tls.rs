@@ -138,6 +138,8 @@ pub async fn serve(
     token: Option<crate::admin::AdminToken>,
 ) {
     let places = crate::admin::Places::new();
+    // Anybody who reaches the port can bring these about.
+    let told = Arc::new(crate::seldom::Seldom::default());
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -147,17 +149,19 @@ pub async fn serve(
             continue;
         };
         let acceptor = tokio_rustls::TlsAcceptor::from(tls.config());
-        let (gw, token) = (gateway.clone(), token.clone());
+        let (gw, token, told) = (gateway.clone(), token.clone(), told.clone());
         tokio::spawn(async move {
             match tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(stream)).await {
                 Ok(Ok(s)) => {
                     crate::admin::connection(s, gw, token, crate::admin::Channel::MutualTls, place)
                         .await
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!(peer = %peer, error = %e, "admin API: TLS handshake refused");
-                }
-                Err(_) => tracing::warn!(peer = %peer, "admin API: TLS handshake timed out"),
+                Ok(Err(e)) => told.say(|not_logged| {
+                    tracing::warn!(peer = %peer, error = %e, not_logged, "admin API: TLS handshake refused");
+                }),
+                Err(_) => told.say(|not_logged| {
+                    tracing::warn!(peer = %peer, not_logged, "admin API: TLS handshake timed out");
+                }),
             }
         });
     }

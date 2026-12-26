@@ -77,7 +77,7 @@
     if (uses.routes.length || uses.consumers.length) {
       await confirmAction({
         title: `Provider ${id} is in use`,
-        message: [uses.routes.length ? `Routes ${uses.routes.join(', ')} accept its tokens (change them under Configuration → Routes).` : '', uses.consumers.length ? `Consumers ${uses.consumers.join(', ')} have JWT subjects of it.` : ''].filter(Boolean).join(' ') + ' Remove those first.',
+        message: [uses.routes.length ? `Routes ${uses.routes.join(', ')} accept its tokens (change them under Routes).` : '', uses.consumers.length ? `Consumers ${uses.consumers.join(', ')} have JWT subjects of it.` : ''].filter(Boolean).join(' ') + ' Remove those first.',
         confirmLabel: 'OK',
       });
       return;

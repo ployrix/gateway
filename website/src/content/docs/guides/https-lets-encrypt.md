@@ -10,8 +10,18 @@ You need a server where the gateway is installed ([Install on a server](/guides/
 ## What you need first
 
 1. **DNS.** The records for `example.com` and `www.example.com` (type `A`, and `AAAA` if you use IPv6) must point at this server's public address. The authority checks this over the internet. Check it from another machine: `dig +short example.com`.
-2. **Ports.** Ports 80 and 443 must be reachable from the internet. Port 80 is needed even if you only want HTTPS: the authority fetches its challenge there. If you use a firewall, allow both (for example `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`). The installer never changes your firewall.
+2. **Ports.** Ports 80 and 443 must be reachable from the internet. Port 80 is needed even if you only want HTTPS: the authority fetches its challenge there. If it cannot be opened, see [Without port 80](/configure/tls-acme/#without-port-80-tls-alpn-01). If you use a firewall, allow both (for example `sudo ufw allow 80/tcp` and `sudo ufw allow 443/tcp`). The installer never changes your firewall.
 3. **A working application** on a private address. Test it: `curl -i http://127.0.0.1:8080/`.
+
+:::tip[One form or one command]
+With the panel or the terminal UI you need no configuration file. In the panel choose **Routes**, then **Add a domain**: enter `example.com` and `127.0.0.1:8080`, agree to Let's Encrypt's terms, look at the preview and apply it. The command does the same (as root on the server, or with a token):
+
+```bash
+sudo ployrix-gateway domain add example.com --target 127.0.0.1:8080 --agree-tos
+```
+
+It brings the HTTPS listener, the certificates for both names, and the redirects from HTTP and `www.`, and says when the certificate is there, and what may still keep visitors away. More in [Redirect www and HTTP](/guides/redirects/#with-the-panel-or-the-command-line). The rest of this page makes the same by hand, as you do in headless mode.
+:::
 
 ## 1. Try with the staging authority first
 
@@ -19,7 +29,7 @@ Let's Encrypt allows only a limited number of certificates per name per week. If
 
 ## 2. Write the configuration
 
-This is a complete `gateway.json`, set up for the staging authority:
+This is a complete `gateway.json`, set up for the staging authority. In panel or terminal mode you need only its parts, see [step 4](#4-apply-it):
 
 ```json
 {
@@ -74,21 +84,29 @@ ACME certificates do not exist yet, so the count of certificates is `0`. A probl
 
 ## 4. Apply it
 
-**Headless mode:**
+**Headless mode:** if the gateway serves nothing else yet, copy the file to its place. Otherwise add its parts to the file that is there, as listed below.
 
 ```bash
 sudo cp gateway.json /etc/ployrix-gateway/gateway.json
 sudo systemctl reload ployrix-gateway
 ```
 
-**Panel or terminal mode:** use the CLI (see [Use the CLI with an API token](/guides/cli-token/)):
+**Panel or terminal mode:** there is no such file, and `config apply` replaces the whole configuration, your other sites included. So the parts of step 2 go into what runs now:
+
+- The upstream and the two routes.
+- The listener on port 443, unless there is one. A panel with a host name on another port (such as 8443) has a listener `websecure` too. Then give yours another name, for example `https`, and put that name into the route `site`: visitors come to port 443.
+- The certificate, in every case: `{"name": "site", "hosts": ["example.com", "www.example.com"]}` goes into the list `acme.certificates`. A section `acme` that is there stays as it is and only gets this entry, because other certificates, such as the panel's, come from it. If it names the real authority, your site gets its real certificate at once, and you can skip step 6. Where there is no such section, add the one of step 2.
+
+Use the CLI, on the server with `sudo` or from elsewhere [with an API token](/guides/cli-token/):
 
 ```bash
-ployrix-gateway config apply gateway.json --dry-run
-ployrix-gateway config apply gateway.json
+ployrix-gateway config export --output running.json
+# edit running.json and add the parts shown in step 2
+ployrix-gateway config apply running.json --dry-run
+ployrix-gateway config apply running.json --note "example.com"
 ```
 
-The `--dry-run` form shows what would change and applies nothing. Without a token on a server in terminal mode, `sudo ployrix-gateway config apply gateway.json` works as is.
+The `--dry-run` form shows what would change and applies nothing: a line that starts with `-` is something that goes. A file that leaves out what leads to the panel (its routes, their listener or their certificate) is refused. `ployrix-gateway config history` lists the earlier versions, and `ployrix-gateway config rollback <version> --yes` brings one back.
 
 Watch the log while the gateway asks for the certificate:
 
@@ -133,7 +151,7 @@ sudo curl --unix-socket /run/ployrix-gateway/admin.sock \
 
 ## 6. Switch to the real authority
 
-When the staging certificate works, change `directory_url` to `https://acme-v02.api.letsencrypt.org/directory` and apply again (step 4). The gateway orders a new certificate from the production directory at once and keeps serving the staging one until it is issued. Until then `certificate list` shows the certificate as `reorder pending`, with the directory it was issued by. Browsers trust the new one.
+When the staging certificate works, change `directory_url` in the same file to `https://acme-v02.api.letsencrypt.org/directory` and apply it again (step 4). The gateway orders a new certificate from the production directory at once and keeps serving the staging one until it is issued. Until then `certificate list` shows the certificate as `reorder pending`, with the directory it was issued by. Browsers trust the new one.
 
 ## If it does not work
 
@@ -148,13 +166,20 @@ The gateway retries a failed order after 5 minutes, then waits longer each time,
 
 ## Without a file: one line
 
-For a quick test you can skip the file:
+With the panel or the terminal mode one command adds the site (put your own domain in place of `example.com`, which no authority certifies):
 
 ```bash
+sudo ployrix-gateway domain add example.com --target 127.0.0.1:8080 --agree-tos
+```
+
+In headless mode the program can serve a site from its flags, for a quick test. The installed service has ports 80 and 443, so stop it first. Its sites are down until you start it again:
+
+```bash
+sudo systemctl stop ployrix-gateway
 sudo ployrix-gateway --proxy example.com=127.0.0.1:8080 --email ops@example.com --acme-staging
 ```
 
-Remove `--acme-staging` to use the real authority. Add `--print-config` to print the document these flags make, and keep it as a starting file.
+If the application does not answer yet, the log says so at the start. `Ctrl+C` ends the test, and `sudo systemctl start ployrix-gateway` starts the service again. Remove `--acme-staging` to use the real authority. With `--print-config` the program does not start: it prints the document these flags make, a good start for your `gateway.json`.
 
 ## Next
 

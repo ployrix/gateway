@@ -55,7 +55,7 @@ A module is a switch for a part of the gateway. Every optional module that is av
 | `advanced_auth` | `basic_auth`, `login_guard`. | The login guard counters. |
 | `service_discovery` | Targets given as names, `--docker`, `--consul`, `--nomad`. Needs `load_balancing`. | Re-resolving names. |
 | `cluster` | Top-level `cluster`. | Certificate export to other nodes. |
-| `observability` | `--access-log-file`, `--otlp-endpoint`. | `GET /metrics` answers `404`. |
+| `observability` | `--otlp-endpoint`. | `GET /metrics` answers `404`. The log of requests goes on. |
 | `core_proxy`, `admin` | Always. | They cannot be disabled. |
 
 Rules, each with a message that names the path:
@@ -75,6 +75,8 @@ When several gateways serve the same names, a certificate authority's HTTP-01 va
 | Field | Default | Rule | If set badly |
 |---|---|---|---|
 | `challenge_peers` | `[]` | HTTP listener addresses of the other nodes (`ip:port`), at most 16, unicast, non-zero port, no duplicates. | Whoever sets this list decides which machines may answer the authority for every name the node serves. Only list your own nodes. |
+
+Only HTTP-01 checks are passed on. For certificates with `tls-alpn-01` the gateway refuses `challenge_peers`; use `http-01` or `dns-01` there.
 
 How it works: a challenge this node does not know is asked of the peers in turn (plain HTTP, 2 seconds each, 10 seconds in all). A request already forwarded by a node is never forwarded again. An answer counts only if it has exactly the expected shape. A node asks about at most 32 unknown challenges at once.
 

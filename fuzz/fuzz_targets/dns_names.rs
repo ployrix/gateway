@@ -2,12 +2,14 @@
 //! returns more than it was given; a value escaped for Route 53 reads back
 //! unchanged; zone candidates are suffixes of the name, the relative name
 //! put back together gives the name, and percent-encoding leaves only
-//! characters that are safe in a path.
+//! characters that are safe in a path. An answer to a DNS UPDATE that nobody
+//! signed is never taken for a yes.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use ployrix_gateway::dns_provider::fuzzing as f;
 
 fuzz_target!(|data: &[u8]| {
+    f::update_answer(data);
     let Ok(s) = std::str::from_utf8(data) else { return };
     for tag in ["Id", "Name", "Value", "ResourceRecordSet", "Code", "Message"] {
         let found = f::route53_elements(s, tag);

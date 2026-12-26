@@ -6,11 +6,15 @@
 //! command goes to a recorder (`Fake`). The whole wizard as one run is
 //! `tests/installer.rs`; a real systemd is `scripts/installer-e2e.sh`.
 
+#[path = "../../gateway/tests/common/ports.rs"]
+mod ports;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ployrix_gateway_installer::apply::{self, Live, Secrets};
 use ployrix_gateway_installer::plan::{self, Answers, Mode, Tls};
 use ployrix_gateway_installer::sys::{Host, Output, Runner};
 use ployrix_gateway_installer::tui::{Action, App, LOCATIONS, Step};
+use ports::free_port;
 use ratatui::style::Modifier;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -58,8 +62,9 @@ impl Fake {
 
     /// Only the read-only checks ran (service states, firewall status).
     fn only_reads(&self) {
-        const READS: [&str; 5] = [
+        const READS: [&str; 6] = [
             "systemctl is-active ",
+            "ss -Hltnp ",
             "ufw status",
             "firewall-cmd --state",
             "nft list tables",
@@ -883,6 +888,153 @@ fn the_panel_address_and_port_are_checked() {
     assert_eq!(app.answers.panel_port, 65535);
 }
 
+/// The wizard at its second step, on a server where nginx has the port that
+/// the gateway wants for HTTP (`held`).
+fn beside_nginx(tag: &str, held: &std::net::TcpListener) -> Wizard {
+    let mut w = wizard(tag);
+    let nginx = "LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:((\"nginx\",pid=812,fd=6))\n";
+    w.app.host.runner = Box::new(Fake {
+        ok: vec![("ss ", nginx)],
+        ..w.fake.clone()
+    });
+    w.app.host.live = true;
+    w.app.answers.http_port = held.local_addr().expect("addr").port();
+    w.app.answers.https_port = free_port().port();
+    w.app.answers.panel_port = free_port().port();
+    // (What this computer lacks for an installation is not the matter here.)
+    w.app.checks.clear();
+    next(&mut w.app, Step::Ports);
+    w
+}
+
+/// Whoever moves from another web server on the same machine keeps it
+/// running while the gateway is tried beside it.
+#[test]
+fn a_port_another_program_has_is_answered_with_another_one() {
+    let Ok(held) = std::net::TcpListener::bind(("0.0.0.0", free_port().port())) else {
+        eprintln!("cannot bind a test port; skipped");
+        return;
+    };
+    let mut w = beside_nginx("beside", &held);
+    let app = &mut w.app;
+    let taken = app.answers.http_port;
+    let https = app.answers.https_port;
+    let s = screen(app);
+    assert!(s.contains("in use by nginx (process 812)"), "{s}");
+    assert_eq!(app.fields.len(), 1, "only for the port that is taken: {s}");
+    let offered: u16 = app.fields[0].value.parse().expect("a port");
+    assert!(offered >= 8080 && offered != taken, "{offered}");
+    // What is typed has to be free too, and one port serves one thing.
+    set(app, 0, &taken.to_string());
+    refused(app, "in use by nginx (process 812)");
+    set(app, 0, &https.to_string());
+    refused(app, "twice");
+    for bad in ["", "0", "web", "70000"] {
+        set(app, 0, bad);
+        refused(app, "1–65535");
+    }
+    let other = free_port().port();
+    set(app, 0, &other.to_string());
+    next(app, Step::Mode);
+    assert_eq!(app.answers.http_port, other);
+    assert_eq!(app.answers.https_port, https, "that one is free");
+    // The choice is there for whoever comes back.
+    next_back(app, Step::Ports);
+    assert_eq!(app.fields[0].value.as_str(), other.to_string());
+    // The other program stopped: nothing is asked, and the usual port is
+    // taken after all.
+    next_back(app, Step::System);
+    drop(held);
+    app.checks.clear();
+    next(app, Step::Ports);
+    assert!(app.fields.is_empty(), "{}", screen(app));
+    next(app, Step::Mode);
+    assert_eq!(app.answers.http_port, taken);
+    w.fake.only_reads();
+}
+
+/// The step of the ports asks for those that are taken. The panel's own is
+/// typed at a later step, and whoever goes back finds it kept.
+#[test]
+fn going_back_to_the_ports_keeps_the_one_typed_for_the_panel() {
+    let Ok(held) = std::net::TcpListener::bind(("0.0.0.0", free_port().port())) else {
+        eprintln!("cannot bind a test port; skipped");
+        return;
+    };
+    let mut w = beside_nginx("typed", &held);
+    let app = &mut w.app;
+    let http = free_port().port();
+    set(app, 0, &http.to_string());
+    next(app, Step::Mode);
+    drive_to(app, PANEL_HOST_ACME, Step::Panel);
+    // One that is refused is not taken along.
+    let first = app.answers.panel_port;
+    let https = app.answers.https_port;
+    set(app, 1, &https.to_string());
+    refused(app, "is the gateway's");
+    assert_eq!(app.answers.panel_port, first);
+    let chosen = free_port().port();
+    set(app, 1, &chosen.to_string());
+    next(app, Step::Email);
+    while app.step != Step::Ports {
+        press(app, KeyCode::Esc);
+    }
+    let s = screen(app);
+    assert!(s.contains(&chosen.to_string()), "{s}");
+    assert_eq!(app.fields.len(), 1, "it is free, so nothing is asked: {s}");
+    next(app, Step::Mode);
+    assert_eq!(app.answers.panel_port, chosen);
+    assert_eq!(app.answers.http_port, http);
+}
+
+/// The last page says how the gateway comes to the usual ports.
+#[test]
+fn the_summary_says_how_to_move_to_the_usual_ports() {
+    let by_hand = r#"change "0.0.0.0:8080" to "0.0.0.0:80" in /etc/ployrix-gateway/gateway.json"#;
+    let by_line = r#"sudo sed -i 's/"0\.0\.0\.0:8080"/"0.0.0.0:80"/' gateway.json"#;
+    for (mode, how) in [
+        (Mode::Headless, by_hand),
+        (Mode::Terminal, by_line),
+        (Mode::Panel, by_line),
+    ] {
+        let mut w = wizard("move");
+        let app = &mut w.app;
+        app.answers.http_port = 8080;
+        app.answers.https_port = 8443;
+        let s = Script {
+            mode,
+            ..PANEL_HOST_ACME
+        };
+        if mode == Mode::Panel {
+            // The panel's own address and certificate depend on them too.
+            drive_to(app, s, Step::Panel);
+            assert!(screen(app).contains("HTTPS (port 8443)"));
+            advance(app, s, None);
+            let p = screen(app);
+            assert!(p.contains("Let's Encrypt asks port 80"), "{p}");
+        }
+        drive_to(app, s, Step::Install);
+        assert!(screen(app).contains("8080 (HTTP), 8443 (HTTPS)"));
+        app.install(|_| {});
+        next(app, Step::Summary);
+        let p = screen(app);
+        for said in ["The gateway is on port 8080", how] {
+            assert!(p.contains(said), "{mode:?} lacks {said:?}:\n{p}");
+        }
+        assert_eq!(
+            p.contains("The panel stays at https://admin.example.com:8443"),
+            mode == Mode::Panel,
+            "{p}"
+        );
+    }
+    // Nothing of it where the gateway has the usual ports.
+    let mut w = wizard("no-move");
+    drive_to(&mut w.app, PANEL_HOST_ACME, Step::Install);
+    w.app.install(|_| {});
+    next(&mut w.app, Step::Summary);
+    assert!(!screen(&w.app).contains("0.0.0.0"));
+}
+
 #[test]
 fn lets_encrypt_needs_a_contact_email_and_accepted_terms() {
     let mut w = wizard("acme");
@@ -971,7 +1123,10 @@ fn weak_passwords_and_a_different_confirmation_are_refused() {
     let mut w = wizard("password");
     let app = &mut w.app;
     drive_to(app, PANEL_HOST_ACME, Step::Password);
+    // Cut to what is allowed, it would be a password nobody knows.
+    let long = PW.repeat(40);
     for (bad, why) in [
+        (long.as_str(), "at most 1024 bytes"),
         ("", "at least 12"),
         ("short pass", "at least 12"),
         ("aaaaaaaaaaaaaaaa", "too few different"),
@@ -1007,6 +1162,52 @@ fn weak_passwords_and_a_different_confirmation_are_refused() {
     ctrl(app, 'u');
     typed(app, PW);
     next(app, Step::Totp);
+}
+
+#[test]
+fn a_usual_terminal_shows_the_qr_code_in_its_whole_window() {
+    let long = "the.administrator.of.it@example.com";
+    for email in ["owner@example.com", long] {
+        let mut w = wizard("qr");
+        let app = &mut w.app;
+        drive_to(app, PANEL_HOST_ACME, Step::Email);
+        set(app, 0, email);
+        for step in [Step::Password, Step::Confirm] {
+            next(app, step);
+            ctrl(app, 'u');
+            app.paste(PW);
+        }
+        next(app, Step::Totp);
+        let (code, _) = screen_at(app, 80, 24);
+        assert!(code.contains("then press Enter"), "{email}:\n{code}");
+        assert!(code.contains('▀') && !code.contains("Key: "), "{code}");
+        // Any key leaves it, and the step stays.
+        for key in [KeyCode::Enter, KeyCode::Esc, KeyCode::Tab] {
+            press(app, key);
+            assert_eq!(app.step, Step::Totp);
+            let (text, _) = screen_at(app, 80, 24);
+            for part in ["Key: ", "Code from your", "Tab shows the QR code"] {
+                assert!(text.contains(part), "{part}:\n{text}");
+            }
+            assert!(!text.contains('▀'), "{text}");
+            press(app, KeyCode::Tab);
+            assert!(screen_at(app, 80, 24).0.contains("then press Enter"));
+        }
+        // A code typed or pasted at once is not lost.
+        press(app, KeyCode::Char('4'));
+        assert_eq!(app.fields[0].value.as_str(), "4");
+        press(app, KeyCode::Tab);
+        assert!(screen_at(app, 80, 24).0.contains("then press Enter"));
+        ctrl(app, 'u');
+        app.paste("123456");
+        assert!(app.fields[0].value.ends_with("123456"));
+        assert!(screen_at(app, 80, 24).0.contains("Key: "));
+        // With room for everything the keys do what they always do.
+        let (all, _) = screen_at(app, 120, 40);
+        assert!(all.contains('▀') && all.contains("Key: "), "{all}");
+        press(app, KeyCode::Esc);
+        assert_eq!(app.step, Step::Confirm);
+    }
 }
 
 #[test]
@@ -1326,6 +1527,15 @@ fn a_loopback_panel_preview_and_summary_give_the_ssh_tunnel() {
     w.app.install(|_| {});
     next(&mut w.app, Step::Summary);
     assert!(screen(&w.app).contains("ssh -L 9443:127.0.0.1:9443 <this server>"));
+    // Whoever is connected by SSH gets the command whole, before the address
+    // that only works through it.
+    w.app.login = Some("-p 2222 ops@203.0.113.7".into());
+    let s = screen(&w.app);
+    let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("{what}: {s}"));
+    assert!(
+        at("ssh -L 9443:127.0.0.1:9443 -p 2222 ops@203.0.113.7") < at("open http://127.0.0.1:9443"),
+        "{s}"
+    );
 }
 
 // ---- Cancelling ----
@@ -1401,13 +1611,19 @@ fn failed_system_checks_block_a_live_install() {
 
 #[test]
 fn an_existing_installation_is_pointed_out_on_the_first_step() {
-    let w = wizard_on("existing", false, |root| {
+    let mut w = wizard_on("existing", false, |root| {
         std::fs::create_dir_all(root.join("etc/ployrix-gateway")).expect("dir");
         std::fs::write(root.join("etc/ployrix-gateway/install.json"), "{}").expect("record");
     });
     let s = screen(&w.app);
     assert!(s.contains("An installation exists"));
     assert!(s.contains("upgrade | repair | uninstall"));
+    // Headless mode keeps no installer to run these with.
+    assert!(s.contains("sudo sh -s -- repair"), "{s}");
+    // Nobody answers all the questions to be told so at the end. (The ports
+    // would be no reason to stop: the gateway itself has them.)
+    refused(&mut w.app, "is installed already");
+    assert_eq!(press(&mut w.app, KeyCode::Char('q')), Action::Quit);
 }
 
 // ---- Failure and recovery ----
@@ -1666,20 +1882,19 @@ fn a_short_terminal_scrolls_to_the_focused_field_and_says_there_is_more() {
         ..PANEL_HOST_ACME
     };
     let app = &mut w.app;
-    // Two-factor at 80×24: the QR code does not fit, the key and the code
-    // field stay on screen.
+    // Two-factor where the QR code does not fit at all: the key and the
+    // code's field.
     drive_to(app, s, Step::Totp);
-    let (text, _) = screen_at(app, 80, 24);
+    let (text, _) = screen_at(app, 80, 20);
     assert!(text.contains("Code from your authenticator app"), "{text}");
     assert!(text.contains("Key: "), "{text}");
-    assert!(text.contains("type the key below"), "{text}");
-    // Tall enough: the QR code is drawn.
-    let (tall, _) = screen_at(app, 120, 60);
-    assert!(
-        tall.contains('█') || tall.contains('▀'),
-        "QR drawn:\n{tall}"
-    );
-    assert!(!tall.contains("type the key below"));
+    assert!(text.contains("and this one is 80×20"), "{text}");
+    // Tall enough for all of it.
+    let (tall, _) = screen_at(app, 120, 34);
+    for part in ["▀", "Key: ", "Code from your authenticator app"] {
+        assert!(tall.contains(part), "{part}:\n{tall}");
+    }
+    assert!(!tall.contains("type the key below") && !tall.contains("Tab shows"));
     // Email settings at 80×20: six fields do not fit; Tab to the last one
     // scrolls it into view and the bottom row says there is more above.
     drive_to(app, s, Step::Smtp);
@@ -1826,4 +2041,103 @@ fn while_installing_keys_only_get_a_note_and_a_failure_keeps_the_secrets() {
         "the step it stopped at:\n{text}"
     );
     assert!(text.contains("! WARNING: unverified"), "{text}");
+}
+
+/// A failure that could not be undone altogether, as [`apply::install`]
+/// words it.
+const LEFT_CHANGED: &str = "the admin panel answers on 127.0.0.1:9443, but the gateway does not route to it: after 30 s, it does not route to any target of the panel yet (its health check has not passed the panel); https://admin.example.com answers 503 until it does (journalctl -u ployrix-gateway -u ployrix-gateway-admin says why)\nUndoing failed for: /etc/ployrix-gateway/gateway.json: Permission denied (os error 13)";
+
+#[test]
+fn a_failure_that_left_changes_is_not_called_undone() {
+    let mut w = wizard("not-undone");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Install);
+    let job = app.begin_install();
+    app.log.push("Starting the gateway".into());
+    app.end_install(Err(LEFT_CHANGED.into()), job);
+    let (text, _) = screen_at(app, 120, 40);
+    assert!(text.contains("Undoing failed for"), "{text}");
+    assert!(!text.contains("Every change was undone"), "{text}");
+    assert!(text.contains("press i to try again"), "{text}");
+}
+
+#[test]
+fn a_long_installation_error_is_shown_to_its_end() {
+    let mut w = wizard("long-error");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Install);
+    let job = app.begin_install();
+    app.log.push("Starting the gateway".into());
+    app.end_install(Err(LEFT_CHANGED.into()), job);
+    for (width, height) in [(80, 24), (80, 40), (100, 40), (120, 40)] {
+        let (text, _) = screen_at(app, width, height);
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("says why)"), "{width}x{height}:\n{text}");
+        assert!(words.contains("(os error 13)"), "{width}x{height}:\n{text}");
+        // What to do next is in view beside it.
+        assert!(
+            words.contains("press i to try again"),
+            "{width}x{height}:\n{text}"
+        );
+    }
+    // Where there is no room for all of it, each line of the message still
+    // begins, and a sign says that it goes on.
+    let (text, _) = screen_at(app, 50, 16);
+    assert!(text.contains("Undoing failed for"), "{text}");
+    assert!(text.contains('…'), "{text}");
+}
+
+#[test]
+fn the_step_that_runs_is_in_view_on_a_usual_terminal() {
+    let mut w = wizard("progress");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Install);
+    let job = app.begin_install();
+    for i in 0..12 {
+        app.log.push(format!("Doing the step number {i}"));
+    }
+    for (width, height) in [(80, 24), (60, 20)] {
+        let (text, _) = screen_at(app, width, height);
+        assert!(text.contains("Doing the step number 11"), "{text}");
+    }
+    app.end_install(Err("it stopped".into()), job);
+    let (text, _) = screen_at(app, 80, 24);
+    assert!(text.contains("✗ Doing the step number 11"), "{text}");
+    assert!(text.contains("press i to try again"), "{text}");
+    // The rest is above.
+    assert!(text.contains("▲ more above"), "{text}");
+    for _ in 0..3 {
+        press(app, KeyCode::PageUp);
+        screen_at(app, 80, 24);
+    }
+    assert!(screen_at(app, 80, 24).0.contains("Ready to install:"));
+}
+
+#[test]
+fn a_wrong_code_shows_its_error_and_not_the_qr_code_alone() {
+    let mut w = wizard("qr-error");
+    let app = &mut w.app;
+    drive_to(app, PANEL_HOST_ACME, Step::Totp);
+    for h in [33, 34, 35] {
+        app.error = None;
+        let (before, _) = screen_at(app, 120, h);
+        assert!(
+            before.contains('▀') && before.contains("Key: "),
+            "{h}:\n{before}"
+        );
+        set(app, 0, "12345");
+        refused(app, "does not match");
+        let (after, _) = screen_at(app, 120, h);
+        assert!(after.contains("does not match"), "{h}:\n{after}");
+        assert!(after.contains("Code from your"), "{h}:\n{after}");
+        // The code still stands beside it, or the key that brings it back
+        // is named.
+        assert!(
+            after.contains('▀') || after.contains("Tab shows the QR code"),
+            "{h}:\n{after}"
+        );
+        press(app, KeyCode::Tab);
+        let (again, _) = screen_at(app, 120, h);
+        assert!(again.contains('▀'), "{h}:\n{again}");
+    }
 }

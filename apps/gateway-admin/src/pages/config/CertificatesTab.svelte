@@ -33,6 +33,8 @@
   const served = new Loader<CertInfo[]>(() => api.certificates());
   onMount(() => void served.run(true));
   const canCerts = $derived(session.can('certificates'));
+  // Which files on the host are read is the owner's to say; the server checks this too.
+  const owner = $derived(session.me?.user.role === 'owner');
   const now = Math.floor(Date.now() / 1000);
   let importOpen = $state(false);
 
@@ -117,7 +119,7 @@
     <section>
       <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h2 class="h2">Served now</h2>
-        {#if canWrite && canCerts}<div class="flex flex-wrap gap-2"><button class="btn btn-sm" onclick={prune}>Remove unused imports</button><button class="btn btn-sm btn-primary" onclick={() => (importOpen = true)}>Import certificate</button></div>{/if}
+        {#if canWrite && canCerts}<div class="flex flex-wrap gap-2"><button class="btn btn-sm" onclick={prune}>Remove unused imports</button>{#if owner}<button class="btn btn-sm btn-primary" onclick={() => (importOpen = true)}>Import certificate</button>{/if}</div>{/if}
       </div>
       {#if served.error}<p class="text-sm text-bad" role="alert">{errorMessage(served.error)}</p>{/if}
       <DataTable label="Served certificates" rows={served.data ?? []} columns={servedCols} key={(c) => `${c.source}:${c.name}`} empty={{ title: served.loading ? 'Loading…' : 'No certificates served', text: 'Files listed below and automatic (ACME) certificates appear here with their expiry.' }}>
@@ -138,7 +140,7 @@
     <section>
       <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h2 class="h2">Certificate files</h2>
-        {#if canWrite}<button class="btn btn-sm" onclick={() => openForm(null)}>Add certificate</button>{/if}
+        {#if canWrite && owner}<button class="btn btn-sm" onclick={() => openForm(null)}>Add certificate</button>{/if}
       </div>
       <DataTable label="Certificate files" {rows} columns={cols} key={(r) => `${r.index}:${str(r.item, 'name')}`} empty={{ title: 'No certificate files', text: 'Certificates the gateway reads from disk and serves by SNI.' }}>
         {#snippet cell(r, c)}
@@ -148,13 +150,13 @@
           {:else if canWrite}
             <span class="inline-flex gap-1.5">
               <button class="btn btn-sm" onclick={() => openForm(r)} aria-label="Edit certificate {str(r.item, 'name')}">Edit</button>
-              <button class="btn btn-sm btn-danger" onclick={() => { removing = r; deleteOpen = true; }} aria-label="Delete certificate {str(r.item, 'name')}">Delete</button>
+              {#if owner}<button class="btn btn-sm btn-danger" onclick={() => { removing = r; deleteOpen = true; }} aria-label="Delete certificate {str(r.item, 'name')}">Delete</button>{/if}
             </span>
           {/if}
         {/snippet}
       </DataTable>
     </section>
-    <p class="text-xs text-muted">Certificates the gateway obtains and renews itself are on the <a class="link" href="#/config/acme">ACME tab</a>{acme.length ? ` (${acme.length} managed)` : ''}.</p>
+    <p class="text-xs text-muted">Certificates the gateway obtains and renews itself are on the <a class="link" href="#/config/acme">ACME tab</a>{acme.length ? ` (${acme.length} managed)` : ''}.{owner ? '' : ' Only owners add, replace or remove certificate files.'}</p>
   </div>
 {/if}
 

@@ -12,7 +12,10 @@
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version};
+use http::uri::PathAndQuery;
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
+};
 use std::mem::MaybeUninit;
 
 /// Most headers in a response head, as hyper's default.
@@ -104,6 +107,36 @@ pub fn encode_request<B>(out: &mut Vec<u8>, req: &Request<B>) {
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
+}
+
+/// The request whose head [`encode_request`] wrote: made anew for the rare
+/// one that goes out again, so that none is held while it waits for its
+/// answer.
+pub(crate) fn decode_request(head: Vec<u8>) -> Option<Request<()>> {
+    // No value holds a CR or an LF (`HeaderValue`), no name a colon.
+    fn split(from: &mut Bytes, at: &[u8; 2]) -> Option<Bytes> {
+        let end = from.windows(2).position(|w| w == at)?;
+        let before = from.split_to(end);
+        from.advance(2);
+        Some(before)
+    }
+    let mut rest = Bytes::from(head);
+    let first = split(&mut rest, b"\r\n")?;
+    let mut words = first.split(|b| *b == b' ');
+    let method = Method::from_bytes(words.next()?).ok()?;
+    let path = PathAndQuery::from_maybe_shared(first.slice_ref(words.next()?)).ok()?;
+    let mut req = Request::new(());
+    *req.method_mut() = method;
+    *req.uri_mut() = Uri::from(path);
+    loop {
+        let mut value = split(&mut rest, b"\r\n")?;
+        if value.is_empty() {
+            return Some(req);
+        }
+        let name = HeaderName::from_bytes(&split(&mut value, b": ")?).ok()?;
+        let value = HeaderValue::from_maybe_shared(value).ok()?;
+        req.headers_mut().try_append(name, value).ok()?;
+    }
 }
 
 fn digits(b: &[u8]) -> Option<u64> {
@@ -569,6 +602,46 @@ mod tests {
         assert_eq!(all, single, "same bytes however they arrive");
         assert_eq!(done, ended || decoder.is_done());
         Ok((all, done, left))
+    }
+
+    #[test]
+    fn a_request_is_made_anew_from_its_head() {
+        let mut many = Request::get("/many").body(()).expect("request");
+        for n in 0..300 {
+            let name = HeaderName::try_from(format!("x-{}", n % 200)).expect("name");
+            many.headers_mut().append(name, HeaderValue::from(n));
+        }
+        let odd = HeaderValue::from_bytes(b" a: b\t\xe9: \xff ").expect("value");
+        for req in [
+            Request::get("/").body(()),
+            Request::head("/a/b;c?d=e&f=%20?").body(()),
+            Request::get("//h.test//a:b").body(()),
+            Request::get("/caf\u{e9}?\u{e9}").body(()),
+            Request::get("/?").header("x-empty", "").body(()),
+            Request::get("/")
+                .header("cookie", "a=b")
+                .header("x-odd", odd)
+                .header("cookie", "c=d; e=f")
+                .body(()),
+            Ok(many),
+        ] {
+            let req = req.expect("request");
+            let mut out = Vec::new();
+            encode_request(&mut out, &req);
+            let again = decode_request(out.clone()).expect("a request");
+            assert_eq!(again.method(), req.method());
+            assert_eq!(again.uri(), req.uri());
+            assert_eq!(again.version(), Version::HTTP_11);
+            assert_eq!(again.headers(), req.headers());
+            // And in the same order.
+            let mut twice = Vec::new();
+            encode_request(&mut twice, &again);
+            assert_eq!(out, twice);
+            // One that is not whole is none.
+            for end in 0..out.len() {
+                assert!(decode_request(out[..end].to_vec()).is_none(), "{end}");
+            }
+        }
     }
 
     #[test]

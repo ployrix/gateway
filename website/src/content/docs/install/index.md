@@ -13,12 +13,13 @@ You choose a method, run it, and end with a gateway that starts at boot and a wa
 | [Docker and Compose](/install/docker/) | You run containers. |
 | [From source](/install/from-source/) | You want to build it yourself. |
 | [Kubernetes](/install/kubernetes/) | You want a Gateway API controller. |
+| [Kubernetes Ingress](/install/kubernetes-ingress/) | Your cluster has Ingresses, from ingress-nginx for example. |
 
 ## What the installer needs
 
 - Linux, x86_64 or aarch64, with systemd.
 - Root (`sudo`).
-- Free ports 80 and 443. In panel mode the panel also uses `9443` on loopback.
+- Free ports 80 and 443. Where another web server has them, the installer offers others [until you move](/guides/install-server/#beside-another-web-server). In panel mode the panel also uses `9443` on loopback.
 - For the one-line command: `sh`, coreutils (or busybox), `grep`, `sed`, OpenSSL 3 or newer, and `curl`.
 
 Check the server without changing anything:
@@ -47,17 +48,20 @@ Arguments after `sh -s --` choose something else:
 
 ```bash
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- check                  # system checks only, changes nothing
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- status                 # what is installed and running
 curl -fsSL https://get.ployrix.com/gateway | sh -s -- --dry-run                   # download and verify only
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.2        # a fixed release
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- install --answers answers.json --admin-password-file pw.txt
 ```
+
+`repair` and `uninstall` work the same way ([Upgrade, repair, uninstall](#upgrade-repair-uninstall)).
 
 | Option | What it does |
 |---|---|
 | `--version X.Y.Z` | Install that release instead of the latest. |
 | `--from <https URL or folder>` | Take the release from a mirror or from a folder on the server (offline). Also `PLOYRIX_GATEWAY_RELEASE_URL`. |
 | `--dry-run` | Download and verify only. Print what would be run. |
-| `--allow-downgrade` | Accept a release older than the installed one. |
+| `--allow-downgrade` | Accept a release older than the installed one ([Go back to the release before](/manage/updates/#go-back-to-the-release-before)). |
 
 `https://get.ployrix.com/gateway` redirects to the `install.sh` of the latest release. If that name does not answer, use the file directly: `https://github.com/ployrix/gateway/releases/latest/download/install.sh`.
 
@@ -140,7 +144,7 @@ The installer also lists "Connect to Ployrix Platform". This is not done by the 
 sudo ./ployrix-gateway-installer-linux-$(uname -m)
 ```
 
-A terminal UI walks you through the steps: checks, ports, mode, hostnames, TLS for the panel, the first administrator with two-factor sign-in and recovery codes, optional email, and a firewall review. Nothing is written until the service installation step. If that step fails, every change is undone. The installer never changes your firewall. It only suggests rules. Each screen is described in [Install on a server](/guides/install-server/).
+A terminal UI walks you through the steps: checks, ports, mode, hostnames, TLS for the panel, the first administrator with two-factor sign-in and recovery codes, optional email, and a firewall review. Nothing is written until the service installation step. If that step fails, its changes are undone, and what cannot be is named. The installer never changes your firewall. It only suggests rules. Each screen is described in [Install on a server](/guides/install-server/).
 
 ## Unattended install
 
@@ -161,7 +165,7 @@ A minimal `answers.json` for panel mode:
 }
 ```
 
-Without `panel_host` the panel listens on loopback only (reach it over an SSH tunnel). The installer then adds no HTTPS listener (port 443) and no ACME settings: you add them yourself before you give the gateway its first HTTPS site (see [TLS and ACME](/configure/tls-acme/)).
+Without `panel_host` the panel listens on loopback only (reach it over an SSH tunnel). The first domain you add there brings the HTTPS listener (port 443) and automatic certificates (see [Redirect www and HTTP](/guides/redirects/#with-the-panel-or-the-command-line)).
 
 Other keys are optional, for example `smtp`, `update`, `breached_passwords` and `"site_uploads": true`. With `site_uploads` the panel may upload static sites (off by default; see [Static files](/guides/static-files/#update-the-site)). All keys are listed in [INSTALLER.md](https://github.com/ployrix/gateway/blob/main/docs/admin/INSTALLER.md).
 
@@ -175,37 +179,45 @@ Secrets are read from a file or from standard input (`-`), never from arguments.
 | `/etc/ployrix-gateway/gateway.json` | The configuration (headless mode only). |
 | `/etc/ployrix-gateway/admin-token` | The token for the gateway's admin API. |
 | `/etc/ployrix-gateway/install.json` | The install record (mode, answers, hashes of the installed programs). |
-| `/usr/local/bin/ployrix-gateway-installer` | The installer, kept for status, upgrade and repair in panel and terminal mode (not in headless mode). |
+| `/usr/local/bin/ployrix-gateway-installer` | The installer, kept for status, repair and uninstall in panel and terminal mode (not in headless mode). |
 | `ployrix-gateway.service`, `ployrix-gateway-admin.service`, `ployrix-gateway-host.path`, `ployrix-gateway-host.service` | The systemd units. Headless mode has only the first. The admin unit is the panel, or the management service in terminal mode. The host units carry out the panel's requests (upgrade, route sources). |
 | `/var/lib/ployrix-gateway` | ACME data and the last known good configuration. |
 | `/var/lib/ployrix-gateway-admin` | Panel accounts, sessions, history, audit. |
+| `/var/log/ployrix-gateway` | The log of requests: `access.log`, and the full files before it ([Access log](/operate/observability/#access-log)). |
 
 The gateway's admin API listens on a Unix socket, `/run/ployrix-gateway/admin.sock`, and on no network port. The panel listens on `127.0.0.1:9443` until you give it a hostname with TLS. To reach it from your computer: `ssh -L 9443:127.0.0.1:9443 server`, then open `http://127.0.0.1:9443` (the panel refuses any other address).
 
-Check the state at any time (in headless mode, use the installer from the release folder):
+Check the state at any time:
 
 ```bash
-sudo ployrix-gateway-installer status
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- status    # every mode
+sudo ployrix-gateway-installer status                                 # panel and terminal mode, without a download
 ```
 
 ## Upgrade, repair, uninstall
 
 ```bash
-sudo ./ployrix-gateway-installer-linux-$(uname -m) upgrade     # from the new release's folder
-sudo ployrix-gateway-installer repair                          # panel and terminal mode
-sudo ployrix-gateway-installer uninstall                       # keeps data
-sudo ./ployrix-gateway-installer-linux-$(uname -m) uninstall --purge  # also data and service accounts; from the release folder
+curl -fsSL https://get.ployrix.com/gateway | sudo sh                                # update to the latest release
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- repair                   # write the services again and restart them
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- uninstall                # keeps data
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- uninstall --purge        # also data and service accounts
 ```
 
-In headless mode there is no installed copy: run `repair` and `uninstall` with the installer from the release folder, as for `upgrade`. A plain `uninstall` keeps a small record of what it left behind (data folders, accounts it created, changed files, the panel's certificate files in `/etc/ployrix-gateway/tls`). A plain `uninstall` also removes the installed copy of the installer (`/usr/local/bin/ployrix-gateway-installer`), so run the later purge from the release folder: `sudo ./ployrix-gateway-installer-linux-$(uname -m) uninstall --purge` removes the data folders and accounts too; the plain uninstall prints this command when it finishes. On a running installation, `uninstall --purge` removes them at once. In both orders, files you changed after installing are kept, an account is deleted only while it still has the user id the installer gave it, and the output names what was kept.
+The same line works in every mode. It downloads and verifies a release first: the latest for an update, the installed one for `repair`, `uninstall` and `status`. In panel and terminal mode `sudo ployrix-gateway-installer repair`, `uninstall` and `status` do the same without a download.
 
-`repair` and a reinstall rewrite the systemd units (a headless reinstall also writes `gateway.json`). A file there that you changed is first copied to the same name with `.bak` added (for example `/etc/systemd/system/ployrix-gateway.service.bak`), and the output names the copy. Uninstall and purge leave such copies alone.
+With a release folder, run the installer in it: `sudo ./ployrix-gateway-installer-linux-$(uname -m) upgrade` in the new release's folder, `repair`, `status` or `uninstall` in the installed one's.
+
+A plain `uninstall` keeps a small record of what it left behind (data folders, the log of requests, accounts it created, changed files, the panel's certificate files in `/etc/ployrix-gateway/tls`). It leaves no copy of the installer on the server. To remove the data folders, the log and the accounts later, run the last line above: it reads that record (the plain uninstall prints the line when it finishes). On a running installation, `uninstall --purge` removes them at once. In both orders, files you changed after installing are kept, an account is deleted only while it still has the user id the installer gave it, and the output names what was kept.
+
+`repair` and a reinstall rewrite the systemd units (a headless reinstall also writes `gateway.json`). A file there that you changed is first copied to the same name with `.bak` added (for example `/etc/systemd/system/ployrix-gateway.service.bak`), and the output names the copy. Uninstall and purge leave such copies alone. `upgrade` writes the units too, because a new version may have new options, but it leaves a gateway's unit that you changed as it is and names the options it lacks. Options of your own belong in a drop-in (`sudo systemctl edit ployrix-gateway`), which the installer never touches.
 
 ### Reinstall after a plain uninstall
 
-`sudo ./ployrix-gateway-installer-linux-$(uname -m) install --answers answers.json` (or the wizard) from the release folder reuses what a plain `uninstall` kept, as its record (`/etc/ployrix-gateway/uninstalled.json`) names it: the panel's accounts with their passwords and second factors, its settings and configuration history, and the gateway's state. The kept configuration is sent to the gateway again under its own version, so the history continues from it instead of starting again at version 1 (which the gateway would refuse). The answers' panel address and SMTP settings do not overwrite the kept ones; change them in the panel.
+Install again as the first time, with the wizard or with `install --answers answers.json`. The new installation reuses what a plain `uninstall` kept, as its record (`/etc/ployrix-gateway/uninstalled.json`) names it: the panel's accounts with their passwords and second factors, its settings and configuration history, and the gateway's state. The kept configuration is sent to the gateway again under its own version, so the history continues from it instead of starting again at version 1 (which the gateway would refuse). The answers' panel address and SMTP settings do not overwrite the kept ones; change them in the panel.
 
 **The panel is served as it was reached.** The uninstall records how the panel was reached (`exposure` in the record: `panel_host`, `panel_port`, `http_port`, `https_port`, `tls`), and a reuse serves it exactly so: the same `--public-url` and `--proxy-socket` in the panel's unit, the gateway's route to the panel's socket and the `__Host-` session cookie belong together. Leave those keys out of the answers to take the kept values (the output says `The kept panel is served as it was: …`), or give them as they were. Answers that ask for another exposure (for example the panel on loopback without TLS after a panel on its own hostname) are refused before anything changes; the message names the kept values as the keys to give and offers `--fresh` to start anew with the new answers. This comparison comes before the general check of the answers, so `"tls": null` for a kept hostname names the kept certificate and `--fresh`, not "the panel's hostname needs a certificate". The installer has no command that changes how an installed panel is reached. The wizard's "Keep the existing accounts" skips the panel hostname and certificate steps and shows the kept values. A record without `exposure` (an older installer wrote it) is not reused in panel mode.
+
+**The ports are those of the kept configuration.** In panel and terminal mode the gateway listens where it did before the uninstall. After a move from port 8080 to port 80 that is port 80, whatever `http_port` says. The output and the wizard show these ports. When another program has one of them, the installer names that program and installs nothing.
 
 **The panel's certificate files are kept too.** When the panel's hostname had its certificate as files, the kept configuration names `/etc/ployrix-gateway/tls/admin-panel.crt` and `.key`, and the gateway does not start on it without them, so a plain `uninstall` keeps them, with their SHA-256 in the record. A reinstall whose answers give certificate files replaces them without checking them, and its output says that the kept files are not checked or reused; one that takes the kept exposure reuses them after checking them: the record names them, each holds exactly what the record's SHA-256 says, the folders and the certificate are root's and nobody else can write them, the key is root's or the gateway's with mode 0600, and no link is followed. The kept configuration, the panel's route included, is served as it was. If the files are gone or fail the check, the install is refused before anything changes: give the certificate in the answers, or start anew with `--fresh`. `--fresh` never adopts them: it says so and leaves them as they are, unused (answers with files replace them).
 
@@ -216,7 +228,7 @@ In headless mode there is no installed copy: run `repair` and `uninstall` with t
 The installer also refuses, before it changes anything, when `/var/lib/ployrix-gateway-admin`, `/var/lib/ployrix-gateway` or `/var/lib/ployrix-gateway-geoip` is there but no uninstall record names it, the panel's data is from another mode (terminal or panel) or has no enabled owner, or the gateway's state (`/var/lib/ployrix-gateway`) ran a newer configuration version than the panel's data would send (for example after you moved only the panel's folder away). Every refusal names the folder, says why and gives the command to start anew:
 
 ```bash
-sudo ./ployrix-gateway-installer-linux-$(uname -m) install --fresh --answers answers.json --admin-password-file pw
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- install --fresh --answers answers.json --admin-password-file pw.txt
 ```
 
 `--fresh` moves `/var/lib/ployrix-gateway-admin`, `/var/lib/ployrix-gateway` and `/var/lib/ployrix-gateway-geoip` aside to `<folder>.old-<seconds since 1970>` and installs with a new owner; nothing is deleted, and the moved folders are yours to keep or remove.

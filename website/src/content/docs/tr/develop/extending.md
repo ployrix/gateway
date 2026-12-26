@@ -12,7 +12,7 @@ Mevcut bir örnekten başlayın ve yapısını kopyalayın. Sonunda [Derleme ve 
 Bir DNS-01 sağlayıcısı `_acme-challenge` TXT kayıtlarını yayımlar ve kaldırır.
 
 1. `crates/config/src/lib.rs` içindeki `DnsProviderKind` türüne bir varyant ve onun `label()` değerini ekleyin.
-2. Onu `crates/gateway/src/dns_provider/` içinde uygulayın. Birkaç sağlayıcı bir modülü paylaşır: kayıtları tek tek yöneten API'ler için `records.rs`, bir adın değerlerini tek bir set olarak saklayan API'ler için `rrsets.rs`. Diğerlerinin kendi dosyası vardır (`cloudflare.rs`, `hostinger.rs`, `route53.rs`).
+2. Onu `crates/gateway/src/dns_provider/` içinde uygulayın. Birkaç sağlayıcı bir modülü paylaşır: kayıtları tek tek yöneten API'ler için `records.rs`, bir adın değerlerini tek bir set olarak saklayan API'ler için `rrsets.rs`. Diğerlerinin kendi dosyası vardır (`cloudflare.rs`, `hostinger.rs`, `route53.rs`, `rfc2136.rs`, `acme_dns.rs`).
 3. Varyantı `crates/gateway/src/dns_provider/mod.rs` içindeki `run` fonksiyonunun `match` ifadesine ekleyin.
 4. Sağlayıcının API'sinin küçük bir taklidine karşı bir test ekleyin (bkz. `fakes.rs`).
 5. Şemayı yeniden oluşturun (aşağıda) ve sağlayıcının kimlik bilgilerini ve izinlerini `docs/CONFIGURATION.md` içinde belgeleyin.

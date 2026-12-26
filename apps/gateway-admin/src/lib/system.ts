@@ -147,7 +147,7 @@ export function validateSources(f: SourcesForm): SourcesErrors {
         const m = absPathError('CA bundle', ca);
         if (m) e.catalogCa = m;
       }
-    }
+    } else if (u.startsWith('https://')) e.catalogCa = 'An https:// address needs the CA it is checked against';
   }
   return e;
 }

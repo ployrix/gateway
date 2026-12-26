@@ -211,7 +211,7 @@ for r in $(seq 1 "$rounds"); do
     write_configs
     addr=$(start_server "$s")
     for _ in $(seq 1 100); do
-      if loadgen "$addr" bench.test /hello.php 1 1 0 2>/dev/null | grep -q '"errors":0'; then break; fi
+      if loadgen "$addr" bench.test /hello.php 1 1 0 2>/dev/null | grep '"errors":0' >/dev/null; then break; fi
       sleep 0.2
     done
     for sc in php static cached; do
@@ -222,7 +222,7 @@ for r in $(seq 1 "$rounds"); do
       esac
       headers_of "$addr" "$host" "$path" >/dev/null
       h=$(headers_of "$addr" "$host" "$path")
-      if echo "$h" | grep -qiE 'x-cache: *hit|x-litespeed-cache: *hit'; then repeat=true; else repeat=false; fi
+      if echo "$h" | grep -iE 'x-cache: *hit|x-litespeed-cache: *hit' >/dev/null; then repeat=true; else repeat=false; fi
       st="$work/stats-$s-$sc-$r"; fst="$work/fpm-$s-$sc-$r"; : >"$st"; : >"$fst"
       p1=$(sample "$run-$s" "$st")
       p2=""

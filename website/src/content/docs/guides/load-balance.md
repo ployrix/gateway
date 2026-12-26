@@ -29,8 +29,7 @@ Both must answer with a success status (`200`). The gateway counts `2xx` and `3x
     "targets": [{"address": "10.0.0.5:8080"}, {"address": "10.0.0.6:8080"}],
     "balancing": "least_connections",
     "health_check": {"path": "/health", "interval_ms": 5000, "timeout_ms": 2000,
-                     "healthy_threshold": 1, "unhealthy_threshold": 2},
-    "passive_health": {"max_failures": 5, "ejection_seconds": 30}
+                     "healthy_threshold": 1, "unhealthy_threshold": 2}
   }],
   "routes": [{
     "id": "site", "tenant": "me", "listeners": ["web"], "hosts": ["example.com"],
@@ -43,7 +42,7 @@ What this does:
 
 - Two targets share the traffic. With `least_connections`, a new request goes to the copy that has the fewest requests in progress. (`round_robin`, the default, takes turns instead and avoids a copy that is slow or fails.)
 - Every 5 seconds the gateway asks each copy `GET /health` and waits at most 2 seconds. After 2 failures in a row the copy is out. After 1 success it is back.
-- Besides this, if a copy fails 5 real requests in a row (for example connection refused), it is left out for 30 seconds, whatever the health check says.
+- Besides this, without any setting, a copy that fails 5 real requests in a row (for example connection refused) is left out for 30 seconds, whatever the health check says. The last copy left is never left out this way.
 - If you give one copy more power, add `"weight": 2` to its target. It then gets about twice the requests.
 
 ## 3. Check and apply
@@ -53,7 +52,16 @@ ployrix-gateway --check-config gateway.json
 sudo systemctl reload ployrix-gateway
 ```
 
-(In panel or terminal mode use `ployrix-gateway config apply gateway.json`.)
+This is for a gateway that reads a file (headless mode, or one you started with `--config`). In panel and terminal mode there is no such file, and `config apply` replaces the whole configuration, your other sites included. Start from the current configuration, add the parts of this guide to it, then check and apply. On the server itself use `sudo`; from another computer the command needs an API token ([Use the CLI with an API token](/guides/cli-token/)):
+
+```bash
+ployrix-gateway config export --output running.json
+# edit running.json and add the parts shown above
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "two copies"
+```
+
+`ployrix-gateway config history` lists the earlier versions, and `ployrix-gateway config rollback <version> --yes` brings one back.
 
 ## 4. See the state
 
@@ -71,7 +79,7 @@ Stop one copy and send some requests:
 for i in $(seq 1 10); do curl -s -o /dev/null -w '%{http_code} ' -H 'Host: example.com' http://localhost/; done
 ```
 
-At first a request that was sent to the stopped copy may fail and the gateway tries the other copy (a request without a body is tried once more on another target). Within about 10 seconds the health check marks the stopped copy as unhealthy and all requests go to the other one. Expected output: ten times `200`.
+At first the gateway may still choose the stopped copy. It cannot connect to it, so nothing was sent and the request goes to the other copy. Within about 10 seconds the health check marks the stopped copy as unhealthy and all requests go to the other one. Expected output: ten times `200`.
 
 When you start the stopped copy again, it gets traffic after its next successful check.
 

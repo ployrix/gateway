@@ -8,8 +8,10 @@
 //! itself (32768 and up on Linux, 49152 and up on macOS).
 #![allow(dead_code)]
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 const FIRST: u32 = 10_000;
 const COUNT: u32 = 20_000;
@@ -22,11 +24,15 @@ pub fn free_port() -> SocketAddr {
     for _ in 0..COUNT {
         let n = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
         let port = u16::try_from(FIRST + n % COUNT).expect("below 30000");
-        // Free on every address: some tests bind 0.0.0.0.
-        if TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
-            && TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-        {
-            return SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        // Asked, not bound. On macOS a new socket can be inherited by a
+        // program that another test starts at this moment, and that one
+        // would go on listening here: who waits for the port is connected,
+        // is served by nobody, and is cut off when that program ends.
+        // (A listener on 0.0.0.0 answers as well: some tests bind that.)
+        let asked = TcpStream::connect_timeout(&at, Duration::from_secs(1));
+        if asked.is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused) {
+            return at;
         }
     }
     panic!("no free port between {FIRST} and {}", FIRST + COUNT);

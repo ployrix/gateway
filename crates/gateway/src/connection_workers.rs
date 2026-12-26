@@ -25,8 +25,11 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 
 /// `GATEWAY_CONNECTION_WORKERS`: how many workers serve client connections
 /// (0: none, the accepting runtime serves them). `None` when unset or not a
@@ -45,6 +48,8 @@ pub fn configured() -> Option<usize> {
 pub struct Workers {
     workers: OnceLock<Box<[Worker]>>,
     next: AtomicUsize,
+    /// Set once they are to end.
+    end: watch::Sender<bool>,
 }
 
 /// One worker. On a cache line of its own: its count changes with every
@@ -55,6 +60,7 @@ struct Worker {
     runtime: Handle,
     /// Connections it serves now.
     open: Arc<AtomicUsize>,
+    thread: JoinHandle<()>,
 }
 
 /// A connection counted for its worker.
@@ -82,7 +88,7 @@ fn gives_away(own: usize, other: usize) -> bool {
 
 impl Workers {
     /// Starts `count` worker threads, once; later calls change nothing.
-    /// The threads live as long as the process.
+    /// The threads live until [`Workers::end`], or as long as the process.
     pub fn start(&self, count: usize) -> std::io::Result<()> {
         if count == 0 || self.workers.get().is_some() {
             return Ok(());
@@ -90,7 +96,8 @@ impl Workers {
         let mut workers = Vec::with_capacity(count);
         for i in 0..count {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            std::thread::Builder::new()
+            let mut end = self.end.subscribe();
+            let thread = std::thread::Builder::new()
                 .name(format!("gw-conn-{i}"))
                 .spawn(move || {
                     match tokio::runtime::Builder::new_current_thread()
@@ -99,7 +106,15 @@ impl Workers {
                     {
                         Ok(rt) => {
                             let _ = tx.send(Ok(rt.handle().clone()));
-                            rt.block_on(std::future::pending::<()>());
+                            rt.block_on(async {
+                                if end.wait_for(|end| *end).await.is_err() {
+                                    // (Nobody is left who could say so.)
+                                    std::future::pending::<()>().await;
+                                }
+                            });
+                            // What it serves is dropped here. A file that is
+                            // being read is not waited for.
+                            rt.shutdown_background();
                         }
                         Err(e) => {
                             let _ = tx.send(Err(e));
@@ -112,10 +127,27 @@ impl Workers {
             workers.push(Worker {
                 runtime,
                 open: Arc::default(),
+                thread,
             });
         }
         let _ = self.workers.set(workers.into_boxed_slice());
         Ok(())
+    }
+
+    /// Ends the workers and the connections they still serve. Whatever
+    /// belongs to a request goes with it, so one that is cut off here has its
+    /// line in the log, which it would not have if the process ended first.
+    /// Waits for `limit` at most, as a worker may be in the middle of
+    /// something; whether all have ended.
+    pub async fn end(&self, limit: Duration) -> bool {
+        self.end.send_replace(true);
+        let all = self.workers.get().map_or(&[][..], |all| all);
+        let ended = async {
+            while !all.iter().all(|w| w.thread.is_finished()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(limit, ended).await.is_ok()
     }
 
     /// How many workers serve connections (0: the accepting runtime does).
@@ -130,8 +162,8 @@ impl Workers {
 
     /// Serves a connection accepted on worker `here`: there, unless another
     /// one has fewer. Accepted elsewhere (`None`): on the next worker in
-    /// turn, or, with no workers, on the current runtime. The socket joins
-    /// the event loop of the one that serves it.
+    /// turn, or, with no workers, on the current runtime. The socket, one
+    /// that does not block, joins the event loop of the one that serves it.
     pub(crate) fn serve<F, Fut>(&self, stream: std::net::TcpStream, here: Option<usize>, serve: F)
     where
         F: FnOnce(TcpStream) -> Fut + Send + 'static,
@@ -155,10 +187,7 @@ impl Workers {
         let counted = on.map(|w| Counted::new(&w.open));
         let serving = async move {
             let _counted = counted;
-            match stream
-                .set_nonblocking(true)
-                .and_then(|()| TcpStream::from_std(stream))
-            {
+            match TcpStream::from_std(stream) {
                 Ok(stream) => serve(stream).await,
                 Err(e) => {
                     tracing::debug!(error = %e, "connection could not join an event loop, closed");
@@ -266,6 +295,57 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("still counted: {all:?}");
+    }
+
+    /// What a connection holds is dropped when the workers end, before
+    /// anybody is told that they have. One that cannot end is not waited for.
+    #[tokio::test]
+    async fn the_end_drops_what_the_workers_still_serve() {
+        let workers = Workers::default();
+        assert!(workers.end(Duration::ZERO).await, "there are none");
+        let workers = Workers::default();
+        workers.start(2).expect("start");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let held = Arc::new(());
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            clients.push(TcpStream::connect(addr).await.expect("connect"));
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let held = held.clone();
+            let stream = stream.into_std().expect("a plain socket");
+            workers.serve(stream, None, move |mut s| async move {
+                let _ = tx.send(());
+                let _ = s.read(&mut [0u8; 1]).await;
+                drop(held);
+            });
+            rx.await.expect("served");
+        }
+        assert_eq!(Arc::strong_count(&held), 5);
+        assert!(workers.end(Duration::from_secs(20)).await);
+        assert_eq!(Arc::strong_count(&held), 1);
+        for client in &mut clients {
+            assert_eq!(client.read(&mut [0u8; 1]).await.expect("closed"), 0);
+        }
+
+        let workers = Workers::default();
+        workers.start(1).expect("start");
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        clients.push(TcpStream::connect(addr).await.expect("connect"));
+        let (stream, _) = listener.accept().await.expect("accept");
+        let stream = stream.into_std().expect("a plain socket");
+        workers.serve(stream, None, move |_| async move {
+            let _ = tx.send(());
+            let _ = wait.recv();
+        });
+        rx.await.expect("served");
+        assert!(!workers.end(Duration::from_millis(50)).await, "it is busy");
+        drop(go_on);
+        assert!(workers.end(Duration::from_secs(20)).await);
     }
 
     #[tokio::test]

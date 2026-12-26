@@ -40,7 +40,14 @@
 #                          unattended install (after a plain uninstall it
 #                          reuses the kept data; --fresh moves it aside)
 #   upgrade                replace the installed programs with this release
+#   repair                 write the services again, restart them and check
+#   uninstall [--purge]    stop and remove (--purge: accounts and data too)
+#   status                 what is installed and running
 #   check                  system checks only
+#
+# repair, uninstall and status are done by the installer of the release that
+# is installed. They need no copy of it on the server: headless mode keeps
+# none, and an uninstall removes the one that was kept.
 #
 # Needs: sh, coreutils or busybox, grep, sed, OpenSSL 3 or newer, and for a
 # download curl (no other downloader is used: curl keeps every redirect on
@@ -70,6 +77,8 @@ PROG=install
 END_MARK=--end-of-ployrix-gateway-install-script
 RELEASES=https://github.com/ployrix/gateway/releases
 RECORD=/etc/ployrix-gateway/install.json
+# The installer an installation keeps (headless mode keeps none).
+KEPT=/usr/local/bin/ployrix-gateway-installer
 MAX_SMALL=262144     # manifest.json, SHA256SUMS: 256 KiB
 MAX_SIG=4096
 MAX_PROGRAM=67108864 # a program: 64 MiB, the installer's own limit
@@ -518,7 +527,12 @@ Installer arguments (given to the release's installer as they are):
                           After a plain uninstall it reuses the kept data;
                           --fresh moves that data aside and starts anew
   upgrade                 replace the installed programs with this release
+  repair                  write the services again, restart them and check
+  uninstall [--purge]     stop and remove (--purge: accounts and data too)
+  status                  what is installed and running
   check                   system checks only
+repair, uninstall and status take the release that is installed, not the
+latest; the server needs no copy of the installer for them.
 
 The release is verified before anything from it runs: the Ed25519 signature
 of manifest.json with the key in this script, then every program's SHA-256.
@@ -617,6 +631,27 @@ above_safe() {
   done
 }
 
+# roots_alone <file> <its name in messages> <advice>: a program of this
+# server that is run as root must be root's, without an access control list,
+# and written by nobody else; the directories above it follow above_safe.
+# What was looked at, and is to be run, is in ra_file: the path with every
+# link on the way resolved.
+roots_alone() {
+  ra_file="$(physical "${1%/*}")" || die "$2: ${1%/*}, which it is in, cannot be entered. $3"
+  ra_file="${ra_file%/}/${1##*/}"
+  ra_line="$(ls -ldn -- "$ra_file" 2>/dev/null)" || die "$2 cannot be examined (ls -ldn). $3"
+  read -r df_mode _ df_uid _ <<FACTS
+$ra_line
+FACTS
+  [ "$df_uid" = 0 ] || die "$2 belongs to another account (uid $df_uid). $3"
+  ! acl_shown \
+    || die "$2 has an access control list (ls -l shows a + after its permissions), which can let further accounts write it. $3"
+  case "$df_mode" in
+    ?????w* | ????????w*) die "$2 can be written by other accounts. $3" ;;
+  esac
+  above_safe "$ra_file" "$2" "$3" 0 0
+}
+
 # take <folder> <name> <file> <most bytes>: a file of a local release
 # folder. The file is opened once and read up to one byte past the limit;
 # what is judged afterwards (its size here, its signature and hashes
@@ -681,9 +716,9 @@ ployrix_gateway_install() {
   done
   COMMAND="${1:-}"
   case "$COMMAND" in
-    "" | install | upgrade | check) ;;
+    "" | install | upgrade | repair | uninstall | status | check) ;;
     -*) die "unknown option $COMMAND (--help)" ;;
-    *) die "'$COMMAND' is not done by this script: it installs (install, upgrade, check). For the rest run the installed program: sudo ployrix-gateway-installer $COMMAND" ;;
+    *) die "'$COMMAND' is not done by this script: it does install, upgrade, repair, uninstall, status and check. For the rest run the installed program: sudo ployrix-gateway-installer $COMMAND" ;;
   esac
   if [ -n "$PIN" ]; then
     i_why="$(rv_version_problem "$PIN")"
@@ -782,12 +817,24 @@ ployrix_gateway_install() {
       say "Ployrix Gateway is installed on this server${INSTALLED:+ (release $INSTALLED)}: upgrading."
     fi
   fi
+  # What is installed is repaired, shown and removed by its own release:
+  # the latest one writes services for its own programs, and those are not
+  # the ones on this server.
+  case "$COMMAND" in
+    repair | uninstall | status)
+      if [ -n "$INSTALLED" ] && [ -z "$PIN$FROM" ]; then
+        PIN="$INSTALLED"
+        BASE="$RELEASES/download/v$PIN"
+        say "Release $INSTALLED is installed on this server; its own installer does this."
+      fi ;;
+  esac
   TTY=0
   if [ "$DRY" = 0 ]; then
     [ "$(id -u)" = 0 ] || die "run this as root: curl -fsSL https://get.ployrix.com/gateway | sudo sh   (or: sudo sh install.sh)"
-    if [ "$COMMAND" != check ]; then
-      [ -d /run/systemd/system ] || die "systemd is not running on this machine; the installer manages systemd services. In a container use the image (docs/DOCKER.md)"
-    fi
+    case "$COMMAND" in
+      check | status) ;; # they change nothing
+      *) [ -d /run/systemd/system ] || die "systemd is not running on this machine; the installer manages systemd services. In a container use the image (docs/DOCKER.md)" ;;
+    esac
     if [ -z "$COMMAND" ] && [ ! -t 0 ]; then
       # The interactive installer needs the terminal; standard input is the
       # pipe this script came through.
@@ -863,17 +910,26 @@ ployrix_gateway_install() {
     release_verify "$WORK/release" "$RELEASE_KEY" "" "" "$ARCH" "$WORK/check"
     VERSION="$rv_version"
     [ -z "$PIN" ] || [ "$VERSION" = "$PIN" ] || die "asked for release $PIN, but the source holds release $VERSION; nothing was run"
+    # The installed release may repair, show and remove itself however old
+    # it is: it runs here already.
+    i_itself=0
+    case "$COMMAND" in
+      repair | uninstall | status) [ "$VERSION" != "$INSTALLED" ] || i_itself=1 ;;
+    esac
+    if [ "$COMMAND" = repair ] && [ -f "$RECORD" ] && [ "$i_itself" = 0 ]; then
+      die "repair is done by the release that is installed (${INSTALLED:-the record does not say which}), and the source holds $VERSION, which writes the services of its own programs. Take the installed release (--version X.Y.Z, or its folder with --from), or change to $VERSION with upgrade; nothing was run"
+    fi
     # Not older than the release this script came with: on a server without
     # an installation nothing else says what "old" is, and a source could
     # hand out any release that was ever signed.
-    if [ "$DOWNGRADE" = 0 ] && rv_older "$VERSION" "$RELEASE_VERSION"; then
+    if [ "$DOWNGRADE" = 0 ] && [ "$i_itself" = 0 ] && rv_older "$VERSION" "$RELEASE_VERSION"; then
       if [ -n "$PIN" ]; then
         die "release $VERSION is older than this script, the install.sh of release $RELEASE_VERSION, which installs that release or a newer one. To install $VERSION use that release's own script ($RELEASES/download/v$VERSION/install.sh), or pass --allow-downgrade; nothing was run"
       fi
       die "the source holds release $VERSION, which is older than this script's own release $RELEASE_VERSION: the source is out of date, or an old release is handed out in place of the current one. Nothing was run (pass --allow-downgrade to install $VERSION anyway)"
     fi
     if [ -n "$INSTALLED" ] && [ "$DOWNGRADE" = 0 ] && rv_older "$VERSION" "$INSTALLED"; then
-      die "release $VERSION is older than the installed $INSTALLED; downgrades are refused (pass --allow-downgrade to replace the installed programs anyway)"
+      die "release $VERSION is older than the installed $INSTALLED; downgrades are refused (pass --allow-downgrade to use it anyway)"
     fi
   else
     VERSION="unverified"
@@ -891,7 +947,23 @@ ployrix_gateway_install() {
   rm -rf -- "$WORK/check"
 
   # -- run the verified installer -------------------------------------------------------
-  INSTALLER="$WORK/release/ployrix-gateway-installer-linux-$ARCH"
+  i_name="ployrix-gateway-installer-linux-$ARCH"
+  INSTALLER="$WORK/release/$i_name"
+  i_whose="release $VERSION"
+  i_kept=0
+  # Back to an older release: its panel does not open the database of a newer
+  # one. The installer that is installed kept the database of before and puts
+  # it back; the older release's own may know nothing of that. It checks the
+  # folder's signature again.
+  if [ "$SIGNED" = 1 ] && [ "$COMMAND" = upgrade ] && [ -n "$INSTALLED" ] && rv_older "$VERSION" "$INSTALLED" \
+    && [ -f "$KEPT" ] && [ ! -L "$KEPT" ] && [ -x "$KEPT" ]; then
+    roots_alone "$KEPT" "the installed installer $KEPT, which puts the panel's database of before back," \
+      "It would run as root: take those rights away first (for example: chmod go-w /usr/local /usr/local/bin; where a server began as an older Debian, the group staff has them), or, if you trust whoever has them, run it yourself with a folder of release $VERSION that you have verified: $KEPT upgrade --bundle <folder> --allow-downgrade"
+    i_name="$KEPT"
+    INSTALLER="$ra_file"
+    i_kept=1
+    i_whose="the installed release $INSTALLED"
+  fi
   set -- "$@" --bundle "$WORK/release"
   [ "$SIGNED" = 1 ] || set -- "$@" --allow-unsigned
   [ "$DOWNGRADE" = 0 ] || set -- "$@" --allow-downgrade
@@ -901,15 +973,15 @@ ployrix_gateway_install() {
     else
       say "Dry run: the programs for $ARCH were fetched and NOT verified; nothing was run or installed."
     fi
-    printf 'Would run: ployrix-gateway-installer-linux-%s' "$ARCH"
+    printf 'Would run: %s' "$i_name"
     for i_a in "$@"; do printf ' %s' "$i_a"; done
     printf '\n'
     return 0
   fi
-  chmod 700 "$INSTALLER"
-  "$INSTALLER" --version >/dev/null 2>&1 \
+  [ "$i_kept" = 1 ] || chmod 700 "$INSTALLER"
+  "$INSTALLER" --version >/dev/null 2>&1 || [ "$i_kept" = 1 ] \
     || die "the installer cannot be run from $WORK (is that file system mounted noexec? Set TMPDIR to a directory where programs may run, that root owns and nobody else can write, for example: mkdir -m 700 /root/ployrix-gateway-tmp; sudo env TMPDIR=/root/ployrix-gateway-tmp sh install.sh)"
-  say "Running the installer of release $VERSION"
+  say "Running the installer of $i_whose"
   # The download was private (umask 077 above); what the installer creates
   # must be readable by the services' accounts where it says so.
   umask 022

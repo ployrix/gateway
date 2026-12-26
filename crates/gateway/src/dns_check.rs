@@ -1,6 +1,7 @@
 //! DNS-01 propagation check (feature `dns-check`): before the CA is asked to
 //! validate, each `_acme-challenge` TXT record is looked up on the
-//! authoritative nameservers of its zone until all of them serve it.
+//! authoritative nameservers of its zone until all of them serve it. Before
+//! that, where the record goes when its name is a CNAME.
 //!
 //! DNS messages are built and parsed by `hickory-proto`; this module only
 //! sends them (UDP, then TCP when an answer is truncated) with a time limit
@@ -68,6 +69,169 @@ pub async fn wait_visible(
         }
         tokio::time::sleep(ROUND_PAUSE).await;
     }
+}
+
+/// The longest that finding out where a record goes may take.
+const FOLLOW_LIMIT: Duration = Duration::from_secs(10);
+
+/// Why it is not known where a record goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoPlace {
+    /// Nobody could be asked.
+    Unknown(String),
+    /// A CNAME leads to where it must not go.
+    Taken(String),
+}
+
+/// Where the TXT record of `fqdn` belongs when a CNAME leads elsewhere: a
+/// name cannot have both. `None`: at `fqdn` itself.
+///
+/// The answer of a wildcard (`*.example.com CNAME …`) is none: a record of
+/// its own at `fqdn` comes before it.
+///
+/// Whoever has the CNAME chooses the name, and the gateway may write in
+/// zones of others too. A new record there takes the name out of a wildcard
+/// (RFC 4592): `app.example.com` would be gone while it is there. So only
+/// names made for this are written to, `_acme-challenge.…`, and those where
+/// nothing else is; and of the first none that is below a name which only a
+/// wildcard serves.
+pub async fn record_name(
+    fqdn: &str,
+    check: Option<&PropagationCheck>,
+) -> Result<Option<String>, NoPlace> {
+    let resolvers = match check {
+        Some(c) if !c.resolvers.is_empty() => c.resolvers.clone(),
+        _ => system_resolvers(),
+    };
+    let mut name =
+        Name::from_ascii(fqdn).map_err(|e| NoPlace::Unknown(format!("not a DNS name: {e}")))?;
+    name.set_fqdn(true);
+    let end = match tokio::time::timeout(FOLLOW_LIMIT, end_of_cnames(&name, &resolvers)).await {
+        Ok(end) => end.map_err(NoPlace::Unknown)?,
+        Err(_) => {
+            let why = format!("no answer within {} s", FOLLOW_LIMIT.as_secs());
+            return Err(NoPlace::Unknown(why));
+        }
+    };
+    let Some(end) = end else { return Ok(None) };
+    let to = end.to_ascii();
+    let made_for_it =
+        (end.iter().next()).is_some_and(|l| l.eq_ignore_ascii_case(b"_acme-challenge"));
+    let look = async {
+        if !made_for_it {
+            let there = records(&end, &resolvers).await?;
+            let why = (there.first()).map(|(kind, _)| format!("{to} has {kind} records already"));
+            return Ok::<_, String>(why);
+        }
+        let of = end.base_name();
+        let only = only_a_wildcard_serves(&of, &resolvers).await?;
+        Ok(only.then(|| {
+            format!(
+                "{} is served by a wildcard, which a record below it would take it out of (or the resolver answers for names that are not there)",
+                of.to_ascii()
+            )
+        }))
+    };
+    let why = match tokio::time::timeout(FOLLOW_LIMIT, look).await {
+        Ok(Ok(None)) => None,
+        Ok(Ok(Some(why))) => Some(why),
+        Ok(Err(e)) => Some(format!(
+            "whether {to} is in use could not be looked up: {e}"
+        )),
+        Err(_) => Some(format!(
+            "whether {to} is in use could not be looked up in time"
+        )),
+    };
+    if let Some(why) = why {
+        return Err(NoPlace::Taken(format!(
+            "the CNAME of {fqdn} leads to {to}, and no record is written there: {why}. \
+             Let it lead to a name that nothing else uses, in a zone without a wildcard"
+        )));
+    }
+    tracing::info!(name = %fqdn, %to, "the DNS-01 record goes to where a CNAME leads");
+    Ok(Some(to))
+}
+
+/// What is at `name`, its own records or a wildcard's (of the kinds that
+/// matter to visitors and mail); values of earlier validations are none.
+async fn records(
+    name: &Name,
+    resolvers: &[SocketAddr],
+) -> Result<Vec<(RecordType, RData)>, String> {
+    let ask = async |kind: RecordType| {
+        let answer = ask_any(resolvers, name, kind).await?;
+        let code = answer.metadata.response_code;
+        if code != ResponseCode::NoError && code != ResponseCode::NXDomain {
+            return Err(format!("the resolver answered {code}"));
+        }
+        let old = |r: &RData| match r {
+            RData::TXT(t) => {
+                let value = t.txt_data.concat();
+                let base64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+                value.len() == 43 && value.iter().all(base64)
+            }
+            _ => false,
+        };
+        let there = answer
+            .answers
+            .into_iter()
+            .map(|r| r.data)
+            .filter(|r| !old(r));
+        Ok::<_, String>(there.map(|r| (kind, r)).collect::<Vec<_>>())
+    };
+    let (a, aaaa, mx, txt) = tokio::try_join!(
+        ask(RecordType::A),
+        ask(RecordType::AAAA),
+        ask(RecordType::MX),
+        ask(RecordType::TXT)
+    )?;
+    Ok([a, aaaa, mx, txt].concat())
+}
+
+/// Whether what `name` answers is a wildcard's of a name above it. Then so
+/// does any name below `name`, and any beside it; one that is there itself,
+/// with records or with names below it, ends the wildcard there.
+///
+/// Where names below `name` and beside it answer, there are two wildcards or
+/// one, and only a `name` without records is sure to be there itself: what
+/// they answer tells nothing, as one wildcard may give each question another
+/// address.
+async fn only_a_wildcard_serves(name: &Name, resolvers: &[SocketAddr]) -> Result<bool, String> {
+    if records(&unused(name)?, resolvers).await?.is_empty() {
+        return Ok(false);
+    }
+    let beside = unused(&name.base_name())?;
+    let (own, beside) = tokio::try_join!(records(name, resolvers), records(&beside, resolvers))?;
+    Ok(!own.is_empty() && !beside.is_empty())
+}
+
+/// A name right below `name` that nobody has.
+fn unused(name: &Name) -> Result<Name, String> {
+    let id = Message::query().metadata.id;
+    Name::from_ascii(format!("_ployrix-{id:04x}"))
+        .and_then(|n| n.append_domain(name))
+        .map_err(|e| e.to_string())
+}
+
+async fn end_of_cnames(name: &Name, resolvers: &[SocketAddr]) -> Result<Option<Name>, String> {
+    let ask = |name: Name| async move {
+        let answer = ask_any(resolvers, &name, RecordType::CNAME).await?;
+        Ok::<_, String>(cname_of(&answer, &name))
+    };
+    let Some(first) = ask(name.clone()).await? else {
+        return Ok(None);
+    };
+    if ask(unused(&name.base_name())?).await?.as_ref() == Some(&first) {
+        return Ok(None);
+    }
+    let mut end = first;
+    for _ in 0..MAX_CNAMES {
+        match ask(end.clone()).await? {
+            Some(next) => end = next,
+            None => return Ok(Some(end)),
+        }
+    }
+    Err(format!("more than {MAX_CNAMES} CNAMEs"))
 }
 
 /// Whether every nameserver of `fqdn`'s zone serves `value` (following

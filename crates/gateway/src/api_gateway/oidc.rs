@@ -54,6 +54,7 @@ use super::jwt;
 use super::outbound::{OutRequest, Outbound, SecretFile, Target, client_basic, form, form_encode};
 use crate::client::{Body, empty};
 use crate::proxy::status;
+use crate::seldom::Seldom;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use http::header::{self, HeaderValue};
@@ -135,6 +136,11 @@ pub struct Client {
     ended: AtomicU64,
     /// When a provider that cannot be asked was last logged.
     warned: AtomicU64,
+    /// What the log hears of logins.
+    told: Seldom,
+    /// Any visitor can have a login refused: that is not to use up what is
+    /// said of faults here.
+    told_refused: Seldom,
     /// Since when the provider has refused this client (0: it does not).
     refused_since: AtomicU64,
     /// When it last did.
@@ -285,6 +291,8 @@ impl Client {
             renewals: AtomicU64::new(0),
             ended: AtomicU64::new(0),
             warned: AtomicU64::new(0),
+            told: Seldom::default(),
+            told_refused: Seldom::default(),
             refused_since: AtomicU64::new(0),
             refused_last: AtomicU64::new(0),
         })
@@ -656,7 +664,9 @@ impl Client {
 
     fn fail(&self, code: StatusCode, why: &str) -> Response<Body> {
         self.failures.fetch_add(1, Relaxed);
-        tracing::info!(client = %self.id, reason = why, "OIDC login refused");
+        self.told_refused.say(|not_logged| {
+            tracing::info!(client = %self.id, reason = why, not_logged, "OIDC login refused");
+        });
         let mut r = status(code);
         if let Some(c) = self.set_cookie(&self.login_cookie, "", 0) {
             r.headers_mut().append(header::SET_COOKIE, c);
@@ -721,7 +731,9 @@ impl Client {
         };
         let stored = self.store().insert(id, session, now_unix());
         if stored.is_err() {
-            tracing::warn!(client = %self.id, max = self.spec.max_sessions, "OIDC session store full of live sessions; login refused");
+            self.told.say(|not_logged| {
+                tracing::warn!(client = %self.id, max = self.spec.max_sessions, not_logged, "OIDC session store full of live sessions; login refused");
+            });
             let mut r = self.fail(StatusCode::SERVICE_UNAVAILABLE, "session store full");
             r.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
@@ -768,7 +780,9 @@ impl Client {
         ];
         let secret = match &self.spec.client_secret_file {
             Some(f) => Some(self.secret.get(f).await.map_err(|e| {
-                tracing::warn!(client = %self.id, error = %e, "OIDC client secret unreadable");
+                self.told.say(|not_logged| {
+                    tracing::warn!(client = %self.id, error = %e, not_logged, "OIDC client secret unreadable");
+                });
                 Unavailable("client secret unreadable")
             })?),
             None => None,

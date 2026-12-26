@@ -1,6 +1,7 @@
 //! Upstream HTTP client and the body types shared by the proxy.
 
 use crate::endpoint::EndpointAddr;
+use crate::h2_room::{Overheard, Room};
 use crate::upstream_tls::{Purpose, UpstreamTls};
 use bytes::{Bytes, BytesMut};
 use http::{Request, Response};
@@ -11,8 +12,8 @@ use http_body_util::Full;
 use http_body_util::combinators::BoxBody;
 use hyper::body::Incoming;
 use hyper::client::conn::http2::SendRequest;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use std::collections::HashMap;
+use hyper_util::rt::TokioIo;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::client::TlsStream;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -38,6 +40,8 @@ pub enum Body {
     Incoming(Box<Incoming>),
     Returning(Box<Returning>),
     InFlight(Box<crate::proxy::InFlightBody>),
+    #[cfg(feature = "hosting")]
+    File(Box<crate::file_body::FileBody>),
     Boxed(Box<BoxBody<Bytes, BoxError>>),
 }
 
@@ -52,6 +56,8 @@ pub enum UpstreamBody {
     Returning(Returning),
     /// Read by the gateway's own exchange (`crate::http1_upstream`).
     Fast(FastBody),
+    /// From an HTTP/2 target. Boxed: larger than the others' common size.
+    Http2(Box<H2Body>),
 }
 
 impl http_body::Body for UpstreamBody {
@@ -67,6 +73,7 @@ impl http_body::Body for UpstreamBody {
             Self::Incoming(i) => Pin::new(i).poll_frame(cx).map_err(BoxError::from),
             Self::Returning(r) => Pin::new(r).poll_frame(cx),
             Self::Fast(f) => Pin::new(f).poll_frame(cx),
+            Self::Http2(b) => Pin::new(b).poll_frame(cx),
         }
     }
 
@@ -75,6 +82,7 @@ impl http_body::Body for UpstreamBody {
             Self::Empty => true,
             Self::Incoming(i) => i.is_end_stream(),
             Self::Returning(r) => r.is_end_stream(),
+            Self::Http2(b) => b.is_end_stream(),
             Self::Fast(f) => f.is_end_stream(),
         }
     }
@@ -85,6 +93,7 @@ impl http_body::Body for UpstreamBody {
             Self::Incoming(i) => i.size_hint(),
             Self::Returning(r) => r.size_hint(),
             Self::Fast(f) => f.size_hint(),
+            Self::Http2(b) => b.size_hint(),
         }
     }
 }
@@ -96,6 +105,7 @@ impl From<UpstreamBody> for Body {
             UpstreamBody::Incoming(i) => Self::Incoming(Box::new(i)),
             UpstreamBody::Returning(r) => Self::Returning(Box::new(r)),
             UpstreamBody::Fast(f) => Self::wrap(f),
+            UpstreamBody::Http2(b) => Self::wrap(*b),
         }
     }
 }
@@ -135,6 +145,8 @@ impl http_body::Body for Body {
             Self::Incoming(i) => Pin::new(&mut **i).poll_frame(cx).map_err(BoxError::from),
             Self::Returning(r) => Pin::new(&mut **r).poll_frame(cx),
             Self::InFlight(f) => Pin::new(&mut **f).poll_frame(cx),
+            #[cfg(feature = "hosting")]
+            Self::File(f) => Pin::new(&mut **f).poll_frame(cx),
             Self::Boxed(b) => Pin::new(&mut **b).poll_frame(cx),
         }
     }
@@ -146,6 +158,8 @@ impl http_body::Body for Body {
             Self::Incoming(i) => i.is_end_stream(),
             Self::Returning(r) => r.is_end_stream(),
             Self::InFlight(f) => f.is_end_stream(),
+            #[cfg(feature = "hosting")]
+            Self::File(f) => f.is_end_stream(),
             Self::Boxed(b) => b.is_end_stream(),
         }
     }
@@ -157,6 +171,8 @@ impl http_body::Body for Body {
             Self::Incoming(i) => i.size_hint(),
             Self::Returning(r) => r.size_hint(),
             Self::InFlight(f) => f.size_hint(),
+            #[cfg(feature = "hosting")]
+            Self::File(f) => f.size_hint(),
             Self::Boxed(b) => b.size_hint(),
         }
     }
@@ -170,10 +186,10 @@ pub type InBody = Body;
 pub fn no_body() -> InBody {
     Body::Empty
 }
-/// How the proxy reaches upstream targets: pooled HTTP/1.1 connections,
-/// or HTTP/2 (prior knowledge without TLS, agreed on in the handshake with
-/// it) over one multiplexed connection per target. Cheap to clone; shared
-/// by upstreams with the same settings and across reloads.
+/// How the proxy reaches upstream targets: pooled HTTP/1.1 connections, or
+/// pooled HTTP/2 ones (prior knowledge without TLS, agreed on in the
+/// handshake with it). Cheap to clone; shared by upstreams with the same
+/// settings and across reloads.
 #[derive(Debug, Clone)]
 pub enum ProxyClient {
     Http1(Arc<H1Pool>),
@@ -206,6 +222,13 @@ struct Heard {
     reset: bool,
     /// The end has been read: a write that fails from here on is told.
     ended: bool,
+    /// Something was read since the last request began: a part of its
+    /// answer. (Of an interim one hyper says nothing when the connection
+    /// ends after it.)
+    answered: bool,
+    /// The last write took a part of what there was: the next one goes on
+    /// with the same request.
+    midway: bool,
     /// The connection has become a tunnel, which has no answer to wait for:
     /// a write that fails is told. The end may never be read there, when the
     /// client takes nothing of what the application had sent.
@@ -218,6 +241,8 @@ impl Heard {
             io,
             reset: false,
             ended: false,
+            answered: false,
+            midway: false,
             tunnel: None,
         })
     }
@@ -253,6 +278,21 @@ impl Heard {
             r => r,
         }
     }
+
+    /// A write of `all` bytes, by `write`.
+    fn write(
+        &mut self,
+        all: usize,
+        write: impl FnOnce(Pin<&mut UpstreamIo>) -> Poll<std::io::Result<usize>>,
+    ) -> Poll<std::io::Result<usize>> {
+        if !self.midway {
+            self.answered = false;
+        }
+        let r = write(Pin::new(&mut self.io));
+        let r = self.told(r, all);
+        self.midway = !matches!(r, Poll::Ready(Ok(n)) if n == all);
+        r
+    }
 }
 
 impl tokio::io::AsyncRead for Heard {
@@ -264,6 +304,7 @@ impl tokio::io::AsyncRead for Heard {
         let this = self.get_mut();
         let before = buf.filled().len();
         let r = Pin::new(&mut this.io).poll_read(cx, buf);
+        this.answered |= buf.filled().len() > before;
         if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() == before && buf.remaining() > 0 {
             this.ended = true;
             if this.reset {
@@ -280,9 +321,7 @@ impl tokio::io::AsyncWrite for Heard {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-        let r = Pin::new(&mut this.io).poll_write(cx, buf);
-        this.told(r, buf.len())
+        self.get_mut().write(buf.len(), |io| io.poll_write(cx, buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -304,9 +343,9 @@ impl tokio::io::AsyncWrite for Heard {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-        let r = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
-        this.told(r, bufs.iter().map(|b| b.len()).sum())
+        let all = bufs.iter().map(|b| b.len()).sum();
+        self.get_mut()
+            .write(all, |io| io.poll_write_vectored(cx, bufs))
     }
 }
 
@@ -527,7 +566,8 @@ pub struct UpstreamFailure {
     /// No connection could be made: nothing reached the target.
     connect: bool,
     /// Unsent request returned on connect failure so a multi-target retry can
-    /// reuse the already-sanitized headers without cloning upfront.
+    /// reuse the already-sanitized headers without cloning upfront. (Inside
+    /// [`H1Pool`] also one that was sent and is to go out again.)
     unsent: Option<Box<Request<Body>>>,
     source: BoxError,
 }
@@ -542,30 +582,77 @@ impl UpstreamFailure {
     }
 }
 
+/// A request that was sent on a connection and got no answer.
+#[derive(Debug)]
+pub(crate) struct NoAnswer {
+    /// The connection ended before a byte of an answer came. Applications
+    /// close a connection that rests for some seconds, and when that
+    /// crosses with the next request on it, they never look at the request.
+    /// So one that was sent on a kept connection goes out once more, on a
+    /// new one, if it may be repeated: it has no body and an idempotent
+    /// method (RFC 9112, 9.3.1).
+    pub(crate) unheard: bool,
+    pub(crate) source: BoxError,
+}
+
+/// Whether `e` says that the connection has ended, in any of the ways the
+/// other end has of closing it.
+fn connection_ended(e: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    if let Some(e) = e.downcast_ref::<hyper::Error>() {
+        return e.is_incomplete_message()
+            || std::error::Error::source(e).is_some_and(connection_ended);
+    }
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| matches!(e.kind(), BrokenPipe | ConnectionReset | UnexpectedEof))
+}
+
+/// Notes a request that goes out again. This is all that tells of it: the
+/// target has not failed.
+pub(crate) fn goes_again(target: &EndpointAddr, why: &dyn std::fmt::Display) {
+    tracing::debug!(target = %target, error = %why, "a kept connection ended before an answer; sending the request again on a new one");
+}
+
 impl ProxyClient {
+    /// How the upstream's `https://` targets are recognized.
+    pub(crate) fn tls(&self) -> Option<&UpstreamTls> {
+        match self {
+            Self::Http1(pool) => pool.tls.as_deref(),
+            Self::Http2(pool) => pool.tls.as_deref(),
+        }
+    }
+
     /// Sends `req` to `target`, returning the unboxed [`UpstreamBody`] so the
     /// proxy can wrap it in one `Box<InFlightBody>` allocation.
+    ///
+    /// It goes out on a kept connection, if there is one. One that is lost
+    /// with it goes out once more, on a new one, if it may be repeated: see
+    /// [`NoAnswer::unheard`].
     pub async fn request_upstream(
         &self,
         target: &EndpointAddr,
         req: Request<Body>,
     ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
-        self.request_upstream_at(target, req, Instant::now()).await
+        self.request_upstream_at(target, req, Instant::now(), &mut false)
+            .await
     }
 
+    /// [`Self::request_upstream`] at `now`. `lost`: whether the request was
+    /// lost with a kept connection ([`NoAnswer::unheard`]), here or at
+    /// another target before. From then on it goes out on new ones only, and
+    /// so once more at most: it may be the request that ends them.
     pub(crate) async fn request_upstream_at(
         &self,
         target: &EndpointAddr,
         req: Request<Body>,
         now: Instant,
+        lost: &mut bool,
     ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
         match self {
-            Self::Http1(pool) => pool.request_upstream_at(target, req, now).await,
+            Self::Http1(pool) => pool.request_upstream_at(target, req, now, lost).await,
             // Boxed: its state is several times that of the HTTP/1 path,
             // which would otherwise carry it in every request's future.
-            Self::Http2(pool) => Box::pin(pool.request(target, req))
-                .await
-                .map(|r| r.map(UpstreamBody::Incoming)),
+            Self::Http2(pool) => Box::pin(pool.request(target, req, lost)).await,
         }
     }
 
@@ -591,7 +678,7 @@ pub(crate) fn proxy_client(
     tls: Option<Arc<UpstreamTls>>,
 ) -> ProxyClient {
     if h2 {
-        return ProxyClient::Http2(Arc::new(H2Pool::new(connect_timeout, tls)));
+        return ProxyClient::Http2(H2Pool::new(connect_timeout, tls));
     }
     ProxyClient::Http1(H1Pool::with_tls(connect_timeout, tls))
 }
@@ -642,6 +729,11 @@ impl DrivenConn {
 
     fn closed(&self) -> bool {
         self.conn_done || self.send.is_closed() || self.watch.is_none()
+    }
+
+    /// [`NoAnswer::unheard`] for the last request, which failed with `e`.
+    fn ended_unheard(self, e: &(dyn std::error::Error + 'static)) -> bool {
+        connection_ended(e) && !self.conn.into_parts().io.inner().answered
     }
 
     /// Whether the socket is open and silent as the kernel sees it (see
@@ -757,25 +849,68 @@ impl RawConn {
     async fn round_trip(
         &mut self,
         head_request: bool,
-    ) -> Result<crate::http1_upstream::Head, BoxError> {
-        {
+    ) -> Result<crate::http1_upstream::Head, NoAnswer> {
+        let sent = {
             let Self { io, out, .. } = self;
-            tokio::io::AsyncWriteExt::write_all(io, out).await?;
-            // TLS may still hold the end of it; a socket has nothing to do.
-            tokio::io::AsyncWriteExt::flush(io).await?;
+            match tokio::io::AsyncWriteExt::write_all(io, out).await {
+                // TLS may still hold the end of it; a socket has nothing to do.
+                Ok(()) => tokio::io::AsyncWriteExt::flush(io).await,
+                failed => failed,
+            }
+        };
+        // Whether a read found the connection's end.
+        let end = |read: &std::io::Result<usize>| match read {
+            Ok(n) => *n == 0,
+            Err(e) => connection_ended(e),
+        };
+        if let Err(e) = sent {
+            // It may have been answered all the same: only a read tells.
+            let unheard = connection_ended(&e) && end(&self.fill().await);
+            let source = e.into();
+            return Err(NoAnswer { unheard, source });
         }
+        let mut heard = false;
         loop {
             let had = self.buf.len();
-            if let Some(head) = crate::http1_upstream::parse_response(&mut self.buf, head_request)?
-            {
-                self.want = crate::http1_server::read_size_after(had - self.buf.len());
-                return Ok(head);
+            // (Nothing of this is held while more is awaited.)
+            match crate::http1_upstream::parse_response(&mut self.buf, head_request) {
+                Ok(Some(head)) => {
+                    self.want = crate::http1_server::read_size_after(had - self.buf.len());
+                    return Ok(head);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let source = e.into();
+                    return Err(NoAnswer {
+                        unheard: false,
+                        source,
+                    });
+                }
             }
-            let want = self.want;
-            if std::future::poll_fn(|cx| self.poll_fill(cx, want)).await? == 0 {
-                return Err(crate::http1_upstream::Invalid::Incomplete.into());
+            let read = self.fill().await;
+            if matches!(read, Ok(n) if n > 0) {
+                heard = true;
+                continue;
             }
+            let unheard = !heard && end(&read);
+            let source = match read {
+                Ok(_) => crate::http1_upstream::Invalid::Incomplete.into(),
+                Err(e) => e.into(),
+            };
+            return Err(NoAnswer { unheard, source });
         }
+    }
+
+    /// Reads as much more as a response head is expected to need; 0 at the
+    /// end of the stream.
+    fn fill(&mut self) -> impl Future<Output = std::io::Result<usize>> {
+        let want = self.want;
+        std::future::poll_fn(move |cx| self.poll_fill(cx, want))
+    }
+
+    /// The request sent last, made anew from its head in `out`.
+    fn request_again(self) -> Option<Request<Body>> {
+        crate::http1_upstream::decode_request(self.out).map(|r| r.map(|()| empty()))
     }
 
     /// Reads more into `buf`; 0 at the end of the stream.
@@ -1176,29 +1311,40 @@ impl H1Pool {
     }
 
     /// The gateway's own exchange (`crate::http1_upstream`) for a request without a
-    /// body on `raw`: the head is written, the response head read.
+    /// body on `raw`: the head is written, the response head read. `again`:
+    /// a request that is lost with the connection ([`NoAnswer::unheard`])
+    /// goes out once more, and comes back in the failure for that.
     async fn exchange_raw(
         self: &Arc<Self>,
         mut raw: Box<RawConn>,
         target: &EndpointAddr,
         req: Request<Body>,
+        again: bool,
     ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
-        let failed = |source: BoxError| UpstreamFailure {
-            connect: false,
-            unsent: None,
-            source,
-        };
         let head_request = req.method() == http::Method::HEAD;
         raw.out.clear();
         crate::http1_upstream::encode_request(&mut raw.out, &req);
+        // Not kept while its answer is awaited: what was written is enough
+        // to make it anew.
         drop(req);
-        let head = raw.round_trip(head_request).await.map_err(failed)?;
-        let back = RawBack {
-            pool: self.clone(),
-            target: target.clone(),
-            raw,
-        };
-        Ok(back.into_response(head))
+        match raw.round_trip(head_request).await {
+            Ok(head) => {
+                let back = RawBack {
+                    pool: self.clone(),
+                    target: target.clone(),
+                    raw,
+                };
+                Ok(back.into_response(head))
+            }
+            Err(NoAnswer { unheard, source }) => {
+                let lost = (again && unheard).then(|| raw.request_again());
+                Err(UpstreamFailure {
+                    connect: false,
+                    unsent: lost.flatten().map(Box::new),
+                    source,
+                })
+            }
+        }
     }
 
     /// Sends `req` (URI `http://<target><path>`, sent in origin form) on a
@@ -1211,7 +1357,7 @@ impl H1Pool {
         target: &EndpointAddr,
         req: Request<Body>,
     ) -> Result<Response<Body>, UpstreamFailure> {
-        self.request_upstream_at(target, req, Instant::now())
+        self.request_upstream_at(target, req, Instant::now(), &mut false)
             .await
             .map(|r| r.map(Body::from))
     }
@@ -1265,11 +1411,13 @@ impl H1Pool {
         Ok(resp.map(UpstreamBody::Incoming))
     }
 
+    /// See [`ProxyClient::request_upstream_at`].
     async fn request_upstream_at(
         self: &Arc<Self>,
         target: &EndpointAddr,
         mut req: Request<Body>,
         now: Instant,
+        lost: &mut bool,
     ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
         request_target_form(&mut req);
         // Upgrade requests (`Upgrade: websocket`, ...) may switch protocols
@@ -1294,8 +1442,16 @@ impl H1Pool {
         let own = sent.is_none()
             && crate::http1_server::client_enabled()
             && crate::http1_upstream::sends(&req);
+        let repeatable = sent.is_none() && req.method().is_idempotent();
         loop {
-            let (pooled, mut reused) = match self.checkout_at(target, now) {
+            // Lost once, it goes out on a new one: the others that are kept
+            // may be closing as well.
+            let found = if *lost {
+                None
+            } else {
+                self.checkout_at(target, now)
+            };
+            let (pooled, kept) = match found {
                 Some(p) => (p, true),
                 None => match Box::pin(self.connect_io(target)).await {
                     Ok(io) => (Pooled::Raw(RawConn::new(io)), false),
@@ -1305,14 +1461,29 @@ impl H1Pool {
                     }
                 },
             };
+            // Whether it goes out again when it is lost with this one.
+            let again = kept && repeatable;
+            let mut reused = kept;
             let mut driven = match pooled {
                 Pooled::Hyper(d) => d,
                 Pooled::Raw(mut raw) => {
-                    if reused && !raw.idle_ok() {
+                    if kept && !raw.idle_ok() {
                         continue;
                     }
                     if own {
-                        return Box::pin(self.exchange_raw(raw, target, req)).await;
+                        match Box::pin(self.exchange_raw(raw, target, req, again)).await {
+                            Err(UpstreamFailure {
+                                unsent: Some(once_more),
+                                source,
+                                ..
+                            }) => {
+                                goes_again(target, &source);
+                                req = *once_more;
+                                *lost = true;
+                                continue;
+                            }
+                            done => return done,
+                        }
                     }
                     // hyper takes the connection over, as a new one.
                     reused = false;
@@ -1340,6 +1511,8 @@ impl H1Pool {
                     continue;
                 }
             }
+            // hyper keeps what it has sent.
+            let spare = again.then(|| Box::new(same_again(&req)));
             let mut fut = std::pin::pin!(driven.send.try_send_request(req));
             let outcome = std::future::poll_fn(|cx| {
                 if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -1361,26 +1534,27 @@ impl H1Pool {
                 }
             })
             .await;
-            match outcome {
+            let source: BoxError = match outcome {
                 Ok(Ok(resp)) => return Ok(self.attach(resp, target, driven, sent)),
                 Ok(Err(mut e)) => match e.take_message() {
-                    Some(unsent) if reused => req = unsent,
-                    _ => {
-                        return Err(UpstreamFailure {
-                            connect: false,
-                            unsent: None,
-                            source: e.into_error().into(),
-                        });
+                    Some(unsent) if kept => {
+                        req = unsent;
+                        continue;
                     }
+                    _ => e.into_error().into(),
                 },
-                Err(source) => {
-                    return Err(UpstreamFailure {
-                        connect: false,
-                        unsent: None,
-                        source,
-                    });
-                }
-            }
+                Err(source) => source,
+            };
+            let Some(once_more) = spare.filter(|_| driven.ended_unheard(&*source)) else {
+                return Err(UpstreamFailure {
+                    connect: false,
+                    unsent: None,
+                    source,
+                });
+            };
+            goes_again(target, &source);
+            req = *once_more;
+            *lost = true;
         }
     }
 
@@ -1435,6 +1609,16 @@ impl H1Pool {
             })
         })
     }
+}
+
+/// A second request like `req`, which has no body.
+fn same_again(req: &Request<Body>) -> Request<Body> {
+    let mut again = Request::new(empty());
+    *again.method_mut() = req.method().clone();
+    *again.uri_mut() = req.uri().clone();
+    *again.version_mut() = req.version();
+    *again.headers_mut() = req.headers().clone();
+    again
 }
 
 /// The request target hyper-util's client sent: authority form for
@@ -1584,8 +1768,14 @@ impl RawLease {
     pub(crate) async fn round_trip(
         &mut self,
         head_request: bool,
-    ) -> Result<crate::http1_upstream::Head, BoxError> {
+    ) -> Result<crate::http1_upstream::Head, NoAnswer> {
         self.0.raw.round_trip(head_request).await
+    }
+
+    /// What [`Self::encode`] wrote, as a request to be sent again. The
+    /// connection is closed.
+    pub(crate) fn request_again(self) -> Option<Request<Body>> {
+        self.0.raw.request_again()
     }
 
     /// The response, as [`H1Pool::request_upstream_at`] returns it.
@@ -1918,39 +2108,127 @@ impl Drop for Returning {
     }
 }
 
-/// One HTTP/2 connection per target, opened on first use and replaced when
-/// it closes. Connections unused for [`H2_IDLE`] are dropped.
+/// HTTP/2 connections per target. Each carries one request at a time and is
+/// kept for the next one, as HTTP/1.1 connections are.
+///
+/// Requests on one connection would share more than a socket: the room for
+/// what has arrived and was not read, the number of requests the target
+/// takes on it, what either end puts up with before it hangs up, and its
+/// end. One client that leaves its answers unread, or keeps enough of them
+/// open, would hold up everybody else's.
 #[derive(Debug)]
 pub struct H2Pool {
     connect_timeout: Duration,
     tls: Option<Arc<UpstreamTls>>,
-    conns: Mutex<HashMap<EndpointAddr, (SendRequest<Body>, Instant)>>,
+    idle: Mutex<HashMap<EndpointAddr, Vec<IdleH2>>>,
 }
 
+#[derive(Debug)]
+struct IdleH2 {
+    conn: H2Conn,
+    since: Instant,
+}
+
+impl IdleH2 {
+    fn usable(&self, now: Instant) -> bool {
+        !self.conn.send.is_closed() && now.saturating_duration_since(self.since) < H2_IDLE
+    }
+}
+
+/// An HTTP/2 connection of the pool.
+#[derive(Debug)]
+struct H2Conn {
+    send: SendRequest<Body>,
+    room: Room,
+    /// Goes with whoever has the connection, and the connection with it
+    /// ([`run_together`]).
+    _held: oneshot::Sender<std::convert::Infallible>,
+}
+
+/// How long an HTTP/2 connection is kept unused before it is closed.
 const H2_IDLE: Duration = Duration::from_secs(90);
+/// Unused HTTP/2 connections kept per target.
+const H2_MAX_IDLE: usize = 512;
+/// How often closed and expired connections are dropped from the pool.
+const H2_REAP_EVERY: Duration = Duration::from_secs(30);
+/// What a target may send of an answer that the client has not taken yet.
+/// It is held in memory; a target far away sends this much per round trip.
+const H2_UNREAD: u32 = 256 * 1024;
+/// What is held of a request's body that the target has not taken yet.
+const H2_UNSENT: usize = 64 * 1024;
+/// How long a connection that nobody has any more may take to say so.
+const H2_GOODBYE: Duration = Duration::from_secs(1);
 
 impl H2Pool {
-    fn new(connect_timeout: Duration, tls: Option<Arc<UpstreamTls>>) -> Self {
-        Self {
+    fn new(connect_timeout: Duration, tls: Option<Arc<UpstreamTls>>) -> Arc<Self> {
+        let pool = Arc::new(Self {
             connect_timeout,
             tls,
-            conns: Mutex::new(HashMap::new()),
+            idle: Mutex::new(HashMap::new()),
+        });
+        // As in `H1Pool::with_tls`.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&pool);
+            rt.spawn(async move {
+                let mut tick = tokio::time::interval(H2_REAP_EVERY);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    let Some(pool) = weak.upgrade() else { return };
+                    pool.reap(Instant::now());
+                }
+            });
+        }
+        pool
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<EndpointAddr, Vec<IdleH2>>> {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reap(&self, now: Instant) {
+        self.lock().retain(|_, list| {
+            list.retain(|c| c.usable(now));
+            !list.is_empty()
+        });
+    }
+
+    /// The most recently used open connection to `target`; for a request
+    /// with a body, of those with room for it. (The others are left alone:
+    /// the target may still be reading what it was sent.)
+    fn checkout(&self, target: &EndpointAddr, has_body: bool) -> Option<H2Conn> {
+        let now = Instant::now();
+        let mut idle = self.lock();
+        let list = idle.get_mut(target)?;
+        for i in (0..list.len()).rev() {
+            if !list[i].usable(now) {
+                list.remove(i);
+            } else if !has_body || list[i].conn.room.is_enough() {
+                return Some(list.remove(i).conn);
+            }
+        }
+        None
+    }
+
+    fn give_back(&self, target: &EndpointAddr, conn: H2Conn) {
+        if conn.send.is_closed() {
+            return;
+        }
+        let mut idle = self.lock();
+        if !idle.contains_key(target) {
+            idle.insert(target.clone(), Vec::new());
+        }
+        if let Some(list) = idle.get_mut(target)
+            && list.len() < H2_MAX_IDLE
+        {
+            let since = Instant::now();
+            list.push(IdleH2 { conn, since });
         }
     }
 
-    fn cached(&self, target: &EndpointAddr) -> Option<SendRequest<Body>> {
-        let mut conns = self
-            .conns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        conns.retain(|_, (s, used)| !s.is_closed() && now.duration_since(*used) < H2_IDLE);
-        let (s, used) = conns.get_mut(target)?;
-        *used = now;
-        Some(s.clone())
-    }
-
-    async fn connect(&self, target: &EndpointAddr) -> Result<SendRequest<Body>, UpstreamFailure> {
+    async fn connect(&self, target: &EndpointAddr) -> Result<H2Conn, UpstreamFailure> {
         let failed = |source: BoxError| UpstreamFailure {
             connect: true,
             unsent: None,
@@ -1960,78 +2238,431 @@ impl H2Pool {
         let io = connect_endpoint(target, self.connect_timeout, tls, Purpose::Requests)
             .await
             .map_err(|e| failed(e.into()))?;
-        let (send, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .timer(TokioTimer::new())
-            .keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_timeout(Duration::from_secs(20))
+        // No HTTP/2 pings: the kernel's probes find a host that vanished,
+        // and gRPC servers hang up on a client that pings them while they
+        // have nothing to say.
+        let (parts, started) = mpsc::unbounded_channel();
+        let (io, room) = Overheard::new(io);
+        let (send, conn) = hyper::client::conn::http2::Builder::new(Together(parts))
+            .initial_stream_window_size(H2_UNREAD)
+            .max_send_buf_size(H2_UNSENT)
             .handshake(TokioIo::new(io))
             .await
             .map_err(|e| failed(e.into()))?;
+        let (held, let_go) = oneshot::channel();
         let name = target.clone();
         tokio::spawn(async move {
-            if let Err(e) = conn.await {
+            if let Err(e) = run_together(conn, started, let_go).await {
                 tracing::debug!(target = %name, error = %e, "HTTP/2 upstream connection ended");
             }
         });
-        self.conns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(target.clone(), (send.clone(), Instant::now()));
-        Ok(send)
+        Ok(H2Conn {
+            send,
+            room,
+            _held: held,
+        })
     }
 
+    /// Sends `req` on a kept connection, or on a new one.
+    ///
+    /// A kept connection may turn out to be closed, and a target that ends
+    /// one names the last request it has looked at (RFC 9113, 8.7). A
+    /// request it has not goes out again, on another connection. So does,
+    /// once, any other that waits for its answer when a kept connection
+    /// ends, if it has no body and may be repeated: named or not, the target
+    /// may have looked at it (6.8). hyper tells of an answer when its
+    /// headers are complete, so an interim one (1xx) does not count. (A
+    /// target that ends the request alone has answered it.) `lost`: see
+    /// [`ProxyClient::request_upstream_at`].
     async fn request(
-        &self,
+        self: &Arc<Self>,
         target: &EndpointAddr,
-        mut req: Request<Body>,
-    ) -> Result<Response<Incoming>, UpstreamFailure> {
-        let mut send = match self.cached(target) {
-            Some(s) => s,
-            None => match self.connect(target).await {
-                Ok(s) => s,
-                Err(mut e) => {
-                    e.unsent = Some(Box::new(req));
-                    return Err(e);
-                }
-            },
+        req: Request<Body>,
+        lost: &mut bool,
+    ) -> Result<Response<UpstreamBody>, UpstreamFailure> {
+        let (head, body) = req.into_parts();
+        let mut body = (!body.is_end_stream()).then(|| Loan::of(body));
+        let repeatable = body.is_none() && head.method.is_idempotent();
+        let whole = |body: Option<Loan>| {
+            let body = body.map_or(Body::Empty, Body::wrap);
+            Some(Box::new(Request::from_parts(head.clone(), body)))
         };
-        if send.ready().await.is_err() {
-            // The kept connection closed meanwhile: one new one.
-            send = match self.connect(target).await {
-                Ok(s) => s,
-                Err(mut e) => {
-                    e.unsent = Some(Box::new(req));
-                    return Err(e);
-                }
+        let mut refused = *lost;
+        loop {
+            // After a refusal a new one: the request itself may be what
+            // ends the connections it is sent on.
+            let kept = if refused {
+                None
+            } else {
+                self.checkout(target, body.is_some())
             };
-            if let Err(e) = send.ready().await {
+            let reused = kept.is_some();
+            let mut conn = match kept {
+                Some(c) => c,
+                None => match self.connect(target).await {
+                    Ok(c) => c,
+                    Err(mut e) => {
+                        e.unsent = whole(body);
+                        return Err(e);
+                    }
+                },
+            };
+            let lent = body.take().map(|b| Arc::new(Mutex::new(b)));
+            let out = lent
+                .as_ref()
+                .map_or(Body::Empty, |l| Body::wrap(Lent(l.clone())));
+            let mut out = Request::from_parts(head.clone(), out);
+            name_the_authority(target, &mut out);
+            let mut e = match conn.send.try_send_request(out).await {
+                Ok(resp) => {
+                    if let Some(l) = &lent {
+                        lock(l).read = None;
+                    }
+                    let back = H2Back {
+                        pool: self.clone(),
+                        target: target.clone(),
+                        conn,
+                        lent,
+                    };
+                    return Ok(resp.map(|inner| {
+                        UpstreamBody::Http2(Box::new(H2Body {
+                            inner,
+                            back: Some(back),
+                        }))
+                    }));
+                }
+                Err(e) => e,
+            };
+            let unsent = e.take_message().is_some();
+            let source = e.into_error();
+            let back = lent.map(|l| lock(&l).take_back());
+            let unheard = !unsent && reused && repeatable && connection_ended(&source);
+            if unheard {
+                goes_again(target, &source);
+                *lost = true;
+            }
+            let again = unsent || unheard || not_looked_at(&source);
+            let (true, None | Some(Some(_))) = (again, &back) else {
+                return Err(UpstreamFailure {
+                    connect: false,
+                    unsent: None,
+                    source: source.into(),
+                });
+            };
+            body = back.flatten();
+            if !reused {
                 return Err(UpstreamFailure {
                     connect: true,
-                    unsent: Some(Box::new(req)),
-                    source: e.into(),
+                    unsent: whole(body),
+                    source: source.into(),
                 });
             }
+            refused |= !unsent;
         }
-        let authority = req
-            .headers_mut()
-            .remove(http::header::HOST)
-            .and_then(|h| h.to_str().ok().map(str::to_owned))
-            .or_else(|| req.uri().authority().map(ToString::to_string));
-        if let Some(a) = authority {
-            let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
-            let scheme = match target {
-                EndpointAddr::Tls(_) => "https",
-                _ => "http",
-            };
-            if let Ok(uri) = http::Uri::try_from(format!("{scheme}://{a}{pq}")) {
-                *req.uri_mut() = uri;
-            }
+    }
+}
+
+/// Something that hyper starts for a connection.
+type Part = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Hands all that hyper starts for an HTTP/2 connection to the task of that
+/// connection ([`run_together`]).
+///
+/// In tasks of their own, on the shared runtime with its several threads, the
+/// end of a connection could be read just while a request is given to it. hyper
+/// answers such a request with that end, as one that the target has not looked
+/// at ([`not_looked_at`]), though it has been sent and the target may be at
+/// work on it.
+#[derive(Debug, Clone)]
+struct Together(mpsc::UnboundedSender<Part>);
+
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Together {
+    fn execute(&self, part: F) {
+        // (Without the connection's task there is nothing to run it for.)
+        let _ = self.0.send(Box::pin(part));
+    }
+}
+
+/// Runs a connection, and with it all that it starts, until nothing of that is
+/// left. (There is little at a time: a connection carries one request.)
+///
+/// It ends when nobody has the connection any more (`let_go`), whatever is
+/// still being sent or waited for: the client has gone, or has its answer
+/// already. hyper alone would go on for as long as a request's body does, and
+/// so without an end where the target does not read it.
+async fn run_together<E>(
+    conn: impl Future<Output = Result<(), E>>,
+    mut started: mpsc::UnboundedReceiver<Part>,
+    mut let_go: oneshot::Receiver<std::convert::Infallible>,
+) -> Result<(), E> {
+    let mut conn = std::pin::pin!(Some(conn));
+    let mut end = None;
+    let mut parts: Vec<Part> = Vec::new();
+    let all = std::future::poll_fn(|cx| {
+        if let Some(c) = conn.as_mut().as_pin_mut()
+            && let Poll::Ready(r) = c.poll(cx)
+        {
+            // Dropped now: what it started goes on for as long as it is there.
+            conn.set(None);
+            end = Some(r);
         }
-        send.send_request(req).await.map_err(|e| UpstreamFailure {
-            connect: false,
-            unsent: None,
-            source: e.into(),
+        while let Poll::Ready(Some(part)) = started.poll_recv(cx) {
+            parts.push(part);
+        }
+        parts.retain_mut(|part| part.as_mut().poll(cx).is_pending());
+        if parts.is_empty() && end.is_some() {
+            return Poll::Ready(end.take());
+        }
+        Pin::new(&mut let_go).poll(cx).map(|_| None)
+    });
+    if let Some(end) = all.await {
+        return end;
+    }
+    // Only the connection itself goes on, which was started first: it tells
+    // the target that the request is given up, and closes.
+    conn.set(None);
+    drop(started);
+    parts.truncate(1);
+    let bye = std::future::poll_fn(|cx| {
+        parts.retain_mut(|part| part.as_mut().poll(cx).is_pending());
+        if parts.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    let _ = tokio::time::timeout(H2_GOODBYE, bye).await;
+    Ok(())
+}
+
+/// Whether the target says that it has done nothing about a request.
+fn not_looked_at(e: &hyper::Error) -> bool {
+    std::error::Error::source(e)
+        .and_then(|s| s.downcast_ref::<h2::Error>())
+        .is_some_and(|e| {
+            e.is_remote() && (e.is_go_away() || e.reason() == Some(h2::Reason::REFUSED_STREAM))
         })
+}
+
+/// A request's body while the target may still say that it has not looked at
+/// the request: what has been read of it is kept, up to a bound.
+#[derive(Debug)]
+struct Loan {
+    /// What was read before and goes out again.
+    again: VecDeque<Bytes>,
+    /// `None` once it has been taken back.
+    body: Option<Body>,
+    /// What has been read; `None` once that is too much, or the answer has
+    /// begun.
+    read: Option<Vec<Bytes>>,
+    /// How much of it hyper has taken.
+    sent: u64,
+    ended: bool,
+}
+
+/// The most of a request's body that is kept to be sent again.
+const H2_AGAIN: usize = 64 * 1024;
+/// The most pieces of it.
+const H2_AGAIN_PIECES: usize = 64;
+
+impl Loan {
+    fn of(body: Body) -> Self {
+        Self {
+            again: VecDeque::new(),
+            body: Some(body),
+            read: Some(Vec::new()),
+            sent: 0,
+            ended: false,
+        }
+    }
+
+    /// The body as it was before anything was read of it. `None` when that
+    /// cannot be had. Whoever still reads this gets an error: an end would
+    /// make a shorter request of it, and one that looks whole.
+    fn take_back(&mut self) -> Option<Self> {
+        let body = self.body.take();
+        let rest = std::mem::take(&mut self.again);
+        let mut again = VecDeque::from(self.read.take()?);
+        again.extend(rest);
+        Some(Self {
+            again,
+            body,
+            read: Some(Vec::new()),
+            sent: 0,
+            ended: false,
+        })
+    }
+
+    fn note(&mut self, frame: &http_body::Frame<Bytes>) {
+        self.sent += frame.data_ref().map_or(0, |d| d.len() as u64);
+        let Some(read) = &mut self.read else { return };
+        let held: usize = read.iter().map(Bytes::len).sum();
+        match frame.data_ref() {
+            Some(d) if held + d.len() <= H2_AGAIN && read.len() < H2_AGAIN_PIECES => {
+                read.push(d.clone());
+            }
+            _ => self.read = None,
+        }
+    }
+}
+
+impl http_body::Body for Loan {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let polled = match (this.again.pop_front(), &mut this.body) {
+            (Some(d), _) => Poll::Ready(Some(Ok(http_body::Frame::data(d)))),
+            (None, Some(b)) => Pin::new(b).poll_frame(cx),
+            (None, None) => Poll::Ready(Some(Err("the request goes out again".into()))),
+        };
+        if let Poll::Ready(Some(Ok(f))) = &polled {
+            this.note(f);
+        }
+        // hyper stops polling a body that says it has ended.
+        this.ended |= matches!(polled, Poll::Ready(None))
+            || (matches!(polled, Poll::Ready(Some(Ok(_)))) && this.is_end_stream());
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.again.is_empty() && self.body.as_ref().is_some_and(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        let again: usize = self.again.iter().map(Bytes::len).sum();
+        let rest = self.body.as_ref().map(Body::size_hint).unwrap_or_default();
+        let mut hint = http_body::SizeHint::new();
+        hint.set_lower(rest.lower() + again as u64);
+        if let Some(most) = rest.upper() {
+            hint.set_upper(most + again as u64);
+        }
+        hint
+    }
+}
+
+fn lock(loan: &Mutex<Loan>) -> std::sync::MutexGuard<'_, Loan> {
+    loan.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A [`Loan`] in hyper's hands, which does not say when it lets go of it.
+#[derive(Debug)]
+struct Lent(Arc<Mutex<Loan>>);
+
+impl http_body::Body for Lent {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut *lock(&self.0)).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        lock(&self.0).is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        lock(&self.0).size_hint()
+    }
+}
+
+/// HTTP/2 has no Host header: the `:authority` says it instead.
+fn name_the_authority(target: &EndpointAddr, req: &mut Request<Body>) {
+    let authority = req
+        .headers_mut()
+        .remove(http::header::HOST)
+        .and_then(|h| h.to_str().ok().map(str::to_owned))
+        .or_else(|| req.uri().authority().map(ToString::to_string));
+    if let Some(a) = authority {
+        let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
+        let scheme = match target {
+            EndpointAddr::Tls(_) => "https",
+            _ => "http",
+        };
+        if let Ok(uri) = http::Uri::try_from(format!("{scheme}://{a}{pq}")) {
+            *req.uri_mut() = uri;
+        }
+    }
+}
+
+/// Where the connection of an HTTP/2 answer goes back to.
+#[derive(Debug)]
+struct H2Back {
+    pool: Arc<H2Pool>,
+    target: EndpointAddr,
+    conn: H2Conn,
+    /// The request's body, if it has one: while it is still being sent the
+    /// connection is busy.
+    lent: Option<Arc<Mutex<Loan>>>,
+}
+
+/// The body of an HTTP/2 answer. It gives its connection back to the pool
+/// once it has been read to the end. Dropped before that (the client went
+/// away, an error), it closes the connection: targets count the requests
+/// that are taken back, and hang up on a connection with too many.
+#[derive(Debug)]
+pub struct H2Body {
+    inner: Incoming,
+    back: Option<H2Back>,
+}
+
+impl H2Body {
+    fn give_back(&mut self) {
+        let Some(mut b) = self.back.take() else {
+            return;
+        };
+        if let Some(l) = b.lent {
+            let l = lock(&l);
+            if !l.ended {
+                return;
+            }
+            b.conn.room.took(l.sent);
+        }
+        b.pool.give_back(&b.target, b.conn);
+    }
+}
+
+impl http_body::Body for H2Body {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        match polled {
+            Poll::Ready(None) => this.give_back(),
+            Poll::Ready(Some(Err(_))) => this.back = None,
+            _ => {}
+        }
+        polled.map_err(BoxError::from)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for H2Body {
+    fn drop(&mut self) {
+        // As in `Returning`.
+        if self.inner.is_end_stream() {
+            self.give_back();
+        }
     }
 }
 
@@ -2051,6 +2682,79 @@ pub fn empty() -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body that comes in these pieces.
+    #[derive(Debug)]
+    struct InPieces(VecDeque<Bytes>);
+
+    impl http_body::Body for InPieces {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+            Poll::Ready(self.0.pop_front().map(|d| Ok(http_body::Frame::data(d))))
+        }
+    }
+
+    fn lent(pieces: usize, len: usize) -> (Arc<Mutex<Loan>>, Lent, Vec<u8>) {
+        let pieces: VecDeque<_> = (0..pieces)
+            .map(|n| Bytes::from(vec![b'a' + (n % 26) as u8; len]))
+            .collect();
+        let whole = pieces.iter().flatten().copied().collect();
+        let loan = Arc::new(Mutex::new(Loan::of(Body::wrap(InPieces(pieces)))));
+        (loan.clone(), Lent(loan), whole)
+    }
+
+    async fn read_pieces(body: &mut Lent, pieces: usize) {
+        for _ in 0..pieces {
+            let piece = body.frame().await.expect("a piece").expect("read");
+            assert!(piece.is_data());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lent_body_is_whole_again_when_it_is_taken_back() {
+        for already in [0, 1, 3, 5] {
+            let (loan, mut out, whole) = lent(5, 1000);
+            read_pieces(&mut out, already).await;
+            let again = lock(&loan).take_back().expect("little enough");
+            // Whoever had it does not take it for the end.
+            assert!(!out.is_end_stream());
+            assert!(out.frame().await.expect("not the end").is_err());
+            // And a second time.
+            let loan = Arc::new(Mutex::new(again));
+            read_pieces(&mut Lent(loan.clone()), 2).await;
+            let again = lock(&loan).take_back().expect("little enough");
+            assert!(!again.ended);
+            let got = again.collect().await.expect("read").to_bytes();
+            assert_eq!(got, whole, "after {already} pieces");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_more_than_a_bound_is_kept_of_a_lent_body() {
+        for (pieces, len, read_first, back) in [
+            (3, H2_AGAIN, 1, true),
+            (3, H2_AGAIN, 2, false),
+            (3, H2_AGAIN + 1, 0, true),
+            (3, H2_AGAIN + 1, 1, false),
+            (200, 1, H2_AGAIN_PIECES, true),
+            (200, 1, H2_AGAIN_PIECES + 1, false),
+        ] {
+            let (loan, mut out, _) = lent(pieces, len);
+            read_pieces(&mut out, read_first).await;
+            assert_eq!(lock(&loan).take_back().is_some(), back, "{pieces} {len}");
+        }
+        // The end of it is told: the connection is free then.
+        let (loan, mut out, _) = lent(2, 10);
+        read_pieces(&mut out, 2).await;
+        assert!(!lock(&loan).ended);
+        assert!(out.frame().await.is_none());
+        assert!(lock(&loan).ended);
+    }
 
     /// An application that vanished is probed for, as a client is.
     #[tokio::test]
@@ -2344,6 +3048,68 @@ mod tests {
         fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Frames>> {
             self.0.poll_recv(cx)
         }
+    }
+
+    /// All of a connection to an HTTP/2 application runs in one task
+    /// ([`Together`]), and that ends when the request is given up.
+    #[test]
+    fn a_connection_to_an_http2_application_is_one_task() {
+        // The application has a runtime of its own: its tasks do not count.
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("runtime")
+        };
+        let (far, near) = (runtime(), runtime());
+        let listener = far
+            .block_on(TcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let target = EndpointAddr::Tcp(listener.local_addr().expect("addr"));
+        far.spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            // What it is sent comes back piece by piece.
+            let echo = hyper::service::service_fn(async |r: Request<Incoming>| {
+                Ok::<_, std::convert::Infallible>(Response::new(r.into_body()))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), echo)
+                .await;
+        });
+        near.block_on(async {
+            let pool = H2Pool::new(Duration::from_secs(2), None);
+            let tasks = || {
+                tokio::runtime::Handle::current()
+                    .metrics()
+                    .num_alive_tasks()
+            };
+            let before = tasks();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let req = Request::builder()
+                .method(http::Method::POST)
+                .uri(format!("http://{target}/"))
+                .header(http::header::HOST, "a.test")
+                .body(Body::wrap(ChannelBody(rx)))
+                .expect("request");
+            let mut resp = pool
+                .request(&target, req, &mut false)
+                .await
+                .expect("response");
+            let piece = http_body::Frame::data(Bytes::from_static(b"part"));
+            tx.send(Ok(piece)).await.expect("send");
+            let back = resp.body_mut().frame().await.expect("a piece");
+            assert_eq!(back.expect("a piece").into_data().expect("data"), "part");
+            assert_eq!(tasks(), before + 1);
+            drop(resp);
+            for _ in 0..500 {
+                if tasks() == before {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the connection is still there");
+        });
     }
 
     /// A body of fixed frames, sent as fast as hyper takes them.
@@ -2866,6 +3632,193 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(heads.load(Ordering::SeqCst), 2);
         assert_eq!(conns.load(Ordering::SeqCst), 1);
+    }
+
+    /// What an application does with a request that comes on a connection
+    /// it has kept.
+    #[derive(Clone, Copy, Debug)]
+    enum Peer {
+        /// Reads it and closes.
+        Reads,
+        /// Closes before it has read all of it.
+        Stops,
+        /// Reads it, sends this and closes.
+        Says(&'static [u8]),
+        /// Sends this before it has read all of it, and closes.
+        SaysEarly(&'static [u8]),
+    }
+
+    impl Peer {
+        async fn acts(self, mut far: tokio::io::DuplexStream) {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 16];
+            let head = |seen: &[u8]| seen.windows(4).any(|w| w == b"\r\n\r\n");
+            loop {
+                match far.read(&mut buf).await {
+                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                    // No request came: the test is over.
+                    _ => return,
+                }
+                if head(&seen) || matches!(self, Self::Stops | Self::SaysEarly(_)) {
+                    break;
+                }
+            }
+            if let Self::Says(answer) | Self::SaysEarly(answer) = self {
+                far.write_all(answer).await.expect("write");
+            }
+        }
+    }
+
+    /// Keeps a connection to `target` in `pool` that is a pipe, narrower
+    /// than a request's head, and does with the next request what `peer`
+    /// says. `hypers`: hyper's, or else the gateway's own exchange's.
+    async fn keep_pipe(pool: &H1Pool, target: &EndpointAddr, hypers: bool, peer: Peer) {
+        let (near, far) = tokio::io::duplex(64);
+        let io = UpstreamIo::Duplex(TokioIo::new(near));
+        let kept = if hypers {
+            Pooled::Hyper(H1Pool::handshake(io).await.expect("handshake"))
+        } else {
+            Pooled::Raw(RawConn::new(io))
+        };
+        pool.give_back(target, kept);
+        tokio::spawn(peer.acts(far));
+    }
+
+    /// A request whose head does not fit into such a pipe.
+    fn long(target: &EndpointAddr, method: &str, body: Body) -> Request<Body> {
+        let mut req = get(target);
+        *req.method_mut() = method.parse().expect("method");
+        for (name, value) in [("x-long", "v".repeat(200)), ("x-a", String::new())] {
+            let value = http::HeaderValue::try_from(value).expect("value");
+            req.headers_mut().append(name, value);
+        }
+        let twice = http::HeaderValue::from_static("a=b");
+        req.headers_mut()
+            .append(http::header::COOKIE, twice.clone());
+        req.headers_mut().append(http::header::COOKIE, twice);
+        *req.body_mut() = body;
+        req
+    }
+
+    /// The connections a request without a body goes out on when it is
+    /// lost with a kept one: the gateway's own exchange's and hyper's, by
+    /// either of them.
+    const LOSABLE: [(bool, &str); 6] = [
+        (false, "GET"),
+        (false, "HEAD"),
+        (false, "OPTIONS"),
+        (true, "GET"),
+        (true, "PUT"),
+        (true, "DELETE"),
+    ];
+
+    #[tokio::test]
+    async fn a_request_lost_with_a_kept_connection_goes_out_again() {
+        for peer in [Peer::Reads, Peer::Stops] {
+            for (hypers, method) in LOSABLE {
+                let what = format!("{peer:?}, hyper's {hypers}, {method}");
+                let (target, conns) = backend(false).await;
+                let pool = H1Pool::new(Duration::from_secs(2));
+                // The one below it may have ended as well: it is not asked.
+                keep_pipe(
+                    &pool,
+                    &target,
+                    hypers,
+                    Peer::Says(b"HTTP/1.1 500 No\r\n\r\n"),
+                )
+                .await;
+                keep_pipe(&pool, &target, hypers, peer).await;
+                let resp = pool.request(&target, long(&target, method, empty())).await;
+                let resp = resp.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(resp.status(), 200, "{what}");
+                let body = if method == "HEAD" { "" } else { "hello" };
+                assert_eq!(read(resp).await, body, "{what}");
+                assert_eq!(conns.load(Ordering::SeqCst), 1, "{what}: a new one");
+            }
+        }
+    }
+
+    /// Once: a new connection that ends without an answer is the target's
+    /// failure, whether the request had been lost before or not.
+    #[tokio::test]
+    async fn a_new_connection_that_ends_without_an_answer_is_the_end() {
+        for lost_before in [true, false] {
+            for (hypers, method) in LOSABLE {
+                let what = format!("lost {lost_before}, hyper's {hypers}, {method}");
+                let (target, conns, heads) = raw_backend(0, Then::DropAfterRequest).await;
+                let pool = H1Pool::new(Duration::from_secs(2));
+                if lost_before {
+                    keep_pipe(&pool, &target, hypers, Peer::Reads).await;
+                }
+                let sent = pool.request(&target, long(&target, method, empty())).await;
+                let err = sent.expect_err("no answer");
+                assert!(!err.is_connect(), "{what}: {err}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(heads.load(Ordering::SeqCst), 1, "{what}");
+                assert_eq!(conns.load(Ordering::SeqCst), 1, "{what}");
+            }
+        }
+    }
+
+    /// A lost request comes back whole when there is nothing to connect to
+    /// any more: another target may be asked.
+    #[tokio::test]
+    async fn a_lost_request_that_cannot_go_out_again_is_handed_back() {
+        for peer in [Peer::Reads, Peer::Stops] {
+            for (hypers, method) in LOSABLE {
+                let what = format!("{peer:?}, hyper's {hypers}, {method}");
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let target = EndpointAddr::Tcp(listener.local_addr().expect("addr"));
+                drop(listener);
+                let pool = H1Pool::new(Duration::from_secs(2));
+                keep_pipe(&pool, &target, hypers, peer).await;
+                let sent = long(&target, method, empty());
+                let headers = sent.headers().clone();
+                let mut err = pool.request(&target, sent).await.expect_err("gone");
+                assert!(err.is_connect(), "{what}: {err}");
+                let back = err.take_unsent().expect("the request");
+                assert_eq!(back.headers(), &headers, "{what}");
+                assert_eq!(back.method(), method, "{what}");
+                assert_eq!(back.uri(), "/x?y=1", "{what}");
+                assert!(back.body().is_end_stream(), "{what}");
+            }
+        }
+    }
+
+    /// Not again: a request that may not be repeated or has a body, and one
+    /// whose answer had begun, be it by an interim one.
+    #[tokio::test]
+    async fn what_may_have_been_done_is_not_asked_twice() {
+        const BEGUN: &[u8] = b"HTTP/1.1 200 OK\r\ncont";
+        const HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n";
+        let mut cases = Vec::new();
+        for hypers in [false, true] {
+            for peer in [Peer::Reads, Peer::Stops] {
+                for (method, body) in [("POST", ""), ("PATCH", ""), ("POST", "b"), ("PUT", "b")] {
+                    cases.push((hypers, method, body, peer));
+                }
+                cases.push((hypers, "GET", "b", peer));
+            }
+            for method in ["GET", "OPTIONS"] {
+                for answer in [BEGUN, HINTS, b"\r\n"] {
+                    cases.push((hypers, method, "", Peer::Says(answer)));
+                    cases.push((hypers, method, "", Peer::SaysEarly(answer)));
+                }
+            }
+        }
+        for case in cases {
+            let (hypers, method, body, peer) = case;
+            let (target, conns) = backend(false).await;
+            let pool = H1Pool::new(Duration::from_secs(2));
+            keep_pipe(&pool, &target, hypers, peer).await;
+            let sent = pool
+                .request(&target, long(&target, method, full(body)))
+                .await;
+            let err = sent.expect_err("no answer");
+            assert!(!err.is_connect(), "{case:?}: {err}");
+            assert_eq!(conns.load(Ordering::SeqCst), 0, "{case:?}");
+        }
     }
 
     #[tokio::test]

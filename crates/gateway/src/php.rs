@@ -15,11 +15,12 @@
 //! starve new ones. Requests with a streamed body use a connection of
 //! their own.
 
-use crate::client::{Body, BoxError, InBody, empty};
-use crate::fastcgi::{self, Record};
+use crate::client::{Body, BoxError, InBody, empty, full};
+use crate::fastcgi::{self, REQUEST_ID, Record};
 use crate::limits::{BodyEnd, BodyLimits, BodyState, GuardedBody};
 use crate::middleware::CompiledMiddlewares;
 use crate::proxy::{ConnInfo, Origin, status, upstream_headers};
+use crate::seldom::Seldom;
 use crate::static_files::{Outcome, PhpRules, Site};
 use bytes::{Bytes, BytesMut};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -37,8 +38,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bytes read from PHP-FPM at a time.
+/// Bytes read from PHP-FPM at a time, where a record does not ask for more.
 const READ_STEP: usize = 8 * 1024;
+/// What a browser's request takes, as variables for PHP.
+const PARAMS_ROOM: usize = 2 * 1024;
 /// Request bodies up to this size are buffered to go over a kept
 /// connection.
 const KEPT_BODY: u64 = 64 * 1024;
@@ -57,6 +60,59 @@ enum Fpm {
     Tcp(String),
 }
 
+impl Fpm {
+    /// Why no connection was made, for the log. A packaged PHP-FPM opens its
+    /// socket for the web server of its distribution only (`www-data` on
+    /// Debian and Ubuntu): PHP runs and the path is right, so the refusal
+    /// alone would send its reader looking in the wrong place.
+    fn unreachable(&self, e: &std::io::Error) -> String {
+        let Self::Unix(path) = self else {
+            return e.to_string();
+        };
+        let shown = path.display();
+        if e.kind() != std::io::ErrorKind::PermissionDenied {
+            return format!("{shown}: {e}");
+        }
+        #[cfg(unix)]
+        let group = std::fs::metadata(path).ok().map(|m| {
+            use std::os::unix::fs::MetadataExt as _;
+            m.gid()
+        });
+        #[cfg(not(unix))]
+        let group = None;
+        format!(
+            "{shown}: {e}; the gateway's account may not open this socket: {}",
+            who_lets_it_in(group)
+        )
+    }
+}
+
+/// How the gateway's account comes to a socket of this `group` (`None`: it
+/// cannot be seen). A pool that names accounts leaves its socket to root, as
+/// on Fedora and Red Hat. With that group, the process that faces the
+/// internet could read whatever is open to it.
+fn who_lets_it_in(group: Option<u32>) -> &'static str {
+    match group {
+        Some(0) => {
+            "add `ployrix-gateway` to `listen.acl_users` in PHP-FPM's pool \
+             (/etc/php-fpm.d/www.conf on Fedora and Red Hat) and restart PHP-FPM; the socket \
+             belongs to the group root, and the service must never have that"
+        }
+        Some(_) => {
+            "give the service the group it belongs to (`systemctl edit ployrix-gateway`: \
+             [Service] SupplementaryGroups=www-data on Debian and Ubuntu) and restart the \
+             service, or, if that is not the web server's group, add `ployrix-gateway` to \
+             `listen.acl_users` in PHP-FPM's pool and restart PHP-FPM"
+        }
+        None => {
+            "give the service the web server's group if the socket belongs to that (`systemctl \
+             edit ployrix-gateway`: [Service] SupplementaryGroups=www-data on Debian and \
+             Ubuntu) and restart the service, or add `ployrix-gateway` to `listen.acl_users` in \
+             PHP-FPM's pool and restart PHP-FPM; the service must never have the group root"
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PhpSite {
     files: Site,
@@ -66,12 +122,22 @@ pub struct PhpSite {
     fpm_root: String,
     timeout: Duration,
     pool: Option<Arc<Pool>>,
+    told: Arc<Told>,
+}
+
+/// What the log hears of a site's PHP.
+#[derive(Debug)]
+struct Told {
+    /// That PHP-FPM failed.
+    failures: Seldom,
+    /// What the scripts write to their error output.
+    output: Seldom,
 }
 
 impl PhpSite {
-    /// The document root, here.
-    pub fn root(&self) -> &std::path::Path {
-        self.files.root()
+    /// What lies in the document root, here.
+    pub fn files(&self) -> &Site {
+        &self.files
     }
 }
 
@@ -159,19 +225,31 @@ impl Pool {
 
 /// A connection to PHP-FPM.
 #[derive(Debug)]
-enum Conn {
+struct Conn {
+    stream: Stream,
+    /// The number of the last request on it ([`fastcgi::number`]).
+    last: u16,
+}
+
+#[derive(Debug)]
+enum Stream {
     Tcp(tokio::net::TcpStream),
     Unix(tokio::net::UnixStream),
 }
 
 impl Conn {
+    /// A new one.
+    const fn new(stream: Stream) -> Self {
+        Self { stream, last: 0 }
+    }
+
     /// `false` when the peer has closed it (or sent something unasked).
     /// Asked of the kernel (see [`crate::client::socket_quiet`]): tokio's
     /// `try_read` answers from its readiness and may miss what arrived.
     fn looks_open(&self) -> bool {
-        match self {
-            Self::Tcp(s) => crate::client::socket_quiet(s),
-            Self::Unix(s) => crate::client::socket_quiet(s),
+        match &self.stream {
+            Stream::Tcp(s) => crate::client::socket_quiet(s),
+            Stream::Unix(s) => crate::client::socket_quiet(s),
         }
     }
 }
@@ -182,9 +260,9 @@ impl AsyncRead for Conn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
+        match &mut self.get_mut().stream {
+            Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Unix(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -195,21 +273,21 @@ impl AsyncWrite for Conn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
+        match &mut self.get_mut().stream {
+            Stream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Stream::Unix(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
-            Self::Unix(s) => Pin::new(s).poll_flush(cx),
+        match &mut self.get_mut().stream {
+            Stream::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Stream::Unix(s) => Pin::new(s).poll_flush(cx),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
+        match &mut self.get_mut().stream {
+            Stream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Unix(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -221,6 +299,8 @@ pub(crate) struct Ctx<'a> {
     pub host: &'a str,
     pub limits: BodyLimits,
     pub mw: Option<&'a CompiledMiddlewares>,
+    /// See [`crate::static_files::Wants`].
+    pub wants: crate::static_files::Wants,
 }
 
 /// Connection pools by PHP-FPM address, shared by the routes of one
@@ -245,7 +325,10 @@ impl PhpSite {
                 cache_control: c.cache_control.clone(),
             }),
             rules: PhpRules {
-                front: c.front_controller.as_deref().map(Into::into),
+                front: c
+                    .front_controller
+                    .as_deref()
+                    .map(|f| format!("/{}", f.trim_start_matches('/')).into()),
                 no_php_under: c.no_php_under.iter().map(|p| p.as_str().into()).collect(),
             },
             fpm: match c.fpm.strip_prefix("unix:") {
@@ -261,7 +344,19 @@ impl PhpSite {
                     .or_insert_with(|| Arc::new(Pool::new(n as usize)))
                     .clone()
             }),
+            told: Arc::new(Told {
+                failures: Seldom::default(),
+                output: Seldom::new(100),
+            }),
         }
+    }
+
+    /// The log hears what PHP-FPM did wrong with a request for `script`.
+    fn tell(&self, script: &str, what: &str, error: Option<&dyn std::fmt::Display>) {
+        let error = error.map(tracing::field::display);
+        self.told
+            .failures
+            .say(|not_logged| tracing::warn!(%script, error, not_logged, "{what}"));
     }
 
     async fn connect(&self) -> Result<Conn, String> {
@@ -269,31 +364,32 @@ impl PhpSite {
             Fpm::Unix(p) => {
                 tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::UnixStream::connect(p))
                     .await
-                    .map(|r| r.map(Conn::Unix))
+                    .map(|r| r.map(Stream::Unix))
             }
             Fpm::Tcp(a) => tokio::time::timeout(CONNECT_TIMEOUT, crate::resolve::connect(a))
                 .await
                 .map(|r| {
                     r.map(|s| {
                         crate::client::tune(&s);
-                        Conn::Tcp(s)
+                        Stream::Tcp(s)
                     })
                 }),
         };
         match r {
-            Ok(Ok(c)) => Ok(c),
-            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Ok(s)) => Ok(Conn::new(s)),
+            Ok(Err(e)) => Err(self.fpm.unreachable(&e)),
             Err(_) => Err("connect timed out".to_owned()),
         }
     }
 
     pub(crate) async fn serve(&self, req: Request<InBody>, ctx: Ctx<'_>) -> Response<Body> {
-        let rel = match self.files.route(&req, Some(&self.rules)).await {
+        let asked = (&req).into();
+        let script = match self.files.route(asked, Some(&self.rules), ctx.wants).await {
             Outcome::Done(r) => return r,
-            Outcome::Script { rel } => rel,
+            Outcome::Script { script } => script,
         };
-        let script: Arc<str> = format!("/{rel}").into();
         let (parts, body) = req.into_parts();
+        let head_only = parts.method == Method::HEAD;
         let declared = parts
             .headers
             .get(header::CONTENT_LENGTH)
@@ -332,7 +428,7 @@ impl PhpSite {
             Some(p) => match p.slot(self.timeout).await {
                 Some((c, permit)) => (c, Some(permit)),
                 None => {
-                    tracing::warn!(script = %script, "no free PHP-FPM connection in time");
+                    self.tell(&script, "no free PHP-FPM connection in time", None);
                     return status(StatusCode::SERVICE_UNAVAILABLE);
                 }
             },
@@ -341,22 +437,27 @@ impl PhpSite {
         // Kept connections carry buffered bodies only: a streamed one
         // could leave a connection mid-request.
         let keep = permit.is_some() && buffered.is_some();
-        let params = self.params(&parts, &ctx, &script, &rel, length, keep);
+        let mut params = self.params(&parts, &ctx, &script, length, keep);
         if keep && let (Some(body), Some(pool)) = (buffered.as_ref(), self.pool.clone()) {
+            // The whole request goes out in one piece.
+            if !body.is_empty() {
+                fastcgi::stdin(&mut params, body);
+            }
+            fastcgi::stdin(&mut params, &[]);
             // A reused connection that turns out closed is retried on a
             // new one only for methods that may run twice: the request may
             // have reached PHP before the connection broke.
             let retry = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
             let mut outcome = Kept::Stale;
             if let Some(c) = idle_conn.take() {
-                outcome = self.exchange_kept(c, &params, body, &script, retry).await;
+                outcome = self.exchange_kept(c, &mut params, &script, retry).await;
             }
             // A kept connection that had been closed: once more on a new one.
             if matches!(outcome, Kept::Stale) {
                 outcome = match self.connect().await {
-                    Ok(c) => self.exchange_kept(c, &params, body, &script, false).await,
+                    Ok(c) => self.exchange_kept(c, &mut params, &script, false).await,
                     Err(e) => {
-                        tracing::warn!(script = %script, error = %e, "cannot reach PHP-FPM");
+                        self.tell(&script, "cannot reach PHP-FPM", Some(&e));
                         return status(StatusCode::BAD_GATEWAY);
                     }
                 };
@@ -370,6 +471,7 @@ impl PhpSite {
                         pool: Some(pool),
                         permit,
                     },
+                    head_only,
                 ),
                 Kept::Done(r) => r,
                 Kept::Stale => status(StatusCode::BAD_GATEWAY),
@@ -392,36 +494,32 @@ impl PhpSite {
                     ctx.limits.idle,
                     script.clone(),
                     permit,
+                    head_only,
                 )
                 .await
             }
             Err(e) => {
-                tracing::warn!(script = %script, error = %e, "cannot reach PHP-FPM");
+                self.tell(&script, "cannot reach PHP-FPM", Some(&e));
                 status(StatusCode::BAD_GATEWAY)
             }
         }
     }
 
-    /// One request on a connection that may be kept: the whole request is
-    /// written, then the answer read. `Stale` (only when `reused`, which
+    /// One request (`whole`, with its body) on a connection that may be kept:
+    /// it is written, then the answer read. `Stale` (only when `reused`, which
     /// the caller passes for a reused connection and a method safe to
     /// repeat) when the connection turned out closed before any answer.
     async fn exchange_kept(
         &self,
         mut c: Conn,
-        params: &BytesMut,
-        body: &Bytes,
+        whole: &mut [u8],
         script: &Arc<str>,
         reused: bool,
     ) -> Kept {
-        let mut out = BytesMut::with_capacity(params.len() + body.len() + 64);
-        out.extend_from_slice(params);
-        if !body.is_empty() {
-            fastcgi::stdin(&mut out, body);
-        }
-        fastcgi::stdin(&mut out, &[]);
+        c.last = c.last.checked_add(1).unwrap_or(REQUEST_ID);
+        fastcgi::number(whole, c.last);
         let sent = tokio::time::timeout(self.timeout, async {
-            c.write_all(&out).await?;
+            c.write_all(whole).await?;
             c.flush().await
         })
         .await;
@@ -429,23 +527,25 @@ impl PhpSite {
             Ok(Ok(())) => {}
             Ok(Err(_)) if reused => return Kept::Stale,
             Ok(Err(e)) => {
-                tracing::warn!(script = %script, error = %e, "cannot write to PHP-FPM");
+                self.tell(script, "cannot write to PHP-FPM", Some(&e));
                 return Kept::Done(status(StatusCode::BAD_GATEWAY));
             }
             Err(_) => {
-                tracing::warn!(script = %script, "PHP-FPM did not take the request in time");
+                self.tell(script, "PHP-FPM did not take the request in time", None);
                 return Kept::Done(status(StatusCode::GATEWAY_TIMEOUT));
             }
         }
         let mut reader = Reader {
             buf: BytesMut::with_capacity(READ_STEP),
+            request: c.last,
             stderr_logged: 0,
             script: script.clone(),
+            told: self.told.clone(),
         };
         let head = match tokio::time::timeout(self.timeout, reader.head(&mut c)).await {
             Ok(h) => h,
             Err(_) => {
-                tracing::warn!(script = %script, "PHP-FPM did not answer in time");
+                self.tell(script, "PHP-FPM did not answer in time", None);
                 return Kept::Done(status(StatusCode::GATEWAY_TIMEOUT));
             }
         };
@@ -453,7 +553,7 @@ impl PhpSite {
             Ok(h) => Kept::Head(h, reader, c),
             Err(HeadError::Closed) if reused => Kept::Stale,
             Err(e) => {
-                tracing::warn!(script = %script, error = %e, "PHP-FPM answer refused");
+                self.tell(script, "PHP-FPM answer refused", Some(&e));
                 Kept::Done(status(match e {
                     HeadError::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
                     _ => StatusCode::BAD_GATEWAY,
@@ -464,17 +564,44 @@ impl PhpSite {
 
     /// The response for PHP's header block; the rest of its output follows
     /// as the body.
-    fn respond(&self, head: Head, reader: Reader, mut source: Source) -> Response<Body> {
+    ///
+    /// What fits the buffer PHP writes from comes with the header block, up
+    /// to the end of the request: an answer that is here whole goes out in
+    /// one piece of known length, and its connection is free at once.
+    fn respond(
+        &self,
+        head: Head,
+        mut reader: Reader,
+        mut source: Source,
+        head_only: bool,
+    ) -> Response<Body> {
         let (code, headers, rest, ended) = head;
-        let mut resp = Response::new(if ended && rest.is_empty() && reader.buf.is_empty() {
-            source.finished();
-            empty()
+        let (body, ended) = if ended {
+            (rest, true)
+        } else {
+            match reader.here(rest) {
+                Ok(here) => here,
+                Err(e) => {
+                    self.tell(&reader.script, "PHP-FPM answer refused", Some(&e));
+                    return status(StatusCode::BAD_GATEWAY);
+                }
+            }
+        };
+        let mut resp = Response::new(if ended {
+            if reader.buf.is_empty() {
+                source.finished();
+            }
+            if head_only || body.is_empty() {
+                empty()
+            } else {
+                full(body)
+            }
         } else {
             Body::wrap(FcgiBody {
                 rd: source,
                 reader,
-                first: (!rest.is_empty()).then_some(rest),
-                done: ended,
+                first: (!body.is_empty()).then_some(body),
+                done: false,
                 idle: self.timeout,
                 sleep: Box::pin(tokio::time::sleep(self.timeout)),
             })
@@ -489,7 +616,6 @@ impl PhpSite {
         parts: &http::request::Parts,
         ctx: &Ctx<'_>,
         script: &str,
-        rel: &str,
         length: u64,
         keep: bool,
     ) -> BytesMut {
@@ -507,69 +633,62 @@ impl PhpSite {
             || headers
                 .get("x-forwarded-proto")
                 .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+        let port = if https { "443" } else { "80" };
         let (name, port) = match ctx.host.rsplit_once(':') {
-            Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => {
-                if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() {
-                    (h.to_owned(), p.to_owned())
-                } else {
-                    (ctx.host.to_owned(), default_port(https))
-                }
+            Some((h, p))
+                if (!h.ends_with(']') || h.starts_with('['))
+                    && !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (h, p)
             }
-            _ => (ctx.host.to_owned(), default_port(https)),
+            _ => (ctx.host, port),
         };
-        let uri = parts
-            .uri
-            .path_and_query()
-            .map_or("/", |pq| pq.as_str())
-            .to_owned();
-        let protocol = match parts.version {
-            Version::HTTP_10 => "HTTP/1.0",
-            Version::HTTP_2 => "HTTP/2.0",
-            Version::HTTP_3 => "HTTP/3.0",
-            _ => "HTTP/1.1",
+        let protocol: &[u8] = match parts.version {
+            Version::HTTP_10 => b"HTTP/1.0",
+            Version::HTTP_2 => b"HTTP/2.0",
+            Version::HTTP_3 => b"HTTP/3.0",
+            _ => b"HTTP/1.1",
         };
-        let mut pairs: Vec<(String, Vec<u8>)> = vec![
-            ("GATEWAY_INTERFACE".into(), b"CGI/1.1".to_vec()),
-            ("SERVER_SOFTWARE".into(), b"ployrix-gateway".to_vec()),
-            ("SERVER_PROTOCOL".into(), protocol.into()),
-            ("REQUEST_METHOD".into(), parts.method.as_str().into()),
-            ("REQUEST_URI".into(), uri.into_bytes()),
-            ("DOCUMENT_URI".into(), parts.uri.path().into()),
-            (
-                "QUERY_STRING".into(),
-                parts.uri.query().unwrap_or("").into(),
-            ),
-            ("SCRIPT_NAME".into(), script.into()),
-            (
-                "SCRIPT_FILENAME".into(),
-                format!("{}/{rel}", self.fpm_root).into_bytes(),
-            ),
-            ("DOCUMENT_ROOT".into(), self.fpm_root.as_bytes().to_vec()),
-            ("REMOTE_ADDR".into(), ctx.origin.ip.to_string().into_bytes()),
-            (
-                "REMOTE_PORT".into(),
-                ctx.conn.peer.port().to_string().into_bytes(),
-            ),
-            ("SERVER_NAME".into(), name.into_bytes()),
-            ("SERVER_PORT".into(), port.into_bytes()),
-            ("REDIRECT_STATUS".into(), b"200".to_vec()),
-            ("CONTENT_LENGTH".into(), length.to_string().into_bytes()),
-        ];
+        let uri = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+        let mut out = BytesMut::with_capacity(PARAMS_ROOM);
+        fastcgi::begin_request(&mut out, keep);
+        let mut p = fastcgi::Params::new(&mut out);
+        p.put(b"GATEWAY_INTERFACE", b"CGI/1.1");
+        p.put(b"SERVER_SOFTWARE", b"ployrix-gateway");
+        p.put(b"SERVER_PROTOCOL", protocol);
+        p.put(b"REQUEST_METHOD", parts.method.as_str().as_bytes());
+        p.put(b"REQUEST_URI", uri.as_bytes());
+        p.put(b"DOCUMENT_URI", parts.uri.path().as_bytes());
+        let query = parts.uri.query().unwrap_or("");
+        p.put(b"QUERY_STRING", query.as_bytes());
+        p.put(b"SCRIPT_NAME", script.as_bytes());
+        p.put_parts(
+            b"SCRIPT_FILENAME",
+            &[self.fpm_root.as_bytes(), script.as_bytes()],
+        );
+        p.put(b"DOCUMENT_ROOT", self.fpm_root.as_bytes());
+        p.put(b"REMOTE_ADDR", Text::of(ctx.origin.ip).as_bytes());
+        p.put(b"REMOTE_PORT", Text::of(ctx.conn.peer.port()).as_bytes());
+        p.put(b"SERVER_NAME", name.as_bytes());
+        p.put(b"SERVER_PORT", port.as_bytes());
+        p.put(b"REDIRECT_STATUS", b"200");
+        p.put(b"CONTENT_LENGTH", Text::of(length).as_bytes());
         if https {
-            pairs.push(("HTTPS".into(), b"on".to_vec()));
-            pairs.push(("REQUEST_SCHEME".into(), b"https".to_vec()));
+            p.put(b"HTTPS", b"on");
+            p.put(b"REQUEST_SCHEME", b"https");
         } else {
-            pairs.push(("REQUEST_SCHEME".into(), b"http".to_vec()));
+            p.put(b"REQUEST_SCHEME", b"http");
         }
         if let Some(ct) = headers.get(header::CONTENT_TYPE) {
-            pairs.push(("CONTENT_TYPE".into(), ct.as_bytes().to_vec()));
+            p.put(b"CONTENT_TYPE", ct.as_bytes());
         }
         // HTTP/2 and 3 carry the host as `:authority`, not `Host`; PHP
         // applications read HTTP_HOST.
         if !headers.contains_key(header::HOST)
             && let Some(a) = parts.uri.authority()
         {
-            pairs.push(("HTTP_HOST".into(), a.as_str().as_bytes().to_vec()));
+            p.put(b"HTTP_HOST", a.as_str().as_bytes());
         }
         for name in headers.keys() {
             let n = name.as_str();
@@ -580,25 +699,11 @@ impl PhpSite {
             if n == "proxy" || !plain || n == "content-type" || n == "content-length" {
                 continue;
             }
-            let sep: &[u8] = if name == header::COOKIE { b"; " } else { b", " };
-            let mut value = Vec::new();
-            for (i, v) in headers.get_all(name).iter().enumerate() {
-                if i > 0 {
-                    value.extend_from_slice(sep);
-                }
-                value.extend_from_slice(v.as_bytes());
-            }
-            pairs.push((
-                format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")),
-                value,
-            ));
+            let between: &[u8] = if name == header::COOKIE { b"; " } else { b", " };
+            let values = || headers.get_all(name).iter().map(HeaderValue::as_bytes);
+            p.put_header(n, values, between);
         }
-        let mut out = BytesMut::new();
-        fastcgi::begin_request(&mut out, keep);
-        fastcgi::params(
-            &mut out,
-            pairs.iter().map(|(k, v)| (k.as_bytes(), v.as_slice())),
-        );
+        p.end();
         out
     }
 
@@ -612,6 +717,7 @@ impl PhpSite {
         idle: Duration,
         script: Arc<str>,
         permit: Option<OwnedSemaphorePermit>,
+        head_only: bool,
     ) -> Response<Body> {
         let (mut rd, mut wr) = tokio::io::split(stream);
         // Stopped when this request is done with, however it ends: a writer
@@ -647,8 +753,10 @@ impl PhpSite {
         }));
         let mut reader = Reader {
             buf: BytesMut::with_capacity(READ_STEP),
+            request: REQUEST_ID,
             stderr_logged: 0,
             script: script.clone(),
+            told: self.told.clone(),
         };
         let (head, held_writer) = {
             let head = reader.head(&mut rd);
@@ -657,7 +765,7 @@ impl PhpSite {
             let h = tokio::select! {
                 h = &mut head => h,
                 () = stalled(state, idle) => {
-                    tracing::warn!(script = %script, "PHP-FPM stopped reading the request body");
+                    self.tell(&script, "PHP-FPM stopped reading the request body", None);
                     return status(StatusCode::GATEWAY_TIMEOUT);
                 }
                 w = &mut writer.0 => {
@@ -676,7 +784,7 @@ impl PhpSite {
                     match tokio::time::timeout(self.timeout, &mut head).await {
                         Ok(h) => h,
                         Err(_) => {
-                            tracing::warn!(script = %script, "PHP-FPM did not answer in time");
+                            self.tell(&script, "PHP-FPM did not answer in time", None);
                             return status(StatusCode::GATEWAY_TIMEOUT);
                         }
                     }
@@ -691,7 +799,7 @@ impl PhpSite {
         let head = match head {
             Ok(h) => h,
             Err(e) => {
-                tracing::warn!(script = %script, error = %e, "PHP-FPM answer refused");
+                self.tell(&script, "PHP-FPM answer refused", Some(&e));
                 return status(match e {
                     HeadError::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
                     _ => StatusCode::BAD_GATEWAY,
@@ -706,6 +814,7 @@ impl PhpSite {
                 _writer: held_writer,
                 _permit: permit,
             },
+            head_only,
         )
     }
 }
@@ -786,8 +895,38 @@ async fn stalled(state: &BodyState, idle: Duration) {
     }
 }
 
-fn default_port(https: bool) -> String {
-    if https { "443" } else { "80" }.to_owned()
+/// A number or an address as text, without an allocation.
+struct Text {
+    text: [u8; 48],
+    len: usize,
+}
+
+impl Text {
+    fn of(value: impl std::fmt::Display) -> Self {
+        use std::fmt::Write as _;
+        let mut text = Self {
+            text: [0; 48],
+            len: 0,
+        };
+        // (The longest IPv6 address has 45 characters.)
+        let written = write!(text, "{value}");
+        debug_assert!(written.is_ok());
+        text
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.text[..self.len]
+    }
+}
+
+impl std::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let to = self.len + s.len();
+        let room = self.text.get_mut(self.len..to).ok_or(std::fmt::Error)?;
+        room.copy_from_slice(s.as_bytes());
+        self.len = to;
+        Ok(())
+    }
 }
 
 /// The answer for a request body that broke its limits.
@@ -833,8 +972,11 @@ impl std::fmt::Display for HeadError {
 
 struct Reader {
     buf: BytesMut,
+    /// The number of the request whose answer this is.
+    request: u16,
     stderr_logged: usize,
     script: Arc<str>,
+    told: Arc<Told>,
 }
 
 impl Reader {
@@ -845,27 +987,46 @@ impl Reader {
         let n = b.len().min(MAX_STDERR_LOG - self.stderr_logged);
         self.stderr_logged += n;
         let text = String::from_utf8_lossy(&b[..n]);
-        tracing::warn!(script = %self.script, "PHP: {}", text.trim_end());
+        self.told.output.say(|not_logged| {
+            tracing::warn!(script = %self.script, not_logged, "PHP: {}", text.trim_end());
+        });
+    }
+
+    /// Room for the next read: for what the record at the front still lacks,
+    /// or a small step. (A large reservation per request would be a fresh
+    /// mapping, and page faults, with some allocators.)
+    fn make_room(&mut self) {
+        self.buf.reserve(fastcgi::lacks(&self.buf).max(READ_STEP));
     }
 
     /// Reads until the CGI header block is complete. Returns the status,
     /// headers, body bytes already read, and whether the request ended.
-    async fn head<R: AsyncRead + Unpin>(
-        &mut self,
-        rd: &mut R,
-    ) -> Result<(StatusCode, HeaderMap, Bytes, bool), HeadError> {
-        let mut out = BytesMut::new();
+    async fn head<R: AsyncRead + Unpin>(&mut self, rd: &mut R) -> Result<Head, HeadError> {
+        // A header block that comes in several records.
+        let mut early = BytesMut::new();
         let mut got = !self.buf.is_empty();
         loop {
-            match fastcgi::parse(&mut self.buf).map_err(HeadError::Protocol)? {
+            match fastcgi::parse(&mut self.buf, self.request).map_err(HeadError::Protocol)? {
                 Some(Record::Stdout(d)) => {
-                    out.extend_from_slice(&d);
-                    if let Some((end, skip)) = head_end(&out) {
-                        let (code, h) = cgi_head(&out[..end])?;
-                        let rest = out.split_off(end + skip).freeze();
-                        return Ok((code, h, rest, false));
+                    // Mostly all of it is in the first record. Of a later
+                    // one only what is new is looked through.
+                    let (text, end) = if early.is_empty() {
+                        let end = head_end(&d, 0);
+                        (d, end)
+                    } else {
+                        let seen = early.len();
+                        early.extend_from_slice(&d);
+                        match head_end(&early, seen) {
+                            None => (Bytes::new(), None),
+                            end => (early.split().freeze(), end),
+                        }
+                    };
+                    if let Some((end, skip)) = end {
+                        let (code, h) = cgi_head(&text[..end])?;
+                        return Ok((code, h, text.slice(end + skip..), false));
                     }
-                    if out.len() > MAX_HEAD {
+                    early.extend_from_slice(&text);
+                    if early.len() > MAX_HEAD {
                         return Err(HeadError::TooLarge);
                     }
                 }
@@ -874,21 +1035,17 @@ impl Reader {
                     if protocol == 2 {
                         return Err(HeadError::Overloaded);
                     }
-                    if out.is_empty() {
+                    if early.is_empty() {
                         return Err(HeadError::NoResponse);
                     }
                     // Headers without the blank line: PHP printed nothing
                     // after them.
-                    let (code, h) = cgi_head(&out)?;
+                    let (code, h) = cgi_head(&early)?;
                     return Ok((code, h, Bytes::new(), true));
                 }
                 Some(Record::Other) => {}
                 None => {
-                    // Small steps: a large reservation per request would
-                    // be a fresh mapping (and page faults) with some
-                    // allocators. Records longer than this still arrive
-                    // whole, over several reads.
-                    self.buf.reserve(READ_STEP);
+                    self.make_room();
                     match rd.read_buf(&mut self.buf).await {
                         Ok(0) if !got => return Err(HeadError::Closed),
                         Ok(0) => return Err(HeadError::NoResponse),
@@ -901,12 +1058,46 @@ impl Reader {
             }
         }
     }
+
+    /// What has been read of the output behind `first`, and whether that is
+    /// all of it.
+    fn here(&mut self, first: Bytes) -> Result<(Bytes, bool), fastcgi::ParseError> {
+        let mut one = first;
+        let mut joined = BytesMut::new();
+        let ended = loop {
+            match fastcgi::parse(&mut self.buf, self.request)? {
+                Some(Record::Stdout(d)) if d.is_empty() => {}
+                Some(Record::Stdout(d)) if one.is_empty() && joined.is_empty() => one = d,
+                Some(Record::Stdout(d)) => {
+                    joined.extend_from_slice(&std::mem::take(&mut one));
+                    joined.extend_from_slice(&d);
+                }
+                Some(Record::Stderr(d)) => self.log_stderr(&d),
+                Some(Record::End { .. }) => break true,
+                Some(Record::Other) => {}
+                None => break false,
+            }
+        };
+        Ok((
+            if joined.is_empty() {
+                one
+            } else {
+                joined.freeze()
+            },
+            ended,
+        ))
+    }
 }
 
-/// Where the header block ends and how long its terminator is.
-fn head_end(b: &[u8]) -> Option<(usize, usize)> {
-    let crlf = b.windows(4).position(|w| w == b"\r\n\r\n").map(|i| (i, 4));
-    let lf = b.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+/// Where the header block ends and how long its terminator is. It is known
+/// not to end within the first `seen` bytes.
+fn head_end(b: &[u8], seen: usize) -> Option<(usize, usize)> {
+    // (A terminator may have begun there.)
+    let from = seen.saturating_sub(3);
+    let b = b.get(from..)?;
+    let find = |end: &[u8]| b.windows(end.len()).position(|w| w == end);
+    let crlf = find(b"\r\n\r\n").map(|i| (from + i, 4));
+    let lf = find(b"\n\n").map(|i| (from + i, 2));
     match (crlf, lf) {
         (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
         (a, b) => a.or(b),
@@ -1001,7 +1192,7 @@ impl http_body::Body for FcgiBody {
             if this.done {
                 return Poll::Ready(None);
             }
-            match fastcgi::parse(&mut this.reader.buf) {
+            match fastcgi::parse(&mut this.reader.buf, this.reader.request) {
                 Err(e) => {
                     this.done = true;
                     return Poll::Ready(Some(Err(e.to_string().into())));
@@ -1026,18 +1217,17 @@ impl http_body::Body for FcgiBody {
                 Ok(Some(Record::Other)) => continue,
                 Ok(None) => {}
             }
-            let mut scratch = [0u8; READ_STEP];
-            let mut rb = ReadBuf::new(&mut scratch);
-            match Pin::new(&mut this.rd).poll_read(cx, &mut rb) {
-                Poll::Ready(Ok(())) => {
-                    let n = rb.filled().len();
+            this.reader.make_room();
+            // (The future holds nothing: it may be made anew for each poll.)
+            let read = std::pin::pin!(this.rd.read_buf(&mut this.reader.buf)).poll(cx);
+            match read {
+                Poll::Ready(Ok(n)) => {
                     if n == 0 {
                         this.done = true;
                         return Poll::Ready(Some(Err(
                             "PHP-FPM closed the connection mid-response".into(),
                         )));
                     }
-                    this.reader.buf.extend_from_slice(rb.filled());
                     let deadline = tokio::time::Instant::now() + this.idle;
                     this.sleep.as_mut().reset(deadline);
                 }
@@ -1084,9 +1274,72 @@ mod tests {
             cgi_head(b"Status: 999 x").is_ok(),
             "an extension code passes"
         );
-        assert_eq!(head_end(b"A: b\n\nbody"), Some((4, 2)));
-        assert_eq!(head_end(b"A: b\r\n\r\nbody\n\n"), Some((4, 4)));
-        assert_eq!(head_end(b"A: b\r\n"), None);
+        assert_eq!(head_end(b"A: b\n\nbody", 0), Some((4, 2)));
+        assert_eq!(head_end(b"A: b\r\n\r\nbody\n\n", 0), Some((4, 4)));
+        assert_eq!(head_end(b"A: b\r\n", 0), None);
+        // Wherever it was cut before.
+        for (text, end) in [("A: b\r\n\r\nbody", (4, 4)), ("A: b\n\nbody", (4, 2))] {
+            for seen in 0..end.0 + end.1 {
+                assert_eq!(head_end(text.as_bytes(), seen), Some(end), "{seen}");
+            }
+        }
+    }
+
+    /// The socket of a packaged PHP-FPM opens for the web server of its
+    /// distribution only: the log says which socket it was and what to do,
+    /// not just "Permission denied".
+    #[tokio::test]
+    async fn a_socket_the_gateway_may_not_open_is_named_with_the_way_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("ployrix-php-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let site = |name: &str| {
+            let c: PhpConfig = serde_json::from_value(serde_json::json!({
+                "root": dir, "fpm": format!("unix:{}", dir.join(name).display())
+            }))
+            .expect("php site");
+            PhpSite::new(&c, &mut Pools::default())
+        };
+        let _fpm = std::os::unix::net::UnixListener::bind(dir.join("fpm.sock")).expect("bind");
+        std::fs::set_permissions(dir.join("fpm.sock"), std::fs::Permissions::from_mode(0o000))
+            .expect("mode");
+        let group = std::fs::metadata(dir.join("fpm.sock")).expect("socket");
+        let group = std::os::unix::fs::MetadataExt::gid(&group);
+        let refused = site("fpm.sock").connect().await.err();
+        let missing = site("none.sock").connect().await.err();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let missing = missing.expect("nothing listens there");
+        assert!(missing.contains("none.sock"), "{missing}");
+        assert!(!missing.contains("the gateway's account"), "{missing}");
+        // Root opens every socket: nothing is refused there.
+        let Some(refused) = refused else { return };
+        for part in ["fpm.sock", "ermission denied", who_lets_it_in(Some(group))] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+    }
+
+    /// The process that faces the internet must not come to the group root by
+    /// good advice: a pool that names accounts leaves its socket to that.
+    #[test]
+    fn nobody_is_told_to_give_the_gateway_the_group_root() {
+        let debian = who_lets_it_in(Some(33));
+        assert!(debian.contains("SupplementaryGroups=www-data"), "{debian}");
+        assert!(debian.contains("listen.acl_users"), "{debian}");
+        let fedora = who_lets_it_in(Some(0));
+        assert!(fedora.contains("listen.acl_users"), "{fedora}");
+        assert!(!fedora.contains("SupplementaryGroups"), "{fedora}");
+        // Whose it is cannot be seen where the folder is closed as well.
+        let unseen = who_lets_it_in(None);
+        for part in ["SupplementaryGroups=www-data", "listen.acl_users"] {
+            assert!(unseen.contains(part), "{part}: {unseen}");
+        }
+        for said in [fedora, unseen] {
+            assert!(
+                said.contains("the group root") && said.contains("never"),
+                "{said}"
+            );
+        }
     }
 
     /// A kept PHP-FPM connection over a Unix socket: open while silent,
@@ -1095,17 +1348,17 @@ mod tests {
     async fn looks_open_asks_the_kernel() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let (near, mut far) = tokio::net::UnixStream::pair().expect("pair");
-        let conn = Conn::Unix(near);
+        let conn = Conn::new(Stream::Unix(near));
         assert!(conn.looks_open(), "silent");
         far.write_all(b"x").await.expect("write");
         assert!(!conn.looks_open(), "unasked byte");
-        let Conn::Unix(mut near) = conn else {
+        let Stream::Unix(mut near) = conn.stream else {
             unreachable!()
         };
         let mut b = [0u8; 1];
         near.read_exact(&mut b).await.expect("left in place");
         assert_eq!(&b, b"x");
-        let conn = Conn::Unix(near);
+        let conn = Conn::new(Stream::Unix(near));
         assert!(conn.looks_open(), "read: silent again");
         drop(far);
         assert!(!conn.looks_open(), "closed");

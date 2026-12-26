@@ -1,0 +1,86 @@
+{
+  auto_https off
+  admin off
+}
+http://bench.test:8000 {
+  log {
+    output file /tmp/access.log {
+      roll_disabled
+    }
+    format json
+  }
+  reverse_proxy 192.168.237.2:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
+}
+https://bench.test:8443 {
+  log {
+    output file /tmp/access.log {
+      roll_disabled
+    }
+    format json
+  }
+  tls /certs/cert.pem /certs/key.pem
+  reverse_proxy 192.168.237.2:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
+}
+http://text.test:8000 {
+  log {
+    output file /tmp/access.log {
+      roll_disabled
+    }
+    format json
+  }
+  encode zstd gzip
+  reverse_proxy 192.168.237.2:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
+}
+http://h2.test:8000 {
+  log {
+    output file /tmp/access.log {
+      roll_disabled
+    }
+    format json
+  }
+  reverse_proxy h2c://192.168.237.2:8080
+}
+http://static.test:8000 {
+  log {
+    output file /tmp/access.log {
+      roll_disabled
+    }
+    format json
+  }
+  root * /srv/www
+  file_server
+}
+http://zip.test:8000 {
+  log {
+    output file /tmp/access.log {
+      roll_disabled
+    }
+    format json
+  }
+  root * /srv/www
+  encode gzip
+  file_server
+}
+https://static.test:8443 {
+  log {
+    output file /tmp/access.log {
+      roll_disabled
+    }
+    format json
+  }
+  tls /certs/static/cert.pem /certs/static/key.pem
+  root * /srv/www
+  file_server
+}

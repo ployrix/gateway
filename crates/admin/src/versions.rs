@@ -165,12 +165,10 @@ pub async fn apply_at_locked(
 pub async fn read(
     document: &str,
 ) -> std::result::Result<GatewayConfig, ployrix_gateway_config::ParseError> {
-    use serde::de::Error as _;
-    let custom = serde_json::Error::custom::<tokio::task::JoinError>;
     let document = document.to_owned();
     let read = move || GatewayConfig::from_json(document.as_bytes());
     let read = tokio::task::spawn_blocking(read).await;
-    read.unwrap_or_else(|e| Err(ployrix_gateway_config::ParseError::Json(custom(e))))
+    read.unwrap_or_else(|e| Err(ployrix_gateway_config::ParseError::Json(e.to_string())))
 }
 
 async fn apply_inner(

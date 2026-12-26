@@ -1,13 +1,13 @@
 // What a draft changes, and where a validation error points, in words an operator reads
 // before applying (the review dialog and the unsaved-changes bar of Configuration).
-import { describeAction } from './forms';
+import { describeRoute } from './forms';
 import { isObject, keyOf, list, str, type Doc, type Section } from './gwconfig';
 
 /** The singular noun of a section's entries. */
-const NOUN: Record<Section, string> = { listeners: 'Listener', routes: 'Route', upstreams: 'Upstream', certificates: 'Certificate', tcp_routes: 'TCP route' };
+const NOUN: Record<Section, string> = { listeners: 'Listener', routes: 'Route', upstreams: 'Upstream', certificates: 'Certificate', tcp_routes: 'TCP route', udp_routes: 'UDP route' };
 /** The Configuration tab that edits a section. */
-const TAB: Record<string, string> = { listeners: 'listeners', routes: 'routes', upstreams: 'upstreams', certificates: 'certificates', tcp_routes: 'tcp', acme: 'acme', middleware_sets: 'sets' };
-const SECTIONS: Section[] = ['routes', 'upstreams', 'listeners', 'certificates', 'tcp_routes'];
+const TAB: Record<string, string> = { listeners: 'listeners', routes: 'routes', upstreams: 'upstreams', certificates: 'certificates', tcp_routes: 'tcp', udp_routes: 'udp', acme: 'acme', middleware_sets: 'sets' };
+const SECTIONS: Section[] = ['routes', 'upstreams', 'listeners', 'certificates', 'tcp_routes', 'udp_routes'];
 
 export interface ChangeLine {
   op: 'added' | 'changed' | 'removed';
@@ -21,7 +21,7 @@ export interface ChangeLine {
 
 /** What a route does, in the words of the route list. */
 function routeDetail(before: unknown, after: unknown): string | undefined {
-  const act = (r: unknown) => (isObject(r) && isObject(r.action) ? describeAction(r.action) : '');
+  const act = (r: unknown) => (isObject(r) && isObject(r.action) ? describeRoute(r) : '');
   const a = act(before);
   const b = act(after);
   if (!before) return b || undefined;

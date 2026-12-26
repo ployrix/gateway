@@ -7,8 +7,7 @@
   ],
   "upstreams": [
     {"id": "app", "tenant": "me",
-     "targets": [{"address": "127.0.0.1:8080"}],
-     "health_check": {"path": "/health"}}
+     "targets": [{"address": "127.0.0.1:8080"}]}
   ],
   "routes": [
     {"id": "to-https", "tenant": "me", "listeners": ["web"], "hosts": ["example.com", "www.example.com"],

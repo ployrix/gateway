@@ -13,6 +13,7 @@
   import { dateTime, daysUntil, relative } from '../../lib/format';
   import { isObject, list, merge, str, strs, type Item } from '../../lib/gwconfig';
   import { Loader } from '../../lib/loader.svelte';
+  import { session } from '../../lib/session.svelte';
   import type { Column } from '../../lib/table';
   import type { AcmeStatus, GatewayStatus } from '../../lib/types';
   import { hasErrors, splitList } from '../../lib/validation';
@@ -20,6 +21,8 @@
   import Blocked from './Blocked.svelte';
 
   let { draft, canWrite }: { draft: ConfigDraft; canWrite: boolean } = $props();
+  // The authority and the folder for its keys are the owner's to set; the server checks this too.
+  const owner = $derived(session.me?.user.role === 'owner');
 
   interface Row {
     index: number;
@@ -30,6 +33,8 @@
   const certs = $derived<Row[]>((acme && Array.isArray(acme.certificates) ? (acme.certificates as unknown[]).filter(isObject) : []).map((item, index) => ({ index, item })));
   const hasDns = $derived(!!acme && (isObject(acme.dns_provider) || isObject(acme.dns_hook)));
   const hasHttp = $derived(list(doc, 'listeners').some((l) => str(l, 'protocol') === 'http'));
+  const hasTls = $derived(list(doc, 'listeners').some((l) => ['https', 'tcp'].includes(str(l, 'protocol'))));
+  const hasPeers = $derived(isObject(doc.cluster) && strs(doc.cluster, 'challenge_peers').length > 0);
 
   // Live state of each certificate, as the running gateway reports it.
   const status = new Loader<GatewayStatus>(() => api.gatewayStatus());
@@ -54,13 +59,13 @@
   const hosts = $derived(splitList(hostsText));
   const others = $derived(otherRows(certs, editing));
   const errors = $derived(
-    validateAcmeCert({ ...f, hosts }, { otherNames: others.map((r) => str(r.item, 'name')), fileNames: list(doc, 'certificates').map((c) => str(c, 'name')), fileHosts: list(doc, 'certificates').flatMap((c) => strs(c, 'hosts')), otherHosts: others.flatMap((r) => strs(r.item, 'hosts')), dnsConfigured: hasDns, hasHttpListener: hasHttp }),
+    validateAcmeCert({ ...f, hosts }, { otherNames: others.map((r) => str(r.item, 'name')), fileNames: list(doc, 'certificates').map((c) => str(c, 'name')), fileHosts: list(doc, 'certificates').flatMap((c) => strs(c, 'hosts')), otherHosts: others.flatMap((r) => strs(r.item, 'hosts')), dnsConfigured: hasDns, hasHttpListener: hasHttp, hasTlsListener: hasTls, hasPeers }),
   );
   const shown = $derived(tried ? errors : {});
 
   function openForm(row: Row | null) {
     editing = row;
-    f = acmeCertToForm(row?.item ?? null);
+    f = acmeCertToForm(row?.item ?? null, !hasHttp && hasTls ? 'tls-alpn-01' : 'http-01');
     hostsText = f.hosts.join('\n');
     tried = false;
     open = true;
@@ -98,7 +103,7 @@
   <div class="card p-6">
     <h2 class="h2">Automatic certificates are off</h2>
     <p class="mt-1 max-w-2xl text-muted">The gateway can obtain and renew TLS certificates from an ACME certificate authority such as Let's Encrypt. HTTP-01 needs an http listener on port 80; wildcard names need DNS-01.</p>
-    {#if canWrite}<button class="btn btn-primary mt-4" onclick={() => (settingsOpen = true)}>Turn on automatic certificates</button>{/if}
+    {#if canWrite && owner}<button class="btn btn-primary mt-4" onclick={() => (settingsOpen = true)}>Turn on automatic certificates</button>{:else}<p class="mt-2 text-muted">Only an owner can turn them on.</p>{/if}
   </div>
 {:else}
   <div class="flex flex-col gap-5">
@@ -107,7 +112,7 @@
         <h2 class="h2">ACME settings</h2>
         {#if canWrite}
           <div class="flex flex-wrap gap-2">
-            <button class="btn btn-sm" onclick={turnOff}>Turn off</button>
+            {#if owner}<button class="btn btn-sm" onclick={turnOff}>Turn off</button>{/if}
             <button class="btn btn-sm" onclick={() => (settingsOpen = true)}>Edit settings</button>
           </div>
         {/if}
@@ -159,9 +164,10 @@
   <form class="flex flex-col gap-3.5" onsubmit={save} novalidate>
     <Field id="am-name" label="Name" error={shown.name}><input id="am-name" class="input mono" bind:value={f.name} autocomplete="off" aria-invalid={!!shown.name} /></Field>
     <Field id="am-hosts" label="Hosts" error={shown.hosts} hint="One per line. Wildcards (*.example.com) need the dns-01 challenge."><textarea id="am-hosts" class="input mono h-20" bind:value={hostsText} spellcheck="false" autocapitalize="off" aria-invalid={!!shown.hosts}></textarea></Field>
-    <Field id="am-ch" label="Challenge" error={shown.challenge} hint="http-01 answers on your http listener (port 80). dns-01 publishes a TXT record through the DNS settings.">
+    <Field id="am-ch" label="Challenge" error={shown.challenge} hint="http-01 answers on port 80, tls-alpn-01 on port 443 when 80 is closed. dns-01 publishes a TXT record through the DNS settings.">
       <select id="am-ch" class="input" bind:value={f.challenge}>
         <option value="http-01">http-01 (a file on port 80)</option>
+        <option value="tls-alpn-01">tls-alpn-01 (a handshake on port 443)</option>
         <option value="dns-01">dns-01 (a DNS record, allows wildcards)</option>
       </select>
     </Field>

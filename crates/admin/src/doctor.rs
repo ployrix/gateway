@@ -9,12 +9,14 @@
 //! `GET` requests to the names it is given. No prompt is ever shown, so it
 //! runs unattended in CI.
 
+use crate::client::{json_line, unknown_word};
 use crate::gateway::{Endpoint, GatewayApi};
+use ployrix_gateway_config::without_credentials;
 use ployrix_gateway_doctor::finding::{EXIT_ERROR, Report};
 use ployrix_gateway_doctor::{Area, Inputs, host, live, net, probe, render};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
 ployrix-gateway-admin doctor — read-only diagnostics of a Ployrix Gateway
@@ -79,7 +81,8 @@ struct Args {
     https_port: Option<u16>,
 }
 
-fn parse(args: &[String]) -> Result<Args, String> {
+/// The options, before it is looked at whether they go together.
+fn read(args: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -105,7 +108,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 let d = val(arg)?.trim_end_matches('.').to_ascii_lowercase();
                 if !ployrix_gateway_config::is_dns_name(&d) {
                     return Err(format!(
-                        "--domain {d}: a host name (no scheme, port or path)"
+                        "--domain {}: a host name (no scheme, port or path)",
+                        without_credentials(&d)
                     ));
                 }
                 if !a.domains.contains(&d) {
@@ -125,9 +129,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--ca-bundle" => a.ca_bundle = Some(PathBuf::from(val(arg)?)),
             "--http-port" => a.http_port = Some(port(val(arg)?, arg)?),
             "--https-port" => a.https_port = Some(port(val(arg)?, arg)?),
-            s => return Err(format!("unknown argument {s}")),
+            s if s.starts_with('-') => {
+                return Err(unknown_word(s, |option| read(&[option.to_owned()])));
+            }
+            s => return Err(format!("unknown argument {}", without_credentials(s))),
         }
     }
+    Ok(a)
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let a = read(args)?;
     if a.config.is_none() && a.token_file.is_none() && a.domains.is_empty() {
         return Err("nothing to examine: give --config, --gateway-token-file or --domain".into());
     }
@@ -149,7 +161,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-fn read_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
@@ -165,6 +177,13 @@ fn read_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
         .read_to_end(&mut buf)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(buf)
+}
+
+/// The folder of an installed gateway's access log, when there is one on
+/// this server (its files are at `root`, `/`): what fills up with requests.
+pub(crate) fn access_log_dir(root: &Path) -> Option<(String, PathBuf)> {
+    let d = root.join("var/log/ployrix-gateway");
+    d.is_dir().then(|| ("access log".into(), d))
 }
 
 /// Reads what the admin API says, never failing: a problem becomes the
@@ -231,6 +250,7 @@ async fn run_args(a: Args) -> Result<(Report, bool, bool), String> {
         if let Some(s) = state {
             dirs.push(("state directory".into(), s));
         }
+        dirs.extend(access_log_dir(Path::new("/")));
         if let Some(c) = &examined {
             if let Some(acme) = &c.acme {
                 dirs.push(("ACME storage".into(), acme.storage_dir.clone()));
@@ -295,22 +315,27 @@ pub fn main(args: &[String]) -> u8 {
         println!("{USAGE}");
         return 0;
     }
+    // (Looked for in what was typed: with a wrong option nothing is parsed.)
+    let json = args.iter().any(|a| a == "--json");
+    let failed = |error: &str, more: &str| {
+        if json {
+            let answer = serde_json::json!({"ok": false, "error": error, "exit": EXIT_ERROR});
+            println!("{}", json_line(&answer));
+        } else {
+            eprintln!("error: {error}{more}");
+        }
+        EXIT_ERROR
+    };
     let a = match parse(args) {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("error: {e}\n\n{USAGE}");
-            return EXIT_ERROR;
-        }
+        Err(e) => return failed(&e, &format!("\n\n{USAGE}")),
     };
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return EXIT_ERROR;
-        }
+        Err(e) => return failed(&e.to_string(), ""),
     };
     match rt.block_on(run_args(a)) {
         Ok((report, json, verbose)) => {
@@ -327,10 +352,7 @@ pub fn main(args: &[String]) -> u8 {
             }
             report.exit_code()
         }
-        Err(e) => {
-            eprintln!("error: {e}");
-            EXIT_ERROR
-        }
+        Err(e) => failed(&e, ""),
     }
 }
 
@@ -340,6 +362,18 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// The log grows with every request, and may be on a disk of its own.
+    #[test]
+    fn the_disk_of_an_installed_gateways_log_is_looked_at() {
+        let root = std::env::temp_dir().join(format!("pgw-doctor-log-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("folder");
+        assert_eq!(access_log_dir(&root), None, "not installed here");
+        let dir = root.join("var/log/ployrix-gateway");
+        std::fs::create_dir_all(&dir).expect("folder");
+        assert_eq!(access_log_dir(&root), Some(("access log".to_owned(), dir)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -362,6 +396,17 @@ mod tests {
         );
         assert!(parse(&args(&["--gateway-admin", "127.0.0.1:1", "--config", "x"])).is_err());
         assert!(parse(&args(&["--config", "x", "--bogus"])).is_err());
+        for (given, says) in [
+            ("--gateway-token=s3cret", "unknown option --gateway-token=…"),
+            ("-token=s3cret", "unknown option -token=…"),
+            ("--config=s3cret", "as in `--config <value>`"),
+            ("--json=s3cret", "--json takes no value"),
+            ("--fix=s3cret", "--fix takes no value"),
+            ("https://me:s3cret@a.example", "https://***@a.example"),
+        ] {
+            let e = parse(&args(&[given])).expect_err(given);
+            assert!(e.contains(says) && !e.contains("s3cret"), "{e}");
+        }
         let many: Vec<String> = (0..21)
             .flat_map(|i| ["--domain".to_owned(), format!("d{i}.example")])
             .collect();

@@ -151,6 +151,72 @@ async fn an_invalid_header_name_gets_the_page() {
     assert!(rest.is_empty());
 }
 
+/// A visitor's screenshot leads to the request in the log, also where
+/// requests have a file of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_id_on_an_error_page_is_in_the_access_log_file() {
+    let dir = TempDir::new("error-ids");
+    let path = dir.path().join("access.log");
+    let log = ployrix_gateway::access_log::AccessLog::open(&path).expect("open");
+    let up = empty_400().await;
+    let gw = Gateway::new(None);
+    gw.set_access_log(log.clone());
+    gw.apply(config(json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [{"id": "u", "tenant": "a", "targets": [{"address": up.to_string()}]}],
+        "routes": [{"id": "r", "tenant": "a", "listeners": ["web"], "hosts": ["app.test"],
+                    "action": {"type": "forward", "upstream": "u"}}]
+    })))
+    .await
+    .expect("apply");
+    let a = gw.listener_addr("web").await.expect("addr");
+    let ask = |raw: &'static str| async move {
+        let mut s = TcpStream::connect(a).await.expect("connect");
+        s.write_all(raw.as_bytes()).await.expect("send");
+        read_response(&mut s).await
+    };
+    // Answered by the application: no page, no id.
+    ask("GET /app HTTP/1.1\r\nHost: app.test\r\n\r\n").await;
+    // No route.
+    let (_, json) =
+        ask("GET /lost HTTP/1.1\r\nHost: no.test\r\nAccept: application/json\r\n\r\n").await;
+    let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+    // A header that cannot be read, and so nothing of the request.
+    let (head, page) = ask("GET /x HTTP/1.1\r\nHost: app.test\r\nBad Header: x\r\n\r\n").await;
+    assert_page(&head, &page, "400 Bad Request");
+    let shown = page
+        .split("<dt>Request ID</dt><dd>")
+        .nth(1)
+        .and_then(|rest| rest.split("</dd>").next())
+        .expect("an id");
+
+    assert!(log.wait_written(std::time::Duration::from_secs(10)));
+    let text = std::fs::read_to_string(&path).expect("log");
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("JSON line"))
+        .collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0]["RequestPath"], "/app");
+    assert!(lines[0].get("request_id").is_none(), "{text}");
+    assert_eq!(lines[1]["RequestPath"], "/lost");
+    assert_eq!(lines[1]["request_id"], json["request_id"], "{text}");
+    let unread = &lines[2];
+    assert_eq!(unread["request_id"], shown, "{text}");
+    assert_eq!(unread["DownstreamStatus"], 400);
+    assert_eq!(unread["DownstreamContentSize"], page.len());
+    assert_eq!(unread["ClientHost"], "127.0.0.1");
+    assert_eq!(unread["entryPointName"], "web");
+    for (field, nothing) in [
+        ("RequestMethod", "-"),
+        ("RequestHost", ""),
+        ("RequestPath", ""),
+    ] {
+        assert_eq!(unread[field], nothing, "{field}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bad_method_and_version_get_the_page() {
     let (_gw, a) = start(json!({})).await;

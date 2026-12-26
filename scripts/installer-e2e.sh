@@ -2,12 +2,14 @@
 # The installer on a real systemd: what it refuses to install (a folder it
 # cannot verify, a changed program, an older release), install (panel mode,
 # unattended), the services' health, the first configuration applied through
-# the gateway's admin API, a refused second install, upgrade, repair, updates
-# and route sources through the host-request service (signed release staged
-# by the panel's account), the confinement of that root service (its
+# the gateway's admin API, the log of requests beside the journal, a refused
+# second install, upgrade, repair, an upgrade that fails and is undone,
+# updates and route sources through the host-request service (signed release
+# staged by the panel's account), the confinement of that root service (its
 # sandbox as systemd reports it, a request refused when the held directory
-# cannot be named through /proc), repair over a data directory with planted
-# links, a failed install that rolls back, and uninstall --purge.
+# cannot be named through /proc), going back to the release before and forward
+# again, repair over a data directory with planted links, a failed install that
+# rolls back, and uninstall --purge.
 #
 # Release folders are signed here with a throwaway Ed25519 key made in a
 # temporary directory. Two kinds of binaries are accepted:
@@ -231,6 +233,18 @@ in_c bash -c '! grep -q "end to end test passphrase" /etc/ployrix-gateway/instal
 in_c bash -c '! journalctl --no-pager | grep -q "end to end test passphrase"' || fail "secret in the journal"
 ok "no secret in the record, units or journal"
 
+# -- requests have a log of their own; the journal keeps the gateway's word --
+logs=/var/log/ployrix-gateway
+asked="/asked-by-$RUN"
+http 80 "$asked" >/dev/null || fail "gateway not answering on :80"
+for _ in $(seq 1 20); do in_c grep -qF "$asked" "$logs/access.log" 2>/dev/null && break; sleep 0.5; done
+in_c grep -qF "$asked" "$logs/access.log" || fail "the request is not in $logs/access.log"
+if in_c journalctl --no-pager | grep -F >/dev/null "$asked"; then fail "the request is in the journal too"; fi
+in_c journalctl --no-pager -u ployrix-gateway | grep >/dev/null "configuration applied" || fail "the journal has nothing of the gateway"
+modes=$(in_c stat -c %U:%G:%a "$logs" "$logs/access.log" | xargs)
+[[ "$modes" == "ployrix-gateway:ployrix-gateway:750 ployrix-gateway:ployrix-gateway:600" ]] || fail "access log owner/mode: $modes"
+ok "requests are in $logs/access.log (0750, 0600), and not in the journal"
+
 # -- the panel crashing leaves traffic alone --
 before=$(http 80 / | head -1)
 [[ "$before" == HTTP/* ]] || fail "gateway not answering on :80: $before"
@@ -279,6 +293,30 @@ in_c rm /etc/systemd/system/ployrix-gateway-admin.service
 in_c /opt/bundle/ployrix-gateway-installer repair >/dev/null || fail "repair"
 [[ "$(in_c systemctl is-active ployrix-gateway-admin)" == active ]] || fail "repair did not bring the panel back"
 ok "repair restores a deleted unit"
+
+# -- an upgrade that fails is undone --
+# A newer release that verifies but whose panel cannot start: the failure
+# comes after the panel was stopped, its database copied aside and the
+# programs replaced. The panel of before runs again, with its account.
+installed_sums() { in_c sha256sum /usr/local/bin/ployrix-gateway /usr/local/bin/ployrix-gateway-admin /usr/local/bin/ployrix-gateway-installer; }
+broken=$(mktemp -d)
+cp "$bundle/ployrix-gateway" "$bundle/ployrix-gateway-installer" "$broken/"
+printf '\177ELF broken' > "$broken/ployrix-gateway-admin"
+sign_folder "$broken" 0.1.1; put_folder "$broken" /opt/broken-panel; rm -rf "$broken"
+sums=$(installed_sums)
+out=$(in_c /opt/bundle/ployrix-gateway-installer upgrade --bundle /opt/broken-panel ${UNVERIFIED[@]+"${UNVERIFIED[@]}"} 2>&1) && fail "an upgrade to a panel that cannot start succeeded: $out"
+grep -q "Putting the admin panel's database back" <<<"$out" && grep -qF "The previous binaries were restored." <<<"$out" || fail "the undone upgrade does not say what it put back: $out"
+if grep -q "NOT put back" <<<"$out"; then fail "the panel's database was not put back: $out"; fi
+[[ "$(installed_sums)" == "$sums" ]] || fail "the undone upgrade left other programs"
+for u in ployrix-gateway ployrix-gateway-admin; do
+  [[ "$(in_c systemctl is-active "$u")" == active ]] || fail "$u not active after the undone upgrade: $out"
+done
+http 9443 /api/v1/health | grep >/dev/null '"ok":true' || fail "panel after the undone upgrade"
+in_c /usr/local/bin/ployrix-gateway-admin user list --data-dir $D | grep >/dev/null "owner@example.com *owner" || fail "the owner is gone after the undone upgrade"
+left=$(in_c find $D -name 'admin.db*before-upgrade*' -o -name 'admin.db.next*')
+[[ -z "$left" ]] || fail "the undone upgrade left copies of the database: $left"
+grep -q "Release $VERSION" <<<"$(in_c /usr/local/bin/ployrix-gateway-installer status)" || fail "the undone upgrade changed the record"
+ok "an upgrade whose panel cannot start is undone: programs, panel and its account as before, no copy left"
 
 # -- repair over a data directory the panel's account has planted links in --
 # A symbolic link to a file of root's, one to a directory of root's, and a
@@ -420,6 +458,16 @@ exec_start=$(in_c systemctl show -p ExecStart ployrix-gateway)
 if grep -q -- "--consul" <<<"$exec_start"; then fail "--consul still in the unit"; fi
 ok "route sources: the panel never turns Docker on (root without a docker group refused too), no secret file to a remote catalog; Consul on and off through the gateway's unit"
 
+# A CA file that is not there: the gateway ends at once, again and again.
+request aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac5 '{"action":"sources","sources":{"kind":"consul","url":"https://127.0.0.1:8501","tls_ca":"/etc/ployrix-gateway/sources/missing.pem"}}'
+st=$(done_status aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac5) || fail "request for sources without their CA file not done: $st"
+grep -q '"ok": false' <<<"$st" && grep -q 'the gateway is healthy again' <<<"$st" || fail "sources the gateway does not start with: $st"
+[[ "$(in_c systemctl is-active ployrix-gateway)" == active ]] || fail "gateway after sources it does not start with"
+exec_start=$(in_c systemctl show -p ExecStart ployrix-gateway)
+if grep -q -- "--consul" <<<"$exec_start"; then fail "systemd goes on with the unit that was undone: $exec_start"; fi
+http 80 / | grep >/dev/null '^HTTP/' || fail "gateway not answering on :80 after sources that were undone"
+ok "route sources the gateway does not start with are undone: it runs as before"
+
 request aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa7 '{"action":"restart-gateway"}'
 st=$(done_status aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa7) || fail "restart request not done: $st"
 grep -q '"ok": true' <<<"$st" || fail "restart: $st"
@@ -441,9 +489,38 @@ st=$(done_status aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8) || fail "the request was not 
 grep -q '"ok": true' <<<"$st" || fail "restart after the refused run: $st"
 ok "without /proc the root helper refuses a request instead of using plain paths; the request is carried out afterwards"
 
+# An update stops the panel. However the root service ends, systemd starts
+# the panel again (here a run without any request).
+in_c systemctl stop ployrix-gateway-admin
+in_c systemctl start ployrix-gateway-host.service || fail "the root service without a request"
+healthy || fail "the panel is not started again when the root service ends"
+ok "the panel runs again when the root service has ended"
+
+# -- going back to the release before, and forward again --
+# The update to 0.1.1 kept the panel's database as release $VERSION left it.
+# An account made since is not in that one, and is there again in the
+# database of 0.1.1.
+panel_users() { in_c /usr/local/bin/ployrix-gateway-admin user list --data-dir $D; }
+in_c /usr/local/bin/ployrix-gateway-admin user create later@example.com --role viewer --data-dir $D >/dev/null || fail "an account made in release 0.1.1"
+out=$(in_c /usr/local/bin/ployrix-gateway-installer upgrade --bundle /opt/bundle ${UNVERIFIED[@]+"${UNVERIFIED[@]}"} 2>&1) && fail "went back without --allow-downgrade: $out"
+grep -q "with --allow-downgrade it is put back" <<<"$out" || fail "the refusal does not say that the database is kept: $out"
+out=$(in_c /usr/local/bin/ployrix-gateway-installer upgrade --bundle /opt/bundle --allow-downgrade ${UNVERIFIED[@]+"${UNVERIFIED[@]}"} 2>&1) || fail "going back to $VERSION: $out"
+grep -q "Release $VERSION" <<<"$(in_c /usr/local/bin/ployrix-gateway-installer status)" || fail "going back is not in the record: $out"
+healthy || fail "panel after going back"
+users=$(panel_users)
+grep -q "owner@example.com *owner" <<<"$users" || fail "the owner is gone after going back: $users"
+if grep -q "later@example.com" <<<"$users"; then fail "going back left the database of 0.1.1 in use: $users"; fi
+newer=$(mktemp -d)
+cp "$bundle"/ployrix-gateway* "$newer/"; sign_folder "$newer" 0.1.1; put_folder "$newer" /opt/newer; rm -rf "$newer"
+out=$(in_c /usr/local/bin/ployrix-gateway-installer upgrade --bundle /opt/newer --allow-downgrade ${UNVERIFIED[@]+"${UNVERIFIED[@]}"} 2>&1) || fail "going forward again: $out"
+healthy || fail "panel after going forward again"
+panel_users | grep >/dev/null "later@example.com *viewer" || fail "going forward again did not bring the database of 0.1.1 back: $out"
+in_c bash -c "[ \"\$(find $D -not -user ployrix-gw-admin | wc -l)\" = 0 ]" || fail "files the panel cannot open: $(in_c find $D -not -user ployrix-gw-admin)"
+ok "going back to the release before gives the panel the database it left, and forward again the newer one"
+
 # -- uninstall --purge --
 in_c /opt/bundle/ployrix-gateway-installer uninstall --purge >/dev/null || fail "uninstall"
-in_c bash -c '! systemctl is-active --quiet ployrix-gateway && [ ! -e /etc/ployrix-gateway ] && [ ! -e /var/lib/ployrix-gateway-admin ] && ! id ployrix-gateway 2>/dev/null' \
+in_c bash -c '! systemctl is-active --quiet ployrix-gateway && [ ! -e /etc/ployrix-gateway ] && [ ! -e /var/lib/ployrix-gateway-admin ] && [ ! -e /var/log/ployrix-gateway ] && ! id ployrix-gateway 2>/dev/null' \
   || fail "uninstall left something"
 in_c bash -c '[ ! -e /var/lib/ployrix-gateway-host ] && [ ! -e /etc/systemd/system/ployrix-gateway-host.path ] && [ ! -e /usr/local/bin/ployrix-gateway-installer ]' \
   || fail "uninstall left the host-request service"
@@ -460,7 +537,7 @@ rm -rf "$broken" "$bundle" "$rel_dir"
 if install_from /opt/broken ${UNVERIFIED[@]+"${UNVERIFIED[@]}"} >/tmp/rb.log; then
   fail "a broken gateway binary was installed"
 fi
-in_c bash -c '[ ! -e /etc/ployrix-gateway ] && [ ! -e /usr/local/bin/ployrix-gateway ] && [ ! -e /etc/systemd/system/ployrix-gateway.service ] && [ ! -e /var/lib/ployrix-gateway-admin ] && ! id ployrix-gateway 2>/dev/null && ! systemctl is-enabled --quiet ployrix-gateway 2>/dev/null' \
+in_c bash -c '[ ! -e /etc/ployrix-gateway ] && [ ! -e /usr/local/bin/ployrix-gateway ] && [ ! -e /etc/systemd/system/ployrix-gateway.service ] && [ ! -e /var/lib/ployrix-gateway-admin ] && [ ! -e /var/log/ployrix-gateway ] && ! id ployrix-gateway 2>/dev/null && ! systemctl is-enabled --quiet ployrix-gateway 2>/dev/null' \
   || fail "the failed install left something behind"
 ok "a failed install (gateway never healthy) undoes everything"
 

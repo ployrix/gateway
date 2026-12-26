@@ -6,6 +6,12 @@
 #   PLOYRIX_GATEWAY_IMAGE=ployrix-gateway:local docker compose -f deploy/docker/compose.yaml up -d
 # Start with one of the example configurations in deploy/examples:
 #   docker compose -f deploy/docker/compose.yaml up -d
+# Put your application's address into it first. minimal.json has
+# 127.0.0.1:8080 under "targets", and in a container that is the container
+# itself: every request is answered with 503. Write instead
+#   <service>:<port>               for an application you add to this file
+#   host.docker.internal:<port>    for a program on this machine that listens
+#                                  on more than its own 127.0.0.1
 # The examples folder is mounted, not a single file: many editors save by
 # replacing the file, and a mount of the old file keeps showing the old
 # content. Pick the example with --config below (the rest is the image's
@@ -24,6 +30,11 @@ services:
     ports:
       - "80:80"
       - "443:443"
+      # HTTP/3, for listeners with "http3": {}
+      - "443:443/udp"
+    # The name for this machine; Docker on Linux does not have it by itself.
+    extra_hosts:
+      - host.docker.internal:host-gateway
     command:
       - --config
       - /etc/ployrix-gateway/minimal.json

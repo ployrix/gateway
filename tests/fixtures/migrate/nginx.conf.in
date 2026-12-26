@@ -60,6 +60,10 @@ server {
     location /v1/ {
         proxy_pass http://svc/v2/;
     }
+    location /small/ {
+        client_max_body_size 1k;
+        proxy_pass http://svc;
+    }
     location /admin/ {
         auth_basic "Restricted";
         auth_basic_user_file /etc/nginx/htpasswd;
@@ -96,6 +100,238 @@ server {
 server {
     listen 80;
     server_name plain.mig.test;
+    location / {
+        proxy_pass http://svc;
+    }
+}
+
+# One server for both: its `if` sends plain HTTP to HTTPS.
+server {
+    listen 80;
+    listen 443 ssl;
+    server_name both.mig.test;
+    ssl_certificate /etc/nginx/tls/site.crt;
+    ssl_certificate_key /etc/nginx/tls/site.key;
+    if ($scheme != "https") {
+        return 301 https://$host$request_uri;
+    }
+    location / {
+        proxy_pass http://svc;
+    }
+}
+
+# HTTP/3 beside HTTPS.
+server {
+    listen 443 quic reuseport;
+    listen 443 ssl;
+    server_name quic.mig.test;
+    ssl_certificate /etc/nginx/tls/site.crt;
+    ssl_certificate_key /etc/nginx/tls/site.key;
+    location / {
+        proxy_pass http://svc;
+    }
+}
+
+# Behind a proxy that ends TLS and says how the visitor came.
+map $http_x_forwarded_proto $to_https {
+    default 0;
+    http 1;
+}
+server {
+    listen 80;
+    server_name behind.mig.test;
+    if ($to_https) {
+        return 301 https://$host$request_uri;
+    }
+    location / {
+        proxy_pass http://svc;
+    }
+}
+
+# Behind one that speaks HTTPS to NGINX too.
+server {
+    listen 443 ssl;
+    server_name relay.mig.test;
+    ssl_certificate /etc/nginx/tls/site.crt;
+    ssl_certificate_key /etc/nginx/tls/site.key;
+    if ($http_x_forwarded_proto = http) {
+        return 301 https://$host$request_uri;
+    }
+    if ($http_x_forwarded_port = 8443) {
+        return 403;
+    }
+    location / {
+        proxy_pass http://svc;
+    }
+}
+
+# Only for who came to that proxy by HTTPS. The variable has other writers
+# than `set`, and letter case does not count in its name.
+server {
+    listen 80;
+    server_name strict.mig.test;
+    if ($http_x_forwarded_proto != https) {
+        return 403;
+    }
+    set $refused 0;
+    location / {
+        proxy_pass http://svc;
+    }
+    location ~ ^/(?<refused>group) {
+        if ($refused) {
+            return 403;
+        }
+        proxy_pass http://svc;
+    }
+    location /case/ {
+        set $refused 0;
+        if ($http_x_case) {
+            set $Refused 1;
+        }
+        if ($refused) {
+            return 403;
+        }
+        proxy_pass http://svc;
+    }
+    location /handed-on/ {
+        set $refused 1;
+        rewrite ^ /checked/ last;
+    }
+    location /checked/ {
+        if ($refused) {
+            return 403;
+        }
+        proxy_pass http://svc;
+    }
+}
+
+# The same words looked for with an expression.
+server {
+    listen 80;
+    server_name words.mig.test;
+    if ($http_x_forwarded_proto ~ "^http(,|$)") {
+        return 301 https://$host$request_uri;
+    }
+    location / {
+        proxy_pass http://svc;
+    }
+}
+
+# A map looks for no expression in an empty value: the default counts.
+map $http_x_forwarded_proto $not_by_https {
+    default 1;
+    "~*^(https)?$" 0;
+}
+server {
+    listen 80;
+    server_name mapped.mig.test;
+    if ($not_by_https) {
+        return 403;
+    }
+    location / {
+        proxy_pass http://svc;
+    }
+}
+
+# Without a word from a proxy, how the visitor came to NGINX counts.
+server {
+    listen 80;
+    listen 443 ssl;
+    server_name scheme.mig.test;
+    ssl_certificate /etc/nginx/tls/site.crt;
+    ssl_certificate_key /etc/nginx/tls/site.key;
+    set $proto $scheme;
+    if ($http_x_forwarded_proto) {
+        set $proto $http_x_forwarded_proto;
+    }
+    if ($proto != https) {
+        return 403;
+    }
+    location / {
+        proxy_pass http://svc;
+    }
+}
+
+# As proxy managers write it: a flag with a letter for each thing asked.
+# What a location sets for itself does not count for the others.
+server {
+    listen 80;
+    server_name flag.mig.test;
+    set $flag "";
+    set $down 0;
+    if ($http_x_forwarded_proto != https) {
+        set $flag H;
+    }
+    if ($request_uri = /test) {
+        set $flag "${flag}T";
+    }
+    if ($flag = H) {
+        return 403;
+    }
+    location / {
+        if ($down) {
+            return 503;
+        }
+        proxy_pass http://svc;
+    }
+    location /down/ {
+        set $down 1;
+        if ($down) {
+            return 503;
+        }
+        proxy_pass http://svc;
+    }
+}
+
+# Backslashes, in quotes and without, a dollar in a path, and a modifier
+# right at its path.
+server {
+    listen 80;
+    server_name words12.mig.test quoted.mig.test;
+    if ($host ~ "^words\d{2}\.") {
+        return 403;
+    }
+    location / {
+        proxy_pass http://svc;
+    }
+    location ~ "^/\d{2}/private" {
+        deny all;
+    }
+    location ~ "^/u/\w+/\$meta" {
+        return 403;
+    }
+    location ~ "\.(env|git)$" {
+        return 404;
+    }
+    location ~ ^/my\ files/ {
+        return 403;
+    }
+    location ~^/joined {
+        return 403;
+    }
+    location ^~ /$Recycle.Bin/ {
+        deny all;
+    }
+}
+
+# Two servers of a name: the first is for IPv6 only.
+server {
+    listen [::]:80;
+    server_name six.mig.test;
+    location / {
+        proxy_pass http://svc;
+    }
+}
+server {
+    listen 80;
+    server_name six.mig.test;
+    return 403;
+}
+
+# By IPv4, the default server answers for this name.
+server {
+    listen [::]:80;
+    server_name only6.mig.test;
     location / {
         proxy_pass http://svc;
     }

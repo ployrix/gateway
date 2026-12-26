@@ -95,7 +95,7 @@ Expected output: `x-cache: MISS` the first time and `x-cache: HIT` the second ti
 After you change content you may want the old copy gone. From the command line (management API):
 
 ```bash
-ployrix-gateway cache purge --tenant me --url /blog/post --soft
+ployrix-gateway cache purge --tenant me --host blog.example.com --url /blog/post --soft
 ployrix-gateway cache purge --tenant me --all --yes
 ployrix-gateway cache stats --tenant me
 ```

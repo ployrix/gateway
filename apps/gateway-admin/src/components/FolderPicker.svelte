@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, errorMessage } from '../lib/api';
+  import { api } from '../lib/api';
   import { child, crumbs, parent, type BrowseRoot, type Listing } from '../lib/browse';
+  import { Loader } from '../lib/loader.svelte';
 
   // Picks a folder below the roots the server allow-lists (--browse-root). Names only: the server
   // never reads files, follows links or lists secret-looking names. Hidden when there are no roots
@@ -11,9 +12,9 @@
   let roots = $state<BrowseRoot[]>([]);
   let open = $state(false);
   let root = $state(0);
-  let listing = $state.raw<Listing | null>(null);
-  let problem = $state('');
-  let busy = $state(false);
+  let path = '';
+  const folder = new Loader<Listing>(() => api.browse(root, path));
+  const listing = $derived(folder.data);
 
   onMount(() => {
     api.browseRoots().then(
@@ -22,21 +23,14 @@
     );
   });
 
-  async function go(path: string) {
-    busy = true;
-    problem = '';
-    try {
-      listing = await api.browse(root, path);
-    } catch (e) {
-      problem = errorMessage(e);
-    } finally {
-      busy = false;
-    }
+  function go(to: string) {
+    path = to;
+    void folder.run();
   }
 
   function toggle() {
     open = !open;
-    if (open && !listing) void go('');
+    if (open && !listing) go('');
   }
 </script>
 
@@ -46,20 +40,20 @@
     {#if open}
       <div class="rounded-[10px] border border-line bg-sunken p-3 text-sm" aria-label="Folders">
         {#if roots.length > 1}
-          <select class="input mb-2 mono" bind:value={root} onchange={() => void go('')} aria-label="Root">
+          <select class="input mb-2 mono" bind:value={root} onchange={() => go('')} aria-label="Root">
             {#each roots as r (r.root)}<option value={r.root}>{r.path}</option>{/each}
           </select>
         {/if}
         {#if listing}
           <div class="mb-1.5 flex flex-wrap items-center gap-1 mono text-xs">
-            <button type="button" class="link" onclick={() => void go('')}>{roots.find((r) => r.root === listing?.root)?.path ?? '/'}</button>
-            {#each crumbs(listing.path) as [label, path] (path)}<span class="text-muted">/</span><button type="button" class="link" onclick={() => void go(path)}>{label}</button>{/each}
+            <button type="button" class="link" onclick={() => go('')}>{roots.find((r) => r.root === listing?.root)?.path ?? '/'}</button>
+            {#each crumbs(listing.path) as [label, at] (at)}<span class="text-muted">/</span><button type="button" class="link" onclick={() => go(at)}>{label}</button>{/each}
           </div>
           <ul class="max-h-56 overflow-y-auto">
-            {#if parent(listing.path) !== null}<li><button type="button" class="link mono" disabled={busy} onclick={() => void go(parent(listing?.path ?? '') ?? '')}>..</button></li>{/if}
+            {#if parent(listing.path) !== null}<li><button type="button" class="link mono" disabled={folder.loading} onclick={() => go(parent(listing?.path ?? '') ?? '')}>..</button></li>{/if}
             {#each listing.entries as e (e.name)}
               <li class="mono">
-                {#if e.kind === 'dir'}<button type="button" class="link" disabled={busy} onclick={() => void go(child(listing?.path ?? '', e.name))}>{e.name}/</button>
+                {#if e.kind === 'dir'}<button type="button" class="link" disabled={folder.loading} onclick={() => go(child(listing?.path ?? '', e.name))}>{e.name}/</button>
                 {:else if e.kind === 'link'}<span class="text-muted" title="Links are not followed">{e.name} →</span>
                 {:else}<span class="text-muted">{e.name}</span>{/if}
               </li>
@@ -69,7 +63,7 @@
           {#if listing.truncated}<p class="field-hint">Only the first 1000 entries are shown.</p>{/if}
           <button type="button" class="btn btn-sm mt-2" onclick={() => { if (listing) onpick(listing.absolute); open = false; }}>Use {listing.absolute}</button>
         {/if}
-        {#if problem}<p class="text-sm text-bad" role="alert">{problem}</p>{/if}
+        {#if folder.error}<p class="text-sm text-bad" role="alert">{folder.message}</p>{/if}
       </div>
     {/if}
   </div>

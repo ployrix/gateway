@@ -238,9 +238,9 @@ done
 grep -q "catchall backend" <<<"$(in_c bash /root/http.sh 80 / llm.e2e.test)" || fail "the broader route on llm.e2e.test is not served after the upgrade"
 ok "the AI route is still there and refuses: 503 \"this route needs a module that is not in this build\" with and without a key; the broader route on the same host serves / but got 0 requests for $AI_PATH"
 j=$(in_c journalctl -u ployrix-gateway --since "@$((since - 1))" --no-pager -o cat)
-grep '"level":"ERROR"' <<<"$j" | grep -q '"path":"ai_gateway"' || fail "no error line for the ai_gateway section: $j"
-grep '"level":"ERROR"' <<<"$j" | grep -q "route 'llm'" || fail "no error line for the route: $j"
-grep '"level":"ERROR"' <<<"$j" | grep -q "holds parts this build leaves out" || fail "no summary error line: $j"
+grep '"level":"ERROR"' <<<"$j" | grep '"path":"ai_gateway"' >/dev/null || fail "no error line for the ai_gateway section: $j"
+grep '"level":"ERROR"' <<<"$j" | grep "route 'llm'" >/dev/null || fail "no error line for the route: $j"
+grep '"level":"ERROR"' <<<"$j" | grep "holds parts this build leaves out" >/dev/null || fail "no summary error line: $j"
 ok "the journal has error-level lines for the ai_gateway section, for route 'llm' and a summary that says what is and is not served"
 s=$(gw_json /status); m=$(gw_json /modules)
 grep -q '"left_out":\[{"path":"ai_gateway"' <<<"$s" && grep -q "route 'llm'" <<<"$s" && grep -q '"left_out_total":2' <<<"$s" || fail "/status: $s"
@@ -273,7 +273,7 @@ grep -q "route 'llm' will answer 503; delete it yourself if you want its request
 ok "remove-unavailable --dry-run lists ai_gateway and routes[2].action, says route 'llm' will answer 503, and changes nothing"
 out=$(admin config remove-unavailable --yes 2>&1) || fail "remove-unavailable --yes: $out"
 grep -q "removed 2 part(s)" <<<"$out" && grep -q "route 'llm' answers 503" <<<"$out" || fail "remove-unavailable output: $out"
-gw_json /status | grep -q '"left_out"' && fail "left_out still reported after removing the parts"
+gw_json /status | grep '"left_out"' >/dev/null && fail "left_out still reported after removing the parts"
 in_c bash -c "! grep -q ai_gateway /var/lib/ployrix-gateway/last-known-good.json" || fail "the stored document still has ai_gateway"
 # The AI route stays in its place and answers 503: its path does not go
 # to the broader route of its host.

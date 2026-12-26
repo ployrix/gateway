@@ -61,7 +61,6 @@ impl Gate {
     }
 
     /// Held now.
-    #[cfg_attr(not(feature = "http3"), allow(dead_code))] // HTTP/3 accept loop
     pub(crate) fn count(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
@@ -83,6 +82,22 @@ impl Gate {
     /// A place now, or `None`, without queueing.
     pub(crate) fn try_enter(self: &Arc<Self>) -> Option<Permit> {
         self.try_take().then(|| Permit(self.clone()))
+    }
+
+    /// The same for what is cheap to fake, a UDP client: a quarter of the
+    /// places stays for others, and one of two or three.
+    pub(crate) fn try_enter_modestly(self: &Arc<Self>) -> Option<Permit> {
+        let taken = match self.modest_share() {
+            None => self.try_take(),
+            Some(most) => bounded_inc(&self.count, most),
+        };
+        taken.then(|| Permit(self.clone()))
+    }
+
+    /// The most that [`Self::try_enter_modestly`] gives, if there is a limit.
+    pub(crate) fn modest_share(&self) -> Option<usize> {
+        let max = self.max.load(Ordering::Acquire);
+        (max != 0).then(|| max - (max / 4).max(usize::from(max > 1)))
     }
 
     /// A place now, or after waiting in the queue for at most its

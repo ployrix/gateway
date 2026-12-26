@@ -24,7 +24,7 @@ export const NAV: NavItem[] = [
   { href: '/containers', label: 'Containers', icon: 'boxes', needs: 'read', section: 'Routing' },
   { href: '/sites', label: 'Static sites', icon: 'globe', needs: 'read', section: 'Routing' },
   { href: '/config/certificates', label: 'Certificates', icon: 'lock', needs: 'read', section: 'Routing', also: ['/config/acme'] },
-  { href: '/config/listeners', label: 'Listeners', icon: 'plug', needs: 'read', section: 'Routing', also: ['/config/tcp'] },
+  { href: '/config/listeners', label: 'Listeners', icon: 'plug', needs: 'read', section: 'Routing', also: ['/config/tcp', '/config/udp'] },
   { href: '/config/versions', label: 'History and rollback', icon: 'history', needs: 'read', section: 'Changes' },
   { href: '/config/settings', label: 'Gateway settings', icon: 'config', needs: 'read', section: 'Changes', also: ['/config/sets', '/config/json'] },
   { href: '/requests', label: 'Live requests', icon: 'eye', needs: 'requests', section: 'Diagnose' },

@@ -101,6 +101,8 @@ struct Pebble {
     dir: TempDir,
     /// Port Pebble validates HTTP-01 on: the gateway's `http` listener.
     http_port: u16,
+    /// Port Pebble validates TLS-ALPN-01 on.
+    tls_port: u16,
     acme_addr: SocketAddr,
     mgmt_addr: SocketAddr,
     /// challtestsrv's management API (TXT and A records).
@@ -185,13 +187,14 @@ async fn pebble(tag: &str, validity_seconds: Option<u64>) -> Option<Pebble> {
 
     // Pebble validating HTTP-01 on the gateway's http port.
     let http_port = free_port().port();
+    let tls_port = free_port().port();
     let mut pebble_cfg = json!({"pebble": {
         "listenAddress": "0.0.0.0:14000",
         "managementListenAddress": "0.0.0.0:15000",
         "certificate": "test/certs/localhost/cert.pem",
         "privateKey": "test/certs/localhost/key.pem",
         "httpPort": http_port,
-        "tlsPort": 5001,
+        "tlsPort": tls_port,
         "ocspResponderURL": "",
         "externalAccountBindingRequired": false,
         "retryAfter": {"authz": 1, "order": 1}
@@ -271,6 +274,7 @@ async fn pebble(tag: &str, validity_seconds: Option<u64>) -> Option<Pebble> {
         _containers: containers,
         dir,
         http_port,
+        tls_port,
         acme_addr,
         mgmt_addr,
         dns_mgmt,
@@ -1798,4 +1802,182 @@ async fn hostinger_dns01_wildcard_issue_renew_recover_and_cleanup() {
         "zone-wide or unknown calls"
     );
     assert_eq!(hs.refused.load(Ordering::SeqCst), 0);
+}
+
+/// What a handshake that offers `alpn` for `sni` ends with: the protocol
+/// agreed on, or the error.
+async fn agreed(addr: SocketAddr, sni: &str, alpn: &[&str]) -> Result<Option<Vec<u8>>, String> {
+    #[derive(Debug)]
+    struct Any;
+    impl rustls::client::danger::ServerCertVerifier for Any {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            ployrix_gateway::tls::provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_provider(ployrix_gateway::tls::provider())
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Any))
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let name = rustls::pki_types::ServerName::try_from(sni.to_owned()).expect("server name");
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec))
+}
+
+/// Only the HTTPS port is open: the CA is answered by the handshake there,
+/// also on a name whose route asks for client certificates. Without an
+/// order nobody gets anything for the CA's protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn certificates_are_issued_over_tls_alpn01_without_an_http_listener() {
+    let Some(env) = pebble("alpn", None).await else {
+        return;
+    };
+    let app = upstream("app").await;
+    let storage = env.dir.path().join("acme");
+    let ca = self_signed(env.dir.path(), "clients", &["clients.test"]);
+    let ca = std::fs::read_to_string(&ca.cert_path).expect("ca");
+    let doc = |certificates: serde_json::Value| {
+        config(json!({
+            "version": 1,
+            "listeners": [{"name": "websecure", "address": format!("0.0.0.0:{}", env.tls_port), "protocol": "https"}],
+            "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": app.addr.to_string()}]}],
+            "routes": [
+                {"id": "r", "tenant": "t", "listeners": ["websecure"], "hosts": ["alpn-a.test", "www.alpn-a.test"],
+                 "action": {"type": "forward", "upstream": "u"}},
+                {"id": "m", "tenant": "t", "listeners": ["websecure"], "hosts": ["alpn-m.test"],
+                 "middlewares": {"client_certificate": {"ca": ca}}, "action": {"type": "forward", "upstream": "u"}}
+            ],
+            "acme": env.acme(&storage, certificates)
+        }))
+    };
+    let gw = Gateway::new(None);
+    gw.apply(doc(json!([
+        {"name": "site", "hosts": ["alpn-a.test", "www.alpn-a.test"], "challenge": "tls-alpn-01"},
+        {"name": "mtls", "hosts": ["alpn-m.test"], "challenge": "tls-alpn-01"}
+    ])))
+    .await
+    .expect("apply");
+    for name in ["site", "mtls"] {
+        let s = wait_status(&gw, name, |s| s.state != "pending").await;
+        assert_eq!(s.state, "valid", "{s:?}");
+    }
+    assert!(
+        gw.snapshot().challenges.is_empty(),
+        "the answers are gone after issuance"
+    );
+    let websecure: SocketAddr = ([127, 0, 0, 1], env.tls_port).into();
+    let root = env.root().await;
+    let site = served(websecure, &root, "www.alpn-a.test")
+        .await
+        .expect("site");
+    assert_eq!(site.names, ["alpn-a.test", "www.alpn-a.test"]);
+    assert_eq!(https_get(websecure, &root, "alpn-a.test", "/").await, "app");
+    // The CA's protocol alone: no order, no answer, for any name.
+    for name in ["alpn-a.test", "alpn-m.test", "unknown.test"] {
+        let got = agreed(websecure, name, &["acme-tls/1"]).await;
+        assert!(got.is_err(), "{name}: {got:?}");
+    }
+    // Beside others it is not the CA's, and a client's own is preferred.
+    assert_eq!(
+        agreed(websecure, "alpn-a.test", &["acme-tls/1", "http/1.1"]).await,
+        Ok(Some(b"http/1.1".to_vec()))
+    );
+    assert_eq!(storage_files(&storage), expected_files(&["mtls", "site"]));
+}
+
+/// The TLS port is a tcp listener: a name with an order of this gateway is
+/// validated here, another one is its target's to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_alpn01_is_answered_on_a_tcp_listener() {
+    let Some(env) = pebble("alpntcp", None).await else {
+        return;
+    };
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let target = echo.local_addr().expect("addr");
+    // Counts the connections passed on to it and says nothing.
+    let passed = Arc::new(AtomicUsize::new(0));
+    let count = passed.clone();
+    tokio::spawn(async move {
+        while echo.accept().await.is_ok() {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let storage = env.dir.path().join("acme");
+    let gw = Gateway::new(None);
+    gw.apply(config(json!({
+        "version": 1,
+        "listeners": [{"name": "tls", "address": format!("0.0.0.0:{}", env.tls_port), "protocol": "tcp"}],
+        "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": target.to_string()}]}],
+        "tcp_routes": [
+            {"id": "here", "tenant": "t", "listeners": ["tls"], "sni": ["db.alpn.test"], "tls": {}, "upstream": "u"},
+            {"id": "there", "tenant": "t", "listeners": ["tls"], "sni": ["own.alpn.test"], "upstream": "u"}
+        ],
+        "acme": env.acme(&storage, json!([{"name": "db", "hosts": ["db.alpn.test"], "challenge": "tls-alpn-01"}]))
+    })))
+    .await
+    .expect("apply");
+    let s = wait_status(&gw, "db", |s| s.state != "pending").await;
+    assert_eq!(s.state, "valid", "{s:?}");
+    assert_eq!(
+        passed.load(Ordering::SeqCst),
+        0,
+        "no validation reached the target"
+    );
+    let addr: SocketAddr = ([127, 0, 0, 1], env.tls_port).into();
+    let root = env.root().await;
+    let db = served(addr, &root, "db.alpn.test").await.expect("db");
+    assert_eq!(db.names, ["db.alpn.test"]);
+    // (Once TLS is there its target is, too.)
+    let reached = |n| {
+        let passed = passed.clone();
+        eventually(Duration::from_secs(10), move || {
+            passed.load(Ordering::SeqCst) == n
+        })
+    };
+    assert!(reached(1).await);
+    assert!(
+        agreed(addr, "own.alpn.test", &["acme-tls/1"])
+            .await
+            .is_err(),
+        "the target hangs up"
+    );
+    assert!(reached(2).await);
 }

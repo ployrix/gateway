@@ -13,9 +13,25 @@ At the end `example.com` goes to the first application and `shop.example.org` to
 
 Make an `A` record (and `AAAA` if you use IPv6) for `shop.example.org` with the same address as `example.com`. Check it: `dig +short shop.example.org`.
 
+:::tip[One form or one command]
+With the panel or the terminal UI you are nearly done. In the panel choose **Routes**, then **Add a domain**, or use the command (as root on the server, or with a token), then go on with [step 4](#4-test-each-site):
+
+```bash
+sudo ployrix-gateway domain add shop.example.org --target 127.0.0.1:9090
+```
+
+Steps 2 and 3 do the same by hand, as you do in headless mode.
+:::
+
 ## 2. Add an upstream, a route and a certificate
 
-Take your current `gateway.json` and add three things: a new upstream, two new routes (one for HTTP, one for HTTPS), and the new name in the `acme` section. This is the complete result:
+Take your current `gateway.json` and add three things: a new upstream, two new routes (one for HTTP, one for HTTPS), and the new name in the `acme` section. In panel and terminal mode this command writes the current one:
+
+```bash
+ployrix-gateway config export --output gateway.json
+```
+
+This is the complete result for the two sites of this guide:
 
 ```json
 {
@@ -76,6 +92,8 @@ gateway.json: ok (2 listeners, 4 routes, 2 upstreams, 0 certificates)
 
 Apply it with `sudo systemctl reload ployrix-gateway` (headless mode) or `ployrix-gateway config apply gateway.json` (panel or terminal mode). The first site keeps serving while the gateway gets the new certificate.
 
+`config apply` replaces the whole configuration with the file: everything the export had and the file has not is gone then, your other sites included. `ployrix-gateway config history` lists the earlier versions, and `ployrix-gateway config rollback <version> --yes` brings one back.
+
 ## 4. Test each site
 
 You can test before DNS has spread by telling `curl` which address to use:
@@ -94,6 +112,20 @@ ployrix-gateway route explain shop.example.org /
 ## Several sites on one host name
 
 You can also split one host name by path. For example, send `example.com/shop` to the shop application. Add `"path_prefix": "/shop"` to the route. The longest path wins when several routes match. See [Routing](/configure/routing/).
+
+## Take a site away
+
+One command takes away what **Add a domain** or `domain add` made. It works with the panel and with the terminal mode, and this shows what it would do:
+
+```bash
+sudo ployrix-gateway domain remove shop.example.org --dry-run
+```
+
+Without `--dry-run` it shows the same and asks before it goes on. The routes of the site go, its certificate, and the upstream that came with it. Routes and upstreams that you made yourself stay, and so do the files of a site. The other sites keep serving. At the end the command names the version that brings the site back.
+
+If you have a route for `*.example.org` or for `*`, it answers for `shop.example.org` from then on. The command names it, and does so first when the site was closed to some visitors, by an address list or a password for example. That protection goes with the site.
+
+A site that you made by hand goes the way it came: take its routes, its upstream and its entry in `acme.certificates` out of `gateway.json` ([step 2](#2-add-an-upstream-a-route-and-a-certificate)), then check and apply the file as in [step 3](#3-check-and-apply).
 
 ## If it does not work
 

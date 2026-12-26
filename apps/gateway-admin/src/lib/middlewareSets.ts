@@ -1,7 +1,7 @@
 // Middleware sets: named groups of route middlewares kept by the panel and copied onto routes
 // by the server's plan (`/middleware-sets`). Pure helpers; the server checks everything again.
 
-import { isObject, list, str, type Item } from './gwconfig';
+import { isObject, list, mayChange, str, type Item } from './gwconfig';
 
 export interface SetField {
   field: string;
@@ -51,10 +51,10 @@ export function pick(route: Item | undefined, chosen: readonly string[]): Record
   return Object.fromEntries(chosen.filter((f) => f in m).map((f) => [f, m[f]]));
 }
 
-/** Routes a set can be applied to: every route but redirect-only ones. */
-export function applicableRoutes(doc: Item | null): string[] {
+/** Routes this account can apply a set to: every route it may change but redirect-only ones. */
+export function applicableRoutes(doc: Item | null, owner: boolean): string[] {
   return list(doc ?? {}, 'routes')
-    .filter((r) => !(isObject(r.action) && r.action.type === 'redirect_https'))
+    .filter((r) => mayChange(r, owner) && !(isObject(r.action) && r.action.type === 'redirect_https'))
     .map((r) => str(r, 'id'))
     .filter((id) => id !== '');
 }

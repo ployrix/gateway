@@ -20,7 +20,6 @@ The words [upstream, target and health check](/start/concepts/#upstream-and-targ
      "targets": [{"address": "10.0.0.5:8080", "weight": 2}, {"address": "10.0.0.6:8080"}],
      "balancing": "least_connections",
      "health_check": {"path": "/health", "interval_ms": 5000, "timeout_ms": 2000},
-     "passive_health": {"max_failures": 5, "ejection_seconds": 30},
      "timeouts": {"connect_ms": 3000, "response_header_ms": 30000}},
     {"id": "canary", "tenant": "me", "targets": [{"address": "10.0.0.9:8080"}]}
   ],
@@ -50,6 +49,8 @@ What this does:
 | `weight` | `1` | 1 to 1,000 | A weight far larger than the others sends almost all traffic to that target. |
 
 Names (`backend:80`) are resolved when a document is applied and again every `resolver.refresh_ms` (default 5000). Requests only see resolved addresses. The `resolver` section also has `timeout_ms` (default 2000).
+
+The gateway's account must be allowed to open a `unix:` socket, or every request gets `503`. If the socket belongs to another group, give the gateway's service that group, as for [PHP-FPM](/configure/static-php/#let-the-gateway-open-the-socket).
 
 ## Balancing
 
@@ -152,7 +153,7 @@ While an upstream has a health check, a target gets traffic only after it passed
 "passive_health": {"max_failures": 5, "ejection_seconds": 30}
 ```
 
-A target that fails `max_failures` requests in a row (default 5; connection refused or reset, no response headers in time) gets no traffic for `ejection_seconds` (default 30). Then one trial request goes through. If it works, the target is back. If it fails, it is left out for twice as long. HTTP status codes never count: a `503` from your application is its answer, not a broken target.
+A target that fails `max_failures` requests in a row (default 5; connection refused or reset, no response headers in time) gets no traffic for `ejection_seconds` (default 30). Then one trial request goes through, and another one each second while there is no answer yet. If it works, the target is back. If it fails, it is left out for twice as long. HTTP status codes never count: a `503` from your application is its answer, not a broken target. A request that the visitor breaks off does not count either.
 
 With several targets this is on without the setting, with the defaults. The built-in form never leaves out the last target. Write `passive_health` when you want other numbers, or a quick `503` when every target is out.
 
@@ -178,7 +179,12 @@ When a budget runs out the visitor gets `504`.
 
 ## Retries
 
-Without a `retry` policy the gateway makes one more attempt on another target, only for a request without a body whose connection could not be made. For more control, set `retry` on a `forward` route:
+Without a `retry` policy the gateway sends a request again only when that does no harm:
+
+- It could not connect to the target. Nothing was sent, so the request goes to another target, also with a body.
+- The application closed a kept connection just as the next request came on it. The request goes to the same target once more, on a new connection, if it has no body and its method is safe to repeat (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`).
+
+For more control, set `retry` on a `forward` route:
 
 ```json
 "retry": {"attempts": 3, "statuses": [502, 503]}
@@ -192,7 +198,7 @@ Without a `retry` policy the gateway makes one more attempt on another target, o
 | `budget_percent` | `20` | Retries allowed per 10 seconds as a share of the route's requests. |
 | `on_connect_failure` | `true` | Retry when the target could not be reached. |
 
-A request with a body is never retried, because the body may already be gone. A retry happens only before any of the answer reached the visitor. Do not retry writes: a payment could be made twice.
+The policy never retries a request with a body, because the body may already be gone. A retry happens only before any of the answer reached the visitor. Do not retry writes: a payment could be made twice.
 
 ## Mirroring
 

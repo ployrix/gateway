@@ -115,6 +115,22 @@ impl UpstreamTls {
         }
         Ok(stream)
     }
+
+    /// The handshake for a relayed connection. `alpn`: what was agreed on
+    /// with the client, if anything; the application is asked for the same.
+    pub(crate) async fn relayed(
+        &self,
+        target: &TlsTarget,
+        socket: TcpStream,
+        alpn: Option<&[u8]>,
+    ) -> io::Result<TlsStream<TcpStream>> {
+        let mut config = ClientConfig::clone(&self.checks);
+        config.alpn_protocols = alpn.map(<[u8]>::to_vec).into_iter().collect();
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(target.name().clone(), socket)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), explain(&e)))
+    }
 }
 
 /// Why a handshake failed, with what to do about the two failures that a

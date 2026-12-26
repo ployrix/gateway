@@ -19,7 +19,7 @@ Sonra tam olarak `http://127.0.0.1:9443` adresini açın: bilgisayarınızda 944
 
 ## İlk giriş
 
-Kurulum programı ilk sahibi (owner) cevaplarınızdan oluşturur. Sahibin henüz ikinci bir adımı yoktur; bu yüzden panel ilk girişte bir tane kaydetmenizi ister (bkz. [İki adımlı giriş](#i̇ki-adımlı-giriş-ve-geçiş-anahtarları)).
+Kurulum programı ilk sahibi (owner) cevaplarınızdan oluşturur ve sihirbazı ikinci adımı sizinle birlikte kurar: gösterdiği kurtarma kodlarını saklayın. Soru sormadan yapılan bir kurulumdan sonra panel ilk girişte bir tane kaydetmenizi ister (bkz. [İki adımlı giriş](#i̇ki-adımlı-giriş-ve-geçiş-anahtarları)).
 
 Paneli kendiniz başlatırsanız ve hiç hesap yoksa, panel veri klasöründe (varsayılan `/var/lib/ployrix-gateway-admin`, kip `0600`) `setup-token` adlı bir dosyaya tek kullanımlık bir kurulum belirteci yazar. Paneli açın ve bu belirteçle ilk sahibi oluşturun.
 
@@ -32,10 +32,10 @@ Paneli kendiniz başlatırsanız ve hiç hesap yoksa, panel veri klasöründe (v
 | Live requests | Cevaplandıkça istekler ve birinin neden reddedildiği ([Canlı istek izleme](/tr/operate/observability/#canlı-istek-izleme)). |
 | Cache | İsabet oranlarına bakar ve temizlersiniz. |
 | Doctor | Denetimleri çalıştırır ve gözden geçirilmiş bir düzeltmeyi uygularsınız ([Doctor](/tr/operate/doctor/)). |
-| Configuration | Rotalar, upstream'ler, listener'lar, sertifikalar, middleware kümeleri, alan adları, uygulama hazır ayarları, diğer vekil sunuculardan içe aktarma yardımcısı ve karşılaştırma ile geri almalı sürüm geçmişi. |
+| Routing, Changes | Rotalar, upstream'ler, listener'lar, sertifikalar, middleware kümeleri, alan adları, uygulama hazır ayarları, diğer vekil sunuculardan içe aktarma yardımcısı ve karşılaştırma ile geri almalı sürüm geçmişi. |
 | Containers | Docker sağlayıcısının okuduğu kapsayıcıları görür ve onlar için etiket yazarsınız. |
 | Static sites | Site sürümleri yükler ve bir rotanın hangisini sunacağını seçersiniz. |
-| Security | Hesaplar, API belirteçleri, oturumlar, denetim kaydı ve güvenlik duruşu (posture) denetimleri. |
+| Users and access | Hesaplar, API belirteçleri, oturumlar, denetim kaydı ve güvenlik duruşu (posture) denetimleri. |
 | Settings | Sekmeler: Email (SMTP), Alerts ([Uyarılar](/tr/manage/alerts/)), Backups, Modules, System (güncellemeler ve ülke veritabanı) ve My account. |
 | API Gateway | Tüketiciler (consumer), analizler ve kimlik sağlayıcıları (modül açıkken). |
 | AI Gateway | Sağlayıcılar, modeller, fiyatlandırma, bütçeler, kullanım ve maliyet (önizleme: yalnızca `ai-gateway` özelliğiyle yapılan bir derlemede, yani beta derlemelerinde yok). |
@@ -87,7 +87,7 @@ sudo ployrix-gateway-admin user reset-2fa <email> --data-dir /var/lib/ployrix-ga
 
 ## API belirteçleri
 
-Belirteçleri panelde Security, API tokens altında oluşturun. Bir belirteç, sahibinin izinlerinin kapsamla adlandırılan bir alt kümesini taşır:
+Belirteçleri panelde **Users and access**, **API tokens** altında oluşturun. Bir belirteç, sahibinin izinlerinin kapsamla adlandırılan bir alt kümesini taşır:
 
 | Kapsam | İzin verdiği |
 |---|---|
@@ -133,7 +133,7 @@ WAF, statik siteler, seçicilerin listeleyebileceği klasörler ve ülke veritab
 
 ## Panelin kendi güvenlik denetimleri
 
-Security, Posture panelin denetimlerini listeler; örneğin `PNL-001` (panel HTTPS ile mi sunuluyor?), `ACC-001` (ikinci adımı olmayan hesaplar), `PNL-005` (panelin alan adında uygulamalar da yanıt veriyor), `TOK-001` (30 gündür kullanılmayan yazma belirteçleri), `TOK-002` (süresi dolmak üzere olan belirteçler) ve `SGN-001` (çok sayıda başarısız giriş). Komut satırında `ployrix-gateway security posture` bunları yazdırır ve biri kritikse `7` ile çıkar. Users iznini gerektirir (belirteç için `users` kapsamı); yoksa komut `6` ile çıkar.
+**Users and access**, **Posture** panelin denetimlerini listeler; örneğin `PNL-001` (panel HTTPS ile mi sunuluyor?), `ACC-001` (ikinci adımı olmayan hesaplar), `PNL-005` (panelin alan adında uygulamalar da yanıt veriyor), `TOK-001` (30 gündür kullanılmayan yazma belirteçleri), `TOK-002` (süresi dolmak üzere olan belirteçler) ve `SGN-001` (çok sayıda başarısız giriş). Komut satırında `ployrix-gateway security posture` bunları yazdırır ve biri kritikse `7` ile çıkar. Users iznini gerektirir (belirteç için `users` kapsamı); yoksa komut `6` ile çıkar.
 
 ## Çalışmazsa
 

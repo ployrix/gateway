@@ -230,7 +230,11 @@ async fn connection(incoming: quinn::Incoming, name: Arc<str>, plane: DataPlane)
         return;
     };
     let info = Arc::new(ConnInfo {
-        listener: name.clone(),
+        on: Arc::new(crate::proxy::ConnShared {
+            listener: name.clone(),
+            requests: plane.client_requests.clone(),
+            metrics: plane.metrics.clone(),
+        }),
         peer,
         tls: true,
         sni,
@@ -239,8 +243,6 @@ async fn connection(incoming: quinn::Incoming, name: Arc<str>, plane: DataPlane)
         trusted,
         slot,
         places: None,
-        requests: plane.client_requests.clone(),
-        metrics: plane.metrics.clone(),
         peer_header: std::sync::OnceLock::new(),
         timers: std::sync::Mutex::new(Vec::new()),
     });
@@ -508,6 +510,23 @@ impl From<h3::error::StreamError> for Unsent {
     }
 }
 
+/// What an HTTP/3 connection asks (`crate::request_slots`).
+struct Requests;
+
+impl crate::request_slots::Serve for Requests {
+    type Request = (
+        Request<RequestBody>,
+        Arc<ConnInfo>,
+        Arc<arc_swap::ArcSwap<crate::snapshot::Snapshot>>,
+    );
+    type Answer = http::Response<crate::client::Body>;
+
+    async fn serve((req, info, snapshot): Self::Request) -> Self::Answer {
+        let Ok(resp) = crate::proxy::handle(req, info, snapshot).await;
+        resp
+    }
+}
+
 type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
 async fn request(
@@ -560,12 +579,13 @@ async fn request(
         ended,
         remaining: declared,
     };
-    let metrics = info.metrics.clone();
-    let Ok(resp) = crate::proxy::handle(req.map(|()| body), info, snapshot).await;
+    let on = info.on.clone();
+    let asked = (req.map(|()| body), info, snapshot);
+    let resp = crate::request_slots::serve::<Requests>(asked).await;
     match respond(&mut send, resp, pace).await {
         Ok(()) => return,
         Err(Unsent::Slow(kind)) => {
-            metrics.client_limited(kind);
+            on.metrics.client_limited(kind);
             tracing::debug!(
                 limit = kind,
                 "client takes its HTTP/3 answer too slowly, stream reset"

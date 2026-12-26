@@ -635,3 +635,74 @@ async fn certificates_are_imported_from_the_cli_and_refusals_write_nothing() {
     assert_eq!(env.gw.status().await.certificates, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The first domain with automatic certificates, planned in one request;
+/// what an account may not apply is refused before it sees a plan.
+#[actix_web::test]
+async fn the_first_domain_with_https_is_planned_at_once() {
+    let env = start().await;
+    let (mut b, _, _) = owner(&env).await;
+    let all = json!(["read", "config_write", "certificates", "settings"]);
+    let c = client(&env, &api_token(&mut b, all).await);
+    // A listener for HTTPS, with a certificate for another name.
+    let (cert, key) = pair(&["other.test"]);
+    let import =
+        json!({"name": "other", "cert_pem": cert, "key_pem": key, "hosts": ["other.test"]});
+    let p = c
+        .ok(Method::POST, "/api/v1/certificates/import", Some(&import))
+        .await
+        .expect("import");
+    let mut doc = p["document"].clone();
+    doc["listeners"]
+        .as_array_mut()
+        .expect("listeners")
+        .push(json!({"name": "secure", "address": "127.0.0.1:0", "protocol": "https"}));
+    let body = json!({"document": doc, "base": p["version"]});
+    c.ok(Method::PUT, "/api/v1/config", Some(&body))
+        .await
+        .expect("apply");
+
+    let ask = |agree: bool| {
+        json!({"domain": "shop.invalid", "https": true, "target": "10.0.0.5:8080",
+               "acme": {"agree_to_terms": agree}})
+    };
+    let path = "/api/v1/domains/plan";
+    let e = c
+        .ok(Method::POST, path, Some(&ask(false)))
+        .await
+        .expect_err("nobody agreed");
+    assert!(e.to_string().contains("terms of service"), "{e}");
+    let p = c
+        .ok(Method::POST, path, Some(&ask(true)))
+        .await
+        .expect("plan");
+    assert_eq!(p["valid"], true, "{p}");
+    assert_eq!(p["url"], "https://shop.invalid/");
+    assert_eq!(p["names"], json!(["shop.invalid", "www.shop.invalid"]));
+    let certificates = p["document"]["acme"]["certificates"].as_array();
+    let hosts: Vec<&Value> = (certificates.expect("certificates").iter())
+        .map(|c| &c["hosts"])
+        .collect();
+    assert_eq!(
+        hosts,
+        [&json!(["shop.invalid"]), &json!(["www.shop.invalid"])]
+    );
+    // (`invalid` is a name that never has an address.)
+    let warnings = p["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    // One that is there already needs neither an agreement nor DNS-01.
+    let mut there = ask(false);
+    there["domain"] = json!("other.test");
+    there["canonical"] = json!("none");
+    let p = c.ok(Method::POST, path, Some(&there)).await.expect("plan");
+    assert!(p["document"].get("acme").is_none(), "{p}");
+
+    // Where certificates are kept is a path on the host: an owner's to set.
+    let less = json!(["read", "config_write", "certificates"]);
+    let c = client(&env, &api_token(&mut b, less).await);
+    let e = c
+        .ok(Method::POST, path, Some(&ask(true)))
+        .await
+        .expect_err("not an owner's token");
+    assert_eq!(e.status(), Some(403), "{e}");
+}

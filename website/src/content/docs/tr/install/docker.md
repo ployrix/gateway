@@ -14,7 +14,7 @@ Bu dosya gateway'i, salt okunur bir Docker soket vekilini ve bir uygulamayı ba�
 ```yaml
 services:
   gateway:
-    image: ployrix-gateway
+    image: ghcr.io/ployrix/gateway:0.1.0-beta.2
     command: ["--docker", "tcp://docker-proxy:2375", "--docker-network", "web",
               "--docker-allow-host", "*.example.com",
               "--email", "you@example.com", "--state-dir", "/var/lib/ployrix-gateway"]
@@ -49,15 +49,15 @@ docker run --rm --network container:<gateway container> -v "$PWD/admin-token:/t:
   curlimages/curl -s -H "Authorization: Bearer $(cat admin-token)" http://127.0.0.1:9901/providers
 ```
 
-## İmajı derleme
+## İmaj
 
-Deponun `gateway/` klasöründen:
+Her sürümün `linux/amd64` ve `linux/arm64` için bir imajı vardır: `ghcr.io/ployrix/gateway:<version>`. Kendiniz derlemek isterseniz deponun `gateway/` klasöründen:
 
 ```bash
 docker build -f Dockerfile.source -t ployrix-gateway .
 ```
 
-İmaj `FROM scratch` ile başlar. İçinde program ve ACME için CA paketi vardır. `65532` kullanıcısıyla çalışır ve 80 ile 443 portlarını açar. Varsayılan komutu şudur:
+İmaj `FROM scratch` ile başlar. İçinde program ve ACME için CA paketi vardır. `65532` kullanıcısıyla çalışır ve 80 ile 443 portlarını açar. HTTP/3 için UDP portunu da yayınlayın: `-p 443:443/udp`. Varsayılan komutu şudur:
 
 ```text
 --config /etc/ployrix-gateway/gateway.json --state-dir /var/lib/ployrix-gateway --admin 127.0.0.1:9901
@@ -66,7 +66,7 @@ docker build -f Dockerfile.source -t ployrix-gateway .
 Özellikleri bir derleme argümanıyla ekleyin (varsayılanlara eklenirler):
 
 ```bash
-docker build -f Dockerfile.source --build-arg FEATURES=docker,kubernetes -t ployrix-gateway .
+docker build -f Dockerfile.source --build-arg FEATURES=release,kubernetes -t ployrix-gateway .
 ```
 
 ## Çalıştırma
@@ -74,7 +74,7 @@ docker build -f Dockerfile.source --build-arg FEATURES=docker,kubernetes -t ploy
 ```bash
 docker run -d --name gateway -p 80:80 -p 443:443 --cap-add NET_BIND_SERVICE \
   -v /etc/ployrix-gateway:/etc/ployrix-gateway:ro -v gateway-state:/var/lib/ployrix-gateway \
-  ployrix-gateway
+  ghcr.io/ployrix/gateway:<version>
 ```
 
 - Yeniden yükleme: `docker kill -s HUP gateway`.
@@ -89,9 +89,23 @@ docker run -d --name gateway -p 80:80 -p 443:443 --cap-add NET_BIND_SERVICE \
   --proxy example.com=<uygulamanızın host:port değeri> --email ops@example.com --acme-staging
 ```
 
-Çalıştığını görünce, tarayıcıların güvendiği bir sertifika almak için `--acme-staging` bayrağını kaldırın.
+`example.com` yerine kendi alan adınızı yazın; çalıştığını görünce, tarayıcıların güvendiği bir sertifika almak için `--acme-staging` bayrağını kaldırın. Kapsayıcı içinde `127.0.0.1` kapsayıcının kendisidir: uygulamanın kapsayıcısını adıyla yazın (ikisi aynı Docker ağında olmalı), makinedeki bir program için `host.docker.internal:<port>` kullanın (Linux'ta `--add-host host.docker.internal:host-gateway` ile). Hangi uygulamanın yanıt vermediğini günlük başlangıçta söyler.
+
+Bir klasördeki dosyalar için uygulamaya hiç gerek yoktur. Klasörü bağlayın ve adını yazın:
+
+```bash
+docker run -d --name gateway -p 8080:8080 -v "$PWD/public:/srv/www:ro" \
+  ghcr.io/ployrix/gateway:<version> --proxy :8080=/srv/www
+```
 
 Depoda ayrıca `deploy/docker/compose.yaml` vardır. İmajı salt okunur ve `NET_BIND_SERVICE` dışındaki tüm yetenekleri (capability) kaldırılmış olarak çalıştırır. Tek bir dosyayı değil, `deploy/examples` klasörünü salt okunur bağlar (birçok düzenleyici dosyayı değiştirerek kaydeder ve eski dosyayı bağlamış bir kapsayıcı eski içeriği okumaya devam eder) ve `--config` ile `minimal.json` dosyasını seçer.
+
+Başlatmadan önce `deploy/examples/minimal.json` içindeki `targets` altında yazan adresi değiştirin. Orada `127.0.0.1:8080` yazar; kapsayıcı içinde bu, kapsayıcının kendisidir ve gateway her isteğe `503` yanıtını verir. Compose dosyasına eklediğiniz bir uygulama için `<servis>:<port>`, makinedeki bir program için `host.docker.internal:<port>` yazın. O program yalnızca kendi `127.0.0.1` adresini dinliyor olmamalıdır. Sonra:
+
+```bash
+docker compose -f deploy/docker/compose.yaml up -d
+curl -i http://localhost/
+```
 
 ## Kapsayıcıları etiketlerle yönlendirme
 

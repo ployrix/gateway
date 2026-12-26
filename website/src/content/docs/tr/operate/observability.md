@@ -9,7 +9,7 @@ Gözlemlenebilirlik, çalışan bir programın ne yaptığını görebilmek deme
 
 ## Süreç günlüğü
 
-Süreç günlüğü programın kendi günlüğüdür: nerede dinlediği, uygulanan ya da reddedilen yapılandırmalar, sertifika sorunları. Standart hataya (stderr) yazılır. systemd ile `journalctl` kullanarak okuyun:
+Süreç günlüğü programın kendi günlüğüdür: nerede dinlediği, uygulanan ya da reddedilen yapılandırmalar, sertifika sorunları. Standart çıktıya (stdout) yazılır: gateway'i systemd çalıştırıyorsa sistem günlüğünde (journal), bir kapsayıcıda çalışıyorsa `docker logs` çıktısındadır.
 
 ```bash
 sudo journalctl -u ployrix-gateway -n 50 --no-pager
@@ -28,7 +28,7 @@ Uyarılar riskli kurulumları bildirir, örneğin `credential file is readable b
 | Ayar | Varsayılan | İzin verilen değerler | Ne ters gidebilir |
 |---|---|---|---|
 | `--log-format` | `text` | `text`, `json` | `json` günlük toplayıcılara uygundur. Metin bekleyen bir toplayıcı onu ayrıştıramaz. |
-| `RUST_LOG` (ortam değişkeni) | `info` | `debug`, `warn`, `info,access=off` gibi bir filtre | `debug` gürültülüdür ve yoğun bir gateway'i yavaşlatır. `warn`, bir yeniden yüklemede hata ayıklarken isteyebileceğiniz `configuration applied` satırlarını gizler. |
+| `RUST_LOG` (ortam değişkeni) | `info`; erişim günlüğü dosyası varsa `info,access=off` | `debug`, `warn`, `info,access=off` gibi bir filtre | `debug` gürültülüdür ve yoğun bir gateway'i yavaşlatır. `warn`, bir yeniden yüklemede hata ayıklarken isteyebileceğiniz `configuration applied` satırlarını gizler. |
 
 ```bash
 ployrix-gateway --config gateway.json --log-format json
@@ -39,15 +39,25 @@ Kimlik bilgileri hiçbir zaman günlüğe yazılmaz.
 
 ## Erişim günlüğü
 
-Varsayılan olarak her istek, süreç günlüğünde listener, karşı taraf adresi, metot, path (sorgu dizesi olmadan), durum, rota, upstream, target ve süre bilgisini içeren bir olaydır.
+Erişim günlüğünde her istek için bir satır vardır. Nerede olduğu, gateway'in nasıl başlatıldığına bağlıdır:
 
-Her istek için bir JSON nesnesini ayrı bir dosyaya yazmak için bir yol verin:
+| Nasıl başlatıldı | İstekler nerede |
+|---|---|
+| Kurulum programıyla | Kendi dosyalarında: `/var/log/ployrix-gateway/access.log`. Sistem günlüğünde yalnızca gateway'in kendi söyledikleri kalır. |
+| Elle ya da bir kapsayıcıda | Süreç günlüğünde: listener, karşı taraf adresi, metot, path (sorgu dizesi olmadan), durum, rota, upstream, target ve süre. |
 
 ```bash
-ployrix-gateway --config gateway.json --access-log-file /var/log/ployrix-gateway/access.json
+sudo tail -F /var/log/ployrix-gateway/access.log
 ```
 
-Bu durumda, `RUST_LOG` açmadıkça süreç günlüğündeki istek satırları kapanır. Arka ucuna ulaşamayan bir istek için o dosyanın bir satırı:
+Gateway'i kendiniz başlatıyorsanız ve istekler ayrı bir dosyaya yazılsın istiyorsanız dosyanın yolunu verin:
+
+```bash
+ployrix-gateway --config gateway.json --access-log-file /var/log/ployrix-gateway/access.log \
+  --access-log-max-mib 100
+```
+
+Bu durumda süreç günlüğünde istek satırı olmaz; ikisini birden istiyorsanız `RUST_LOG=info` verin. Dosyanın her satırı bir JSON nesnesidir. Arka ucuna ulaşamayan bir isteğin satırı:
 
 ```json
 {"StartUTC":"2026-12-19T10:49:12.680047561Z","RequestMethod":"GET","RequestHost":"example.com","RequestPath":"/","RequestProtocol":"HTTP/1.1","DownstreamStatus":503,"Duration":10709758,"DownstreamContentSize":24,"RequestContentSize":0,"ClientAddr":"192.168.172.1:57248","ClientHost":"192.168.172.1","ClientPort":"57248","RouterName":"site","ServiceName":"app","entryPointName":"web"}
@@ -61,8 +71,49 @@ Bu durumda, `RUST_LOG` açmadıkça süreç günlüğündeki istek satırları k
 | `RouterName`, `ServiceName` | Rota kimliği ve upstream kimliği. |
 | `ClientAddr` | Gateway'in kullandığı istemci adresi (bkz. [Güvenlik ayarları](/tr/configure/security/#güvenilen-proxyler) içindeki `trusted_proxies`). |
 | `entryPointName` | Listener adı. |
+| `request_id` | Gateway'in hata sayfasındaki kimlik. Yalnızca orada olur; uygulamanızın verdiği bir cevapta yoktur. |
 
-Klasör var olmalı ve gateway'in hesabı tarafından yazılabilmelidir. Dosyayı her zamanki aracınızla döndürün (rotate) ve ardından gateway'in silinmiş bir dosyaya değil yeni dosyaya yazdığını kontrol edin. Sorgu dizesi günlüğe yazılmaz; böylece adreslerdeki belirteçler günlüğün dışında kalır. Bir araç sorguya ihtiyaç duyuyorsa, örneğin saldırı aramak için, `--access-log-query` ekleyin ve dosyayı gizli bilgi gibi koruyun.
+Satır, cevap sonuna kadar gönderildiğinde yazılır; uzun bir indirme bittiğinde görünür. Bir WebSocket'in satırı ise açıldığında yazılır: ne kadar açık kaldığı ve içinden ne kadar veri geçtiği satırda yoktur. Okunamayan bir isteğin (örneğin bozuk başlıklar) metodu `-` olur, host'u ve path'i boş kalır.
+
+Sorgu dizesi günlüğe yazılmaz; böylece adreslerdeki belirteçler günlüğün dışında kalır. Bir araç sorguya ihtiyaç duyuyorsa, örneğin saldırı aramak için, `--access-log-query` ekleyin ve dosyayı gizli bilgi gibi koruyun.
+
+### Dosya dolunca yenisi
+
+Gateway yeni bir dosyaya kendisi geçebilir; böylece günlük diski doldurmaz:
+
+| Bayrak | Değişken | Varsayılan | Anlamı |
+|---|---|---|---|
+| `--access-log-file <file>` | `GATEWAY_ACCESS_LOG_FILE` | yok | Dosyanın kendisi. |
+| `--access-log-max-mib <n>` | `GATEWAY_ACCESS_LOG_MAX_MIB` | hiçbir zaman | Dosya `n` MiB olunca yeni bir dosyaya geçer. Dolan dosya `access.log.1` olur, ondan önceki `access.log.2` olur ve böyle devam eder. |
+| `--access-log-keep <n>` | `GATEWAY_ACCESS_LOG_KEEP` | `5` | Kaç dolu dosyanın saklanacağı. En eskisi silinir. |
+
+Kurulu serviste değişkenler vardır, değerleri `100` ve `5`'tir: günlük en fazla yaklaşık 600 MiB yer tutar. Başka sayılar için `sudo systemctl edit ployrix-gateway` komutunu çalıştırın, istediğinizi oraya yazın ve servisi yeniden başlatın. Güncellemeler buna dokunmaz:
+
+```ini
+[Service]
+Environment=GATEWAY_ACCESS_LOG_KEEP=20
+```
+
+logrotate kullanıyorsanız boyutu vermeyin. Kurulu serviste bunun için `Environment=GATEWAY_ACCESS_LOG_MAX_MIB=` yazın ve arkasını boş bırakın. Gateway, dosyasının taşındığını 5 saniye içinde görür ve sinyal beklemeden yeni bir dosyada devam eder.
+
+### Neye ihtiyacı var
+
+- **Klasör** var olmalı ve gateway'in hesabı ona yazabilmelidir. Yoksa gateway başlamaz ve nedenini söyler. Kurulum programı bunu kendisi ayarlar.
+- **Dolu bir disk** gateway'i durdurmaz: istekler, yeniden başlatmadan sonra bile, karşılanır; yer açılınca günlük devam eder. O zamana kadar satırların ilk 256 KiB'ı (yaklaşık 800 satır) bekler, sonrakiler kaybolur. Gateway kapanırken hâlâ bekleyenler de kaybolur. Süreç günlüğü dosyanın yazılamadığını hemen, ardından kaç satırın beklediğini ve kaçının eksik olduğunu dakikada bir söyler.
+- **Hiçbir istek günlüğü beklemez.** Yazılabilenden fazlası gelirse istekler değil satırlar kaybolur. Süreç günlüğü kaç satırın kaybolduğunu en çok dakikada bir söyler, `gateway_log_lines_lost_total` metriği de onları sayar.
+- **Her istekte yinelenen bir hata dakikada on kez yazılır.** PHP-FPM, forward-auth hizmeti, LDAP dizini ya da giriş sağlayıcısı çalışmıyorken her ziyaretçi bir uyarı doğururdu. Her site ya da hizmet için dakikanın ilk on uyarısı yazılır; sonraki uyarı, kaç tanesinin atlandığını `not_logged` alanında söyler. PHP betiklerinin hata çıktısına yazdıkları için sınır, site başına dakikada 100 satırdır.
+- **Kim okuyabilir:** dosyada ziyaretçilerinizin adresleri vardır. Kurulu bir gateway'de onu yalnızca root ve gateway'in hesabı açabilir; panel de bu klasörü sunacak bir rotayı reddeder.
+
+### Başka bir programın okuması
+
+Kendi hesabıyla çalışan bir günlük toplayıcıya (burada `shipper`) izni bir ACL ile verin (`acl` paketi). Her yeni dosyada olması için izin klasöre de gerekir. İkinci komut şu anda var olan dosyalar içindir; adlarını yalnızca root görebildiği için tırnak içindedir:
+
+```bash
+sudo setfacl -m u:shipper:rx,d:u:shipper:r,d:g::- /var/log/ployrix-gateway
+sudo sh -c 'setfacl -m u:shipper:r /var/log/ployrix-gateway/access.log*'
+```
+
+Dosyayı başka bir gruba vermek kalıcı olmaz: sonraki dosyada o grup yoktur. Hesabı `ployrix-gateway` grubuna eklemeyin: o zaman gateway'i yönetebilir.
 
 ## Canlı istek izleme
 
@@ -146,6 +197,7 @@ Alarm kurmaya değer sayaçlar:
 | `gateway_acme_certificate_failing` | Bir sertifika siparişi başarısız olurken `1`. |
 | `gateway_certificate_file_reloads_total` | Sertifika dosyası yeniden yüklemeleri, `reloaded` veya `refused`. |
 | `gateway_memory_shedding` | Bellek boşaltma (shedding) etkinken `1`. |
+| `gateway_log_lines_lost_total` | Bir günlükte eksik kalan satırlar; `log` (`access`, `process`) ve `reason` değerine göre: `queue_full` (yazılabilenden fazlası geldi) ya da `write_failed` (örneğin disk dolu). |
 
 En küçük Prometheus işi (loopback üzerinde TCP yönetim listener'ı olan bir gateway):
 
@@ -160,7 +212,7 @@ Kurulum programıyla kurulduğunda yönetim API'sinin TCP portu yoktur, bu yüzd
 
 ## İzleme
 
-Bir iz (trace), tek bir isteği birkaç sistem boyunca izler; örneğin gateway, uygulamanız ve bir veritabanı. İz aktarımı bir derleme seçeneğidir (`otel` özelliği, varsayılan olarak kapalı) ve OTLP'yi HTTP üzerinden gönderir:
+Bir iz (trace), tek bir isteği birkaç sistem boyunca izler; örneğin gateway, uygulamanız ve bir veritabanı. İz aktarımı yayınlanan programlarda vardır, siz bir toplayıcı (collector) yazana kadar kapalıdır ve OTLP'yi HTTP üzerinden gönderir:
 
 ```bash
 ployrix-gateway --config gateway.json \
@@ -186,5 +238,8 @@ OTLP üzerinden yalnızca izler gönderilir. Günlükler ve metrikler gönderilm
 |---|---|
 | `/metrics` adresine `curl` reddediliyor | Yönetim listener'ı kapalı (`--admin off`) ya da bir sokette. `--unix-socket` kullanın. |
 | `/status`, `401` cevabı veriyor | Belirteç eksik ya da yanlış. Belirteç, belirteç dosyasının içeriğinin tamamıdır. |
-| Erişim günlüğü dosyası boş kalıyor | Klasör yok ya da hesap ona yazamıyor. Süreç günlüğü nedenini söyler. |
+| Sistem günlüğünde isteklerimin satırları yok | Kurulu bir gateway'de istekler `/var/log/ployrix-gateway/access.log` dosyasındadır. |
+| `cannot open the access log` yazıyor ve gateway başlamıyor | Klasör yok ya da gateway'in hesabı ona yazamıyor. `--access-log-max-mib` ile dosyanın adı bir bağ (link) da olamaz. |
+| `the access log cannot be written; its lines wait` yazıyor | Disk dolu. Yer açın; bekleyen satırlar yazılır. |
+| Bir indirme erişim günlüğü dosyasında yok | Hâlâ sürüyor. Satırı bitince yazılır. |
 | `/metrics`, `404` cevabı veriyor | `modules` içinde `observability` modülü kapatılmış. |

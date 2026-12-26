@@ -1,13 +1,14 @@
 # Ployrix Gateway from source, for standalone users: needs only Docker.
 #   docker build -f Dockerfile.source -t ployrix-gateway .            (from the repository root)
-#   docker build -f Dockerfile.source --build-arg FEATURES=docker,kubernetes -t ployrix-gateway .
+#   docker build -f Dockerfile.source --build-arg FEATURES=release,kubernetes -t ployrix-gateway .
 # The same pinned toolchain as the signed releases (rust on musl, static
 # binary) and the same scratch runtime image as Dockerfile, with the public
-# CA bundle for ACME. FEATURES are added to the default ones.
+# CA bundle for ACME. FEATURES are added to the default ones; `release` stands
+# for those of the released images (scripts/features.sh).
 ARG RUST_IMAGE=rust:1.99.1-alpine@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383
 
 FROM ${RUST_IMAGE} AS build
-ARG FEATURES=docker
+ARG FEATURES=release
 WORKDIR /src
 COPY . .
 # No pipes in this step: the shell of the build image has no pipefail by
@@ -15,9 +16,9 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/target \
     set -eu; \
+    features="$(sh scripts/features.sh "$FEATURES")"; \
     f=""; old_ifs="$IFS"; IFS=','; \
-    for x in $FEATURES; do \
-      case "$x" in ""|*[!a-z0-9-]*) echo "bad feature \"$x\"" >&2; exit 1 ;; esac; \
+    for x in $features; do \
       f="${f:+$f,}ployrix-gateway/$x"; \
     done; \
     IFS="$old_ifs"; \
@@ -41,7 +42,7 @@ ENV MIMALLOC_PURGE_DELAY=50
 # The user has no home: quick mode (`--proxy`) keeps its ACME account and
 # certificates in the state directory without `--state-dir`.
 ENV HOME=/var/lib/ployrix-gateway STATE_DIRECTORY=/var/lib/ployrix-gateway
-EXPOSE 80 443
+EXPOSE 80 443 443/udp
 # The image holds the gateway and nothing else (no shell, no HTTP client),
 # so the gateway probes itself: `--healthcheck` asks the admin API of the
 # running gateway for /healthz (default 127.0.0.1:9901, the address of the

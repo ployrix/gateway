@@ -62,7 +62,7 @@ loadgen() { # conns secs warmup
     /loadgen "$gw_ip:8000" bench.test / "$1" "$2" "$3"
 }
 for _ in $(seq 1 50); do
-  if loadgen 1 1 0 2>/dev/null | grep -q '"errors":0'; then break; fi
+  if loadgen 1 1 0 2>/dev/null | grep '"errors":0' >/dev/null; then break; fi
   sleep 0.2
 done
 

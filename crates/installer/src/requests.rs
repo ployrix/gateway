@@ -206,12 +206,18 @@ pub async fn apply_request<H: Health>(host: &Host, health: &H) -> Result<Option<
         );
     };
     step("starting");
-    let r = match &env.request {
-        Request::Upgrade { version } => upgrade(host, version, health, &mut step).await,
-        Request::Sources { sources } => set_sources(host, sources, true, health, &mut step).await,
-        Request::RestartGateway => restart_gateway(host, health)
-            .await
-            .map(|()| "the gateway was restarted and is healthy".to_owned()),
+    let r = match apply::lock_installed(host, &format!("{action}, asked for in the admin panel")) {
+        // It is not kept for later: the panel shows this, and asks again.
+        Err(busy) => Err(busy),
+        Ok(_one) => match &env.request {
+            Request::Upgrade { version } => upgrade(host, version, health, &mut step).await,
+            Request::Sources { sources } => {
+                set_sources(host, sources, true, health, &mut step).await
+            }
+            Request::RestartGateway => restart_gateway(host, health)
+                .await
+                .map(|()| "the gateway was restarted and is healthy".to_owned()),
+        },
     };
     write_status(
         host,
@@ -228,17 +234,18 @@ pub async fn apply_request<H: Health>(host: &Host, health: &H) -> Result<Option<
     r.map(|m| Some(format!("{action} for {}: {m}", env.requested_by)))
 }
 
+const GATEWAY_UNIT: &str = "ployrix-gateway.service";
+
 async fn restart_gateway<H: Health>(host: &Host, health: &H) -> Result<(), String> {
     if !host.live {
         return Ok(());
     }
-    host.must("systemctl", &["restart", "ployrix-gateway.service"])?;
+    apply::restart(host, GATEWAY_UNIT)?;
     health.gateway(&apply::gateway_api(host)?).await
 }
 
-/// A fresh, root-only work directory.
-fn fresh_work(host: &Host) -> Result<PathBuf, String> {
-    let work = host.path(plan::HOST_WORK);
+/// A fresh, root-only work directory in the place of `work`.
+pub(crate) fn fresh_dir(work: PathBuf) -> Result<PathBuf, String> {
     if std::fs::symlink_metadata(&work).is_ok() {
         std::fs::remove_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     }
@@ -279,7 +286,7 @@ async fn upgrade<H: Health>(
     step("checking the staged release");
     let (_host_dir, host_dir) = pinned(&host.path(plan::HOST_DIR))?;
     let (_staged, staging) = pinned(&host_dir.join(host::STAGING_DIR))?;
-    let work = fresh_work(host)?;
+    let work = fresh_dir(host.path(plan::HOST_WORK))?;
     // Every file is read once from the staging area, written to root's
     // copy, and checked from those same bytes.
     let copy = |name: &str, max: usize| -> Result<Vec<u8>, String> {
@@ -297,7 +304,7 @@ async fn upgrade<H: Health>(
         key: Some(public),
         ..apply::Trust::default()
     };
-    let r = apply::upgrade_noting(host, &work, &trust, health, &mut log).await;
+    let r = apply::upgrade_locked(host, &work, &trust, health, &mut log).await;
     let _ = std::fs::remove_dir_all(&work);
     let _ = std::fs::remove_dir_all(host_dir.join(host::STAGING_DIR));
     r.map(|notes| {
@@ -310,8 +317,9 @@ async fn upgrade<H: Health>(
 }
 
 /// Changes the gateway's route sources. `from_panel`: the panel asked
-/// (through a request file), so [`Sources::check_from_panel`] applies;
-/// otherwise root ran the installer's `sources` command.
+/// (through a request file), so [`Sources::check_from_panel`] applies and
+/// [`apply_request`] has the lock; otherwise root ran the installer's
+/// `sources` command.
 pub async fn set_sources<H: Health>(
     host: &Host,
     sources: &Sources,
@@ -320,6 +328,11 @@ pub async fn set_sources<H: Health>(
     step: &mut (dyn FnMut(&str) + Send),
 ) -> Result<String, String> {
     sources.check()?;
+    let _one = if from_panel {
+        None
+    } else {
+        apply::lock_installed(host, "sources")?
+    };
     let mut m = apply::read_manifest(host)?.ok_or("Ployrix Gateway is not installed")?;
     if from_panel {
         sources.check_from_panel(&m.answers.sources)?;
@@ -331,6 +344,9 @@ pub async fn set_sources<H: Health>(
     let problems = m.answers.problems();
     if !problems.is_empty() {
         return Err(problems.join("; "));
+    }
+    if host.live {
+        apply::goes_to_its_end(&mut *step);
     }
     step("rewriting the gateway's unit");
     let mut tx = Tx::new(host);

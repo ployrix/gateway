@@ -37,7 +37,7 @@ Each Doctor finding names the setting of this reference it concerns.
 | Start without `--config` | The last known good document in `--state-dir` is used if present, otherwise the gateway starts empty and waits for `PUT /config`. |
 | `SIGHUP` | The `--config` file is re-read and applied. If it is invalid the reload is skipped and the previous configuration stays live. |
 | `PUT /config` on the admin API | Replaces the whole document atomically (see section 15). There are no partial updates. |
-| `--proxy <from>=<to>[,<to>...]` | Quick start without `--config`: serves `<from>` from `<to>`, repeatable. `example.com` is HTTPS with an ACME certificate (`http-01`) and a redirect from port 80; `http://name` plain HTTP; `:port` every name on that port; names a public CA cannot certify (`localhost`, `*.localhost`, `*.local`, `*.lan`, `*.test`, `*.internal`, `*.home.arpa`, `*.example`, no dot) default to plain HTTP. Targets are `host:port`, `http://host:port`, `https://host[:port]` (its certificate is checked against the system's authorities), `unix:/absolute/path` or a bare port (`127.0.0.1:<port>`); `localhost` means `127.0.0.1`. Not with `--config` or `--kubernetes-controller`. Companions: `--email <addr>` (ACME contact), `--acme-staging` or `--acme-ca <url>` (default Let's Encrypt production), `--acme-ca-bundle <pem>`, `--bind <ip>` (default `0.0.0.0`), `--print-config` (prints the document and exits; nothing is created). The ACME account and certificates go to `<state dir>/acme`; the state directory is `--state-dir`, else `$STATE_DIRECTORY`, else `/var/lib/ployrix-gateway` if it exists and belongs to the user running the gateway, else `~/.local/share/ployrix-gateway` (created 0700). The container image sets a state directory and `HOME`, so its state is kept in `/var/lib/ployrix-gateway` (mount a volume there). SIGHUP does nothing in this mode. |
+| `--proxy <from>=<to>[,<to>...]` | Quick start without `--config`: serves `<from>` from `<to>`, repeatable. `example.com` is HTTPS with an ACME certificate (`http-01`) and a redirect from port 80; `http://name` plain HTTP; `:port` every name on that port; names a public CA cannot certify (`localhost`, `*.localhost`, `*.local`, `*.lan`, `*.test`, `*.internal`, `*.home.arpa`, `*.example`, no dot) default to plain HTTP. Targets are `host:port`, `http://host:port`, `https://host[:port]` (its certificate is checked against the system's authorities), `unix:/absolute/path` or a bare port (`127.0.0.1:<port>`); `localhost` means `127.0.0.1`. A target that starts with `/`, `./` or `../` is a folder instead, and its files are the site (a `static` action with `compress`; feature `hosting`); it must exist, be readable and hold nothing that is not meant for visitors. Folders of the system (`/etc`, `/proc`, `/boot` and what is in them), whole home folders, and `/var`, `/usr`, `/tmp` and others that many programs share are refused; a site's own folder in one of these (`/home/me/site`, `/var/www`) is fine. So is the state directory with the gateway's keys refused, with what is in it and what it is in. Addresses hold no user name or password; one that does is refused without being repeated. `example.com`, `example.net`, `example.org` and names below them are refused with Let's Encrypt, which certifies none of them: put your own domain there. After the start, applications that do not answer yet are named in the log. Not with `--config` or `--kubernetes-controller`. Companions: `--email <addr>` (ACME contact), `--acme-staging` or `--acme-ca <url>` (default Let's Encrypt production), `--acme-ca-bundle <pem>`, `--bind <ip>` (default `0.0.0.0`), `--print-config` (prints the document and exits; nothing is created). The ACME account and certificates go to `<state dir>/acme`; the state directory is `--state-dir`, else `$STATE_DIRECTORY`, else `/var/lib/ployrix-gateway` if it exists and belongs to the user running the gateway, else `~/.local/share/ployrix-gateway` (created 0700). The container image sets a state directory and `HOME`, so its state is kept in `/var/lib/ployrix-gateway` (mount a volume there). SIGHUP does nothing in this mode. |
 | `--docker <endpoint>` | Feature `docker`. Routes running containers labelled `ployrix.gateway.enable=true` (labels and precedence: DOCKER.md) on top of `--config` or `--proxy`, whose routes win. `unix:///path` or `tcp://host:port`; `--docker-tls-ca <pem>` (with `--docker-tls-cert`/`--docker-tls-key` for a client certificate) for TLS. `--docker-allow-host <name or *.domain>` (repeatable) bounds the names containers may claim (recommended: labels are not authenticated); `--docker-network <name>` and `--docker-constraint <label>=<value>` (repeatable) limit which containers are read. Uses `--email`, `--acme-staging`/`--acme-ca`, `--acme-ca-bundle`, `--bind` and the state directory as `--proxy` does. `PUT /config` is refused (409); `GET /providers` reports the endpoint, connection, last sync and each container's outcome. Not with `--kubernetes-controller` or `--print-config`. |
 | `--check-config <file>` | Validates the document and loads every certificate file it names, then exits `0` (usable) or `1` (not). Nothing is bound or written. ACME certificates are not checked (they are checked once issued). |
 
@@ -56,6 +56,7 @@ In the order the schema declares them:
 | `upstreams` | array of Upstream | `[]` | no |
 | `routes` | array of Route | `[]` | no |
 | `tcp_routes` | array of TcpRoute | `[]` | no |
+| `udp_routes` | array of UdpRoute | `[]` | no |
 | `limits` | Limits | all limit defaults | no |
 | `resolver` | Resolver | resolver defaults | no |
 | `acme` | Acme | absent | no |
@@ -80,6 +81,7 @@ Document-wide counts (an over-limit document is rejected):
 | `upstreams` | 50,000 |
 | `routes` | 100,000 |
 | `tcp_routes` | 10,000 |
+| `udp_routes` | 1,000 |
 | hosts of all routes, counted once for each listener they are on | 1,000,000 |
 | distinct target names (`name:port` targets) in all upstreams | 10,000 |
 
@@ -94,7 +96,7 @@ A socket the data plane accepts connections on.
 |---|---|---|---|---|
 | `name` | string | none | yes | Valid identifier; unique among listeners. |
 | `address` | socket address, e.g. `"0.0.0.0:443"` | none | yes | Unique across listeners (port `0` is exempt: the OS picks a free port). |
-| `protocol` | `"http"`, `"https"` or `"tcp"` | none | yes | See below. |
+| `protocol` | `"http"`, `"https"`, `"tcp"` or `"udp"` | none | yes | See below. |
 | `trusted_proxies` | array of strings (IP or CIDR) | `[]` | no | At most 64 entries, each a valid IP or CIDR. Empty: nobody is trusted. A range that covers every address or most of them (an IPv4 prefix shorter than `/8`, an IPv6 prefix shorter than `/7`: `0.0.0.0/0`, `::/0`, `0.0.0.0/1`...) is refused unless `trust_all_peers` is `true`. |
 | `trust_all_peers` | bool | `false` | no | Says that `trusted_proxies` is meant to cover every address (see below). Refused when no entry is that wide. |
 | `proxy_protocol` | bool | `false` | no | Requires non-empty `trusted_proxies`. |
@@ -106,10 +108,13 @@ Protocols:
 - `https`: TLS with ALPN `h2` and `http/1.1`; the certificate is chosen by SNI.
   If any `https` listener exists, at least one certificate must exist in
   `certificates` or `acme.certificates`.
-- `tcp`: raw TCP for `tcp_routes`. HTTP `routes` cannot attach to a `tcp`
+- `tcp`: connections for `tcp_routes`. HTTP `routes` cannot attach to a `tcp`
   listener. When a route on the listener names server names, connections must
-  start with a TLS ClientHello, which picks the route (TLS passthrough; the
-  gateway never terminates that TLS).
+  start with a TLS ClientHello, which picks the route. TLS is passed through as
+  it is, or ends at the gateway on a route with `tls`.
+- `udp`: datagrams for `udp_routes`. A `udp` and a `tcp` listener may have the
+  same address and port, as DNS needs; an `https` listener with `http3` has the
+  UDP port too.
 
 `trusted_proxies`: peers whose `X-Forwarded-*` headers are believed and, with
 `proxy_protocol`, whose PROXY protocol v1 or v2 header names the client. A
@@ -155,8 +160,8 @@ behind it.
 |---|---|---|---|
 | `advertise_port` | integer (u16) | absent | Must not be `0`. UDP port clients reach, when it differs from the listener's. |
 
-HTTP/3 over QUIC is served on the same UDP port and needs a gateway built with
-the `http3` feature. HTTPS responses on TCP advertise it with `Alt-Svc`.
+HTTP/3 over QUIC is served on the same UDP port (cargo feature
+`http3`, in the released programs). HTTPS responses on TCP advertise it with `Alt-Svc`.
 
 ## 3. `certificates`
 
@@ -229,7 +234,7 @@ A group of interchangeable backends.
 | `health_check` | HealthCheck | absent | no | Active HTTP health check. |
 | `passive_health` | PassiveHealth | absent (built in with several targets) | no | Circuit breaker. |
 | `timeouts` | UpstreamTimeouts | defaults below | no | |
-| `protocol` | `"http1"`, `"h2c"` or `"h2"` | `"http1"` | no | `http1`: HTTP/1.1 (WebSocket upgrades work). `h2c`: HTTP/2 without TLS, prior knowledge (gRPC backends), no upgrades. `h2`: HTTP/2 over TLS, for `https://` targets only; the application has to agree to it in the handshake (ALPN). Active health checks always use HTTP/1.1. |
+| `protocol` | `"http1"`, `"h2c"` or `"h2"` | `"http1"` | no | `http1`: HTTP/1.1 (WebSocket upgrades work). `h2c`: HTTP/2 without TLS, prior knowledge (gRPC backends), no upgrades. `h2`: HTTP/2 over TLS, for `https://` targets only; the application has to agree to it in the handshake (ALPN). Stay with `http1` unless the application needs HTTP/2, as gRPC does: on this side it brings no speed, and it costs memory and up to half as much CPU again for small answers ([BENCHMARKS.md](BENCHMARKS.md)). Active health checks always use HTTP/1.1. Each request has a connection of its own while it runs, kept for the next one, so a visitor who does not read an answer holds up nobody else; an application has to take as many connections as it gets requests at once (`limits.max_connections` bounds them). A request that the application says it has not looked at (a GOAWAY as it stops) goes out again. An application that wants the whole of an upload has to read it before it completes its answer: what is still on its way then is cut off, with `http1` too. With `h2c` and `h2`, gRPC-Web calls are translated to gRPC ([below](#grpc-web)). |
 | `tls` | UpstreamTls | absent | no | How the applications behind `https://` targets are recognized. See "HTTPS targets". |
 | `fallback` | string (upstream id) | absent | no | Takes the traffic while no target of this upstream may receive it. Must exist, differ from itself, belong to the same tenant and not have a fallback itself. |
 | `limits` | UpstreamLimits | absent | no | Concurrency toward the upstream (backend isolation). See "UpstreamLimits". |
@@ -241,9 +246,9 @@ Balancing:
   is passed over when it is clearly worse: it fails (5xx, broken off, no answer
   in time) in more of its recent requests, or its recent time to an answer times
   the requests waiting for one is more than twice the other's. What was measured
-  fades within seconds, so it is asked again and its recovery is noticed. Right
-  after a start the first answers are all there is to go by, so with few requests
-  the shares can be uneven for some seconds.
+  fades within seconds, so it is asked again and its recovery is noticed. A
+  target's first answer after a start, often slow because its caches are cold,
+  does not count, and speeds are compared from the third answer on.
   Differences below 5 ms do not count. With different weights the shares are what
   the weights say.
 - `least_connections`: fewest requests in flight relative to weight; ties rotate.
@@ -354,7 +359,8 @@ will be trusted.
   them is applied. After adding or removing one there, restart the gateway.
 - With a `client_certificate`, only an owner may change the upstream's targets,
   `tls` and `health_check.port` in the panel.
-- TCP routes, the WAF hop and `fpm` take no `https://` target.
+- UDP routes, TCP routes without `tls`, the WAF hop and `fpm` take no `https://`
+  target.
 
 See ADR [G0018](adr/G0018-https-to-applications.md).
 
@@ -367,12 +373,14 @@ connects to the socket; its default `Host` is `localhost`, and `health_check.por
 is refused for an upstream with a socket target), the passive breaker, the
 one retry on a refused connection, metrics and the access log. The target is
 named `unix:/path` in the `target` metric label, the `target_addr` access
-field and the `GET /upstreams/<id>` readback. `X-Forwarded-For`, `X-Real-IP` and
+field and the `GET /upstreams/<id>` readback. The gateway's account must be
+allowed to open the socket; `SupplementaryGroups=` in a drop-in of its unit
+gives it the socket's group. `X-Forwarded-For`, `X-Real-IP` and
 `Forwarded` carry the client address, never the socket path, and the request's
 `Host` is passed on unchanged (unless the route's `request_headers` set it).
 
-Limits: tcp routes (raw TCP and TLS passthrough) connect with TCP only, so a
-document whose `tcp_routes` use an upstream with a `unix:` target is refused
+Limits: TCP and UDP routes connect to addresses only, so a document whose
+`tcp_routes` or `udp_routes` use an upstream with a `unix:` target is refused
 with a message naming the target. The Docker provider reads container addresses
 from networks and does not produce socket targets. `--proxy from=unix:/path`
 accepts one. On platforms without Unix sockets validation refuses `unix:`
@@ -380,6 +388,36 @@ targets. A configuration writer who is not an owner cannot add or change a
 `unix:` target: the admin panel's guard treats it like a PHP-FPM socket (a host
 path), and no one may point it into the gateway's own runtime or data
 directories.
+
+#### gRPC-Web
+<a id="grpc-web"></a>
+
+A browser cannot speak gRPC: scripts can neither ask for HTTP/2 nor read
+trailers. They use gRPC-Web. A `POST` with the content type
+`application/grpc-web` or `application/grpc-web-text` (each also with a form,
+`+proto`) that goes to an upstream with `protocol` `h2c` or `h2` is translated;
+there is no setting:
+
+- to the target: the content type becomes `application/grpc` with the same form,
+  `te: trailers` is set, `Accept` is dropped, and the text form's base64 is
+  decoded (padding inside it is allowed, as clients encode piece by piece);
+  base64 that is none, or is cut off, is `400`;
+- to the client: the content type becomes the one it asked for in `Accept`
+  (without one, that of its call), and the trailers are the last message (flag
+  `0x80`). `grpc-status`, `grpc-message` and `grpc-status-details-bin` that a
+  target sends as headers move there too, so that a script on another origin can
+  read them without `expose_headers`. An answer that is not gRPC, such as an
+  error page, is not changed.
+
+Messages are passed on as they arrive and are not opened. The body limit counts
+the decoded bytes. Gateway answers (`401`, `429`, `502` and so on) are plain
+HTTP answers; gRPC-Web clients map the status. An `http1` upstream gets the
+calls as they came. A `waf` engine is asked over HTTP/1.1 before the
+translation, so it sees what the browser sent (base64 in the text form). The
+rules of a route see the content type the browser sent as well: a condition or
+a rule about `application/grpc` does not hold for `application/grpc-web`, so
+name both. A `mirror` gets the translated call. gRPC and gRPC-Web answers are never
+compressed by the gateway: gRPC compresses its messages itself.
 
 ### HealthCheck (`health_check`)
 
@@ -407,7 +445,15 @@ A target whose requests fail `max_failures` times in a row (connection refused
 or reset, no response headers in time, a broken response) gets no traffic for
 `ejection_seconds`. Then one trial request is let through: success closes the
 breaker, failure ejects again for twice as long (at most 64 times
-`ejection_seconds`, capped at one hour). HTTP status codes never count.
+`ejection_seconds`, capped at one hour). While a trial has no outcome, another
+one goes out after a second, the next after two more, then four, up to a
+minute. A request with a body is a trial only where no other request came for a
+second, and keeps nobody else waiting before the target has all of the body:
+when that is, its client decides. HTTP status codes never count, nor does
+the end of a kept connection after which the request is sent once more
+([`retry`](#retrypolicy-retry)), a request whose body the client broke off, or
+one that ran out of `timeouts.total_ms` after a queue, other targets or a slow
+client had taken most of that time.
 
 Without this block an upstream with several targets has a breaker of its own
 with the defaults below, which leaves the last target in place and never ejects
@@ -421,7 +467,7 @@ that also refuses requests (`503`) when every target is out.
 
 ### UpstreamLimits (`limits`)
 
-How many requests one upstream may have at once across its targets, so one slow backend cannot take every connection of the gateway. A request takes its place before its first attempt and keeps it, over a second attempt too, until its response body has been read or dropped; an upgraded tunnel (WebSocket) keeps it until the tunnel closes. Connections of `tcp_routes` to the upstream count too, for as long as they are open. On HTTP/1.1 each request in flight holds one upstream connection, so this caps the upstream connections; on `h2c` it caps streams. Over the limit a request waits in a bounded queue for at most `queue_timeout_ms`, and never beyond `timeouts.total_ms`; then **503** with `Retry-After` (a `tcp_routes` connection is closed). Other upstreams are not affected. The count survives reloads and a changed limit applies in place.
+How many requests one upstream may have at once across its targets, so one slow backend cannot take every connection of the gateway. A request takes its place before its first attempt and keeps it, over a second attempt too, until its response body has been read or dropped; an upgraded tunnel (WebSocket) keeps it until the tunnel closes. Connections of `tcp_routes` to the upstream count too, for as long as they are open. Each request in flight holds one upstream connection, with HTTP/2 applications too, so this caps the upstream connections. Over the limit a request waits in a bounded queue for at most `queue_timeout_ms`, and never beyond `timeouts.total_ms`; then **503** with `Retry-After` (a `tcp_routes` connection is closed). Other upstreams are not affected. The count survives reloads and a changed limit applies in place.
 
 | Field | Type | Default | Rule |
 |---|---|---|---|
@@ -454,10 +500,10 @@ Matches HTTP requests and says what to do with them.
 |---|---|---|---|---|
 | `id` | string | none | yes | Valid identifier; unique. |
 | `tenant` | string | none | yes | Valid identifier. |
-| `listeners` | array of strings | none | yes | At least one; each must name an existing `http` or `https` listener (not `tcp`). |
-| `hosts` | array of strings | none | yes | 1 to 256 entries. Exact names or single-label wildcards (`*.example.com`), or `*` alone: a catch-all for hosts no exact or wildcard route takes (it has no owner). |
+| `listeners` | array of strings | none | yes | At least one; each must name an existing `http` or `https` listener (not `tcp` or `udp`). |
+| `hosts` | array of strings | none | yes | 1 to 256 entries. Exact names or single-label wildcards (`*.example.com`), addresses (`192.0.2.1`, `[2001:db8::1]` in any spelling), or `*` alone: a catch-all for hosts no exact or wildcard route takes (it has no owner). |
 | `path_prefix` | string | `"/"` | no | Matches on segment boundaries: `/api` matches `/api` and `/api/x`, not `/apix`. See "Path rules". |
-| `path_exact` | bool | `false` | no | `path_prefix` must equal the whole path. Exact paths are tried before prefixes of the same priority. |
+| `path_exact` | bool | `false` | no | `path_prefix` must equal the whole path, and may end with `/` then. Exact paths are tried before prefixes of the same priority. |
 | `path_regex` | string | absent | no | A regular expression the path must match as well as `path_prefix`; at most 1,024 bytes, not together with `path_exact`. See "Path expressions". |
 | `priority` | integer (i32) | `0` | no | Higher wins among routes for the same host kind. |
 | `headers` | array of HeaderMatch | `[]` | no | At most 8; all must match. See "HeaderMatch". |
@@ -466,7 +512,7 @@ Matches HTTP requests and says what to do with them.
 | `middlewares` | Middlewares | none | no | See section 6. |
 | `action` | RouteAction | none | yes | See "Actions". |
 | `waf` | WafPolicy | absent | no | Requests go through the web application firewall first. See section 11d. |
-| `limits` | RouteLimits | absent | no | Concurrency of the route (overload protection). See "RouteLimits". |
+| `limits` | RouteLimits | absent | no | Concurrency of the route (overload protection) and its largest request body. See "RouteLimits". |
 | `retry` | RetryPolicy | absent | no | `forward` only. Retries of failed attempts. See "RetryPolicy". |
 | `mirror` | MirrorPolicy | absent | no | `forward` only. A copy of sampled requests to a second upstream. See "MirrorPolicy". |
 
@@ -484,7 +530,7 @@ Uniqueness and ownership rules:
 
 - The syntax is that of Rust's `regex` and Go's `regexp`, without look-around and back-references: the time to match grows with the length of the path only, whatever the expression. `.`, `\d`, `\w` and `(?i)` mean ASCII.
 - An expression whose tables would need more than 256 KiB, or all of a document together more than 32 MiB, is refused (those of `headers` included). So are expressions that together take too long to prepare, seconds instead of milliseconds: use smaller repetitions (`{1,100}`). On Kubernetes one namespace may use 4 MiB and a quarter of the time; its further routes are refused, those of others are not.
-- **Order.** Among routes of the same priority the closer path wins. An expression is as close as the plain text it begins with after `^` (or `path_prefix`, if that is longer): `^/api/v[0-9]+/` comes before the prefix `/api` and after `/api/v2/orders`; `\.php$` comes after every prefix but `/`. So a rule for `/private` also holds for `/private/x.php`. Give the expression a `priority` to put it first.
+- **Order.** Among routes of the same priority the closer path wins. An expression is as close as the text it begins with after `^`, in whichever letter case (`(?i)`) (or `path_prefix`, if that is longer): `^/api/v[0-9]+/` comes before the prefix `/api` and after `/api/v2/orders`; `\.php$` comes after every prefix but `/`. So a rule for `/private` also holds for `/private/x.php`. Give the expression a `priority` to put it first.
 
 ### RouteLimits (`limits`)
 
@@ -496,12 +542,19 @@ How many requests of one route may be in flight at once. A request takes its pla
 | `max_in_flight` | integer | `0` (off), or the profile's | 0 to 1,000,000. |
 | `max_queue` | integer | `0`, or the profile's | 0 to 1,000,000; needs `max_in_flight` (set here or by a profile). `0`: over the limit is refused at once. |
 | `queue_timeout_ms` | integer | `1000` | 1 to 600,000. |
+| `max_request_body_bytes` | integer | absent (`limits.max_request_body_bytes` of the document) | 0 to 2^40. Largest request body of this route, larger or smaller than the document's limit; a larger one gets `413`. `0` takes no body. For `forward` and `php` routes. |
 
 The count belongs to the route, across its listeners, and survives reloads: a lowered limit admits nobody new until enough requests admitted under the old one have finished; a raised one admits waiting requests at once. A limit turned on counts from the requests that arrive after it. Refusals are counted as `gateway_overload_rejections_total{kind="route_in_flight"}` (queue full) and `{kind="route_queue_timeout"}`.
 
 ### RetryPolicy (`retry`)
 
-Retries of a forwarded request. Without it the gateway keeps its own rule: one more attempt, on another target, only for a request without a body whose connection could not be made (nothing was sent). With it:
+Retries of a forwarded request. Without it the gateway sends a request again in these cases only:
+
+- **No connection could be made.** Nothing of the request was sent, so it goes to another target, whatever its method and with its body (three targets, up to eight while they refuse within a second). With a policy, `on_connect_failure`, `attempts` and the budget decide this for the requests the policy covers.
+- **A kept connection ended before an answer.** The gateway keeps connections to a target for its next requests, for up to 90 seconds. Applications close them sooner (Node.js and Apache after 5 seconds without a request, gunicorn after 2), and that can cross with the next request. When a kept connection ends before the first byte of an answer, a request without a body and with an idempotent method (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) is sent once more, to the same target on a new connection. (Over HTTP/2 this can also happen after an interim answer, `1xx`, or a part of the headers: there the gateway learns of an answer only when its headers are complete.) This does not count as a failure of the target, takes neither an attempt nor budget from a policy, and gives the request no more time (`response_header_ms`, `total_ms`). If the new connection ends without an answer too, the client gets `502` and the target has failed. If it cannot be made, the request goes to another target, there on a new connection as well, so that without a policy it is sent twice at most. `POST`, `PATCH` and requests with a body are sent once, because the application may have acted on them: the client gets `502`.
+- **An HTTP/2 target says that it has not looked at the request** (`GOAWAY`, `REFUSED_STREAM`). It goes out on another connection, whatever its method, and with its body as long as no more than 64 KiB of that have been sent.
+
+With it:
 
 - Only requests **without a body** and with a listed **idempotent** method are retried; a request with a body is never replayed, and POST and PATCH are refused in `methods`.
 - A retry happens only **before anything of the response reached the client**: the response headers of the attempt are the gateway's own until it decides.
@@ -571,11 +624,13 @@ tried first, then the one with more exact ones.
 |---|---|---|
 | `name` | string | HTTP header name (token characters, at most 64). Not duplicated within the route. `host`, `connection`, `transfer-encoding`, `content-length`, `te` and `upgrade` cannot be matched. |
 | `value` | string | 1 to 256 printable ASCII characters (0x20-0x7e). This or `regex`. |
-| `regex` | string | A regular expression of 1 to 1,024 bytes, such as `"(?i)bot\|crawler"`. It may match anywhere in the value unless it says `^` and `$`. A header sent on several lines matches when one of them does. Syntax and memory are those of "Path expressions"; both kinds count together. |
+| `regex` | string | A regular expression of 1 to 1,024 bytes, such as `"(?i)bot\|crawler"`. It may match anywhere in the value unless it says `^` and `$`. Syntax and memory are those of "Path expressions"; both kinds count together. |
+| `joined` | bool | A header sent on several lines matches when one of them does. With `true` its lines are one value, with `, ` between them, as NGINX reads them: the import of an NGINX configuration writes it. Left out it is `false`. |
 
 A value longer than 8 KiB matches no expression. Do not keep anybody out with a
 header condition alone: a request that does not match goes on to the next
-route, and the client writes its headers itself.
+route, and the client writes its headers itself. A proxy in front that sets such a
+header has to replace what the client sent, not add to it.
 
 ### Actions
 
@@ -595,8 +650,18 @@ PathRewrite is tagged by `type`:
 - `{"type": "replace", "path": "/maintenance"}`: every request goes to this fixed path (for example a maintenance or suspension page).
 - `{"type": "replace_prefix", "with": "/"}`: the route's `path_prefix` is replaced by `with`. With prefix `/api`, `with: "/"` sends `/api/x` as `/x` (strip prefix) and `with: "/v1"` sends it as `/v1/x`. The removed prefix goes upstream in `X-Forwarded-Prefix`.
 
-The rewrite target (`path` or `with`) must follow the path rules, except that
-it may end with `/` (for example `/v2/`).
+- `{"type": "replace_regex", "regex": "^/api/v([0-9]+)/(.*)$", "with": "/$2/v$1"}`: the first place `regex` is found in the path is replaced by `with`; `/api/v2/users` goes as `/users/v2`. A path without it goes as it is.
+
+The target of the first two (`path` or `with`) must follow the path rules,
+except that it may end with `/` (for example `/v2/`).
+
+For `replace_regex`:
+
+- `regex` follows the rules of `path_regex` ([Path expressions](#path-expressions-path_regex)) and sees the path the same way: with its escapes read. It has at most 32 parts in brackets.
+- In `with`, `$1` or `${1}` is the first part in brackets, `${name}` a named one (`(?P<name>…)`), `$0` all of what was found, and `$$` a `$`. Write `${1}0` where a digit follows. `with` has at most 1,024 bytes and none of `?`, `#`, `%`, `;`, `\`, `<`, `>`, `` ` ``.
+- Parts are put back as the client sent them: `%20` stays `%20`.
+- The new path begins with one `/`, whatever `with` begins with. One with a `.` or `..` segment is answered 400, one over 64 KiB 414.
+- A path the expression is found in may be only so long, as following its parts takes time; a longer one is answered 414. The more an expression has to follow, the less it takes: `^/api/v([0-9]+)/(.*)$` paths of 33,000 bytes, one with hundreds of states a few thousand.
 
 #### `{"type": "redirect_https"}`
 
@@ -689,6 +754,56 @@ The fields sit next to `type`.
 | `fallback` | string | absent | no | Served with status 200 when nothing matches (single-page apps, e.g. `/index.html`). Without it a miss is 404. Must follow the path rules. |
 | `cache_control` | string | absent | no | `Cache-Control` sent with every file; 1 to 256 printable ASCII characters. |
 
+A file that is asked for eight times within a second is kept open, a small one
+also in memory, and with `compress` its compressed forms too. This needs no
+setting. An edited, replaced or deleted file still shows with the next request
+(on a network share within a second), and so does a symbolic link below `root`
+that is switched to another folder.
+These changes take up to a second to show: a `root` that leads through a link
+(`/srv/site/current/public`) which is switched to a new release, a folder that is
+moved away with another put in its place, a folder that was missing (on a slow
+network share it can take a little longer), and a new file that goes before the
+one found so far (`index.html` where `index.php` answered).
+
+A link on the way to `root` is followed when root made it, or when it belongs to
+the same account as the folder it leads to. Otherwise the site answers 404 and
+the log says why: who may write the folder a site is in could lead it to the
+files of other accounts. `namei -l /srv/site/current` shows both owners, and
+`chown -h` changes that of a link (noticed within ten seconds). PHP remembers for itself where a link led, for
+up to two minutes (`realpath_cache_ttl`): reload PHP-FPM after a switch.
+
+A folder on storage that does not answer (a network share whose server is gone)
+gives 503 after five seconds, and the log says so. The same holds for a share that
+stops answering later, and for one that is mounted below `root`: what the root's
+own storage holds is served as ever. All that is mounted below one `root` counts as
+one storage, though: when one of two shares there does not answer, files on the
+other get 503, too. Give each a route with a `root` of its own if that matters.
+Sites on other storage do not notice. Sites on the same share do when all of it
+stops, and one file that takes very long can make a share that is otherwise quiet
+count as silent for up to ten seconds. A change of the configuration waits for
+such a folder five seconds at most, and later changes wait for their turn. When
+the share is mounted anew, the site is back within about ten seconds, however long
+it was silent: the gateway notices that something else is mounted there. What asked
+the old share may wait for ever, though, and holds threads. So this works a few times
+only while they wait: `umount -f` before `umount -l`, ending the program behind a FUSE
+share, or a restart of the gateway frees them.
+Files on a share are looked for by threads of their own, which costs a little more
+for each request than on a local disk.
+
+The other files a configuration names (certificates and keys, `errors.dir`, the
+`geoip` databases, block lists) have five seconds to be read as well. A change that
+names one on storage that does not answer is refused with an error that says so.
+Such a file is tried again after ten seconds, three times, and at once when something
+else is mounted there. When a link on the way leads to the storage, the gateway does
+not see the last: restart it if the file stays refused although it can be read.
+
+On file systems of Windows (FAT, NTFS, SMB shares) a path with a short name
+(`/BACKUP~1.GZ`) is 404: it would get around the rules for hidden and secret files.
+
+To change a file on a live site, write the new one beside it and rename it into
+place, as deployment tools do. A file that is overwritten or cut in place while
+it is being sent reaches that visitor mixed or short, as with any web server.
+
 #### `{"type": "php", ...}`
 
 A PHP site: existing `.php` files run in PHP-FPM over FastCGI (PHP never runs in
@@ -698,7 +813,7 @@ the front controller. The fields sit next to `type`.
 | Field | Type | Default | Required | Rule |
 |---|---|---|---|---|
 | `root` | path | none | yes | Document root as the gateway sees it; same rules as the static `root`. |
-| `fpm` | string | none | yes | `unix:/run/php/fpm.sock` (absolute path, at most 107 bytes after `unix:`) or `host:port`. |
+| `fpm` | string | none | yes | `unix:/run/php/fpm.sock` (absolute path, at most 107 bytes after `unix:`) or `host:port`. The gateway's account must be allowed to open the socket: a packaged PHP-FPM lets only its distribution's web server do so (group `www-data` on Debian and Ubuntu: `SupplementaryGroups=` in a drop-in of the gateway's unit; for a socket of the group `root`, as on Fedora and Red Hat, `listen.acl_users` in PHP-FPM's pool). |
 | `fpm_root` | path | absent (uses `root`) | no | Document root as PHP-FPM sees it (`SCRIPT_FILENAME`); absolute, at most 1,024 bytes. |
 | `index` | array of strings | `["index.php", "index.html"]` | no | Same rules as static `index`. |
 | `front_controller` | string | absent | no | Script that handles paths with no file (e.g. `/index.php`); path rules apply and it must end with `.php`. Without it a miss is 404. |
@@ -935,7 +1050,7 @@ Sends every request to another origin, keeping the query, and the path unless
 | Field | Type | Default | Rule |
 |---|---|---|---|
 | `to` | string | none (required) | `https://host[:port]` or `http://host[:port]`, no path. Host is an IPv4 address, a bracketed IPv6 literal or a lower-case DNS name (no `_`); port 1-65535 with no leading zeros. `{host}` in the host's place is the host the request asks for, without its port: `https://{host}:8443`. |
-| `path` | object | none | The new path, as `action.rewrite` of a `forward` route: `{"type": "replace", "path": "/new"}` for every request, `{"type": "replace_prefix", "with": "/new"}` in place of the route's `path_prefix`. |
+| `path` | object | none | The new path, as `action.rewrite` of a `forward` route: `{"type": "replace", "path": "/new"}` for every request, `{"type": "replace_prefix", "with": "/new"}` in place of the route's `path_prefix`, `{"type": "replace_regex", "regex": "^/blog/([0-9]+)/", "with": "/posts/$1/"}` in place of what the expression finds. With `replace_regex` only paths the expression is found in are redirected; the others go on to the route's action. |
 | `permanent` | bool | `false` | 301 when true, 302 otherwise (when `status` is not set). |
 | `status` | integer | none | 301, 302, 307 or 308; overrides `permanent`. 307 and 308 keep the request method and body. `permanent: true` with 302 or 307 is refused. |
 
@@ -1080,14 +1195,28 @@ middleware, overload 503) and an upstream that cannot be reached (502, 504).
 - At most 32 headers per map.
 - Names: HTTP header-name token characters, 1-64; names are unique ignoring case.
 - Values: at most 1,024 characters of space, tab or printable ASCII.
-- Reserved names that cannot be set or removed: `host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`, `x-forwarded-prefix`.
+- Reserved names that cannot be set or removed: `host`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`; `x-forwarded-prefix` only in responses (in requests a route may say another prefix than the one the gateway removed).
 
 ### `compress`
 
-Compress text-like responses with Brotli, Zstandard (builds with the `zstd`
-feature) or gzip, preferring them in that order at equal weight. Off by
-default: a page that reflects input next to a secret can leak the secret
-through its compressed size (BREACH).
+Compress text-like responses with Zstandard, Brotli or gzip (a build without
+the features `brotli` and `zstd` has gzip only). Off by default: a page that
+reflects input next to a secret can leak the secret through its compressed size
+(BREACH).
+
+The weights in the client's `Accept-Encoding` decide first. Among codings of
+equal weight, as browsers send them, an answer that is compressed while it
+passes gets Zstandard: about the size Brotli makes, for much less work.
+One that is kept and sent to many (a cached answer, a file that is asked for
+often) gets Brotli, the smallest. While a thread spends half of its time or more
+on compressing, it compresses more lightly, so that a busy gateway answers a
+little larger instead of later.
+
+Compressing takes memory until the client has read the whole answer. All
+answers together get an eighth of the memory the gateway may use (at least
+16 MiB, at most 1 GiB), and one client a part of that; an answer that finds no
+room is sent uncompressed. Files and pages that are kept in their compressed
+form need none of it.
 
 On a route that also has `cache`, the cache stores one identity body per key
 (the upstream is asked without `Accept-Encoding`, and `accept-encoding` is
@@ -1500,7 +1629,8 @@ responses.
 
 ## 7. `tcp_routes`
 
-Send a connection on a `tcp` listener to an upstream, byte for byte.
+Send a connection on a `tcp` listener to an upstream, byte for byte. With `tls`
+the gateway ends TLS first and passes on what was inside.
 
 | Field | Type | Default | Required | Rule |
 |---|---|---|---|---|
@@ -1509,8 +1639,104 @@ Send a connection on a `tcp` listener to an upstream, byte for byte.
 | `listeners` | array of strings | none | yes | At least one; each must be an existing `tcp` listener. |
 | `sni` | array of strings | `[]` | no | TLS server names (exact or `*.` wildcards) read from the ClientHello; at most 256; valid host patterns; host ownership follows the same per-tenant rule as HTTP routes. Empty: the listener's catch-all (also used for every connection on a listener without named routes). Per listener, each name (and the catch-all) may be taken by only one route. |
 | `upstream` | string | none | yes | Must exist and belong to the route's tenant. |
+| `tls` | object | absent | no | TLS ends at the gateway (below). Absent: TLS is passed through. `{}` is enough. |
+| `tls.alpn` | array of strings | `[]` | no | Protocol names the application speaks, best first (`postgresql`, `mqtt`); at most 16, each 1 to 255 characters. |
 | `send_proxy_protocol` | `"v1"` or `"v2"` | absent | no | Tells the upstream who the client is with a PROXY protocol header. |
 | `idle_timeout_seconds` | integer | `3600` | no | 1 to 86,400. Closes the connection after this long without a byte either way. |
+
+#### TLS that ends at the gateway (`tls`)
+
+```json
+"tcp_routes": [
+  {"id": "db", "tenant": "me", "listeners": ["postgres"], "sni": ["db.example.com"],
+   "upstream": "db", "tls": {"alpn": ["postgresql"]}}
+]
+```
+
+- The certificate is that of the name asked for, from `certificates` or
+  `acme.certificates`, as on `https` listeners. A renewed one is used for new
+  connections at once. A client that names nothing, or a name without a
+  certificate, gets the one marked `default`, or is refused.
+- Routes with and without `tls` may share a listener: each server name is ended
+  here or passed through, as its route says.
+- PostgreSQL works: its clients ask in clear text whether the server has TLS
+  (`SSLRequest`), and the gateway answers yes on listeners where a route ends
+  TLS. Clients of version 17 may also start with TLS (`sslnegotiation=direct`).
+  A client that wants no TLS is closed. MySQL cannot be served this way: its
+  server speaks first, before TLS. Protocols that change to TLS later in the
+  conversation (SMTP, IMAP and FTP with STARTTLS) are for their own servers.
+- `https://` targets get TLS of their own, with the upstream's `tls` settings
+  (section 5). `host:port` targets get what was inside as it is: use a network
+  you trust.
+- **Name the protocol in `alpn` when clients can.** A client that offers only
+  other protocols is refused, so nobody can lead a browser's HTTPS request for
+  the same name into a mail or database server. A client that offers none is
+  served.
+- Client certificates (`client_certificates`) are for HTTP routes.
+- Without `sni`, the route shows the certificate of any name a client asks for.
+  Names that another tenant's HTTP routes have are left out of it with
+  `exclusive_hosts`, and those of the panel always.
+
+## 7a. `udp_routes`
+
+Send the datagrams of a `udp` listener to an upstream, and its answers back.
+
+```json
+"listeners": [{"name": "dns", "address": "0.0.0.0:53", "protocol": "udp"}],
+"upstreams": [{"id": "ns", "tenant": "me", "targets": [{"address": "10.0.0.5:53"}]}],
+"udp_routes": [{"id": "dns", "tenant": "me", "listeners": ["dns"], "upstream": "ns"}]
+```
+
+| Field | Type | Default | Required | Rule |
+|---|---|---|---|---|
+| `id` | string | none | yes | Valid identifier; unique among UDP routes. |
+| `tenant` | string | none | yes | Valid identifier. |
+| `listeners` | array of strings | none | yes | At least one; each must be an existing `udp` listener with no other route: a datagram says nothing to choose by. |
+| `upstream` | string | none | yes | Must exist and belong to the route's tenant; `host:port` targets only. |
+| `idle_timeout_seconds` | integer | `60` | no | 1 to 86,400. Forgets a client after this long without a datagram either way. |
+
+- A client (its address and port) keeps its target for as long as datagrams go
+  either way. A new one gets a healthy target by the upstream's balancing. When
+  a target refuses datagrams (nothing listens there) or never answers a client
+  while others get answers, that client moves to another.
+- Only a refused datagram counts against a target. Silence does not: a client
+  can cause it by asking something no service answers. To take a target that
+  hangs out of use for everybody, give the upstream a `health_check`. It asks
+  over HTTP or TCP: name the `port` of something that answers there.
+- **Anyone can write any sender address on a datagram**, and nothing in UDP
+  proves who a client is. So no client has a place of its own to keep. One that
+  has not sent again after an answer is forgotten after 30 seconds at most and
+  is the first to make room for others; then goes the one that has been quiet
+  for longest. A flood of false senders can therefore cost real clients their
+  place, and they start again with their next datagram. One that keeps sending
+  from many false addresses looks like clients that talk, and new clients find
+  no place while it lasts (`outcome="overloaded"`). What needs more than that
+  has to be filtered in front of the gateway.
+- UDP clients together take at most three quarters of `max_connections`, three
+  quarters of the ports the system gives out by itself and half of the files the
+  gateway may open, so that a flood of them leaves room for your websites. The
+  first clients get in while less than three quarters of `max_connections` are
+  in use, by connections too; later ones take the place of others. When you
+  lower the limit, UDP clients over the new part are ended at once: always
+  one of the listener that has the most, there unproven ones first, then those
+  that have been quiet for longest.
+- `max_connections_per_listener` and the `blocklist` count for UDP clients as
+  for connections. `max_connections_per_client` counts a client's UDP sessions
+  apart from its connections: false datagrams with its address do not lock it
+  out of your websites.
+- The application sees the gateway's address as the sender. No PROXY header is
+  sent.
+- A datagram from one of the gateway's own UDP sockets, or from a target of any
+  UDP route or of its upstream's `fallback`, starts nothing: the two could
+  answer each other for ever. The log and `outcome="loop"` say so. A target that
+  is also a client of a `udp` listener needs another address or port for that,
+  also when the two routes belong to different tenants.
+- Do not publish services that answer a small question with a much larger answer
+  to anyone (open DNS resolvers, memcached): they are used to attack others.
+- In a container, publish the port for UDP: `-p 53:53/udp`.
+- Metrics: `ployrix_gateway_udp_sessions_total{listener,route,outcome}` and
+  `ployrix_gateway_udp_datagrams_total{listener,kind}` (`received`, `sent`,
+  `dropped`).
 
 ## 8. `limits`
 
@@ -1611,7 +1837,9 @@ addresses.
 ## 10. `acme`
 
 Certificates the gateway obtains and renews itself. `http-01` is validated on
-the gateway's `http` listeners; `dns-01` through `dns_hook` or `dns_provider`.
+the gateway's `http` listeners (port 80), `tls-alpn-01` in a TLS handshake on
+its `https` and `tcp` listeners (port 443), `dns-01` through `dns_hook` or
+`dns_provider`.
 
 | Field | Type | Default | Required | Rule |
 |---|---|---|---|---|
@@ -1627,6 +1855,17 @@ the gateway's `http` listeners; `dns-01` through `dns_hook` or `dns_provider`.
 
 If any ACME certificate uses `http-01` (the default), at least one `http`
 listener must exist and be reachable on port 80. Wildcard names need `dns-01`.
+
+`tls-alpn-01` is for a server whose port 80 the CA cannot reach. It needs an
+`https` or `tcp` listener that is reachable on port 443, and the CA's connection
+has to arrive with its TLS untouched: a CDN or load balancer in front that ends
+TLS breaks it. The answer is given only to a handshake that offers the protocol
+`acme-tls/1` and nothing else, only for a name with an order under way, and the
+connection is closed after it; no request can be sent over it. On a `tcp`
+listener a validation for a name this gateway has no order for goes on to the
+route's target, so an application behind a passthrough route can still get its
+own certificates. With `cluster.challenge_peers` it is refused: nodes pass on
+`http-01` validations only.
 
 A failed order (a challenge the CA rejects, a DNS hook or provider error)
 leaves the certificate in use serving, reports `failing` with the error and
@@ -1670,7 +1909,7 @@ at once, as a renewal.
 |---|---|---|---|---|
 | `name` | string | none | yes | Valid identifier; unique and distinct from top-level `certificates` names. |
 | `hosts` | array of strings | none | yes | 1 to 100 DNS names; no IP addresses; wildcards (`*.example.com`) only with `dns-01`; a host may not also appear in top-level `certificates` or another ACME certificate. |
-| `challenge` | `"http-01"` or `"dns-01"` | `"http-01"` | no | |
+| `challenge` | `"http-01"`, `"tls-alpn-01"` or `"dns-01"` | `"http-01"` | no | Above. |
 
 ### DnsProvider (`acme.dns_provider`)
 
@@ -1681,9 +1920,10 @@ provider's API itself, without a hook service.
 |---|---|---|---|---|
 | `provider` | string | none | yes | One of the providers below. |
 | `api_token_file` | path | none | yes | Absolute path of the credentials file (below), read for every call, never logged. A regular file of at most 64 KiB of text (a FIFO, a device or a larger file fails the call, never holds or fills the gateway); one that group or others can read is used with a warning. |
-| `zone` | string | found | no | The zone's apex name (`example.com`), lowercase. Absent: the longest suffix of the record's name that the account holds, asked of the API. |
+| `zone` | string | found | no | The zone's apex name (`example.com`), lowercase. Absent: the longest suffix of the record's name that the account holds, asked of the API (or of the name server). Not for `acme_dns`. |
+| `server` | string | none | for `rfc2136` | The name server that takes the updates: a host name or an address, with `:port` when it is not 53 (`ns1.example.com`, `192.0.2.1:5353`, `[2001:db8::1]:53`). Only for `rfc2136`. |
 | `zone_id` | string | found | no | Cloudflare only: 1-64 letters and digits. |
-| `api_url` | string | the provider's | no | `https://`, or `http://` to a loopback address (tests); no credentials, query or fragment. |
+| `api_url` | string | the provider's | for `acme_dns` | `https://`, or `http://` to a loopback address (tests); no credentials, query or fragment. |
 | `propagation_seconds`, `propagation_check` | | | no | As in DnsHook. |
 
 | `provider` | API | Credentials file | TTL | Notes |
@@ -1698,6 +1938,27 @@ provider's API itself, without a hook service.
 | `porkbun` | API v3 | `API_KEY:SECRET_API_KEY` (API access on for the domain) | 600 | |
 | `hostinger` | DNS API v1 | API token | the set's (not changed) | Tokens have every permission of the user who made them (Hostinger has no scopes): make the token as a user given access to the domain only, with an expiry. Only the challenge's value is added (`POST …/records`) and removed (`DELETE` naming the value); zone-wide calls are never made. 429 answers are waited out. |
 | `route53` | Route 53 (SigV4) | `ACCESS_KEY_ID:SECRET_ACCESS_KEY` | 60 (or the set's) | IAM: `ListHostedZonesByName`, `ListResourceRecordSets`, `ChangeResourceRecordSets`, `GetChange`. Public hosted zones only; publishing waits until the change is `INSYNC` (at most 120 s). |
+
+| `rfc2136` | DNS UPDATE (RFC 2136) signed with TSIG (RFC 8945), over TCP to `server` | the key as `tsig-keygen` writes it, or one line `ALGORITHM:NAME:SECRET` (`hmac-sha256`, `hmac-sha384`, `hmac-sha512`; secret in Base64, 16 bytes or more) | 60 | BIND, Knot, PowerDNS and others. Give the key the right to change TXT records of `_acme-challenge` names only (BIND: `update-policy`). An answer counts only when it is signed with the same key; the clocks may be 5 minutes apart. |
+| `acme_dns` | acme-dns `POST /update` at `api_url` | the JSON answer of `POST /register`, or an object of such answers by domain (the file lego writes) | the server's | For providers without an API: each name needs one CNAME, `_acme-challenge.<name>` to the registration's `fulldomain`. acme-dns keeps two values for a registration, so give each domain its own; a third value at a time is refused by the gateway. |
+
+When `_acme-challenge.<name>` is a CNAME, the record goes to the name it leads
+to, in whichever zone of the account that is: one zone can take the records of
+all others. The CNAME is looked up through the `resolvers` of
+`propagation_check`, or those of the system (feature `dns-check`, in the
+released programs). A wildcard's CNAME does not count: a record of its own
+comes before it. When no resolver answers, the log says so and the record goes
+to the name itself. `dns_hook` and `acme_dns` are given the name as it is.
+Let the CNAME lead to a name made for this, such as
+`_acme-challenge.example.net`, best in a zone without wildcards. At any other
+name a record is written only if nothing else is there: a new record at
+`app.example.net` would take that name out of a wildcard `*.example.net` for as
+long as it exists. So would one at `_acme-challenge.app.example.net`. It is
+written only if no wildcard reaches there, or `app.example.net` surely exists
+by itself: names beside it do not answer, or names below it do not, or it has
+no records and only a wildcard of its own does (A, AAAA, MX, TXT and CNAME
+records are looked at). If the name has other records, or that cannot be looked
+up, the order fails and says why.
 
 Every provider follows the same contract: other TXT values at the same name
 stay (a certificate for `example.com` and `*.example.com` needs two at once);
@@ -1714,7 +1975,8 @@ the credentials, are reported. Route 53 takes long-lived access keys only (no
 session token).
 
 Tested against a miniature of each API (paths, fields and quoting as
-documented), and Cloudflare also through a full issuance by Pebble; not yet
+documented), Cloudflare and Hostinger also through a full issuance by Pebble,
+and `rfc2136` against a real PowerDNS (`scripts/rfc2136-e2e.sh`); not yet
 against the live services.
 
 ### DnsHook (`acme.dns_hook`)
@@ -1730,7 +1992,7 @@ authentication.
 | `username` | string | none | yes | 1-64 printable characters without `:`. |
 | `password_file` | path | none | yes | Absolute path of a file holding the password; read for every call, so a rotated password needs no reload. A regular file of at most 64 KiB of text, as `dns_provider.api_token_file`. |
 | `propagation_seconds` | integer | `10` | no | At most 600. Wait after publishing before asking the CA to validate; with `propagation_check`, the longest wait for the records to show (1-300, within the 600 s an order may take). |
-| `propagation_check` | object | none | no | Look the records up instead of waiting a fixed time (build feature `dns-check`; a build without it refuses the document). |
+| `propagation_check` | object | none | no | Look the records up instead of waiting a fixed time (feature `dns-check`, in the released programs; a build without it refuses the document). |
 
 `propagation_check` fields. Every 2 s each `_acme-challenge` TXT record is asked
 of every authoritative nameserver of its zone (the closest enclosing name with
@@ -1846,7 +2108,7 @@ the data, only acts on it.
 
 Clients no route answers, whatever the route says. HTTP requests that match a
 route get 403 through the usual error pages, before any middleware runs; on
-TCP routes the connection is closed. The client is the same address the IP
+TCP routes the connection is closed, and on UDP routes the datagram is dropped. The client is the same address the IP
 deny list sees. ACME challenges are not affected.
 
 ```json
@@ -2801,7 +3063,7 @@ build contains (compile-time weight); `modules` decides what runs.
 | `mcp_gateway` | planned (ROADMAP step 7) | `advanced_auth` | | |
 | `service_discovery` | optional | `load_balancing` | a target `address` that is a name (`host:port`); process flags `--docker`, `--consul`, `--nomad`, `--kubernetes-controller` | the re-resolving task |
 | `cluster` | optional | | top-level `cluster` | `GET /acme/certificates/<name>` (certificate export to other nodes) answers 404 |
-| `observability` | optional | | process flags `--access-log-file`, `--otlp-endpoint` | `GET /metrics` answers 404 |
+| `observability` | optional | | process flag `--otlp-endpoint` | `GET /metrics` answers 404. The log of requests goes on |
 | `request_debugging` | planned (ROADMAP Part VIII) | `observability` | | |
 | `admin` | required | | process flags `--admin`, `--admin-socket` | (cannot be disabled) |
 
@@ -2872,8 +3134,8 @@ do not send it are unaffected.
 
 Startup with flags: a configuration file or last known good document that
 disables a module the process's flags run (`observability` with
-`--access-log-file`/`--otlp-endpoint`, `service_discovery` with `--docker`,
-`--consul`, `--nomad`, `--kubernetes-controller`) cannot start. The gateway
+`--otlp-endpoint`, `service_discovery` with `--docker`, `--consul`, `--nomad`,
+`--kubernetes-controller`) cannot start. The gateway
 says which module, which flag and the two ways out (start without the flag, or
 enable the module in that document). If the document came from `--config` and
 a different last known good document starts with these flags, that one is used
@@ -2925,7 +3187,11 @@ that its configuration renders and that the WAF's admin API answers while
 its health listener does (asked, nothing loaded). It answers
 `{"dry_run": true, "version": <current>, "unchanged": <bool>, "not_checked": [...], "warnings": [...]}`,
 or the refusal the real apply would give (403, 409, 422, 503). The command
-line's `--dry-run` uses it.
+line's `--dry-run` uses it, prints a sentence for each name in `not_checked`,
+and has both lists in its answer with `--json`. `config apply` and
+`config rollback` with `--dry-run` and a token that may only read end before
+it, after the validation and the differences, and say so (`not_checked` then
+begins with `permissions`).
 
 `not_checked` names what only the real apply can find out, because it needs
 the apply's effect: `gateway_activation` (the gateway compiles the routes
@@ -3034,21 +3300,32 @@ ployrix-gateway [options]
 | `--drain-seconds <n>` | Grace period for open connections on SIGTERM (default 30). |
 | `--log-format <text\|json>` | Default `text`. `RUST_LOG` sets the filter (default `info`; `info,access=off` with `--access-log-file`, so requests are not logged twice). |
 | `--access-log-query` | Keeps query strings in the access log file. Off: `RequestPath` ends before the `?`, because links can carry secrets there. |
-| `--access-log-file <file>` | One JSON object per request, Traefik's field names. The per-request `access` lines in the process log are then off unless `RUST_LOG` turns them on. |
+| `--access-log-file <file>` | One JSON object per request, Traefik's field names (and `request_id` where the gateway answered with an error page), written when the body of the answer has ended. The per-request `access` lines in the process log are then off unless `RUST_LOG` turns them on. Created with mode 0640, less the umask. A file that cannot be opened (no folder, no permission) ends the start; a full or read-only disk does not: requests are served without their lines, and the log begins when there is room. A file that somebody moved or removed is noticed within 5 s. |
+| `--access-log-max-mib <n>` | Begins a new file when this one has `n` MiB: the full one becomes `<file>.1`, the one before it `<file>.2` and so on. Absent or 0: never (up to 1048576). The file's name may then be no link. When the files cannot be renamed, the log grows on and a warning says why. Not together with logrotate. |
+| `--access-log-keep <n>` | How many full files are kept with `--access-log-max-mib` (0 to 1000, default 5). After a smaller number than before, files with higher numbers stay until you remove them. |
 | `--node-id <name>` | This node's name in `/status` (several nodes). 1-128 characters of `A-Za-z0-9._-`. |
 | `--content-dir <dir>` | Static site releases the management panel copies to this node (absolute, an existing folder reached without a link; give the same path as the panel's `--sites-dir`). Enables the `/content` admin endpoints, and every applied document's `static` and `php` roots inside this folder must then be releases committed here (`<site>/releases/<id>` with its `<id>.digest` stamp), else the document is refused with `422` and the previous one stays. Reported as `content_dir` in `GET /status`. The folder must be owned by the gateway's account and not writable by group or others (nor any folder above it, unless sticky), else the gateway does not start. Guarantees: [admin/HA.md → Static site content](admin/HA.md#static-site-content). |
 | `--content-php` | Allows `php` roots inside `--content-dir` (default off: such a document is refused with `422`, because files uploaded through `/content` would then run as code). Needs `--content-dir`. See [SECURITY.md](SECURITY.md#several-nodes). |
-| `--otlp-endpoint <url>` | Export traces as OTLP/HTTP, e.g. `http://collector:4318/v1/traces`. Build option: feature `otel`. |
+| `--otlp-endpoint <url>` | Export traces as OTLP/HTTP, e.g. `http://collector:4318/v1/traces`. Feature `otel` (in the released programs). |
 | `--otlp-sample <ratio>` | Share of new traces recorded, 0 to 1 (default 1). |
 | `--otlp-service-name <name>` | `service.name` of the spans (default `ployrix-gateway`); 1-128 printable characters. |
 | `--otlp-headers-file <file>` | `Name: value` lines sent to the collector (credentials). Needs `--otlp-endpoint`. A regular file of at most 64 KiB; one that group or others can read is used with a warning. |
-| `--kubernetes-controller <name>` | Serve the cluster's Gateway API objects for GatewayClasses with this `controllerName`. Needs `--state-dir`; `--config` is then only the template for limits, resolver, cache, ACME. When the cluster cannot be read at start (no answer within 2 minutes, a listing refused, no Gateway API CRDs), the reason is logged and the start is tried again every 10 s; a last known good document stays live meanwhile, and without one `/readyz` answers 503. Build option: feature `kubernetes`. |
+| `--kubernetes-controller <name>` | Serve the cluster's Gateway API objects and Ingresses for GatewayClasses and IngressClasses of this controller ([COMPATIBILITY.md](COMPATIBILITY.md)). Needs `--state-dir`; `--config` is then only the template for limits, resolver, cache, ACME. When the cluster cannot be read at start (no answer within 2 minutes, a listing refused, neither Ingresses nor Gateway API CRDs), the reason is logged and the start is tried again every 10 s; a last known good document stays live meanwhile, and without one `/readyz` answers 503. Build option: feature `kubernetes`. |
 | `--kubernetes-bind <ip>` | Address Gateway listeners bind (default `0.0.0.0`). |
-| `--kubernetes-no-status` | Do not write status to Gateway API objects. What is served is then not remembered: an older Gateway or route changed later can take host names, ports and certificates from newer ones. |
+| `--kubernetes-address <ip or host>` | Where visitors reach the gateway, written to the status of Gateways and Ingresses; may be repeated. Default: the addresses of the LoadBalancer Service in the gateway's own namespace that leads to this pod (`POD_IP` or `POD_IPS` must be set). |
+| `--kubernetes-no-status` | Do not write status to Gateway API objects and Ingresses, nor Events. What is served is then not remembered: an older Gateway, route or Ingress changed later can take host names, ports and certificates from newer ones. |
 | `--version` | Print the version and exit. |
 | `-h`, `--help` | Print usage and exit. |
 
-Build options (cargo features): `kubernetes`, `otel`, `http3`, `post-quantum`, `zstd` (Zstandard responses; links the C library, off by default). `post-quantum` is on unless built with `--no-default-features`.
+The file of the access log and its two numbers can come from the environment
+instead: `GATEWAY_ACCESS_LOG_FILE`, `GATEWAY_ACCESS_LOG_MAX_MIB` and
+`GATEWAY_ACCESS_LOG_KEEP`, with the values of the flags. The unit of an
+installed gateway has them there, so that an older release starts with it too:
+that one ignores a variable and ends at a flag it does not know. A flag wins
+over its variable. The numbers are for the file that comes with them: with
+`--access-log-file` no variable counts. An empty variable is as good as none.
+
+Cargo features: the released programs and images have the default ones (`post-quantum` among them) and `docker`, `http3`, `brotli`, `zstd`, `otel` and `dns-check` (`scripts/features.sh`); the image `<version>-kubernetes` has `kubernetes` as well. A plain `cargo build` has the default ones only.
 `--otlp-endpoint` and `--kubernetes-controller` are refused by a build without
 the matching feature; `listeners[].http3` needs a build with `http3`. The
 `post-quantum` feature has no flag or configuration field in the files
@@ -3088,9 +3365,10 @@ only with the token).
 | `GET /readyz` | open | `200` `ready` once a configuration has been applied; otherwise `503` `no configuration applied`. |
 | `GET /metrics` | open | `200`, OpenMetrics text (`application/openmetrics-text`); `404` while the `observability` module is disabled. |
 | `GET /modules` | bearer token | `200`, every capability module with its state, health, users and runtime footprint (see section 12a). |
-| `GET /status` | bearer token | `200`, JSON status document of the gateway (includes the live `revision` and node id). |
+| `GET /status` | bearer token | `200`, JSON status document of the gateway (includes the live `revision` and node id). `folder_problems` lists the folders of sites that cannot be opened, each with `root`, `routes` and `error`; it is left out while there are none. |
 | `GET /config` | bearer token | `200`, the live configuration document as JSON. |
 | `POST /explain` | bearer token | Route Inspector, read-only. Body `{"host", "path", "method"?, "listener"?, "headers"?: {name: value}}` (at most 64 KiB, 32 headers). `200` with `{generation, host (normalized), method, path, listeners: [{listener, protocol, route, tenant, acme_challenge}]}`: the route each HTTP listener's live router gives the request, the same lookup traffic uses (`route: null` means 404). TCP listeners are listed with a note. `400` for a bad host, path, method or header. |
+| `POST /folder` | bearer token | What the gateway finds at a folder, before a site is made of it. Read-only. Body `{"path": "/srv/www"}` (a whole path). `200` with `{"state", "error"?, "start", "unreadable"}`: `state` is `open`, `missing` (there is nothing), `refused` (its account may not enter it, it is not a folder, or a link on the way is not followed; `error` says which) or `silent` (the storage does not answer within 5 s). `start` has those of `index.html` and `index.php` that are in it, `unreadable` those that are there but cannot be read. `404` in builds without the `hosting` feature. |
 | `POST /requests` | bearer token | The requests answered since the last question (ADR G0023). Body, all optional (at most 64 KiB): `{"after": <last>, "filter": {"route", "unmatched": true, "host", "path", "method", "client", "status", "min_ms", "refused": true}}`; `host` and `path` match a part, `client` is an address or a network, `status` a number or a class (`5xx`). `200` with `{last, started, missed, watch_seconds, requests: [{seq, at_ms, ms, client, method, host, path, version, tls, listener, status, why?, route?, upstream?, target?, cache?, consumer?, request_id?}]}`. Send `last` as the next `after`. The first question starts the watch (`started: true`, an empty list); 15 s without one end it. A watch holds 500 requests; `missed` counts the others. `ms` is the time until the answer began, `why` the rule that refused. Never the query string, headers or bodies. `400` for a filter that cannot be read, `429` when 8 other filters are being watched. |
 | `PUT /config` | bearer token | Body: a complete configuration document (at most 64 MiB). Optional header `X-Expected-Generation: <n>` (the `generation` of `GET /status`): `409` and no change when the running generation differs, or always when the configuration comes from Docker labels (`--docker`) or a cluster (`--kubernetes-controller`); `400` if it is not a whole number. On success `200` with the applied result. `422` with `{"error": ..., "errors": [{"path", "message"}]}` if the document is not valid JSON for the schema or is rejected on validation/apply (the previous configuration stays live). `413` if the body is too large. `503` (nothing applied, try again) when the node's content folder (`--content-dir`) stayed busy for 30 s. The whole document is replaced atomically. |
 | `GET /content` | bearer token; mutual TLS, admin socket or loopback | With `--content-dir`: `{"dir", "releases": [{"site", "release", "digest"}]}`, the committed releases. Without it every `/content` endpoint answers `404` ("this gateway has no content folder"). |
@@ -3137,5 +3415,5 @@ responses carry `Cache-Control: no-store`. Header reads time out after 10 s.
 | Signal | Behaviour |
 |---|---|
 | `SIGHUP` | Re-reads the `--config` file and applies it. An invalid file is skipped with a warning and the previous configuration stays live. Ignored (logged) when started without `--config` or in Kubernetes mode (`--kubernetes-controller`). |
-| `SIGTERM` | Starts a graceful shutdown: logs `draining`, waits up to `--drain-seconds` (default 30) for open connections to close, then closes any that remain and exits. |
+| `SIGTERM` | Starts a graceful shutdown: logs `draining`, waits up to `--drain-seconds` (default 30) for open connections to close, then closes any that remain and exits. Work that a disk, a file server or a trace collector holds up gets up to 14 seconds more, and with `--kubernetes-controller` 5 more than that. With a longer grace period, raise what stops the service with it (`TimeoutStopSec` of systemd, 45 seconds in the unit; `stop_grace_period` of Compose; `terminationGracePeriodSeconds` of Kubernetes). |
 | `SIGINT` | Handled like `SIGTERM`. |

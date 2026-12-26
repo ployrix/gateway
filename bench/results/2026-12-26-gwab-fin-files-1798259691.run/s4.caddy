@@ -1,0 +1,44 @@
+{
+  auto_https off
+  admin off
+}
+http://bench.test:8000 {
+  reverse_proxy 192.168.237.2:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
+}
+https://bench.test:8443 {
+  tls /certs/cert.pem /certs/key.pem
+  reverse_proxy 192.168.237.2:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
+}
+http://text.test:8000 {
+  encode zstd gzip
+  reverse_proxy 192.168.237.2:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
+}
+http://h2.test:8000 {
+  reverse_proxy h2c://192.168.237.2:8080
+}
+http://static.test:8000 {
+  root * /srv/www
+  file_server
+}
+http://zip.test:8000 {
+  root * /srv/www
+  encode gzip
+  file_server
+}
+https://static.test:8443 {
+  tls /certs/static/cert.pem /certs/static/key.pem
+  root * /srv/www
+  file_server
+}

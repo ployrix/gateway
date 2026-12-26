@@ -6,11 +6,16 @@
 # admin binary embeds it.
 #
 #   PLOYRIX_GATEWAY_RELEASE_KEY=<base64> scripts/build-release-binaries.sh \
-#       --arch amd64|arm64 --out DIR [--features docker,...]
+#       --arch amd64|arm64 --out DIR [--features release,...]
 #   scripts/build-release-binaries.sh --unsigned-dev --arch amd64|arm64 --out DIR
+#   scripts/build-release-binaries.sh --gateway-only --features release,kubernetes \
+#       --arch amd64|arm64 --out DIR
 #
 # Writes DIR/ployrix-gateway-linux-<x86_64|aarch64>, the same for -admin and
 # -installer, and DIR/ca-certificates-<arch>.crt (the public CAs for the image).
+# --features (default `release`): see scripts/features.sh. --gateway-only builds
+# the gateway alone, for an image: no key is needed, as only the installer has
+# one.
 #
 # PLOYRIX_GATEWAY_RELEASE_KEY (required): the release public key, Ed25519,
 #   32 bytes as base64 (what scripts/release.sh prints). It is compiled into
@@ -25,7 +30,7 @@ set -Eeuo pipefail
 
 die() { printf 'build-release-binaries: %s\n' "$*" >&2; exit 1; }
 
-ARCH="" OUT="" FEATURES="docker" UNSIGNED="${PLOYRIX_GATEWAY_UNSIGNED_DEV_BUILD:-0}"
+ARCH="" OUT="" FEATURES="release" GATEWAY_ONLY=0 UNSIGNED="${PLOYRIX_GATEWAY_UNSIGNED_DEV_BUILD:-0}"
 RELEASE_KEY="${PLOYRIX_GATEWAY_RELEASE_KEY:-}" RELEASE_URL="${PLOYRIX_GATEWAY_RELEASE_URL:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -33,7 +38,8 @@ while [ $# -gt 0 ]; do
     --out) OUT="${2:?--out needs a value}"; shift 2 ;;
     --features) FEATURES="${2?--features needs a value}"; shift 2 ;;
     --unsigned-dev) UNSIGNED=1; shift ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    --gateway-only) GATEWAY_ONLY=1; shift ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -43,9 +49,11 @@ case "$ARCH" in
   *) die "--arch must be amd64 or arm64" ;;
 esac
 [[ -n "$OUT" ]] || die "--out DIR is required"
-[[ "$FEATURES" =~ ^([a-z0-9-]+(,[a-z0-9-]+)*)?$ ]] || die "--features: comma-separated feature names"
+FEATURES="$("$(dirname "${BASH_SOURCE[0]}")/features.sh" "$FEATURES")" || die "--features: comma-separated feature names"
 # The key the installer will trust, decided before anything is built.
-if [[ "$UNSIGNED" == 1 ]]; then
+if [[ "$GATEWAY_ONLY" == 1 ]]; then
+  RELEASE_KEY="" RELEASE_URL=""
+elif [[ "$UNSIGNED" == 1 ]]; then
   [[ -z "$RELEASE_KEY" ]] || die "--unsigned-dev and PLOYRIX_GATEWAY_RELEASE_KEY exclude each other"
   [[ -z "$RELEASE_URL" ]] || die "--unsigned-dev and PLOYRIX_GATEWAY_RELEASE_URL exclude each other"
   printf 'warning: UNSIGNED DEVELOPMENT BUILD: the installer has no release key and cannot verify a release; do not publish these binaries\n' >&2
@@ -72,14 +80,17 @@ IFS=',' read -r -a wanted <<<"$FEATURES"
 for f in ${wanted[@]+"${wanted[@]}"}; do
   cargo_features="${cargo_features:+$cargo_features,}ployrix-gateway/$f"
   # The AI Gateway preview has its part of the panel API in the admin program.
-  [[ "$f" != ai-gateway ]] || cargo_features="$cargo_features,ployrix-gateway-admin/ai-gateway"
+  [[ "$f" != ai-gateway || "$GATEWAY_ONLY" == 1 ]] || cargo_features="$cargo_features,ployrix-gateway-admin/ai-gateway"
 done
+
+programs="ployrix-gateway"
+[[ "$GATEWAY_ONLY" == 1 ]] || programs="ployrix-gateway ployrix-gateway-admin ployrix-gateway-installer"
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 target="${GATEWAY_RELEASE_TARGET:-$here/target/release-$ARCH}"
 mkdir -p "$target"
-[[ -f "$here/apps/gateway-admin/dist/index.html" ]] \
+[[ "$GATEWAY_ONLY" == 1 || -f "$here/apps/gateway-admin/dist/index.html" ]] \
   || printf 'warning: no apps/gateway-admin/dist: the admin binary will not embed the panel\n' >&2
 
 mount_args=(-v "$here":/src:ro -w /src)
@@ -88,17 +99,20 @@ remap_prefix=/src
 docker run --rm --platform "linux/$ARCH" --label dev.ployrix.gateway-build=1 \
   "${mount_args[@]}" -v "$target":/target -v "$OUT":/out \
   -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL=0 -e "TRIPLE=$triple" -e "M=$m" \
-  -e "FEATURES=$cargo_features" \
+  -e "FEATURES=$cargo_features" -e "PROGRAMS=$programs" \
   -e "PLOYRIX_GATEWAY_RELEASE_KEY=$RELEASE_KEY" -e "PLOYRIX_GATEWAY_RELEASE_URL=$RELEASE_URL" \
   -e "RUSTFLAGS=--remap-path-prefix=${remap_prefix}=/ployrix-gateway -C target-feature=+crt-static" \
   "$image" sh -euc '
-    cargo build --release --locked --target "$TRIPLE" -p ployrix-gateway -p ployrix-gateway-admin \
-      -p ployrix-gateway-installer ${FEATURES:+--features "$FEATURES"}
-    for p in ployrix-gateway ployrix-gateway-admin ployrix-gateway-installer; do
+    set --
+    for p in $PROGRAMS; do set -- "$@" -p "$p"; done
+    cargo build --release --locked --target "$TRIPLE" "$@" ${FEATURES:+--features "$FEATURES"}
+    for p in $PROGRAMS; do
       cp "/target/$TRIPLE/release/$p" "/out/$p-linux-$M"
       chmod 0755 "/out/$p-linux-$M"
       if readelf -d "/out/$p-linux-$M" 2>/dev/null | grep -q NEEDED; then echo "$p: not static" >&2; exit 1; fi
     done
+    cp /etc/ssl/certs/ca-certificates.crt "/out/ca-certificates-'"$ARCH"'.crt"
+    case " $PROGRAMS " in *" ployrix-gateway-installer "*) ;; *) exit 0 ;; esac
     # The installer that was just built must report the key it was given
     # (or none, for a development build): a stale or miswired build fails
     # here. `release-key` fails for a key the installer itself would not
@@ -110,6 +124,5 @@ docker run --rm --platform "linux/$ARCH" --label dev.ployrix.gateway-build=1 \
     if [ "$pinned" != "${PLOYRIX_GATEWAY_RELEASE_KEY:-none}" ]; then
       echo "the installer reports release key \"$pinned\", not the one this build was given" >&2; exit 1
     fi
-    cp /etc/ssl/certs/ca-certificates.crt "/out/ca-certificates-'"$ARCH"'.crt"
   '
 ls -l "$OUT"

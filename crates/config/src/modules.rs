@@ -328,11 +328,11 @@ impl ModuleId {
             ),
             Observability => module!(
                 "Observability",
-                "Prometheus exposition on /metrics, the access log file and OpenTelemetry traces. The counters behind /status and /upstreams are part of the core.",
+                "Prometheus exposition on /metrics and OpenTelemetry traces. The counters behind /status and /upstreams and the log of requests are part of the core.",
                 Optional,
                 &[],
                 None,
-                "An access log writer with --access-log-file; an OTLP exporter thread and client with --otlp-endpoint (feature otel).",
+                "An OTLP exporter thread and client with --otlp-endpoint (feature otel).",
                 &[page!("/observability")],
                 None,
             ),

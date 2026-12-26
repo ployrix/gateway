@@ -99,6 +99,29 @@ fn has(v: &Value, id: &str, sev: &str) -> bool {
     ids(v).iter().any(|(i, s)| i == id && s == sev)
 }
 
+/// A script that asks for JSON reads why there is no report, too.
+#[test]
+fn a_mistake_is_answered_in_json_when_it_is_asked_for() {
+    let missing = tmpdir("mistake").join("missing.json");
+    let missing = missing.to_str().expect("utf-8");
+    for (args, says) in [
+        (&[][..], "nothing to examine"),
+        (&["--bogus"], "unknown option --bogus"),
+        (&["--config", missing], "missing.json: No such file"),
+    ] {
+        let r = doctor(args);
+        assert_eq!(r.code, 3, "{args:?}");
+        assert!(r.stdout.is_empty() && r.stderr.contains(says), "{args:?}");
+        let r = doctor(&[args, &["--json"]].concat());
+        assert_eq!(r.code, 3, "{args:?}");
+        assert!(r.stderr.is_empty(), "{args:?}: {}", r.stderr);
+        let v = r.json();
+        assert_eq!((&v["ok"], &v["exit"]), (&json!(false), &json!(3)), "{v}");
+        let error = v["error"].as_str().expect("an error");
+        assert!(error.contains(says) && !error.contains("USAGE"), "{v}");
+    }
+}
+
 #[test]
 fn offline_documents_give_ci_exit_codes_and_a_stable_json_schema() {
     let dir = tmpdir("offline");

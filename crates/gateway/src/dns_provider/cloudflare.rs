@@ -367,6 +367,7 @@ mod tests {
             api_token_file: f,
             zone_id: None,
             zone: None,
+            server: None,
             api_url: Some(url.into()),
             propagation_seconds: 0,
             propagation_check: None,

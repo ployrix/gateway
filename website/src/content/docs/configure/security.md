@@ -186,7 +186,7 @@ With `allow` instead of `deny`, only those networks get in. You find a network's
 
 ## Block visitors everywhere
 
-The top-level `blocklist` refuses clients on every route, before anything else is done for them. HTTP clients get `403`; on TCP routes the connection is closed.
+The top-level `blocklist` refuses clients on every route, before anything else is done for them. HTTP clients get `403`; on TCP routes the connection is closed, on UDP routes the datagram is dropped.
 
 ```json
 "blocklist": {

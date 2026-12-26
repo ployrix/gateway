@@ -32,7 +32,8 @@ impl HttpsAddress {
     /// not belong here.
     pub(crate) fn parse(rest: &str) -> Result<Self, String> {
         let rest = rest.strip_suffix('/').unwrap_or(rest);
-        let bad = |why: &str| Err(format!("'https://{rest}': {why}"));
+        let shown = crate::without_credentials(rest);
+        let bad = |why: &str| Err(format!("'https://{shown}': {why}"));
         if rest.contains(['/', '?', '#']) {
             return bad("only a host and a port, without a path");
         }

@@ -29,7 +29,7 @@ description: Bu rehberde kullanılan kelimeler; sade bir dille, alfabetik sıray
 
 **HSTS.** Tarayıcılara siteniz için belirli bir süre yalnızca HTTPS kullanmalarını söyleyen başlık.
 
-**HTTP-01 ve DNS-01.** Bir adı denetlediğinizi Let's Encrypt'e kanıtlamanın iki yolu. HTTP-01, 80. porttaki bir isteği cevaplar. DNS-01 bir DNS kaydı koyar ve joker adlar için gereklidir.
+**HTTP-01, TLS-ALPN-01 ve DNS-01.** Bir adı denetlediğinizi Let's Encrypt'e kanıtlamanın üç yolu. HTTP-01, 80. porttaki bir isteği cevaplar. TLS-ALPN-01, 443. porttaki bir TLS el sıkışmasını cevaplar. DNS-01 bir DNS kaydı koyar ve joker adlar için gereklidir.
 
 **Son geçerli yapılandırma (last known good).** Yüklenebilen en yeni yapılandırma. Gateway onu saklar ve yeni dosya geçersizse onu kullanır.
 

@@ -15,6 +15,14 @@ curl -fsSL https://get.ployrix.com/gateway | sudo sh
 ```
 
 Son sürümü indirir, imzasını doğrular ve kurulum programını çalıştırır. Bkz. [Kurulum](/tr/install/) ve [Sunucuya kurulum](/tr/guides/install-server/).
+
+Panel ya da terminal modunda ilk sitenizi HTTPS ile yayınlamak için bir komut daha yeter (`example.com` yerine kendi alan adınızı yazın; hedef bir klasör de olabilir):
+
+```bash
+sudo ployrix-gateway domain add example.com --target 127.0.0.1:8080 --agree-tos
+```
+
+`--agree-tos`, Let's Encrypt'in hizmet koşullarını kabul eder. Bkz. [HTTPS kurma](/tr/guides/https-lets-encrypt/).
 :::
 
 ## 1. İmajı alın
@@ -150,5 +158,7 @@ docker rm -f gateway backend && docker network rm gw-test && docker volume rm ga
 - Gerçek bir sunucuya kurun: [Kurulum](/tr/install/).
 
 :::tip[Hiç yapılandırma dosyası olmadan]
-Program siteyi bayraklardan da başlatabilir: `ployrix-gateway --proxy example.com=127.0.0.1:8080 --email ops@example.com`. `https://example.com` adresini Let's Encrypt sertifikasıyla sunar ve 80. portu HTTPS'e yönlendirir. Bu bayrakların ürettiği belgeyi görmek için `--print-config` ekleyin; denerken `--acme-staging` kullanın.
+Program siteyi bayraklardan da başlatabilir: `ployrix-gateway --proxy example.com=127.0.0.1:8080 --email ops@example.com`; `example.com` yerine kendi alan adınızı yazın. `https://example.com` adresini Let's Encrypt sertifikasıyla sunar ve 80. portu HTTPS'e yönlendirir. Uygulama yerine bir klasör de verebilirsiniz: `--proxy example.com=/srv/www`. Alan adı olmadan denemek için `--proxy :8080=127.0.0.1:3000` ya da `--proxy :8080=./public` yazıp `http://localhost:8080` adresini açın. Bu bayrakların ürettiği belgeyi görmek için `--print-config` ekleyin; denerken `--acme-staging` kullanın.
+
+Gateway'in kurulu olduğu bir sunucuda 80 ve 443. portları servis kullanır. Panel ya da terminal modunda orada bu sayfanın başındaki ikinci komutu kullanın.
 :::

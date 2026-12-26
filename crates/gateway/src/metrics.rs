@@ -7,6 +7,7 @@
 //! compiled; the request path only increments atomics.
 
 use crate::endpoint::EndpointAddr;
+use crate::log_queue::Lost;
 use prometheus_client::encoding::{EncodeLabelSet, EncodeMetric, MetricEncoder, NoLabelSet};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -69,6 +70,12 @@ struct TcpLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct DatagramLabels {
+    listener: String,
+    kind: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct KindLabels {
     kind: &'static str,
 }
@@ -111,6 +118,12 @@ struct ConsumerLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct RefusalLabels {
     route: String,
+    reason: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct LogLabels {
+    log: &'static str,
     reason: &'static str,
 }
 
@@ -323,6 +336,8 @@ pub struct Metrics {
     connections: Family<ListenerLabels, Gauge>,
     tls_failures: Family<ListenerLabels, Counter>,
     tcp_connections: Family<TcpLabels, Counter>,
+    udp_sessions: Family<TcpLabels, Counter>,
+    udp_datagrams: Family<DatagramLabels, Counter>,
     client_limited: Family<KindLabels, Counter>,
     overloaded: Family<KindLabels, Counter>,
     malformed: Family<KindLabels, Counter>,
@@ -343,6 +358,9 @@ pub struct Metrics {
     cert_file_failing: Family<CertificateLabels, Gauge>,
     api_consumer_requests: Family<ConsumerLabels, Counter>,
     api_refusals: Family<RefusalLabels, Counter>,
+    log_lines_lost: Family<LogLabels, Counter>,
+    /// Who counts them: the logs, which know no metrics.
+    logs: Mutex<Vec<(&'static str, Arc<Lost>)>>,
 }
 
 fn latency_histogram() -> LatencyHistogram {
@@ -370,6 +388,8 @@ impl Metrics {
             connections: Family::default(),
             tls_failures: Family::default(),
             tcp_connections: Family::default(),
+            udp_sessions: Family::default(),
+            udp_datagrams: Family::default(),
             client_limited: Family::default(),
             overloaded: Family::default(),
             malformed: Family::default(),
@@ -390,6 +410,8 @@ impl Metrics {
             cert_file_failing: Family::default(),
             api_consumer_requests: Family::default(),
             api_refusals: Family::default(),
+            log_lines_lost: Family::default(),
+            logs: Mutex::default(),
         };
         {
             let mut r = m
@@ -440,6 +462,16 @@ impl Metrics {
                 "tcp_connections",
                 "Connections on tcp listeners by route and outcome",
                 m.tcp_connections.clone(),
+            );
+            r.register(
+                "udp_sessions",
+                "Clients of udp listeners by route and outcome",
+                m.udp_sessions.clone(),
+            );
+            r.register(
+                "udp_datagrams",
+                "Datagrams of udp listeners: received from clients, sent to them, dropped",
+                m.udp_datagrams.clone(),
             );
             r.register(
                 "tls_handshake_failures",
@@ -525,6 +557,11 @@ impl Metrics {
                 "api_refusals",
                 "Requests refused by API authentication, rate limits and quotas, by route and reason (unauthorized, forbidden, unavailable, rate_limited, quota_exceeded)",
                 m.api_refusals.clone(),
+            );
+            r.register(
+                "log_lines_lost",
+                "Lines missing from the access log file or the process log, by reason (queue_full: more came than could be written, write_failed: the disk took none)",
+                m.log_lines_lost.clone(),
             );
             r.register(
                 "memory_shedding",
@@ -745,8 +782,32 @@ impl Metrics {
         self.overloaded.get_or_create(&KindLabels { kind }).inc();
     }
 
+    /// Counts a new client of a udp listener: `outcome` is `forwarded`,
+    /// `no_route`, `blocked`, `overloaded`, `no_target`, or `loop` when a
+    /// target is the gateway itself; `replaced` when a limit made one give
+    /// its place to a newer one.
+    pub fn udp_session(&self, listener: &str, route: &str, outcome: &'static str) {
+        self.udp_sessions
+            .get_or_create(&TcpLabels {
+                listener: listener.to_owned(),
+                route: route.to_owned(),
+                outcome,
+            })
+            .inc();
+    }
+
+    pub fn udp_datagrams(&self, listener: &str, kind: &'static str) -> Counter {
+        self.udp_datagrams
+            .get_or_create(&DatagramLabels {
+                listener: listener.to_owned(),
+                kind,
+            })
+            .clone()
+    }
+
     /// Counts a connection on a tcp listener: `outcome` is `forwarded`,
-    /// `no_route`, `bad_hello`, `no_target` or `upstream_error`.
+    /// `no_route`, `bad_hello`, `tls_failed`, `blocked`, `overloaded` or
+    /// `no_target`.
     pub fn tcp_connection(&self, listener: &str, route: &str, outcome: &'static str) {
         self.tcp_connections
             .get_or_create(&TcpLabels {
@@ -818,9 +879,30 @@ impl Metrics {
         }
     }
 
+    /// Counts the lines `log` loses from now on.
+    pub(crate) fn watch_log(&self, log: &'static str, lost: &Arc<Lost>) {
+        self.logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((log, lost.clone()));
+    }
+
     /// Text exposition format.
     pub fn encode(&self) -> String {
         let mut out = String::new();
+        for (log, lost) in self
+            .logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            for (reason, lines) in lost.by_reason() {
+                self.log_lines_lost
+                    .get_or_create(&LogLabels { log, reason })
+                    .inner()
+                    .store(lines, Ordering::Relaxed);
+            }
+        }
         let r = self
             .registry
             .lock()

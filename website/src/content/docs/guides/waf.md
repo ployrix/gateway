@@ -49,7 +49,23 @@ What this does: the top-level `waf` says where the WAF is and where its health p
 | route `waf.profile` | `none` | `wordpress` removes rules known to clash with WordPress. |
 | route `waf.exclusions` | none | Remove a rule or a variable for a path, when a legitimate request is flagged. |
 
-Apply it with `ployrix-gateway config apply gateway.json` or `systemctl reload ployrix-gateway`, as in other guides.
+Check the file and apply it:
+
+```bash
+ployrix-gateway --check-config gateway.json
+sudo systemctl reload ployrix-gateway
+```
+
+This is for a gateway that reads a file (headless mode, or one you started with `--config`). In panel and terminal mode there is no such file, and `config apply` replaces the whole configuration, your other sites included. Start from the current configuration, add the parts of this guide to it, then check and apply. On the server itself use `sudo`; from another computer the command needs an API token ([Use the CLI with an API token](/guides/cli-token/)):
+
+```bash
+ployrix-gateway config export --output running.json
+# edit running.json and add the parts shown above
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "WAF"
+```
+
+`ployrix-gateway config history` lists the earlier versions, and `ployrix-gateway config rollback <version> --yes` brings one back.
 
 ## 3. Look at what it finds
 

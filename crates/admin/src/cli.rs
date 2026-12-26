@@ -8,14 +8,23 @@
 //! Output is plain text, or JSON with `--json`. Exit statuses are stable
 //! (see [`exit`]) so scripts and GitOps pipelines can rely on them.
 
-use crate::client::{Client, ClientError, Target, json_line, json_shown, sanitize};
+use crate::client::{
+    Client, ClientError, Target, json_line, json_shown, sanitize, sanitize_lines, unknown_word,
+};
 use http::Method;
+use ployrix_gateway_config::without_credentials;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+mod domain;
+mod dry_run;
 mod edit;
 mod views;
+
+use dry_run::{
+    Open, PERMISSIONS, SECRET_PATHS, dry_apply, dry_run, refuse_words, validate_as_shown,
+};
 
 /// Exit statuses of the management commands.
 pub mod exit {
@@ -37,12 +46,16 @@ pub mod exit {
 }
 
 pub const USAGE: &str = "\
-Management commands (over the management API, with an API token):
+Management commands (as root on the gateway's own server; from elsewhere with
+--url and an API token):
 
   status                                  gateway status and generation
   config validate <file>                  validate a configuration document
   config diff <file>                      running configuration vs file (exit 5 on drift)
-  config apply <file> [--dry-run] [--note <text>] [--base <version>]
+  config apply <file> [--dry-run] [--note <text>] [--base <version>] [--without-panel]
+                                          the file becomes the whole configuration: start from
+                                          `config export`. One that leaves out the panel's own
+                                          routes is refused, unless --without-panel says so
   config export [--output <file>]         running configuration, deterministic JSON
   config history                          configuration versions
   config show <version> [--output <file>] a stored version's document
@@ -74,10 +87,27 @@ Management commands (over the management API, with an API token):
                                           difference first; --dry-run applies nothing)
   topology                                listener → host → route → middlewares →
                                           upstream → targets, with target health
-  domain add <name> (--upstream <id> | --target <host:port>) [--canonical www|apex|none]
-             [--no-https] [--status 301|302|307|308] [--tenant <t>] [--dry-run]
-                                          routes, single-hop www/HTTPS redirects and a
-                                          certificate, planned by the server's domain engine
+  domain add <name> (--target <address> | --upstream <id> | --redirect-to <url>)
+             [--keep path|query|none] [--canonical www|apex|none] [--no-https]
+             [--status 301|302|307|308] [--tenant <t>] [--dry-run]
+             [--agree-tos [--email <address>] [--staging]]
+                                          a site with HTTPS, its certificate and its www. name,
+                                          or other settings for one that is there: what was set
+                                          on its routes stays. A target is 10.0.0.5:8080,
+                                          app:3000, or 3000 for the gateway's own machine
+                                          (several: 'a:80,b:80'), or a folder with the site's
+                                          files (/srv/www); --redirect-to sends its visitors to
+                                          another website instead, each page to the same page
+                                          there, or all of them to one: with --keep none (query:
+                                          passing on what follows a ?), or where the URL has a
+                                          path; --agree-tos accepts Let's Encrypt's terms of
+                                          service and turns automatic certificates on, which the
+                                          first domain with HTTPS needs
+  domain remove <name> [--dry-run] [--yes]
+                                          a site that `domain add` or a wizard made goes, with its
+                                          routes, its certificates and the upstream it brought;
+                                          what else was made for the name stays and is named.
+                                          Shows it and asks first; --yes does not ask
   app setup <route> <wordpress|woocommerce|laravel|node|spa|static>
             [--root <dir>] [--fpm <unix:/path|host:port>] [--fpm-root <dir>]
             [--upstream <id>] [--dry-run]
@@ -101,9 +131,14 @@ Management commands (over the management API, with an API token):
   site list                               static sites, their releases and which one is served
   site upload <site> <archive>            upload a .tar.gz, .tar or .zip as a new release
   site serve <site> <release> <route> [--dry-run]
-                                          point a static route at a release (a new version)
+                                          let a route serve a release (a new version)
   site delete <site> [<release>] --yes    remove a release, or a site, that nothing serves
-  cache purge --tenant <t> [--host <h>] (--all --yes | --url <u>… | --tag <t>…) [--soft]
+  cache purge --tenant <t> --host <h> --url <path>… [--soft]
+                                          remove pages of a site from the cache; with --soft
+                                          each is served until its new version is there
+                                          (the panel's own --url goes before `purge`)
+  cache purge --tenant <t> [--host <h>] (--all --yes | --tag <t>… [--soft])
+                                          remove everything, or what carries a tag
   cache stats [--tenant <t>] [--host <h>] what the cache answered: hit, stale, miss, bypass
   rollout set <upstream> <percent> --canary <address>… [--dry-run]
                                           give the canary targets that share of the
@@ -115,9 +150,8 @@ Management commands (over the management API, with an API token):
   node list                               further gateway nodes and whether each runs the
                                           running version (exit 5 when one does not)
   node sync                               push the running version to nodes that do not run it
-                                          (adding and removing nodes: `node add|remove` on the
-                                          panel's host)
   migrate nginx|traefik|caddy <file> [--tenant <t>] [--dry-run]
+             [--agree-tos [--email <address>] [--staging]]
                                           import another proxy's configuration (Traefik and
                                           Caddy as JSON); lists what was not converted
   security posture                        the panel's own security posture (accounts,
@@ -130,8 +164,7 @@ Management commands (over the management API, with an API token):
                                           (making and revoking tokens needs a sign-in)
   settings show                           panel version, update state and every module
   diagnostics run [--domain <name>]       Doctor on the running gateway, as the panel runs it
-                                          (problems first; exit 7 when something is critical;
-                                          `ployrix-gateway-admin doctor` checks this host)
+                                          (problems first; exit 7 when something is critical)
   diagnostics fix <check> <subject> [--yes]
                                           preview the change a finding proposes; --yes applies
                                           exactly that preview as a new version
@@ -150,8 +183,30 @@ Management commands (over the management API, with an API token):
                    [--cache none|static|wordpress] [--format labels|compose|docker-run]
                                           the Docker labels that route a container, built by
                                           the server (nothing is applied)
+  user list | create <email> --role <owner|administrator|operator|viewer>
+       | reset-password <email> | reset-2fa <email> | revoke-sessions <email>
+       | disable <email> | enable <email> | remove <email> [--yes]
+                                          the panel's accounts (as root on the panel's server,
+                                          as the next three are)
+  backup create | list | verify <file> | restore <file>
+                                          the panel's accounts, key and history in one file;
+                                          stop the panel before a restore
+  node add <name> --address <addr:port|unix:/path> --gateway-token-file <file>
+       | remove <name> | invite <name> --address <host:port>
+                                          further gateways the panel keeps up to date; an invite
+                                          is a code for one node, good once and for 30 minutes
+  node enroll --panel <https://url> | renew
+                                          on the further gateway itself: joins the panel with an
+                                          invite, or gets its next certificate
+  doctor [--config <file>] [--domain <name>]
+                                          read-only checks of this server (`doctor --help`)
+  setup                                   install the gateway on this server, with its panel or
+                                          managed in the terminal
+  manage                                  sites, certificates and all the rest, in this terminal
+  update                                  replace the installed version with a newer one
+  uninstall                               remove it from this server
 
-Options:
+Options of the commands that talk to the panel:
   --url <url>          management URL [$PLOYRIX_GATEWAY_URL or http://127.0.0.1:9443]
   --token-file <path>  file holding an API token (mode 600) [$PLOYRIX_GATEWAY_TOKEN_FILE]
                        or set $PLOYRIX_GATEWAY_TOKEN; tokens are never taken as arguments
@@ -163,8 +218,94 @@ Exit status: 0 ok, 1 error, 2 usage, 3 invalid configuration, 4 conflict
 7 a critical finding from `security posture`, `diagnostics run` or
 `alert list`.";
 
+/// The three parts of [`USAGE`]: what the commands are, each of them, and
+/// the options and exit codes.
+fn usage_parts() -> [&'static str; 3] {
+    let (intro, rest) = USAGE.split_once("\n\n").unwrap_or_default();
+    let (commands, options) = rest.split_once("\n\n").unwrap_or_default();
+    [intro, commands, options]
+}
+
+/// The lines of [`USAGE`] about the commands that start with all of `words`.
+fn entries_of(words: &[&str]) -> Vec<String> {
+    let [_, commands, _] = usage_parts();
+    // An entry starts two columns in, and what belongs to it further right.
+    let mut entries: Vec<Vec<&str>> = Vec::new();
+    for line in commands.lines() {
+        match entries.last_mut() {
+            Some(entry) if line.starts_with("   ") => entry.push(line),
+            _ => entries.push(vec![line]),
+        }
+    }
+    let found = entries.iter().filter(|entry| {
+        let mut named = entry[0].split_whitespace();
+        !words.is_empty() && words.iter().all(|w| named.next() == Some(w))
+    });
+    found.map(|entry| entry.join("\n")).collect()
+}
+
+/// The lines of [`USAGE`] about the command that starts with `words`, or
+/// about its neighbours when there is none like it.
+fn lines_about(words: &[&str]) -> Option<String> {
+    let both = entries_of(words.get(..2).unwrap_or_default());
+    let found = if both.is_empty() {
+        entries_of(words.get(..1).unwrap_or_default())
+    } else {
+        both
+    };
+    (!found.is_empty()).then(|| found.join("\n"))
+}
+
+/// The answer to `domain --help`: what [`USAGE`] says about the command
+/// that starts with `words`, or all of it when there is none.
+pub fn help(words: &[&str]) -> String {
+    let [intro, _, options] = usage_parts();
+    match lines_about(words) {
+        Some(about) => format!(
+            "{intro}\n\n{about}\n\n{options}\n\n`ployrix-gateway commands` lists every command."
+        ),
+        None => USAGE.into(),
+    }
+}
+
+/// The same for a command that works on the panel's own files. It does not
+/// take the options of those that talk to the panel.
+pub fn help_here(words: &[&str]) -> String {
+    let about = lines_about(words).unwrap_or_default();
+    format!(
+        "{about}\n\n`ployrix-gateway-admin --help` has the options, `ployrix-gateway commands` lists every command."
+    )
+}
+
+/// What follows an error about how a command was written: how it goes.
+fn how_it_goes(words: &[&str]) -> String {
+    match lines_about(words) {
+        Some(about) => format!("{about}\n\nWith --help: the options every command has."),
+        None => "`ployrix-gateway commands` lists every command.".into(),
+    }
+}
+
+/// What is wrong with `words`, which are none of the commands.
+fn no_command(words: &[&str]) -> String {
+    let named = |n: usize| {
+        let start = words.get(..n).filter(|start| !start.is_empty())?;
+        // (An address can be in the place of a word, with a password.)
+        let shown: Vec<_> = start.iter().map(|w| without_credentials(w)).collect();
+        Some((shown.join(" "), !entries_of(start).is_empty()))
+    };
+    match (named(1), named(2)) {
+        (_, Some((command, true))) => {
+            format!("`{command}` lacks something, or was given something it does not take")
+        }
+        (Some((_, true)), Some((command, false))) => format!("there is no `{command}`"),
+        (Some((command, true)), None) => format!("`{command}` alone does nothing"),
+        _ => "there is no such command".into(),
+    }
+}
+
 /// Commands this module handles (dispatched before the panel's parser).
 pub const COMMANDS: &[&str] = &[
+    "commands",
     "status",
     "config",
     "migrate",
@@ -206,6 +347,9 @@ struct Opts {
     tags: Vec<String>,
     canonical: Option<String>,
     no_https: bool,
+    agree_tos: bool,
+    email: Option<String>,
+    staging: bool,
     status: Option<u16>,
     /// `--status 5xx` (`traffic requests`).
     status_class: Option<String>,
@@ -217,6 +361,8 @@ struct Opts {
     unmatched: bool,
     upstream: Option<String>,
     target: Option<String>,
+    redirect_to: Option<String>,
+    keep: Option<String>,
     root: Option<String>,
     fpm: Option<String>,
     fpm_root: Option<String>,
@@ -249,6 +395,7 @@ struct Opts {
     body: bool,
     include_query: bool,
     off: bool,
+    without_panel: bool,
     rest: Vec<String>,
 }
 
@@ -257,7 +404,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| {
+            // (The next option is not its value: `--note --dry-run` would
+            // apply what was only to be looked at.)
             it.next()
+                .filter(|v| !v.starts_with("--"))
                 .cloned()
                 .ok_or_else(|| format!("{name} needs a value"))
         };
@@ -295,6 +445,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--tag" => o.tags.push(val("--tag")?),
             "--canonical" => o.canonical = Some(val("--canonical")?),
             "--no-https" => o.no_https = true,
+            "--agree-tos" => o.agree_tos = true,
+            "--email" => o.email = Some(val("--email")?),
+            "--staging" => o.staging = true,
             "--status" => {
                 let v = val("--status")?;
                 match v.parse() {
@@ -313,6 +466,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--unmatched" => o.unmatched = true,
             "--upstream" => o.upstream = Some(val("--upstream")?),
             "--target" => o.target = Some(val("--target")?),
+            "--redirect-to" => o.redirect_to = Some(val("--redirect-to")?),
+            "--keep" => o.keep = Some(val("--keep")?),
             "--root" => o.root = Some(val("--root")?),
             "--fpm" => o.fpm = Some(val("--fpm")?),
             "--fpm-root" => o.fpm_root = Some(val("--fpm-root")?),
@@ -374,15 +529,18 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--body" => o.body = true,
             "--include-query" => o.include_query = true,
             "--off" => o.off = true,
+            "--without-panel" => o.without_panel = true,
             "--header" => o.headers.push(val("--header")?),
-            "--token" => {
+            s if matches!(s.split('=').next(), Some("--token" | "-token")) => {
                 return Err(
                     "tokens are not taken as arguments (they end up in shell history \
                             and process lists); use --token-file or $PLOYRIX_GATEWAY_TOKEN"
                         .into(),
                 );
             }
-            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            s if s.len() > 1 && s.starts_with('-') => {
+                return Err(unknown_word(s, |option| parse(&[option.to_owned()])));
+            }
             _ => o.rest.push(a.clone()),
         }
     }
@@ -398,26 +556,27 @@ fn number<T: std::str::FromStr>(s: &str, option: &str) -> Result<T, String> {
 
 /// Runs a management command; returns the exit status.
 pub fn main(args: &[String]) -> u8 {
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if words.first() == Some(&"commands") {
         println!("{USAGE}");
         return exit::OK;
     }
+    if words.iter().any(|a| matches!(*a, "--help" | "-h")) {
+        println!("{}", help(&words));
+        return exit::OK;
+    }
+    // (Looked for in what was typed: with a wrong option nothing is parsed.)
+    let json = words.contains(&"--json");
     let mut o = match parse(args) {
         Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return exit::USAGE;
-        }
+        Err(e) => return failed(json, &words, usage(&e)),
     };
     // `cache purge --url <u>` reads naturally; `--url` is also the
     // management URL, so after `cache purge` it names a page to purge.
     if o.rest.first().map(String::as_str) == Some("cache") {
         o = match reparse_purge_urls(args) {
             Ok(o) => o,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return exit::USAGE;
-            }
+            Err(e) => return failed(json, &words, usage(&e)),
         };
     }
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -425,30 +584,31 @@ pub fn main(args: &[String]) -> u8 {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return exit::ERROR;
-        }
+        Err(e) => return failed(json, &words, Failure(exit::ERROR, e.to_string())),
     };
-    let json = o.json;
     match rt.block_on(run(o)) {
         Ok(code) => code,
-        Err(Failure(code, msg)) => {
-            if json {
-                println!(
-                    "{}",
-                    json_line(&json!({"ok": false, "error": msg, "exit": code}))
-                );
-            } else {
-                eprintln!("error: {msg}");
-            }
-            code
-        }
+        Err(f) => failed(json, &words, f),
     }
 }
 
-/// `--url` before the command is the management URL; after `cache purge`
-/// it is a page to purge.
+/// Says why the command did not do its work; returns the exit status.
+fn failed(json: bool, words: &[&str], Failure(code, msg): Failure) -> u8 {
+    if json {
+        println!(
+            "{}",
+            json_line(&json!({"ok": false, "error": msg, "exit": code}))
+        );
+    } else {
+        eprintln!("error: {msg}");
+        if code == exit::USAGE {
+            eprintln!("\n{}", how_it_goes(words));
+        }
+    }
+    code
+}
+
+/// `--url` before `purge` is the management URL; after it, a page to purge.
 fn reparse_purge_urls(args: &[String]) -> Result<Opts, String> {
     let at = args.iter().position(|a| a == "purge").unwrap_or(args.len());
     let mut fixed: Vec<String> = Vec::with_capacity(args.len());
@@ -478,11 +638,29 @@ impl From<ClientError> for Failure {
 }
 
 fn usage(msg: &str) -> Failure {
-    Failure(exit::USAGE, format!("{msg}\n\n{USAGE}"))
+    Failure(exit::USAGE, msg.to_owned())
 }
+
+/// Commands that change something and cannot say beforehand what.
+const WITHOUT_DRY_RUN: [[&str; 2]; 8] = [
+    ["cache", "purge"],
+    ["certificate", "prune"],
+    ["certificate", "renew"],
+    ["middleware", "delete"],
+    ["middleware", "save"],
+    ["node", "sync"],
+    ["site", "delete"],
+    ["site", "upload"],
+];
 
 async fn run(o: Opts) -> Result<u8, Failure> {
     let words: Vec<&str> = o.rest.iter().map(String::as_str).collect();
+    if o.dry_run && WITHOUT_DRY_RUN.iter().any(|c| words.starts_with(c)) {
+        return Err(usage(&format!(
+            "{} {} has no --dry-run: nothing was done",
+            words[0], words[1]
+        )));
+    }
     // `config validate` of a local file needs no server only when asked
     // to; otherwise the server's validator is the authority.
     let target = Target::resolve(
@@ -490,8 +668,10 @@ async fn run(o: Opts) -> Result<u8, Failure> {
         o.token_file.as_deref(),
         o.ca_file.clone(),
         &|k| std::env::var(k).ok(),
-    )?;
-    let c = Client::new(&target)?;
+    );
+    // A mistake in the command is the better answer than a missing token.
+    let c = target.and_then(|t| Client::new(&t));
+    let c = c.unwrap_or_else(|e| Client::unusable(&e));
     match words.as_slice() {
         ["status"] => status(&c, &o).await,
         ["config", "validate", file] => validate(&c, &o, Path::new(file)).await,
@@ -585,7 +765,8 @@ async fn run(o: Opts) -> Result<u8, Failure> {
                 return Err(usage("migrate: the source is nginx, traefik or caddy"));
             }
             let text = read_source(Path::new(file))?;
-            let req = json!({"source": source, "text": text, "tenant": o.tenant});
+            let mut req = json!({"source": source, "text": text, "tenant": o.tenant});
+            add_acme(&o, &mut req)?;
             let plan = c
                 .ok(Method::POST, "/api/v1/migrate/plan", Some(&req))
                 .await?;
@@ -596,15 +777,15 @@ async fn run(o: Opts) -> Result<u8, Failure> {
         }
         ["domain", "add", name] => {
             let req = domain_request(&o, name)?;
-            plan_and_apply(
-                &c,
-                &o,
-                "/api/v1/domains/plan",
-                &req,
-                format!("domain {}", sanitize(name)),
-            )
-            .await
+            let plan = planned(&c, "/api/v1/domains/plan", &req).await?;
+            let note = format!("domain {}", sanitize(name));
+            let code = apply_plan(&c, &o, plan.clone(), note).await?;
+            if !o.json && !o.dry_run {
+                until_it_opens(&c, &plan).await;
+            }
+            Ok(code)
         }
+        ["domain", "remove", name] => domain::remove(&c, &o, name).await,
         ["app", "setup", route, kind] => {
             let req = app_request(&o, route, kind)?;
             plan_and_apply(
@@ -659,7 +840,9 @@ async fn run(o: Opts) -> Result<u8, Failure> {
                 None,
             )
             .await?;
-            if !o.json {
+            if o.json {
+                println!("{}", json_line(&json!({"ok": true})));
+            } else {
                 println!("deleted middleware set {set}; routes keep their middlewares");
             }
             Ok(exit::OK)
@@ -688,7 +871,7 @@ async fn run(o: Opts) -> Result<u8, Failure> {
             Ok(exit::OK)
         }
         ["cache", "purge"] => purge(&c, &o).await,
-        _ => Err(usage("unknown management command")),
+        _ => Err(usage(&no_command(&words))),
     }
 }
 
@@ -718,14 +901,43 @@ async fn current(c: &Client) -> Result<(Option<i64>, Value), Failure> {
     Ok((r["version"].as_i64(), r["document"].clone()))
 }
 
-async fn server_validate(c: &Client, doc: &Value) -> Result<Option<String>, Failure> {
+/// The panel's answer to a document that is not valid.
+async fn faults(c: &Client, doc: &Value) -> Result<Option<Value>, Failure> {
     let r = c
         .ok(Method::POST, "/api/v1/config/validate", Some(doc))
         .await?;
-    if r["valid"].as_bool() == Some(true) {
-        return Ok(None);
+    Ok((r["valid"].as_bool() != Some(true)).then_some(r))
+}
+
+async fn server_validate(c: &Client, doc: &Value) -> Result<Option<String>, Failure> {
+    Ok(faults(c, doc).await?.as_ref().map(validation_text))
+}
+
+/// What is wrong with a document, or else what the panel warns about, each as
+/// `path: message`.
+async fn checked(c: &Client, doc: &Value) -> Result<(Option<String>, Vec<String>), Failure> {
+    let r = c
+        .ok(Method::POST, "/api/v1/config/validate", Some(doc))
+        .await?;
+    if r["valid"].as_bool() != Some(true) {
+        return Ok((Some(validation_text(&r)), Vec::new()));
     }
-    Ok(Some(validation_text(&r)))
+    let warnings = (r["warnings"].as_array().into_iter().flatten())
+        .filter_map(|w| {
+            let message = sanitize(w["message"].as_str()?);
+            Some(match w["path"].as_str().filter(|p| !p.is_empty()) {
+                Some(path) => format!("{}: {message}", sanitize(path)),
+                None => message,
+            })
+        })
+        .collect();
+    Ok((None, warnings))
+}
+
+fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("note: {w}");
+    }
 }
 
 /// A refusal as one line per broken rule (`path: message`), or the
@@ -767,36 +979,147 @@ async fn status(c: &Client, o: &Opts) -> Result<u8, Failure> {
         println!("{}", json_line(&s));
         return Ok(exit::OK);
     }
-    let mut out = String::new();
-    for k in [
-        "version",
+    println!("{}", status_lines(&s).join("\n"));
+    Ok(exit::OK)
+}
+
+/// What runs, a line each, then what is wrong.
+fn status_lines(s: &Value) -> Vec<String> {
+    fn all(v: &Value) -> impl Iterator<Item = &Value> {
+        v.as_array().into_iter().flatten()
+    }
+    fn named<'a>(items: impl Iterator<Item = String> + 'a) -> String {
+        const SHOWN: usize = 5;
+        let mut items: Vec<String> = items.collect();
+        let more = items.len().saturating_sub(SHOWN);
+        items.truncate(SHOWN);
+        if more > 0 {
+            items.push(format!("and {more} more"));
+        }
+        items.join(", ")
+    }
+    let time = |v: &Value| v.as_i64().map(utc);
+    let mut out = Vec::new();
+    let mut line = |what: &str, text: String| out.push(format!("{what:<16} {text}"));
+
+    let since = time(&s["applied_at_unix"]).map(|t| format!(" (applied {t})"));
+    line(
         "generation",
-        "uptime_seconds",
-        "routes",
-        "certificates",
-    ] {
-        if let Some(v) = s.get(k).filter(|v| !v.is_null()) {
-            let _ = writeln!(out, "{k:<16} {}", plain(v));
+        plain(&s["generation"]) + &since.unwrap_or_default(),
+    );
+    let listeners = all(&s["listeners"]);
+    let listeners = listeners.map(|l| format!("{} {}", plain(&l["name"]), plain(&l["address"])));
+    line("listeners", named(listeners));
+    line("routes", plain(&s["routes"]));
+    let issued = || all(&s["acme"]).filter(|c| !c["not_after_unix"].is_null());
+    let files = s["certificates"].as_u64().unwrap_or(0);
+    let mut certificates = (files + issued().count() as u64).to_string();
+    if issued().next().is_some() {
+        let until =
+            |c: &Value| format!("{} until {}", plain(&c["name"]), day(&c["not_after_unix"]));
+        let _ = write!(certificates, " ({})", named(issued().map(until)));
+    }
+    line("certificates", certificates);
+    let targets = || all(&s["upstreams"]).flat_map(|u| all(&u["targets"]).map(move |t| (u, t)));
+    let health = |t: &Value| match t["health"].as_str() {
+        Some(h) => h.to_owned(),
+        // (An older gateway.)
+        None if t["healthy"] == true => "healthy".into(),
+        None => "unhealthy".into(),
+    };
+    let states = ["healthy", "unchecked", "unhealthy", "failing"].map(|state| {
+        let n = targets().filter(|(_, t)| health(t) == state).count();
+        (n > 0).then(|| format!("{n} {state}"))
+    });
+    let states: Vec<String> = states.into_iter().flatten().collect();
+    line(
+        "targets",
+        if states.is_empty() {
+            "none".into()
+        } else {
+            states.join(", ")
+        },
+    );
+    line("connections", plain(&s["open_connections"]));
+
+    let mut problem = |text: String| out.push(format!("{:<16} {text}", "PROBLEM"));
+    for (u, t) in targets() {
+        let state = health(t);
+        if matches!(state.as_str(), "unhealthy" | "failing") {
+            let why = t["check_error"]
+                .as_str()
+                .map(|e| format!(": {}", sanitize(e)));
+            problem(format!(
+                "target {} of upstream {} is {state}{}",
+                plain(&t["address"]),
+                plain(&u["id"]),
+                why.unwrap_or_default()
+            ));
         }
     }
-    if let Some(e) = s.get("config_error").and_then(Value::as_str) {
-        let _ = writeln!(out, "config_error     {}", sanitize(e));
+    for c in all(&s["acme"]).filter(|c| c["state"] != "valid") {
+        let names = named(all(&c["hosts"]).map(plain));
+        let retry = time(&c["next_attempt_unix"]).map(|t| format!(" (tried again {t})"));
+        problem(match c["last_error"].as_str() {
+            Some(e) => format!(
+                "no new certificate for {names}: {}{}",
+                sanitize(e),
+                retry.unwrap_or_default()
+            ),
+            None => format!("the certificate for {names} is being asked for"),
+        });
     }
-    print!("{out}");
-    Ok(exit::OK)
+    for c in all(&s["certificate_problems"]) {
+        problem(format!(
+            "the changed files of certificate {} were refused, the one before is served: {}",
+            plain(&c["name"]),
+            plain(&c["error"])
+        ));
+    }
+    for f in all(&s["folder_problems"]) {
+        problem(format!(
+            "the folder {} of {} cannot be opened: {}",
+            plain(&f["root"]),
+            named(all(&f["routes"]).map(plain)),
+            plain(&f["error"])
+        ));
+    }
+    if let Some(first) = all(&s["last_rejected"]["errors"]).next() {
+        problem(format!(
+            "a change was refused{}: {} {}",
+            time(&s["last_rejected"]["at_unix"])
+                .map(|t| format!(" {t}"))
+                .unwrap_or_default(),
+            sanitize(first["path"].as_str().unwrap_or_default()),
+            plain(&first["message"])
+        ));
+    }
+    if let Some(n) = s["left_out_total"].as_u64().filter(|n| *n > 0) {
+        problem(format!(
+            "{n} part(s) of the configuration are not served, this build has no module for them (config remove-unavailable)"
+        ));
+    }
+    out
+}
+
+fn day(unix: &Value) -> String {
+    let text = unix.as_i64().map(utc).unwrap_or_default();
+    text.split(' ').next().unwrap_or_default().to_owned()
 }
 
 async fn validate(c: &Client, o: &Opts, file: &Path) -> Result<u8, Failure> {
     let doc = read_doc(file)?;
-    let err = server_validate(c, &doc).await?;
+    let (wrong, warnings) = checked(c, &doc).await?;
+    let err = wrong.or_else(|| refuse_words(&doc).err());
     if o.json {
         println!(
             "{}",
-            json_line(&json!({"valid": err.is_none(), "error": err}))
+            json_line(&json!({"valid": err.is_none(), "error": err, "warnings": warnings}))
         );
     } else if let Some(e) = &err {
         eprintln!("{}: invalid: {e}", file.display());
     } else {
+        print_warnings(&warnings);
         println!("{}: valid", file.display());
     }
     Ok(if err.is_some() {
@@ -808,38 +1131,79 @@ async fn validate(c: &Client, o: &Opts, file: &Path) -> Result<u8, Failure> {
 
 async fn diff_cmd(c: &Client, o: &Opts, file: &Path) -> Result<u8, Failure> {
     let want = read_doc(file)?;
+    // A broken rule does not matter here. What does not fit the schema does:
+    // it can be a secret in the wrong place, which nothing would hide.
+    let no_rule = |r: &Value| r["errors"].as_array().is_none_or(Vec::is_empty);
+    if let Some(r) = faults(c, &want).await?.filter(no_rule) {
+        return Err(Failure(
+            exit::INVALID,
+            format!("{}: invalid: {}", file.display(), validation_text(&r)),
+        ));
+    }
     let (version, have) = current(c).await?;
-    let changes = diff(&have, &want);
-    print_changes(o, version, &changes);
-    Ok(if changes.is_empty() {
+    let found = compare(&have, &want);
+    print_changes(o, version, &found);
+    Ok(if found.changes.is_empty() {
         exit::OK
     } else {
         exit::DRIFT
     })
 }
 
+/// `--agree-tos`, `--email` and `--staging` in a plan's request: automatic
+/// certificates, for an installation that does not have them yet.
+fn add_acme(o: &Opts, request: &mut Value) -> Result<(), Failure> {
+    if o.agree_tos {
+        request["acme"] = json!({"agree_to_terms": true, "staging": o.staging,
+                                 "email": o.email.as_deref().unwrap_or_default()});
+    } else if o.staging || o.email.is_some() {
+        return Err(usage(
+            "--email and --staging go with --agree-tos (Let's Encrypt's terms of service: https://letsencrypt.org/repository/)",
+        ));
+    }
+    Ok(())
+}
+
 /// The `POST /domains/plan` request of `domain add`.
 fn domain_request(o: &Opts, name: &str) -> Result<Value, Failure> {
-    let canonical = o.canonical.as_deref().unwrap_or("www");
-    if !matches!(canonical, "www" | "apex" | "none") {
-        return Err(usage("--canonical: www, apex or none"));
-    }
     if o.status_class.is_some() {
         return Err(usage("--status: 301, 302, 307 or 308"));
     }
-    let mut r = json!({"domain": name, "canonical": canonical, "https": !o.no_https,
+    let mut r = json!({"domain": name, "https": !o.no_https,
                        "redirect_status": o.status.unwrap_or(308)});
+    match o.canonical.as_deref() {
+        // The name as given, which the server works out.
+        None => {}
+        Some(c @ ("www" | "apex" | "none")) => r["canonical"] = json!(c),
+        Some(_) => return Err(usage("--canonical: www, apex or none")),
+    }
+    add_acme(o, &mut r)?;
     if let Some(t) = &o.tenant {
         r["tenant"] = json!(t);
     }
-    match (&o.upstream, &o.target) {
-        (Some(u), None) => r["upstream"] = json!(u),
-        (None, Some(t)) => r["target"] = json!(t),
-        _ => {
+    match (&o.upstream, &o.target, &o.redirect_to) {
+        (Some(u), None, None) => r["upstream"] = json!(u),
+        (None, Some(t), None) => r["target"] = json!(t),
+        (None, None, Some(url)) => r["redirect_to"] = json!(url),
+        (None, None, None) => {
             return Err(usage(
-                "domain add: give --upstream <id> or --target <host:port>",
+                "domain add: say where the domain leads: --target <host:port or folder>, --upstream <id> or --redirect-to <url>",
             ));
         }
+        _ => {
+            return Err(usage(
+                "domain add: a domain leads to one place: one of --target, --upstream and --redirect-to",
+            ));
+        }
+    }
+    if let Some(keep) = &o.keep {
+        if o.redirect_to.is_none() {
+            return Err(usage("--keep goes with --redirect-to"));
+        }
+        if !["path", "query", "none"].contains(&keep.as_str()) {
+            return Err(usage("--keep: path, query or none"));
+        }
+        r["keep"] = json!(keep);
     }
     Ok(r)
 }
@@ -853,6 +1217,18 @@ fn app_request(o: &Opts, route: &str, kind: &str) -> Result<Value, Failure> {
         return Err(usage(
             "app setup: the kind is wordpress, woocommerce, laravel, node, spa or static",
         ));
+    }
+    let php = matches!(kind, "wordpress" | "woocommerce" | "laravel");
+    if php && (o.root.is_none() || o.fpm.is_none()) {
+        return Err(usage(&format!(
+            "app setup {kind} needs the site's folder and PHP-FPM: --root /var/www/site \
+             --fpm unix:/run/php/php-fpm.sock (or --fpm host:9000)"
+        )));
+    }
+    if matches!(kind, "spa" | "static") && o.root.is_none() {
+        return Err(usage(&format!(
+            "app setup {kind} needs the site's folder: --root /var/www/site"
+        )));
     }
     let mut r = json!({"route": route, "app": kind});
     for (k, v) in [
@@ -868,8 +1244,6 @@ fn app_request(o: &Opts, route: &str, kind: &str) -> Result<Value, Failure> {
     Ok(r)
 }
 
-/// `domain add` and `app setup`: the server plans (validates, diffs);
-/// applied with the planned version as base unless `--dry-run`.
 /// Another proxy's configuration file, as text.
 fn read_source(file: &Path) -> Result<String, Failure> {
     let max = crate::migrate::MAX_TEXT as u64;
@@ -904,16 +1278,23 @@ fn print_report(r: &Value) {
         review.len(),
         defaults.len()
     );
+    let mut agree = false;
     for s in review {
+        let why = sanitize(s["reason"].as_str().unwrap_or_default());
+        agree |= why.contains(TERMS);
         println!(
-            "  not converted: {} — {} ({})",
+            "  not converted: {} — {why} ({})",
             sanitize(s["what"].as_str().unwrap_or_default()),
-            sanitize(s["reason"].as_str().unwrap_or_default()),
             sanitize(s["at"].as_str().unwrap_or_default())
         );
     }
+    if agree {
+        println!("  {AGREE}");
+    }
 }
 
+/// `domain add` and `app setup`: the server plans (validates, diffs);
+/// applied with the planned version as base unless `--dry-run`.
 async fn plan_and_apply(
     c: &Client,
     o: &Opts,
@@ -921,8 +1302,106 @@ async fn plan_and_apply(
     req: &Value,
     default_note: String,
 ) -> Result<u8, Failure> {
-    let plan = c.ok(Method::POST, path, Some(req)).await?;
+    let plan = planned(c, path, req).await?;
     apply_plan(c, o, plan, default_note).await
+}
+
+async fn planned(c: &Client, path: &str, req: &Value) -> Result<Value, Failure> {
+    let plan = c.ok(Method::POST, path, Some(req)).await;
+    plan.map_err(|e| naming_the_flag(e.into()))
+}
+
+/// Says when a new site is served: its certificate takes some seconds, and a
+/// browser that comes earlier shows an error. The change is applied whatever
+/// happens here; a script does not wait. `plan`: what the panel answered.
+async fn until_it_opens(c: &Client, plan: &Value) {
+    use crate::domains::{Readiness, in_the_way, readiness, served_line};
+    use std::io::IsTerminal;
+    let url = plan["url"].as_str().unwrap_or_default();
+    let names: Vec<String> = (plan["names"].as_array().into_iter().flatten())
+        .filter_map(|n| n.as_str().map(str::to_owned))
+        .collect();
+    let served = |now: &Readiness| {
+        let doubts = in_the_way(plan, now);
+        println!("{}", sanitize(&served_line(plan, now, &doubts)));
+        if !doubts.is_empty() {
+            println!("what may keep visitors away:");
+            for doubt in &doubts {
+                println!("  {}", sanitize(doubt));
+            }
+        }
+    };
+    if !url.starts_with("https:") {
+        served(&Readiness::Ready {
+            proven: false,
+            distrusted: Vec::new(),
+        });
+        return;
+    }
+    let mut left = if std::io::stdout().is_terminal() {
+        60
+    } else {
+        0
+    };
+    let mut said = false;
+    loop {
+        let certificates = c.ok(Method::GET, "/api/v1/certificates", None).await;
+        let now = u64::try_from(crate::store::now()).unwrap_or(0);
+        match certificates.map(|v| readiness(&names, &v, now, &plan["document"])) {
+            Ok(now @ Readiness::Ready { .. }) => {
+                served(&now);
+                return;
+            }
+            Ok(Readiness::Failing { names, why, file }) => {
+                let names = sanitize(&names.join(" and "));
+                if file {
+                    println!(
+                        "there is a problem with the certificate for {names}: {}",
+                        sanitize(&why)
+                    );
+                    println!(
+                        "it comes from a file, so the gateway does not get another one by \
+                         itself: renew or repair the file, or import another certificate"
+                    );
+                } else {
+                    println!("no certificate for {names} yet: {}", sanitize(&why));
+                    println!(
+                        "every name has to lead to this server, and port 80 has to be open to the \
+                         internet; the gateway tries again by itself"
+                    );
+                }
+                return;
+            }
+            Ok(Readiness::Waiting(_)) if left > 0 => {}
+            // Not now, or not for this token to read.
+            _ => {
+                println!(
+                    "{} opens once its certificate is there: \
+                     `ployrix-gateway status` says when",
+                    sanitize(url)
+                );
+                return;
+            }
+        }
+        if !said {
+            println!("waiting for the certificate (Ctrl-C stops the waiting, not the change)");
+            said = true;
+        }
+        left -= 1;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// What the panel says when an agreement is missing. It answers alike for
+/// its forms and for these commands, where it is given with an option.
+const TERMS: &str = "agree to Let's Encrypt's terms";
+const AGREE: &str = "--agree-tos agrees to them: https://letsencrypt.org/repository/";
+
+fn naming_the_flag(f: Failure) -> Failure {
+    if f.1.contains(TERMS) {
+        return Failure(f.0, format!("{}\n{AGREE}", f.1));
+    }
+    f
 }
 
 /// Prints a plan's notes and applies it with its version (unless a dry
@@ -954,18 +1433,35 @@ async fn apply_plan(
         for n in &notes {
             println!("{n}");
         }
+        for w in plan["warnings"].as_array().into_iter().flatten() {
+            eprintln!("note: {}", sanitize(w.as_str().unwrap_or_default()));
+        }
+    }
+    // Known before anything is sent: the plan is shown, and not applied.
+    if let Some(why) = plan["refused"].as_str() {
+        return Err(Failure(
+            exit::DENIED,
+            format!("this token may not apply it: {}", sanitize(why)),
+        ));
     }
     let changes = plan["changes"].as_array().map_or(0, Vec::len);
+    let answer = |mut v: Value| {
+        // What an import did not convert.
+        if let Some(report) = plan.get("report") {
+            v["report"] = report.clone();
+        }
+        println!("{}", json_line(&v));
+    };
     if o.dry_run {
-        dry_apply(c, &plan["document"], base).await?;
+        let open = dry_apply(c, &plan["document"], base).await?;
         if o.json {
-            println!(
-                "{}",
-                json!({"ok": true, "dry_run": true, "version": base, "notes": notes,
-                       "changes": plan["changes"]})
-            );
+            let mut v = json!({"ok": true, "dry_run": true, "version": base, "notes": notes,
+                               "warnings": plan["warnings"], "changes": plan["changes"]});
+            open.put_into(&mut v);
+            answer(v);
         } else {
             println!("dry run: {changes} change(s), nothing applied");
+            open.print();
         }
         return Ok(exit::OK);
     }
@@ -979,41 +1475,70 @@ async fn apply_plan(
         .await?;
     let unchanged = r["unchanged"] == true;
     if o.json {
-        println!(
-            "{}",
-            json!({"ok": true, "version": r["version"], "notes": notes,
-                   "changes": if unchanged { 0 } else { changes }, "unchanged": unchanged})
-        );
-    } else if unchanged {
-        println!(
-            "nothing to change: version {} already holds this",
-            plain(&r["version"])
-        );
+        answer(json!({"ok": true, "version": r["version"], "notes": notes,
+                   "warnings": plan["warnings"],
+                   "changes": if unchanged { 0 } else { changes }, "unchanged": unchanged}));
     } else {
-        println!(
-            "applied {changes} change(s) as version {}",
-            plain(&r["version"])
-        );
+        println!("{}", outcome(&r, changes));
     }
     Ok(exit::OK)
 }
 
-/// The apply's own checks for `doc` (authorization, validation, `base`
-/// still current) without recording or applying it: a dry run that passes
-/// is one the real run passes too.
-async fn dry_apply(c: &Client, doc: &Value, base: Option<i64>) -> Result<(), Failure> {
-    c.ok(
-        Method::PUT,
-        "/api/v1/config",
-        Some(&json!({"document": doc, "base": base, "dry_run": true})),
-    )
-    .await?;
-    Ok(())
+/// What came of a document that was applied, in words. The server may hold it
+/// already, whatever could be compared here.
+fn outcome(answer: &Value, changes: usize) -> String {
+    let version = plain(&answer["version"]);
+    if answer["unchanged"] == true {
+        format!("nothing to change: version {version} already holds this")
+    } else {
+        format!("applied {changes} change(s) as version {version}")
+    }
+}
+
+/// Refuses a document that has the word for a hidden secret where the secret
+/// itself belongs: a header would be sent with that word from then on.
+fn refuse_masked(found: &Compared) -> Result<(), Failure> {
+    let Some(at) = found.masked.first() else {
+        return Ok(());
+    };
+    let what = if found.unknown.contains(at) {
+        "would replace the value in use"
+    } else {
+        "would be taken for the value itself"
+    };
+    Err(Failure(
+        exit::INVALID,
+        format!(
+            "{}: \"{}\" {what}. A token that may only read exports it like that: write the value itself, or export again with a token that may change the configuration",
+            sanitize(at),
+            crate::guard::HIDDEN
+        ),
+    ))
+}
+
+/// Refuses a file that leaves out what leads to the panel, as one does that
+/// somebody wrote from scratch: it becomes the whole configuration, and the
+/// panel would be gone with it.
+fn refuse_without_panel(file: &Path, have: &Value, want: &Value) -> Result<(), Failure> {
+    let gone = crate::guard::panel_left_out(have, want);
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let file = file.display();
+    Err(Failure(
+        exit::INVALID,
+        format!(
+            "{file} leaves out what leads to the panel ({}), and it would become the whole configuration: nobody would reach the panel any more.\n\
+             `ployrix-gateway config export --output running.json` writes what runs now: make the change in that file and apply it. With --without-panel {file} is applied as it is",
+            sanitize(&gone.join(", "))
+        ),
+    ))
 }
 
 async fn apply(c: &Client, o: &Opts, file: &Path) -> Result<u8, Failure> {
     let want = read_doc(file)?;
-    if let Some(e) = server_validate(c, &want).await? {
+    let (wrong, warnings) = checked(c, &want).await?;
+    if let Some(e) = wrong {
         return Err(Failure(
             exit::INVALID,
             format!("{}: invalid: {e}", file.display()),
@@ -1021,33 +1546,30 @@ async fn apply(c: &Client, o: &Opts, file: &Path) -> Result<u8, Failure> {
     }
     let (running, have) = current(c).await?;
     let base = o.base.or(running);
-    if o.base.is_some() && o.base != running {
-        return Err(Failure(
-            exit::CONFLICT,
-            format!(
-                "the running configuration is version {}, not {}; diff again before applying",
-                running.map_or("none".into(), |v| v.to_string()),
-                o.base.unwrap_or_default()
-            ),
-        ));
+    still_runs(o, running)?;
+    let found = compare(&have, &want);
+    refuse_masked(&found)?;
+    if !o.without_panel {
+        refuse_without_panel(file, &have, &want)?;
     }
-    let changes = diff(&have, &want);
-    if o.dry_run && !changes.is_empty() {
-        dry_apply(c, &want, base).await?;
+    refuse_words(&want).map_err(|e| Failure(exit::INVALID, format!("{}: {e}", file.display())))?;
+    if o.dry_run {
+        let open = match found.is_same() {
+            true => Open::default(),
+            false => dry_run(c, &want, base).await?.with(warnings),
+        };
+        print_dry_run(o, running, &found, &open);
+        return Ok(exit::OK);
     }
-    if o.dry_run || changes.is_empty() {
-        print_changes(o, running, &changes);
+    if found.is_same() {
+        print_changes(o, running, &found);
         if !o.json {
-            println!(
-                "{}",
-                if changes.is_empty() {
-                    "nothing to apply"
-                } else {
-                    "dry run: nothing applied"
-                }
-            );
+            println!("nothing to apply");
         }
         return Ok(exit::OK);
+    }
+    if !o.json {
+        print_warnings(&warnings);
     }
     let note = o
         .note
@@ -1060,17 +1582,17 @@ async fn apply(c: &Client, o: &Opts, file: &Path) -> Result<u8, Failure> {
             Some(&json!({"document": want, "base": base, "note": note})),
         )
         .await?;
+    let unchanged = r["unchanged"] == true;
+    let changes = found.changes.len();
     if o.json {
         println!(
             "{}",
-            json!({"ok": true, "version": r["version"], "changes": changes.len()})
+            json_line(&json!({"ok": true, "version": r["version"],
+                              "changes": if unchanged { 0 } else { changes }, "unchanged": unchanged,
+                              "warnings": warnings}))
         );
     } else {
-        println!(
-            "applied {} change(s) as version {}",
-            changes.len(),
-            plain(&r["version"])
-        );
+        println!("{}", outcome(&r, changes));
     }
     Ok(exit::OK)
 }
@@ -1088,7 +1610,12 @@ async fn export(c: &Client, o: &Opts) -> Result<u8, Failure> {
         serde_json::to_string_pretty(&doc).map_err(|e| Failure(exit::ERROR, e.to_string()))?;
     text.push('\n');
     match &o.output {
-        Some(p) => write_new(p, text.as_bytes())?,
+        Some(p) => {
+            write_new(p, text.as_bytes())?;
+            if o.json {
+                println!("{}", json_line(&json!({"ok": true})));
+            }
+        }
         None => print!("{}", json_shown(&text)),
     }
     Ok(exit::OK)
@@ -1192,6 +1719,11 @@ async fn remove_unavailable(c: &Client, o: &Opts) -> Result<u8, Failure> {
         .await?;
     let parts: Vec<Value> = listed["removed"].as_array().cloned().unwrap_or_default();
     let apply = o.yes && !o.dry_run && !parts.is_empty();
+    // The list is for whoever may not remove them too; a dry run passes only
+    // where the removal would.
+    let refused = &listed["refused"];
+    let why = sanitize(refused["error"].as_str().unwrap_or(""));
+    let open = Open::of(&listed);
     if !o.json {
         if parts.is_empty() {
             println!(
@@ -1223,13 +1755,25 @@ async fn remove_unavailable(c: &Client, o: &Opts) -> Result<u8, Failure> {
         }
     }
     if !apply {
+        if o.dry_run && refused.is_object() {
+            let status = refused["status"].as_u64().and_then(|s| s.try_into().ok());
+            return Err(Failure::from(ClientError::Api {
+                status: status.unwrap_or(403),
+                message: why,
+            }));
+        }
         if o.json {
-            println!(
-                "{}",
-                json!({"ok": true, "applied": false, "version": listed["version"], "removed": parts, "routes_answering_503": listed["routes_answering_503"]})
-            );
+            let mut v = json!({"ok": true, "version": listed["version"], "removed": parts, "routes_answering_503": listed["routes_answering_503"]});
+            open.put_into(&mut v);
+            if refused.is_object() {
+                v["refused"] = json!(why);
+            }
+            println!("{}", json_line(&v));
         } else if o.dry_run {
+            open.print();
             println!("dry run: nothing removed");
+        } else if refused.is_object() {
+            println!("removing them would be refused: {why}");
         } else {
             println!(
                 "add --yes to remove them (the stored version stays in the history; `config rollback` to it on a build that has the module brings them back)"
@@ -1248,7 +1792,9 @@ async fn remove_unavailable(c: &Client, o: &Opts) -> Result<u8, Failure> {
     if o.json {
         println!(
             "{}",
-            json!({"ok": true, "applied": true, "version": r["version"], "removed": r["removed"], "routes_answering_503": r["routes_answering_503"]})
+            json_line(
+                &json!({"ok": true, "applied": true, "version": r["version"], "removed": r["removed"], "routes_answering_503": r["routes_answering_503"]})
+            )
         );
     } else {
         println!(
@@ -1266,8 +1812,24 @@ async fn remove_unavailable(c: &Client, o: &Opts) -> Result<u8, Failure> {
     Ok(exit::OK)
 }
 
+/// Refuses a change that is meant for another version (`--base`) than the one
+/// that runs.
+fn still_runs(o: &Opts, running: Option<i64>) -> Result<(), Failure> {
+    let Some(base) = o.base.filter(|base| Some(*base) != running) else {
+        return Ok(());
+    };
+    let running = running.map_or("none".into(), |v| v.to_string());
+    Err(Failure(
+        exit::CONFLICT,
+        format!(
+            "the running configuration is version {running}, not {base}; diff again before applying"
+        ),
+    ))
+}
+
 async fn rollback(c: &Client, o: &Opts, version: i64) -> Result<u8, Failure> {
     let (running, have) = current(c).await?;
+    still_runs(o, running)?;
     let target = c
         .ok(
             Method::GET,
@@ -1283,12 +1845,33 @@ async fn rollback(c: &Client, o: &Opts, version: i64) -> Result<u8, Failure> {
             other => other,
         })
         .unwrap_or(Value::Null);
-    let changes = diff(&have, &want);
-    if o.dry_run || !o.yes {
-        print_changes(o, running, &changes);
-        if !o.dry_run && !o.json {
-            println!("add --yes to roll back to version {version}");
+    let found = compare_versions(&have, &want);
+    if o.dry_run {
+        let mut open = Open::default();
+        if !found.is_same() {
+            open = dry_run(c, &want, running).await?;
+            if open.has(PERMISSIONS) {
+                // The panel validates only what it may be asked to apply.
+                if let Some(e) = validate_as_shown(c, &want).await? {
+                    return Err(Failure(exit::INVALID, format!("version {version}: {e}")));
+                }
+            } else if !found.unknown.is_empty() {
+                // It was asked about the paths in use, not the version's.
+                open.checks.push(SECRET_PATHS.into());
+            }
         }
+        print_dry_run(o, running, &found, &open);
+        return Ok(exit::OK);
+    }
+    if !o.yes {
+        if o.json {
+            let mut v = changes_json(running, &found);
+            Open::all().put_into(&mut v);
+            println!("{}", json_line(&v));
+            return Ok(exit::OK);
+        }
+        print_changes(o, running, &found);
+        println!("add --yes to roll back to version {version}");
         return Ok(exit::OK);
     }
     let r = c
@@ -1330,21 +1913,24 @@ async fn routes(c: &Client, o: &Opts) -> Result<u8, Failure> {
                     .join(",")
             })
             .unwrap_or_default();
-        let path = r["path_prefix"]
-            .as_str()
-            .or_else(|| r["path"].as_str())
-            .unwrap_or("/");
-        // `action` is tagged by `type` (proxy, redirect, static, php, …).
-        let kind = r["action"]["type"].as_str().unwrap_or("");
-        let action = match r["action"]["upstream"].as_str() {
-            Some(u) => format!("{kind} → {u}"),
-            None => kind.to_owned(),
+        // `action` is tagged by `type` (forward, redirect, static, php, …).
+        let (action, away) = (&r["action"], crate::topology::away(r));
+        let kind = action["type"].as_str().unwrap_or("");
+        let action = match (away, action["upstream"].as_str(), action["to"].as_str()) {
+            // It answers every request before the action runs.
+            (Some((to, status)), ..) => format!("redirect {status} → {to}"),
+            (None, Some(u), _) => format!("{kind} → {u}"),
+            (None, None, Some(to)) => {
+                let status = action["status"].as_u64().unwrap_or(302);
+                format!("{kind} {status} → {to}")
+            }
+            (None, None, None) => kind.to_owned(),
         };
         println!(
             "{:<24} {:<36} {:<16} {}",
             sanitize(r["id"].as_str().unwrap_or("")),
             sanitize(&hosts),
-            sanitize(path),
+            crate::topology::shown_path(r),
             sanitize(&action)
         );
     }
@@ -1576,6 +2162,10 @@ async fn explain(c: &Client, o: &Opts, host: &str, path: &str) -> Result<u8, Fai
         let name = sanitize(l["listener"].as_str().unwrap_or(""));
         if l["protocol"] == "tcp" {
             println!("  {name}: TCP listener (routes by TLS server name)");
+            continue;
+        }
+        if l["protocol"] == "udp" {
+            println!("  {name}: UDP listener (one route for every datagram)");
             continue;
         }
         if l["acme_challenge"] == true {
@@ -1863,7 +2453,7 @@ async fn site_list(c: &Client, o: &Opts) -> Result<u8, Failure> {
     if answer["enabled"] == false {
         return Err(Failure(
             exit::ERROR,
-            "site uploads are off: the panel was started without --sites-dir".into(),
+            "site uploads are off; on the server: sudo ployrix-gateway-installer site-uploads --on (or start the panel with --sites-dir <folder>)".into(),
         ));
     }
     let mut out = Vec::new();
@@ -1986,42 +2576,55 @@ async fn site_serve(
         .to_owned();
     let (running, have) = current(c).await?;
     let mut want = have.clone();
-    let Some(r) = want["routes"]
-        .as_array_mut()
-        .and_then(|l| l.iter_mut().find(|r| r["id"] == route))
-    else {
+    let there = |doc: &Value| -> Option<Value> {
+        let mut routes = doc["routes"].as_array()?.iter();
+        routes.find(|r| r["id"] == route).cloned()
+    };
+    if there(&want).is_none() {
         return Err(Failure(
             exit::ERROR,
             format!("no route {}", sanitize(route)),
         ));
-    };
-    if !r["action"].is_object() {
-        r["action"] = json!({});
     }
-    r["action"]["type"] = json!("static");
-    r["action"]["root"] = json!(root);
-    if let Some(e) = server_validate(c, &want).await? {
+    let along = crate::sites::serve_release(&mut want, route, &root)
+        .map_err(|e| Failure(exit::INVALID, e))?;
+    let away = there(&want)
+        .as_ref()
+        .and_then(crate::topology::away)
+        .map(|(to, _)| sanitize(to));
+    let said_more = || {
+        for line in along.said(&want, route) {
+            println!("{line}");
+        }
+    };
+    let (wrong, warnings) = checked(c, &want).await?;
+    // (A dry run says them with what it found.)
+    if !o.json && !o.dry_run {
+        print_warnings(&warnings);
+    }
+    if let Some(e) = wrong {
         return Err(Failure(
             exit::INVALID,
             format!("route {}: {e}", sanitize(route)),
         ));
     }
-    let changes = diff(&have, &want);
-    if o.dry_run && !changes.is_empty() {
-        dry_apply(c, &want, running).await?;
-    }
-    if o.dry_run || changes.is_empty() {
-        print_changes(o, running, &changes);
-        if !o.json {
-            println!(
-                "{}",
-                if changes.is_empty() {
-                    "already served"
-                } else {
-                    "dry run: nothing applied"
-                }
-            );
+    let found = compare(&have, &want);
+    if found.changes.is_empty() {
+        if o.json {
+            print_dry_run(o, running, &found, &Open::default());
+        } else {
+            print_changes(o, running, &found);
+            println!("already served");
+            said_more();
         }
+        return Ok(exit::OK);
+    }
+    if o.dry_run {
+        let open = dry_apply(c, &want, running).await?.with(warnings);
+        if !o.json {
+            said_more();
+        }
+        print_dry_run(o, running, &found, &open);
         return Ok(exit::OK);
     }
     let note = o.note.clone().unwrap_or_else(|| {
@@ -2040,10 +2643,12 @@ async fn site_serve(
         )
         .await?;
     if o.json {
-        println!(
-            "{}",
-            json!({"ok": true, "version": r["version"], "root": root})
-        );
+        let mut v = json!({"ok": true, "version": r["version"], "root": root,
+                           "taken_off": along.taken_off, "also": along.routes, "warnings": warnings});
+        if let Some(to) = &away {
+            v["redirects_to"] = json!(to);
+        }
+        println!("{}", json_line(&v));
     } else {
         println!(
             "route {} serves {} {} (version {})",
@@ -2052,6 +2657,7 @@ async fn site_serve(
             sanitize(release),
             plain(&r["version"])
         );
+        said_more();
     }
     Ok(exit::OK)
 }
@@ -2106,7 +2712,12 @@ async fn purge(c: &Client, o: &Opts) -> Result<u8, Failure> {
     if kinds != 1 {
         return Err(usage(
             "cache purge: give exactly one of --all, --url <u> or --tag <t> \
-             (after `cache purge`, --url names a page: put the panel's --url before `cache`)",
+             (after `purge`, --url names a page: put the panel's --url before `purge`, or set PLOYRIX_GATEWAY_URL)",
+        ));
+    }
+    if !o.urls.is_empty() && o.host.is_none() {
+        return Err(usage(
+            "cache purge: --url is a page of one site: add --host <name>",
         ));
     }
     if o.all && !o.yes {
@@ -2135,7 +2746,7 @@ async fn purge(c: &Client, o: &Opts) -> Result<u8, Failure> {
 
 /// A Unix time as `YYYY-MM-DD HH:MM` (UTC); the raw value when it is not
 /// a plausible time.
-fn utc(t: i64) -> String {
+pub(crate) fn utc(t: i64) -> String {
     if !(0..=253_402_300_799).contains(&t) {
         return t.to_string();
     }
@@ -2570,8 +3181,10 @@ async fn container_labels(c: &Client, o: &Opts, hosts: &[&str]) -> Result<u8, Fa
         return Ok(exit::OK);
     }
     match format.as_deref() {
-        Some("compose") => println!("{}", sanitize(v["compose"].as_str().unwrap_or(""))),
-        Some("docker-run") => println!("{}", sanitize(v["docker_run"].as_str().unwrap_or(""))),
+        Some("compose") => println!("{}", sanitize_lines(v["compose"].as_str().unwrap_or(""))),
+        Some("docker-run") => {
+            println!("{}", sanitize_lines(v["docker_run"].as_str().unwrap_or("")));
+        }
         _ => {
             for (k, x) in v["labels"].as_object().into_iter().flatten() {
                 println!("{}={}", sanitize(k), plain(x));
@@ -2601,18 +3214,159 @@ pub struct Change {
     pub new: Option<Value>,
 }
 
+/// What [`compare`] found.
+#[derive(Debug, Default, PartialEq)]
+pub struct Compared {
+    pub changes: Vec<Change>,
+    /// Secrets that a document has only as readers see them: whether they
+    /// are the same is not known.
+    pub unknown: Vec<String>,
+    /// Those that `new` hides and `old` does not, or does not have at all:
+    /// applied, the word that stands for a secret would become the secret.
+    pub masked: Vec<String>,
+    /// Both are versions of the history.
+    versions: bool,
+}
+
+impl Compared {
+    /// Whether nothing is to be done to get from one to the other.
+    pub fn is_same(&self) -> bool {
+        self.changes.is_empty() && self.unknown.is_empty()
+    }
+}
+
 /// Structural difference from `old` to `new`. Arrays of objects that all
 /// carry a string `id` are matched by id (so reordering routes is one
-/// change, not many); other arrays by position. Values are redacted the
-/// same way the panel redacts them for readers.
+/// change, not many); other arrays by position. The values are compared as
+/// they are and shown as the panel shows them to readers: a secret that was
+/// replaced is a change whose two sides look the same.
 pub fn diff(old: &Value, new: &Value) -> Vec<Change> {
-    let mut old = old.clone();
-    let mut new = new.clone();
-    crate::guard::redact(&mut old);
-    crate::guard::redact(&mut new);
-    let mut out = Vec::new();
-    walk("", &old, &new, &mut out);
+    compare(old, new).changes
+}
+
+/// [`diff`], and what could not be compared.
+pub fn compare(old: &Value, new: &Value) -> Compared {
+    between(old, new, Compared::default())
+}
+
+/// [`compare`] for two versions of the history. Who is no owner reads one
+/// word for the path of any secret file: in a file that is applied it keeps
+/// the path in use, but in two versions it may stand for two paths.
+fn compare_versions(old: &Value, new: &Value) -> Compared {
+    let out = Compared {
+        versions: true,
+        ..Compared::default()
+    };
+    between(old, new, out)
+}
+
+fn between(old: &Value, new: &Value, mut out: Compared) -> Compared {
+    let shown = |mut d: Value| {
+        crate::guard::redact(&mut d);
+        hide_in_addresses(&mut d);
+        d
+    };
+    let (old_shown, new_shown) = (shown(old.clone()), shown(new.clone()));
+    let (old_other, new_other) = (shown(other_texts(old)), shown(other_texts(new)));
+    let old = Part {
+        real: old,
+        shown: &old_shown,
+        other: &old_other,
+    };
+    let new = Part {
+        real: new,
+        shown: &new_shown,
+        other: &new_other,
+    };
+    walk("", old, new, &mut out);
     out
+}
+
+/// The document with another text for each: where a secret is hidden, both
+/// are shown as the same. (An address of a list is shown without its query.)
+fn other_texts(v: &Value) -> Value {
+    match v {
+        Value::String(s) => match s.strip_suffix('…') {
+            Some(s) => json!(format!("{s}x")),
+            None => json!("x"),
+        },
+        Value::Array(a) => a.iter().map(other_texts).collect(),
+        Value::Object(o) => (o.iter())
+            .map(|(k, v)| (k.clone(), other_texts(v)))
+            .collect(),
+        v => v.clone(),
+    }
+}
+
+/// No document with a password in an address is valid, but the differences of
+/// one are shown before anything looks at that.
+fn hide_in_addresses(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            if let std::borrow::Cow::Owned(hidden) = ployrix_gateway_config::hide_passwords(s) {
+                *s = hidden;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(hide_in_addresses),
+        Value::Object(o) => o.values_mut().for_each(hide_in_addresses),
+        _ => {}
+    }
+}
+
+/// A value of a document, what of it may be shown, and what would be if its
+/// texts were others.
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    real: &'a Value,
+    shown: &'a Value,
+    other: &'a Value,
+}
+
+impl<'a> Part<'a> {
+    fn get(self, at: impl serde_json::value::Index + Copy) -> Option<Self> {
+        Some(Self {
+            real: self.real.get(at)?,
+            shown: self.shown.get(at)?,
+            other: self.other.get(at)?,
+        })
+    }
+
+    /// Whether this is what readers get in place of a secret. The same text
+    /// elsewhere is a text like any other, and so is the word for the path
+    /// of a secret file: written back, the server takes it for that path.
+    fn is_hidden(self) -> bool {
+        self.shown.is_string() && self.real == self.shown && self.other == self.shown
+    }
+
+    /// Adds the places below `path` where this has such a word.
+    fn find_hidden(self, path: &str, out: &mut Vec<String>) {
+        if self.is_hidden() {
+            out.push(path.to_owned());
+        }
+        let mut below = |path: String, part: Option<Self>| {
+            if let Some(part) = part {
+                part.find_hidden(&path, out);
+            }
+        };
+        match self.shown {
+            Value::Object(o) => {
+                for k in o.keys() {
+                    below(format!("{path}/{}", escape(k)), self.get(k.as_str()));
+                }
+            }
+            Value::Array(a) => {
+                let ids = ids(a);
+                for i in 0..a.len() {
+                    let path = match &ids {
+                        Some(ids) => format!("{path}[id={}]", escape(ids[i])),
+                        None => format!("{path}/{i}"),
+                    };
+                    below(path, self.get(i));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn ids(a: &[Value]) -> Option<Vec<&str>> {
@@ -2631,32 +3385,36 @@ fn escape(k: &str) -> String {
     k.replace('~', "~0").replace('/', "~1")
 }
 
-fn walk(path: &str, old: &Value, new: &Value, out: &mut Vec<Change>) {
-    if old == new {
-        return;
-    }
-    match (old, new) {
+fn walk(path: &str, old: Part<'_>, new: Part<'_>, out: &mut Compared) {
+    let added = |path: String, part: Part<'_>, out: &mut Compared| {
+        part.find_hidden(&path, &mut out.masked);
+        out.changes.push(Change {
+            path,
+            op: "added",
+            old: None,
+            new: Some(part.shown.clone()),
+        });
+    };
+    let removed = |path: String, part: Part<'_>| Change {
+        path,
+        op: "removed",
+        old: Some(part.shown.clone()),
+        new: None,
+    };
+    // (What is shown has the shape of what is there, down to the secrets.)
+    match (old.shown, new.shown) {
         (Value::Object(a), Value::Object(b)) => {
-            for (k, va) in a {
+            for k in a.keys() {
                 let p = format!("{path}/{}", escape(k));
-                match b.get(k) {
-                    Some(vb) => walk(&p, va, vb, out),
-                    None => out.push(Change {
-                        path: p,
-                        op: "removed",
-                        old: Some(va.clone()),
-                        new: None,
-                    }),
+                match (old.get(k.as_str()), new.get(k.as_str())) {
+                    (Some(x), Some(y)) => walk(&p, x, y, out),
+                    (Some(x), None) => out.changes.push(removed(p, x)),
+                    (None, _) => {}
                 }
             }
-            for (k, vb) in b {
-                if !a.contains_key(k) {
-                    out.push(Change {
-                        path: format!("{path}/{}", escape(k)),
-                        op: "added",
-                        old: None,
-                        new: Some(vb.clone()),
-                    });
+            for k in b.keys().filter(|k| !a.contains_key(*k)) {
+                if let Some(y) = new.get(k.as_str()) {
+                    added(format!("{path}/{}", escape(k)), y, out);
                 }
             }
         }
@@ -2664,30 +3422,24 @@ fn walk(path: &str, old: &Value, new: &Value, out: &mut Vec<Change>) {
             (Some(ia), Some(ib)) => {
                 for (i, id) in ia.iter().enumerate() {
                     let p = format!("{path}[id={}]", escape(id));
-                    match ib.iter().position(|x| x == id) {
-                        Some(j) => walk(&p, &a[i], &b[j], out),
-                        None => out.push(Change {
-                            path: p,
-                            op: "removed",
-                            old: Some(a[i].clone()),
-                            new: None,
-                        }),
+                    let there = ib.iter().position(|x| x == id);
+                    match (old.get(i), there.and_then(|j| new.get(j))) {
+                        (Some(x), Some(y)) => walk(&p, x, y, out),
+                        (Some(x), None) => out.changes.push(removed(p, x)),
+                        (None, _) => {}
                     }
                 }
                 for (j, id) in ib.iter().enumerate() {
-                    if !ia.contains(id) {
-                        out.push(Change {
-                            path: format!("{path}[id={}]", escape(id)),
-                            op: "added",
-                            old: None,
-                            new: Some(b[j].clone()),
-                        });
+                    if !ia.contains(id)
+                        && let Some(y) = new.get(j)
+                    {
+                        added(format!("{path}[id={}]", escape(id)), y, out);
                     }
                 }
                 let order_a: Vec<&&str> = ia.iter().filter(|x| ib.contains(x)).collect();
                 let order_b: Vec<&&str> = ib.iter().filter(|x| ia.contains(x)).collect();
                 if order_a != order_b {
-                    out.push(Change {
+                    out.changes.push(Change {
                         path: format!("{path}[order]"),
                         op: "changed",
                         old: Some(json!(order_a)),
@@ -2698,50 +3450,98 @@ fn walk(path: &str, old: &Value, new: &Value, out: &mut Vec<Change>) {
             _ => {
                 for i in 0..a.len().max(b.len()) {
                     let p = format!("{path}/{i}");
-                    match (a.get(i), b.get(i)) {
+                    match (old.get(i), new.get(i)) {
                         (Some(x), Some(y)) => walk(&p, x, y, out),
-                        (Some(x), None) => out.push(Change {
-                            path: p,
-                            op: "removed",
-                            old: Some(x.clone()),
-                            new: None,
-                        }),
-                        (None, Some(y)) => out.push(Change {
-                            path: p,
-                            op: "added",
-                            old: None,
-                            new: Some(y.clone()),
-                        }),
+                        (Some(x), None) => out.changes.push(removed(p, x)),
+                        (None, Some(y)) => added(p, y, out),
                         (None, None) => {}
                     }
                 }
             }
         },
-        _ => out.push(Change {
-            path: if path.is_empty() {
-                "/".into()
-            } else {
-                path.into()
-            },
-            op: "changed",
-            old: Some(old.clone()),
-            new: Some(new.clone()),
-        }),
+        _ => {
+            let below = path;
+            // What a reader who is no owner gets for the path of a secret file:
+            // written back, the server takes it for the path that is stored.
+            let key = below.rsplit('/').next().unwrap_or_default();
+            let stands_for = |word: Part<'_>, kept: Part<'_>| {
+                let kept = kept.real.as_str().filter(|_| word.real != kept.real);
+                let as_read = kept.and_then(|kept| crate::guard::hidden(key, kept));
+                as_read.is_some_and(|as_read| *word.real == as_read)
+            };
+            let same = old.real.as_str().filter(|_| old.real == new.real);
+            let may_be_two = |word| crate::guard::hidden(key, word).as_deref() == Some(word);
+            let path = if path.is_empty() { "/" } else { path };
+            if stands_for(old, new) || out.versions && same.is_some_and(may_be_two) {
+                out.unknown.push(path.into());
+            } else if old.shown == new.shown && (old.is_hidden() || new.is_hidden()) {
+                if !old.is_hidden() {
+                    out.masked.push(path.into());
+                }
+                out.unknown.push(path.into());
+            } else if old.real != new.real && !stands_for(new, old) {
+                new.find_hidden(below, &mut out.masked);
+                out.changes.push(Change {
+                    path: path.into(),
+                    op: "changed",
+                    old: Some(old.shown.clone()),
+                    new: Some(new.shown.clone()),
+                });
+            }
+        }
     }
 }
 
-fn print_changes(o: &Opts, version: Option<i64>, changes: &[Change]) {
+/// The differences as they are answered with `--json`.
+fn changes_json(version: Option<i64>, found: &Compared) -> Value {
+    let changes = &found.changes;
+    let mut v =
+        json!({"running_version": version, "changes": changes, "drift": !changes.is_empty()});
+    if !found.unknown.is_empty() {
+        v["not_compared"] = json!(found.unknown);
+    }
+    v
+}
+
+/// The differences a dry run found, and what it leaves open.
+fn print_dry_run(o: &Opts, version: Option<i64>, found: &Compared, open: &Open) {
     if o.json {
-        println!(
-            "{}",
-            json_line(
-                &json!({"running_version": version, "changes": changes, "drift": !changes.is_empty()})
-            )
-        );
+        let mut v = changes_json(version, found);
+        open.put_into(&mut v);
+        println!("{}", json_line(&v));
         return;
     }
+    print_changes(o, version, found);
+    if found.is_same() {
+        println!("nothing to apply");
+        return;
+    }
+    println!("dry run: nothing applied");
+    open.print();
+}
+
+fn print_changes(o: &Opts, version: Option<i64>, found: &Compared) {
+    let changes = &found.changes;
+    if o.json {
+        println!("{}", json_line(&changes_json(version, found)));
+        return;
+    }
+    for at in &found.unknown {
+        println!(
+            "? {}: not compared, one side has {} in place of the value",
+            sanitize(at),
+            crate::guard::HIDDEN
+        );
+    }
     if changes.is_empty() {
-        println!("no differences");
+        println!(
+            "{}",
+            if found.unknown.is_empty() {
+                "no differences"
+            } else {
+                "no other differences"
+            }
+        );
         return;
     }
     for c in changes {
@@ -2757,10 +3557,12 @@ fn print_changes(o: &Opts, version: Option<i64>, changes: &[Change]) {
                 })
                 .unwrap_or_default()
         };
+        let at = sanitize(&c.path);
         match c.op {
-            "added" => println!("+ {} = {}", c.path, short(&c.new)),
-            "removed" => println!("- {} (was {})", c.path, short(&c.old)),
-            _ => println!("~ {}: {} → {}", c.path, short(&c.old), short(&c.new)),
+            "added" => println!("+ {at} = {}", short(&c.new)),
+            "removed" => println!("- {at} (was {})", short(&c.old)),
+            _ if c.old == c.new => println!("~ {at}: another value (a secret, not shown)"),
+            _ => println!("~ {at}: {} → {}", short(&c.old), short(&c.new)),
         }
     }
     println!("{} difference(s)", changes.len());
@@ -2769,6 +3571,153 @@ fn print_changes(o: &Opts, version: Option<i64>, changes: &[Change]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_names_what_runs_and_what_is_wrong() {
+        let mut s = json!({
+            "generation": 2, "applied_at_unix": 1_798_161_853, "routes": 3, "certificates": 1,
+            "open_connections": 4, "last_rejected": null,
+            "listeners": [{"name": "web", "address": "0.0.0.0:80"},
+                          {"name": "websecure", "address": "0.0.0.0:443"}],
+            "acme": [{"name": "shop", "hosts": ["shop.example"], "state": "valid",
+                      "not_after_unix": 1_805_937_853}],
+            "upstreams": [{"id": "app", "targets": [
+                {"address": "10.0.0.1:80", "healthy": true, "health": "healthy"},
+                {"address": "10.0.0.2:80", "healthy": true, "health": "unchecked"}]}],
+        });
+        let lines = status_lines(&s).join("\n");
+        for line in [
+            "generation       2 (applied 2026-12-25",
+            "listeners        web 0.0.0.0:80, websecure 0.0.0.0:443",
+            // From files and from Let's Encrypt.
+            "certificates     2 (shop until 2027-03-25)",
+            "targets          1 healthy, 1 unchecked",
+            "connections      4",
+        ] {
+            assert!(lines.contains(line), "{line}: {lines}");
+        }
+        assert!(!lines.contains("PROBLEM"), "{lines}");
+
+        s["upstreams"][0]["targets"][0] = json!({"address": "10.0.0.1:80", "healthy": false,
+            "health": "unhealthy", "check_error": "connection\u{1b}[31m refused"});
+        s["acme"] = json!([{"name": "a", "hosts": ["a.example"], "state": "failing",
+                            "last_error": "no DNS", "next_attempt_unix": 1_798_161_853},
+                           {"name": "b", "hosts": ["b.example"], "state": "pending"}]);
+        s["certificate_problems"] = json!([{"name": "own", "error": "no key", "at_unix": 1}]);
+        s["folder_problems"] = json!([{"root": "/srv/www", "routes": ["domain-a", "blog"],
+                                       "error": "No such file or directory (os error 2)"}]);
+        s["last_rejected"] = json!({"at_unix": 1_798_161_853, "revision": null, "errors": [
+            {"path": "routes[0]", "message": "no host"}]});
+        s["left_out_total"] = json!(2);
+        let lines = status_lines(&s);
+        let problems: Vec<_> = lines.iter().filter(|l| l.starts_with("PROBLEM")).collect();
+        assert_eq!(problems.len(), 7, "{lines:#?}");
+        for (at, says) in [
+            (
+                0,
+                "target 10.0.0.1:80 of upstream app is unhealthy: connection",
+            ),
+            (
+                1,
+                "no new certificate for a.example: no DNS (tried again 2026-12-25",
+            ),
+            (2, "the certificate for b.example is being asked for"),
+            (3, "certificate own were refused"),
+            (
+                4,
+                "folder /srv/www of domain-a, blog cannot be opened: No such file",
+            ),
+            (5, "routes[0] no host"),
+            (6, "2 part(s)"),
+        ] {
+            assert!(problems[at].contains(says), "{says}: {}", problems[at]);
+        }
+        assert!(lines.iter().all(|l| !l.contains('\u{1b}')));
+        // An answer without any of it is no reason to fail.
+        assert!(!status_lines(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn help_is_about_the_command_that_was_given() {
+        let add = help(&["domain", "add", "shop.example"]);
+        assert!(add.contains("\n  domain add <name>"), "{add}");
+        assert!(
+            add.contains("--agree-tos accepts"),
+            "all of its lines: {add}"
+        );
+        assert!(add.contains("--token-file"), "the options: {add}");
+        assert!(!add.contains("route list"), "nothing else: {add}");
+        assert!(add.lines().count() < 45, "{}", add.lines().count());
+        // One that is not there shows its neighbours.
+        for given in [
+            &["certificate"][..],
+            &["certificate", "lst"],
+            &["certificate", "--help"],
+        ] {
+            let all = help(given);
+            for one in ["list", "import <name>", "renew <name>", "prune"] {
+                assert!(all.contains(&format!("\n  certificate {one}")), "{all}");
+            }
+            assert!(!all.contains("site upload"), "{all}");
+        }
+        assert_eq!(help(&["sttus"]), USAGE);
+        assert_eq!(help(&[]), USAGE);
+        // Every command has its part, those of the other programs too.
+        // (`upgrade` is another word for `update`.)
+        let named = |c: &&str| !matches!(*c, "commands" | "upgrade");
+        for c in ployrix_gateway::subcommand::commands().filter(named) {
+            assert_ne!(help(&[c]), USAGE, "{c}");
+        }
+        let node = help(&["node", "invite", "edge-1"]);
+        assert!(node.contains("invite <name>"), "{node}");
+    }
+
+    #[test]
+    fn an_error_shows_how_the_command_goes_and_no_more() {
+        let add = how_it_goes(&["domain", "add", "shop.example"]);
+        assert!(add.starts_with("  domain add <name> (--target"), "{add}");
+        assert!(add.contains("--help"), "{add}");
+        assert!(!add.contains("--token-file"), "{add}");
+        assert!(add.lines().count() < 20, "{}", add.lines().count());
+        // Not all of them for one that is not there.
+        for (words, said) in [
+            (
+                &["domain", "add"] as &[&str],
+                "`domain add` lacks something",
+            ),
+            (
+                &["config", "apply", "a", "b"],
+                "`config apply` lacks something",
+            ),
+            (&["domain", "ad", "x"], "there is no `domain ad`"),
+            (&["domain"], "`domain` alone does nothing"),
+            (&["sttus"], "there is no such command"),
+            (&["sttus", "x"], "there is no such command"),
+            (&[], "there is no such command"),
+            (
+                &["domain", "https://me:pw@shop.example"],
+                "there is no `domain https://***@shop.example`",
+            ),
+        ] {
+            assert!(no_command(words).starts_with(said), "{words:?}");
+        }
+        assert_eq!(how_it_goes(&["sttus"]).lines().count(), 1);
+        assert!(how_it_goes(&["sttus"]).contains("ployrix-gateway commands"));
+    }
+
+    #[test]
+    fn a_missing_agreement_names_its_option() {
+        let why = "agree to Let's Encrypt's terms of service to get one";
+        let f = naming_the_flag(Failure(exit::INVALID, why.into()));
+        assert_eq!(f.0, exit::INVALID);
+        assert!(
+            f.1.starts_with(why) && f.1.contains("--agree-tos"),
+            "{}",
+            f.1
+        );
+        let other = naming_the_flag(Failure(exit::ERROR, "no route".into()));
+        assert_eq!(other.1, "no route");
+    }
 
     #[test]
     fn explain_takes_method_and_headers() {
@@ -2813,6 +3762,22 @@ mod tests {
             json!({"route": "site", "app": "node", "upstream": "api"})
         );
         assert!(app_request(&o, "site", "rails").is_err());
+        // What is missing is named by its option.
+        let bare = args(&["--fpm-root", "/app"]).unwrap();
+        for (kind, needs) in [
+            ("wordpress", &["--root", "--fpm unix:/"][..]),
+            ("laravel", &["--root", "--fpm unix:/"]),
+            ("spa", &["--root"]),
+            ("static", &["--root"]),
+        ] {
+            let Err(e) = app_request(&bare, "site", kind) else {
+                panic!("{kind} without its folder");
+            };
+            assert_eq!(e.0, exit::USAGE);
+            for n in needs {
+                assert!(e.1.contains(n), "{kind}: {}", e.1);
+            }
+        }
     }
 
     #[test]
@@ -2821,9 +3786,28 @@ mod tests {
         let o = args(&["domain", "add", "example.com", "--upstream", "app"]).unwrap();
         assert_eq!(
             domain_request(&o, "example.com").unwrap(),
-            json!({"domain": "example.com", "canonical": "www", "https": true,
-                   "redirect_status": 308, "upstream": "app"})
+            json!({"domain": "example.com", "https": true, "redirect_status": 308,
+                   "upstream": "app"}),
+            "which name is canonical is the server's to work out"
         );
+        // The first domain also turns automatic certificates on.
+        let o = args(&[
+            "--target",
+            "3000",
+            "--agree-tos",
+            "--email",
+            "me@example.com",
+        ])
+        .unwrap();
+        assert_eq!(
+            domain_request(&o, "example.com").unwrap()["acme"],
+            json!({"agree_to_terms": true, "email": "me@example.com", "staging": false})
+        );
+        let o = args(&["--target", "3000", "--staging"]).unwrap();
+        let Err(Failure(_, why)) = domain_request(&o, "example.com") else {
+            panic!("terms nobody agreed to");
+        };
+        assert!(why.contains("--agree-tos"), "{why}");
         let o = args(&[
             "--target",
             "10.0.0.5:80",
@@ -2852,9 +3836,34 @@ mod tests {
             domain_request(&args(&[]).unwrap(), "x").is_err(),
             "no upstream or target"
         );
-        assert!(
-            domain_request(&args(&["--upstream", "a", "--target", "b:1"]).unwrap(), "x").is_err()
+        for two in [
+            ["--upstream", "a", "--target", "b:1"],
+            ["--redirect-to", "https://b.example", "--target", "b:1"],
+        ] {
+            let Err(Failure(_, why)) = domain_request(&args(&two).unwrap(), "x") else {
+                panic!("{two:?}");
+            };
+            assert!(why.contains("one place"), "{why}");
+        }
+        // A domain that only leads to another address.
+        let to = ["--redirect-to", "https://new.example/", "--status", "301"];
+        assert_eq!(
+            domain_request(&args(&to).unwrap(), "old.example").unwrap(),
+            json!({"domain": "old.example", "https": true, "redirect_status": 301,
+                   "redirect_to": "https://new.example/"})
         );
+        for (keep, fits) in [
+            ("path", true),
+            ("query", true),
+            ("none", true),
+            ("all", false),
+        ] {
+            let to = [&to[..], &["--keep", keep]].concat();
+            let r = domain_request(&args(&to).unwrap(), "old.example");
+            assert_eq!(r.is_ok_and(|r| r["keep"] == keep), fits, "{keep}");
+        }
+        let o = args(&["--target", "3000", "--keep", "query"]).unwrap();
+        assert!(domain_request(&o, "x").is_err());
         assert!(
             domain_request(
                 &args(&["--upstream", "a", "--canonical", "w"]).unwrap(),
@@ -2905,12 +3914,230 @@ mod tests {
         assert_eq!(d[0].path, "/a~1b");
     }
 
+    /// Another password, header value or key of a list is a change, though
+    /// what it was and is stays hidden.
     #[test]
-    fn password_hashes_never_appear_in_a_diff() {
-        let a = json!({"auth": {"hash": "$argon2id$old"}});
-        let b = json!({"auth": {"hash": "$argon2id$new"}});
-        let text = serde_json::to_string(&diff(&a, &b)).unwrap();
-        assert!(!text.contains("argon2id"), "{text}");
+    fn a_replaced_secret_is_a_change_that_shows_nothing() {
+        let route = |mw: Value| json!({"routes": [{"id": "r", "middlewares": mw}]});
+        let list = |key: &str| json!({"blocklist": {"sources": [format!("https://lists.test/a?key={key}")]}});
+        for (a, b, at) in [
+            (
+                json!({"auth": {"hash": "$argon2id$old"}}),
+                json!({"auth": {"hash": "$argon2id$new"}}),
+                "/auth/hash",
+            ),
+            (
+                route(json!({"basic_auth": [{"username": "u", "hash": "$argon2id$old"}]})),
+                route(json!({"basic_auth": [{"username": "u", "hash": "$argon2id$new"}]})),
+                "/routes[id=r]/middlewares/basic_auth/0/hash",
+            ),
+            (
+                route(json!({"request_headers": {"authorization": "Bearer old", "x": "1"}})),
+                route(json!({"request_headers": {"authorization": "Bearer new", "x": "1"}})),
+                "/routes[id=r]/middlewares/request_headers/authorization",
+            ),
+            (list("old"), list("new"), "/blocklist/sources/0"),
+        ] {
+            let found = compare(&a, &b);
+            let paths: Vec<&str> = found.changes.iter().map(|c| c.path.as_str()).collect();
+            assert_eq!(paths, [at]);
+            assert_eq!(found.changes[0].op, "changed");
+            assert!(found.unknown.is_empty() && !found.is_same());
+            for shown in [&a, &b].into_iter().zip([&b, &json!({})]) {
+                let text = serde_json::to_string(&diff(shown.0, shown.1)).unwrap();
+                for secret in ["argon2id", "Bearer", "key="] {
+                    assert!(!text.contains(secret), "{text}");
+                }
+            }
+            assert!(compare(&a, &a).is_same());
+
+            // A token that may only read gets the document without them.
+            let mut read = a.clone();
+            crate::guard::redact(&mut read);
+            let found = compare(&read, &b);
+            assert!(found.changes.is_empty(), "{:?}", found.changes);
+            assert!(
+                found.unknown.contains(&at.to_owned()),
+                "{:?}",
+                found.unknown
+            );
+            assert!(found.masked.is_empty() && !found.is_same());
+            // Written back, it would take the secrets away.
+            assert!(compare(&b, &read).masked.contains(&at.to_owned()));
+            // Nothing is known of two such copies either.
+            assert!(!compare(&read, &read).is_same());
+        }
+    }
+
+    /// The word for a secret is refused also where nothing is replaced: on a
+    /// route that is added, or that has another id by now.
+    #[test]
+    fn a_hidden_secret_is_not_applied_as_a_new_one() {
+        let hidden = crate::guard::HIDDEN;
+        let with = |mw: Value| {
+            json!({"routes": [
+                {"id": "a", "hosts": ["a.test"]},
+                {"id": "r", "hosts": ["r.test"], "middlewares": mw}]})
+        };
+        let header = || json!({"request_headers": {"authorization": hidden, "x": "1"}});
+        let user = || json!({"basic_auth": [{"username": "u", "hash": hidden}]});
+        let there = json!({"routes": [{"id": "a", "hosts": ["a.test"]}]});
+        let at = "/routes[id=r]/middlewares";
+        for (have, want, at) in [
+            // The route is new here.
+            (
+                &there,
+                with(header()),
+                format!("{at}/request_headers/authorization"),
+            ),
+            (&there, with(user()), format!("{at}/basic_auth/0/hash")),
+            (
+                &Value::Null,
+                with(header()),
+                format!("{at}/request_headers/authorization"),
+            ),
+            // It is there without that, or with something of another kind.
+            (
+                &with(json!({"compress": true})),
+                with(header()),
+                format!("{at}/request_headers/authorization"),
+            ),
+            (
+                &with(Value::Null),
+                with(user()),
+                format!("{at}/basic_auth/0/hash"),
+            ),
+            (
+                &with(json!({"request_headers": {"x": "1"}})),
+                with(header()),
+                format!("{at}/request_headers/authorization"),
+            ),
+            (
+                &with(json!({"basic_auth": []})),
+                with(user()),
+                format!("{at}/basic_auth/0/hash"),
+            ),
+        ] {
+            let found = compare(have, &want);
+            let Failure(code, why) = refuse_masked(&found).expect_err(&at);
+            assert_eq!(code, exit::INVALID);
+            assert!(why.starts_with(&at) && why.contains(hidden), "{why}");
+            // Nothing is in use there that it would replace.
+            assert!(!why.contains("in use"), "{why}");
+            // It is a change all the same, and is shown as one.
+            assert!(!found.changes.is_empty() && found.unknown.is_empty());
+        }
+        // With the values themselves it is applied, and so is one that only
+        // leaves a secret out.
+        let real = with(json!({"request_headers": {"authorization": "Bearer x"},
+                               "basic_auth": [{"username": "u", "hash": "$argon2id$x"}]}));
+        assert!(refuse_masked(&compare(&there, &real)).is_ok());
+        assert!(refuse_masked(&compare(&real, &there)).is_ok());
+        // One that is replaced says so.
+        let Failure(_, why) = refuse_masked(&compare(&real, &with(header()))).unwrap_err();
+        assert!(why.contains("would replace the value in use"), "{why}");
+        // Elsewhere the word is a text like any other.
+        let mut text = there.clone();
+        text["routes"][0]["description"] = json!(hidden);
+        text["routes"][0]["middlewares"] = json!({"response_headers": {"x-key": hidden}});
+        assert!(refuse_masked(&compare(&there, &text)).is_ok());
+    }
+
+    /// A token that is no owner's reads the word for the paths of secret
+    /// files, and what it writes back keeps them: they are no difference.
+    #[test]
+    fn hidden_paths_of_files_are_the_same_on_both_sides() {
+        let mut read = json!({
+            "acme": {"dns_provider": {"api_token_file": "/etc/gateway/dns-token"}},
+            "ai": {"providers": [{"id": "p", "api_key_file": "/etc/gateway/ai-key",
+                                  "base_url": "https://ai.test/v1/key"}]},
+        });
+        let real = read.clone();
+        crate::guard::hide_secret_paths(&mut read);
+        let hidden = crate::guard::HIDDEN;
+        assert_eq!(read["acme"]["dns_provider"]["api_token_file"], hidden);
+        let found = compare(&read, &read);
+        assert!(found.is_same() && found.masked.is_empty(), "{found:?}");
+        // Of an owner's document, which has the paths, it stands for those.
+        let kept = compare(&real, &read);
+        assert!(kept.is_same() && kept.masked.is_empty(), "{kept:?}");
+        // In two versions the word may stand for two paths.
+        let versions = compare_versions(&read, &read);
+        assert!(versions.changes.is_empty() && versions.masked.is_empty());
+        assert!(compare_versions(&real, &real).is_same());
+        // Against the word, a path is not known to be the same or another.
+        let found = compare(&read, &real);
+        assert_eq!(versions.unknown, found.unknown);
+        assert!(found.changes.is_empty() && found.masked.is_empty());
+        assert_eq!(
+            found.unknown,
+            [
+                "/acme/dns_provider/api_token_file",
+                "/ai/providers[id=p]/api_key_file",
+                "/ai/providers[id=p]/base_url"
+            ]
+        );
+        // What is another path is another path, and so is another address.
+        let provider = |key: &str, text: &str| {
+            let mut d = read.clone();
+            d["ai"]["providers"][0][key] = json!(text);
+            d
+        };
+        let mut other = real.clone();
+        other["acme"]["dns_provider"]["api_token_file"] = json!("/etc/gateway/other");
+        for (have, want, at) in [
+            (&real, &other, "/acme/dns_provider/api_token_file"),
+            (
+                &real,
+                &provider("base_url", "https://other.test/(redacted)"),
+                "/ai/providers[id=p]/base_url",
+            ),
+            (
+                &provider("base_url", "https://other.test/(redacted)"),
+                &provider("base_url", "https://ai.test/v1/key"),
+                "/ai/providers[id=p]/base_url",
+            ),
+            // Nothing is there that it could stand for.
+            (
+                &provider("api_key_file", ""),
+                &read,
+                "/ai/providers[id=p]/api_key_file",
+            ),
+        ] {
+            let found = compare(have, want);
+            let changed: Vec<&str> = found.changes.iter().map(|c| c.path.as_str()).collect();
+            assert_eq!(changed, [at], "{found:?}");
+            assert!(found.unknown.is_empty() && found.masked.is_empty());
+        }
+    }
+
+    /// Texts that happen to look like the marks for what is hidden are
+    /// compared: nothing is hidden where they are.
+    #[test]
+    fn a_text_that_looks_like_a_mark_is_compared() {
+        let hidden = crate::guard::HIDDEN;
+        let of = |text: &str| {
+            json!({
+                "routes": [{"id": "r", "description": text,
+                            "action": {"type": "respond", "body": text},
+                            "middlewares": {"response_headers": {"x-text": text}}}],
+                "blocklist": {"sources": [format!("/srv/lists/{}", text.replace('/', "_"))]},
+            })
+        };
+        for text in [hidden, "Really?…", "https://lists.test/a?…"] {
+            let same = compare(&of(text), &of(text));
+            assert!(same.is_same(), "{text}: {same:?}");
+            for found in [
+                compare(&of(text), &of("other")),
+                compare(&of("other"), &of(text)),
+            ] {
+                assert_eq!(found.changes.len(), 4, "{text}: {found:?}");
+                assert!(found.unknown.is_empty() && found.masked.is_empty());
+            }
+        }
+        // The address of a list without its query is one of those.
+        let list = json!({"blocklist": {"sources": ["https://lists.test/a?…"]}});
+        assert_eq!(compare(&list, &list).unknown, ["/blocklist/sources/0"]);
     }
 
     #[test]
@@ -2924,9 +4151,49 @@ mod tests {
     }
 
     #[test]
+    fn an_option_is_no_value_of_another() {
+        for option in ["--note", "--output", "--base"] {
+            let e = parse(&s(&["config", "apply", "g.json", option, "--dry-run"])).unwrap_err();
+            assert!(e.contains(&format!("{option} needs a value")), "{e}");
+        }
+    }
+
+    #[test]
     fn tokens_are_never_taken_as_arguments() {
-        let e = parse(&s(&["status", "--token", "abc"])).unwrap_err();
-        assert!(e.contains("--token-file"), "{e}");
+        for given in [
+            &["--token", "s3cret"][..],
+            &["--token=s3cret"],
+            &["-token", "s3cret"],
+            &["-token=s3cret"],
+        ] {
+            let e = parse(&s(&[&["status"], given].concat())).unwrap_err();
+            assert!(e.contains("--token-file"), "{e}");
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+    }
+
+    /// What is wrong is said without the value: it goes to the logs of a
+    /// pipeline.
+    #[test]
+    fn an_option_with_an_equals_sign_does_not_repeat_its_value() {
+        for (given, says) in [
+            ("--target=https://me:s3cret@app", "as in `--target <value>`"),
+            ("--base=s3cret", "as in `--base <value>`"),
+            ("-o=s3cret", "as in `-o <value>`"),
+            ("--no-such=s3cret", "unknown option --no-such=…"),
+            ("-no-such=s3cret", "unknown option -no-such=…"),
+        ] {
+            let e = parse(&s(&["domain", "add", "a.test", given])).unwrap_err();
+            assert!(e.contains(says), "{e}");
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+        // There is no such way to write an option without a value.
+        for given in ["--json", "--dry-run", "--yes", "-y"] {
+            let e = parse(&s(&["config", "export", &format!("{given}=true")])).unwrap_err();
+            assert_eq!(e, format!("{given} takes no value"));
+        }
+        let e = parse(&s(&["status", "--no-such"])).unwrap_err();
+        assert_eq!(e, "unknown option --no-such");
     }
 
     #[test]

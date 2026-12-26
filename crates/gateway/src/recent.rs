@@ -164,7 +164,11 @@ impl Answered<'_> {
     }
 
     fn seen(&self, seq: u64) -> Seen {
-        let at = crate::access_log::wall_time_for(self.started)
+        // (Back from now: `wall_time_for` knows only a request that has just
+        // arrived, and this one may have taken a while.)
+        let at = std::time::SystemTime::now()
+            .checked_sub(self.started.elapsed())
+            .unwrap_or(std::time::UNIX_EPOCH)
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         Seen {
@@ -553,6 +557,8 @@ mod tests {
         route: Option<Arc<str>>,
         client: &'static str,
         ms: u64,
+        /// Seconds since it arrived.
+        ago: u64,
         why: Option<&'static str>,
     }
 
@@ -563,6 +569,7 @@ mod tests {
         route: None,
         client: "203.0.113.7",
         ms: 5,
+        ago: 0,
         why: None,
     };
 
@@ -572,8 +579,9 @@ mod tests {
                 host: Some(http::HeaderValue::from_static(self.host)),
                 ..Default::default()
             };
+            let started = Instant::now().checked_sub(Duration::from_secs(self.ago));
             f(&Answered {
-                started: Instant::now(),
+                started: started.expect("a clock that ran before"),
                 elapsed: Duration::from_millis(self.ms),
                 client: self.client.parse().expect("ip"),
                 method: &Method::GET,
@@ -607,6 +615,22 @@ mod tests {
 
     fn only(filter: serde_json::Value) -> Question {
         serde_json::from_value(serde_json::json!({"filter": filter})).expect("a question")
+    }
+
+    /// Not the time at which it was answered.
+    #[test]
+    fn a_slow_request_has_the_time_at_which_it_arrived() {
+        let slow = Req {
+            ago: 30,
+            ms: 30_000,
+            ..REQ
+        };
+        let shown = slow.with(|a| a.seen(1).at_ms);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970");
+        let ago = now.as_secs_f64() - shown as f64 / 1e3;
+        assert!((29.9..35.0).contains(&ago), "{ago} seconds ago");
     }
 
     #[test]

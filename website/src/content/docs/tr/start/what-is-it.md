@@ -20,12 +20,12 @@ Vekil sunucu olmadan her uygulamanın kendi açık portu, kendi sertifikası ve 
 
 ## Ne yapar
 
-- HTTP/1.1 ve HTTP/2 isteklerini iletir. HTTP/3 bir derleme seçeneğidir.
+- HTTP/1.1, HTTP/2 ve HTTP/3 isteklerini iletir.
 - Yükü bir uygulamanın birkaç kopyası (target, hedef) arasında dengeler ve çalışıp çalışmadıklarını denetler.
 - TLS'i sonlandırır ve Let's Encrypt gibi bir ACME sertifika otoritesinden sertifika alır. Bkz. [TLS ve ACME](/tr/configure/tls-acme/).
 - Statik dosyaları ve PHP'yi (FastCGI üzerinden) sunar.
 - Yanıtları önbelleğe alır, istek ve bağlantı hızlarını sınırlar, güvenlik başlıkları ekler.
-- Rotaları Docker etiketlerinden, Swarm'dan, Consul'dan, Nomad'dan ve Kubernetes Gateway API'den okuyabilir.
+- Rotaları Docker etiketlerinden, Swarm'dan, Consul'dan, Nomad'dan ve Kubernetes'ten (Gateway API ve Ingress) okuyabilir.
 - Prometheus metrikleri ve JSON erişim günlükleri sunar.
 
 ## Ne yapmaz

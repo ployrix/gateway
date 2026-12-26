@@ -11,6 +11,7 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub fn routes(cfg: &mut web::ServiceConfig) {
@@ -1040,10 +1041,6 @@ pub(super) fn waf_sync(st: &Shared, a: &Actor) -> serde_json::Value {
     sync
 }
 
-/// `POST /domains/plan`: the running document with a domain added by the
-/// wizard's engine ([`crate::domains`]), validated and compared, nothing
-/// applied. The caller applies it with `PUT /config` and the returned
-/// `version` as `base`, through the usual guards and audit.
 /// Two PEMs of 64 KiB, escaped as JSON, plus the other fields.
 const CERT_IMPORT_BODY_LIMIT: usize = 3 * 64 * 1024;
 
@@ -1111,6 +1108,28 @@ fn plan_answer(
         o.extend(x.clone());
     }
     Ok(HttpResponse::Ok().json(out))
+}
+
+/// [`plan_answer`], with what the apply would have against this caller in
+/// `refused`. Whoever may not apply a plan hears so now, not after reading
+/// it, and may still show it to somebody who can.
+async fn judged_plan_answer(
+    st: &Shared,
+    a: &Actor,
+    id: i64,
+    before: serde_json::Value,
+    after: serde_json::Value,
+    notes: Vec<String>,
+    mut extra: serde_json::Value,
+) -> ApiResult<HttpResponse> {
+    let (before, after) = (Arc::new(before), Arc::new(after));
+    extra["refused"] = match judge(st, a, Some(&before), &after).await {
+        // An invalid one is shown with its error.
+        Ok(()) | Err(Against::Invalid(_)) => json!(null),
+        Err(Against::Refused(e)) if e.status.is_client_error() => json!(e.message),
+        Err(Against::Refused(e)) => return Err(e),
+    };
+    plan_answer(a, id, &before, Arc::unwrap_or_clone(after), notes, extra)
 }
 
 /// Every certificate the gateway serves, with what the certificate says
@@ -1284,14 +1303,12 @@ async fn certificate_import(
             tracing::debug!(error = %e, "certificate import cleanup skipped");
         }
     });
-    plan_answer(
-        &a,
-        id,
-        &doc,
-        after,
-        notes,
-        json!({"certificate": stored["certificate"]}),
-    )
+    let extra = json!({"certificate": stored["certificate"]});
+    let answer = judged_plan_answer(&st, &a, id, doc, after, notes, extra).await;
+    if answer.is_err() {
+        discard_import(&st, key_path).await;
+    }
+    answer
 }
 
 /// Removes the folder of a pair the gateway just stored and the panel
@@ -1364,8 +1381,10 @@ async fn preset_plan(
 ) -> ApiResult<HttpResponse> {
     a.need(Permission::ConfigWrite)?;
     let (id, doc) = running_document(&st).await?;
-    let plan = crate::presets::plan(&doc, &body).map_err(ApiError::bad)?;
-    plan_answer(&a, id, &doc, plan.document, plan.notes, json!({}))
+    let mut plan = crate::presets::plan(&doc, &body).map_err(ApiError::bad)?;
+    let lacks = folder_lacks(&st, &a, &doc, &plan.document, &body.route).await;
+    plan.notes.extend(lacks);
+    judged_plan_answer(&st, &a, id, doc, plan.document, plan.notes, json!({})).await
 }
 
 /// `GET /middleware-sets`: the sets, each with the routes of the running
@@ -1491,7 +1510,7 @@ async fn middleware_set_plan(
     let (id, doc) = running_document(&st).await?;
     let plan = crate::middleware_sets::plan(&doc, &name, &set.middlewares, &body.routes)
         .map_err(|e| ApiError::bad(e.0))?;
-    plan_answer(&a, id, &doc, plan.document, plan.notes, json!({}))
+    judged_plan_answer(&st, &a, id, doc, plan.document, plan.notes, json!({})).await
 }
 
 /// A canary step on an upstream: the running document with the target
@@ -1504,14 +1523,8 @@ async fn rollout_plan(
     a.need(Permission::ConfigWrite)?;
     let (id, doc) = running_document(&st).await?;
     let plan = crate::rollout::plan(&doc, &body).map_err(ApiError::bad)?;
-    plan_answer(
-        &a,
-        id,
-        &doc,
-        plan.document,
-        plan.notes,
-        json!({"share": plan.share}),
-    )
+    let extra = json!({"share": plan.share});
+    judged_plan_answer(&st, &a, id, doc, plan.document, plan.notes, extra).await
 }
 
 /// Largest configuration document the panel takes. The actor is checked
@@ -1810,25 +1823,36 @@ async fn migrate_plan(st: Shared, a: Actor, payload: web::Payload) -> ApiResult<
     a.need(Permission::ConfigWrite)?;
     let body: crate::migrate::Request = json_body(payload, MIGRATE_BODY_LIMIT).await?;
     let (id, doc) = running_document(&st).await?;
+    // Advice that whoever asks can follow.
+    let advice = |why: &str| match a.is_owner() {
+        true => why.to_owned(),
+        false => crate::domains::for_no_owner(why),
+    };
     // Converting is CPU work (bounded by `MAX_WORK`): off the async workers.
     let plan = web::block(move || crate::migrate::plan(&doc, &body).map(|p| (p, doc)))
         .await
-        .map_err(|_| ApiError::new(503, "The conversion was interrupted."))?
-        .map_err(ApiError::bad);
-    let (plan, doc) = plan?;
+        .map_err(|_| ApiError::new(503, "The conversion was interrupted."))?;
+    let (plan, doc) = plan.map_err(|why| ApiError::bad(advice(&why)))?;
     if plan.document["acme"]["certificates"] != doc["acme"]["certificates"] {
         a.need(Permission::Certificates)?;
     }
-    plan_answer(
-        &a,
-        id,
-        &doc,
-        plan.document,
-        plan.notes,
-        json!({"report": plan.report}),
-    )
+    let mut report = plan.report;
+    for left in report["not_converted"].as_array_mut().into_iter().flatten() {
+        if let Some(why) = left["reason"].as_str() {
+            left["reason"] = json!(advice(why));
+        }
+    }
+    let extra = json!({"report": report});
+    judged_plan_answer(&st, &a, id, doc, plan.document, plan.notes, extra).await
 }
 
+/// `POST /domains/plan`: the running document with a domain added by the
+/// wizard's engine ([`crate::domains`]), validated and compared, nothing
+/// applied. The caller applies it with `PUT /config` and the returned
+/// `version` as `base`, through the usual guards and audit. `warnings` says
+/// what DNS still lacks and the folder of a site made of files, `url` where
+/// the site is visited, and `local_only` whether nobody but this machine
+/// reaches it there.
 async fn domain_plan(
     st: Shared,
     a: Actor,
@@ -1838,9 +1862,154 @@ async fn domain_plan(
     if body.https {
         a.need(Permission::Certificates)?;
     }
+    let mut request = body.into_inner();
     let (id, doc) = running_document(&st).await?;
-    let plan = crate::domains::plan(&doc, &body).map_err(ApiError::bad)?;
-    plan_answer(&a, id, &doc, plan.document, plan.notes, json!({}))
+    let before = Arc::new(doc);
+    let (mut after, mut notes, mut names) = planned_domain(&st, &a, &before, &request).await?;
+    // DNS is asked for what the account may set up, and for nothing else.
+    let mut dns =
+        (crate::domains::Dns::ask(&request, &st.resolver).await).map_err(ApiError::bad)?;
+    // (Only a certificate would wait for the twin.)
+    if request.https
+        && let Some(said) = dns.without_missing_twin(&mut request, &before)
+    {
+        (after, notes, names) = planned_domain(&st, &a, &before, &request).await?;
+        notes.push(said);
+    }
+    // (And only a certificate's issuer has to reach the names.)
+    let issuer = if request.https { &*after } else { &Value::Null };
+    let mut warnings = dns.warnings(issuer, a.is_owner());
+    // (One that is over is there in the document, too.)
+    if request.https
+        && let Ok(answer) = st.gateway.get("/certificates").await
+        && answer.status.is_success()
+    {
+        let now = u64::try_from(crate::store::now()).unwrap_or(0);
+        let faults = crate::domains::faults_of_certificates(&names, &answer.json(), now);
+        warnings.extend(faults);
+    }
+    // The gateway beside a panel in a container is in one too.
+    let contained = ["/.dockerenv", "/run/.containerenv"]
+        .iter()
+        .any(|mark| std::path::Path::new(mark).exists());
+    if contained {
+        warnings.extend(crate::domains::in_a_container(&request));
+    }
+    let visited = names
+        .first()
+        .map(|name| visited_at(&after, name, request.https, contained));
+    let (url, inside) = visited.unzip();
+    let inside = inside.unwrap_or_default();
+    // (Of HTTPS the plan says it itself.)
+    if !request.https && !inside.is_empty() {
+        notes.push(format!(
+            "plain HTTP listens on this machine's own address only ({}): nobody else reaches it unless something here passes it on",
+            inside.join(", ")
+        ));
+    }
+    let extra = json!({
+        "warnings": warnings,
+        "names": names,
+        "url": url,
+        "local_only": !inside.is_empty(),
+    });
+    let extra = with_its_folder(&st, &a, &before, &after, extra).await;
+    plan_answer(&a, id, &before, Arc::unwrap_or_clone(after), notes, extra)
+}
+
+/// What a domain's plan says besides, with what the folder of its site lacks
+/// among the `warnings`.
+async fn with_its_folder(
+    st: &Shared,
+    a: &Actor,
+    before: &Value,
+    after: &Value,
+    mut extra: Value,
+) -> Value {
+    let name = extra["names"][0].as_str();
+    if let Some(id) = name.and_then(|name| crate::domains::route_of(after, name))
+        && let Some(lacks) = folder_lacks(st, a, before, after, id).await
+        && let Some(warnings) = extra["warnings"].as_array_mut()
+    {
+        warnings.push(json!(lacks));
+    }
+    extra
+}
+
+/// What keeps visitors from the folder that route `id` of `after` answers
+/// from, as the gateway finds it. Only an account that may make this change
+/// hears it: what is at a path of that machine is nobody else's to know.
+async fn folder_lacks(
+    st: &Shared,
+    a: &Actor,
+    before: &Value,
+    after: &Value,
+    id: &str,
+) -> Option<String> {
+    let mut routes = after["routes"].as_array()?.iter();
+    let site = crate::folders::Site::of(routes.find(|r| r["id"] == id)?)?;
+    let (old, new) = (Arc::new(before.clone()), Arc::new(after.clone()));
+    judge(st, a, Some(&old), &new).await.ok()?;
+    site.problem(&st.gateway).await
+}
+
+/// Where visitors find a site of the document: its address, with the port of
+/// its listeners where that is not the usual one. And the listeners when all
+/// of them are on this machine's own address, which nobody else reaches.
+fn visited_at(doc: &Value, name: &str, https: bool, contained: bool) -> (String, Vec<String>) {
+    let (scheme, usual) = if https { ("https", 443) } else { ("http", 80) };
+    fn list(v: &Value) -> impl Iterator<Item = &Value> {
+        v.as_array().into_iter().flatten()
+    }
+    let serves = |listener: &Value| {
+        list(&doc["routes"]).any(|r| {
+            list(&r["hosts"]).any(|host| host == name)
+                && list(&r["listeners"]).any(|on| *on == listener["name"])
+        })
+    };
+    let (inside, outside): (Vec<_>, Vec<_>) = list(&doc["listeners"])
+        .filter(|l| l["protocol"] == scheme && serves(l))
+        .filter_map(|l| {
+            let address: SocketAddr = l["address"].as_str()?.parse().ok()?;
+            Some((l["name"].as_str()?.to_owned(), address))
+        })
+        .partition(|(_, address)| address.ip().is_loopback());
+    // Not the port of a listener that something else passes visitors on to:
+    // a container's ports are mapped, and one of this machine's own address
+    // is behind another server. (0 is one that the system chooses.)
+    let mut ports = outside.iter().map(|(_, address)| address.port());
+    let port = match ports.clone().next() {
+        Some(port) if !contained && port != 0 && ports.all(|p| p != usual) => format!(":{port}"),
+        _ => String::new(),
+    };
+    let alone = inside.into_iter().filter(|_| outside.is_empty());
+    (
+        format!("{scheme}://{name}{port}/"),
+        alone.map(|(name, _)| name).collect(),
+    )
+}
+
+/// The document with a domain added, what to say about it, and its names.
+/// Whoever may not apply it hears so now, not after reading the plan.
+async fn planned_domain(
+    st: &Shared,
+    a: &Actor,
+    before: &Arc<serde_json::Value>,
+    request: &crate::domains::Request,
+) -> ApiResult<(Arc<serde_json::Value>, Vec<String>, Vec<String>)> {
+    let plan = crate::domains::plan(before, request).map_err(|why| {
+        ApiError::bad(if a.is_owner() {
+            why
+        } else {
+            crate::domains::for_no_owner(&why)
+        })
+    })?;
+    let after = Arc::new(plan.document);
+    match judge(st, a, Some(before), &after).await {
+        // An invalid one is shown with its error.
+        Ok(()) | Err(Against::Invalid(_)) => Ok((after, plan.notes, plan.names)),
+        Err(Against::Refused(e)) => Err(e),
+    }
 }
 
 /// Checks a document without applying it.
@@ -2166,7 +2335,10 @@ struct RemoveUnavailable {
 /// version, through the usual guards. Such a route is not deleted: its
 /// requests would go to another route. Until then every edit of that
 /// version is refused, because the edited document still holds those
-/// parts. `dry_run` lists them and changes nothing.
+/// parts. `dry_run` lists them for everybody who may change the
+/// configuration, and changes nothing: `refused` (`status`, `error`) says
+/// why this caller's removal would be refused, `not_checked` and `warnings`
+/// what only the removal itself finds out.
 async fn config_remove_unavailable(
     st: Shared,
     a: Actor,
@@ -2187,19 +2359,37 @@ async fn config_remove_unavailable(
         .ok_or_else(|| ApiError::new(409, "The current configuration cannot be read."))?;
     let (new, removed) = versions::without_unbuilt(&old).map_err(|e| ApiError::new(422, e))?;
     let answering = versions::answering_unavailable(&removed, &new);
-    if body.dry_run || removed.is_empty() {
-        return Ok(HttpResponse::Ok().json(json!({
-            "version": current, "removed": removed, "routes_answering_503": answering,
-            "applied": false,
-        })));
+    let mut listed = json!({
+        "version": current, "removed": removed, "routes_answering_503": answering,
+        "applied": false,
+    });
+    if removed.is_empty() {
+        return Ok(HttpResponse::Ok().json(listed));
     }
     let new = Arc::new(new);
-    if let Err(e) = guard_change(&st, &a, Some(&old), &new).await {
+    let allowed = guard_change(&st, &a, Some(&old), &new).await;
+    let text = serde_json::to_string_pretty(&*new).map_err(|e| ApiError::bad(e.to_string()))?;
+    if body.dry_run {
+        let checked = match allowed {
+            Ok(()) => (versions::dry_run(&st.store, &st.gateway, &text).await).map_err(apply_error),
+            Err(e) => Err(e),
+        };
+        match checked {
+            Ok(c) => {
+                listed["not_checked"] = json!(c.not_checked);
+                listed["warnings"] = json!(c.warnings);
+            }
+            Err(e) => {
+                listed["refused"] = json!({"status": e.status.as_u16(), "error": e.message});
+            }
+        }
+        return Ok(HttpResponse::Ok().json(listed));
+    }
+    if let Err(e) = allowed {
         drop(lock);
         refused(&st, &a, "config.remove_unavailable_refused", "", &e).await;
         return Err(e);
     }
-    let text = serde_json::to_string_pretty(&*new).map_err(|e| ApiError::bad(e.to_string()))?;
     let id = versions::apply_locked(
         &st.store,
         &st.gateway,
@@ -3057,5 +3247,81 @@ mod plan_change_tests {
         // An owner reads the paths.
         let owner = serde_json::to_string(&plan_changes(true, &before, &after)).expect("json");
         assert!(owner.contains("/etc/keys/moved.key"), "{owner}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_site_is_visited_at_the_port_of_the_listeners_it_is_on() {
+        // The site's listeners as protocol and address. Another site is on
+        // the usual port.
+        let visited = |listeners: &str, https: bool, contained: bool| {
+            let mut all: Vec<Value> = (listeners.split(' ').enumerate())
+                .map(|(i, l)| {
+                    let (protocol, address) = l.split_once('@').unwrap();
+                    json!({"name": format!("l{i}"), "protocol": protocol, "address": address})
+                })
+                .collect();
+            let on: Vec<Value> = all.iter().map(|l| l["name"].clone()).collect();
+            all.push(json!({"name": "other", "protocol": "http", "address": "0.0.0.0:80"}));
+            let doc = json!({"listeners": all, "routes": [
+                {"hosts": ["a.example"], "listeners": on},
+                {"hosts": ["b.example"], "listeners": ["other"]}]});
+            let (url, inside) = visited_at(&doc, "a.example", https, contained);
+            (url, inside.join(" "))
+        };
+        for (listeners, https, url, inside) in [
+            (
+                "http@0.0.0.0:80 https@[::]:443",
+                true,
+                "https://a.example/",
+                "",
+            ),
+            (
+                "http@0.0.0.0:80 https@[::]:443",
+                false,
+                "http://a.example/",
+                "",
+            ),
+            ("http@0.0.0.0:8080", false, "http://a.example:8080/", ""),
+            (
+                "http@0.0.0.0:80 https@10.0.0.5:8443",
+                true,
+                "https://a.example:8443/",
+                "",
+            ),
+            // One on the usual port is enough, where others reach it.
+            (
+                "http@0.0.0.0:8080 http@10.0.0.5:80",
+                false,
+                "http://a.example/",
+                "",
+            ),
+            (
+                "http@127.0.0.1:80 http@10.0.0.5:8080",
+                false,
+                "http://a.example:8080/",
+                "",
+            ),
+            // Behind another server on this machine, whose port is not known.
+            ("http@127.0.0.1:8080", false, "http://a.example/", "l0"),
+            (
+                "https@127.0.0.1:443 https@[::1]:8443",
+                true,
+                "https://a.example/",
+                "l0 l1",
+            ),
+            ("http@0.0.0.0:0", false, "http://a.example/", ""),
+            ("http@unix:/run/web.sock", false, "http://a.example/", ""),
+        ] {
+            let found = visited(listeners, https, false);
+            assert_eq!(found, (url.to_owned(), inside.to_owned()), "{listeners}");
+        }
+        // A container's port 8443 is mostly 443 of the machine.
+        let (url, _) = visited("https@0.0.0.0:8443", true, true);
+        assert_eq!(url, "https://a.example/");
     }
 }

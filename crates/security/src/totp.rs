@@ -93,6 +93,18 @@ pub fn otpauth_uri(issuer: &str, account: &str, secret: &[u8]) -> String {
     )
 }
 
+/// The same link as short as it gets: what every app takes for granted
+/// (SHA-1, 6 digits, 30 seconds) is left out and the issuer named once. Its
+/// QR code is small enough for a terminal.
+pub fn otpauth_uri_short(issuer: &str, account: &str, secret: &[u8]) -> String {
+    format!(
+        "otpauth://totp/{}?secret={}&issuer={}",
+        pct(account),
+        base32(secret),
+        pct(issuer)
+    )
+}
+
 /// A recovery code: 10 base32 characters (50 bits), shown as `xxxxx-xxxxx`.
 pub fn recovery_code() -> Result<String, SecurityError> {
     let mut b = [0u8; 7];
@@ -169,6 +181,10 @@ mod tests {
         let uri = otpauth_uri("Ployrix", "a b@example.com", RFC_SECRET);
         assert!(uri.starts_with("otpauth://totp/Ployrix:a%20b%40example.com?secret=GEZDGNBV"));
         assert!(uri.ends_with("&issuer=Ployrix&algorithm=SHA1&digits=6&period=30"));
+        assert_eq!(
+            otpauth_uri_short("Ployrix Gateway", "a@example.com", RFC_SECRET),
+            "otpauth://totp/a%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Ployrix%20Gateway"
+        );
         let c = recovery_code().unwrap();
         assert_eq!(c.len(), 11);
         assert_eq!(&c[5..6], "-");

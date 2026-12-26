@@ -24,8 +24,13 @@ describe('middleware sets', () => {
   });
   it('skips redirect-only routes', () => {
     const doc = { routes: [{ id: 'a', action: { type: 'forward' } }, { id: 'b', action: { type: 'redirect_https' } }] };
-    expect(applicableRoutes(doc)).toEqual(['a']);
-    expect(applicableRoutes(null)).toEqual([]);
+    expect(applicableRoutes(doc, true)).toEqual(['a']);
+    expect(applicableRoutes(null, true)).toEqual([]);
+  });
+  it('offers the panel\'s own routes to owners only', () => {
+    const doc = { routes: [{ id: 'panel', tenant: 'system', action: { type: 'forward' } }, { id: 'a', tenant: 't', action: { type: 'forward' } }] };
+    expect(applicableRoutes(doc, true)).toEqual(['panel', 'a']);
+    expect(applicableRoutes(doc, false)).toEqual(['a']);
   });
   it('summarizes in the server order', () => {
     expect(setSummary({ middlewares: { compress: true, rate_limit: {} } }, fields)).toBe('Rate limit, Compression');

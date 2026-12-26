@@ -1,5 +1,6 @@
 import { countHealth, healthSummary, healthTone, type HealthTone } from './health';
 import { targetHealth } from './health';
+import { routeRedirect } from './forms';
 import type { GatewayStatus } from './types';
 
 /** What the route table shows beside a route: its TLS and the health of its upstream. */
@@ -57,10 +58,10 @@ export function routeTls(route: Obj, doc: Obj): RouteFacts['tls'] {
   return { tone: 'warn', text: 'No certificate', title: `No certificate in the configuration names ${missing.join(', ')}` };
 }
 
-/** The health of the upstream a forwarding route sends to, from the gateway's status; null for other actions. */
+/** The health of the upstream a forwarding route sends to, from the gateway's status; null for routes that send nothing there. */
 export function routeHealth(route: Obj, status: GatewayStatus | null): RouteFacts['health'] {
   const action = isObj(route.action) ? route.action : null;
-  if (!action || str(action, 'type') !== 'forward') return null;
+  if (!action || str(action, 'type') !== 'forward' || routeRedirect(route)) return null;
   const id = str(action, 'upstream');
   const up = status?.upstreams.find((u) => u.id === id);
   if (!status) return null;

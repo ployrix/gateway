@@ -13,12 +13,13 @@ Bir yöntem seçer, çalıştırır ve sonunda açılışta başlayan, yönetebi
 | [Docker ve Compose](/tr/install/docker/) | Kapsayıcı çalıştırıyorsunuz. |
 | [Kaynaktan](/tr/install/from-source/) | Kendiniz derlemek istiyorsunuz. |
 | [Kubernetes](/tr/install/kubernetes/) | Gateway API denetleyicisi istiyorsunuz. |
+| [Kubernetes Ingress](/tr/install/kubernetes-ingress/) | Kümenizde Ingress'ler var, örneğin ingress-nginx'ten. |
 
 ## Kurulum programının ihtiyaçları
 
 - x86_64 veya aarch64 Linux, systemd ile.
 - Root yetkisi (`sudo`).
-- Boş 80 ve 443 portları. Panel modunda panel ayrıca loopback üzerinde `9443` kullanır.
+- Boş 80 ve 443 portları. Onları başka bir web sunucusu kullanıyorsa kurulum programı [siz geçene kadar](/tr/guides/install-server/#başka-bir-web-sunucusunun-yanında) başka portlar önerir. Panel modunda panel ayrıca loopback üzerinde `9443` kullanır.
 - Tek satırlık komut için: `sh`, coreutils (veya busybox), `grep`, `sed`, OpenSSL 3 veya yenisi ve `curl`.
 
 Hiçbir şeyi değiştirmeden sunucuyu denetleyin:
@@ -47,17 +48,20 @@ Argüman vermezseniz terminalinizde etkileşimli kurulum programı açılır. Ga
 
 ```bash
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- check                  # yalnızca sistem denetimi, bir şey değiştirmez
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- status                 # ne kurulu, ne çalışıyor
 curl -fsSL https://get.ployrix.com/gateway | sh -s -- --dry-run                   # yalnızca indir ve doğrula
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.2        # sabit bir sürüm
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- install --answers answers.json --admin-password-file pw.txt
 ```
+
+`repair` ve `uninstall` da aynı şekilde çalışır ([Yükseltme, onarım, kaldırma](#yükseltme-onarım-kaldırma)).
 
 | Seçenek | Ne yapar |
 |---|---|
 | `--version X.Y.Z` | Son sürüm yerine o sürümü kurar. |
 | `--from <https adresi veya klasör>` | Sürümü bir yansıdan ya da sunucudaki bir klasörden alır (çevrimdışı). `PLOYRIX_GATEWAY_RELEASE_URL` de aynı işi görür. |
 | `--dry-run` | Yalnızca indirir ve doğrular. Ne çalıştıracağını yazar. |
-| `--allow-downgrade` | Kurulu olandan eski bir sürümü kabul eder. |
+| `--allow-downgrade` | Kurulu olandan eski bir sürümü kabul eder ([Önceki sürüme dönme](/tr/manage/updates/#önceki-sürüme-dönme)). |
 
 `https://get.ployrix.com/gateway`, son sürümün `install.sh` dosyasına yönlendirir. Bu ad yanıt vermezse dosyayı doğrudan kullanın: `https://github.com/ployrix/gateway/releases/latest/download/install.sh`.
 
@@ -140,7 +144,7 @@ Kurulum programı ayrıca "Connect to Ployrix Platform" seçeneğini listeler. B
 sudo ./ployrix-gateway-installer-linux-$(uname -m)
 ```
 
-Bir terminal arayüzü sizi adım adım yürütür: denetimler, portlar, mod, host adları, panel için TLS, iki aşamalı doğrulamalı ve kurtarma kodlu ilk yönetici, isteğe bağlı e-posta ve güvenlik duvarı gözden geçirmesi. Servis kurulumu adımına kadar hiçbir şey yazılmaz. O adım başarısız olursa yapılan her değişiklik geri alınır. Kurulum programı güvenlik duvarınıza asla dokunmaz, yalnızca kural önerir. Her ekran [Sunucuya kurulum](/tr/guides/install-server/) rehberinde anlatılır.
+Bir terminal arayüzü sizi adım adım yürütür: denetimler, portlar, mod, host adları, panel için TLS, iki aşamalı doğrulamalı ve kurtarma kodlu ilk yönetici, isteğe bağlı e-posta ve güvenlik duvarı gözden geçirmesi. Servis kurulumu adımına kadar hiçbir şey yazılmaz. O adım başarısız olursa yaptığı değişiklikler geri alınır, geri alınamayan varsa söylenir. Kurulum programı güvenlik duvarınıza asla dokunmaz, yalnızca kural önerir. Her ekran [Sunucuya kurulum](/tr/guides/install-server/) rehberinde anlatılır.
 
 ## Soru sormadan kurulum
 
@@ -161,7 +165,7 @@ Panel modu için asgari bir `answers.json`:
 }
 ```
 
-`panel_host` olmadan panel yalnızca loopback üzerinde dinler (SSH tüneliyle ulaşın). Kurulum programı bu durumda HTTPS dinleyicisi (443 portu) ve ACME ayarı eklemez: gateway'e ilk HTTPS sitesini vermeden önce bunları kendiniz eklersiniz ([TLS ve ACME](/tr/configure/tls-acme/)).
+`panel_host` olmadan panel yalnızca loopback üzerinde dinler (SSH tüneliyle ulaşın). Orada eklediğiniz ilk alan adı HTTPS dinleyicisini (443 portu) ve otomatik sertifikaları getirir ([www ve HTTP yönlendirme](/tr/guides/redirects/#panelden-ya-da-komut-satırından)).
 
 Diğer anahtarlar isteğe bağlıdır, örneğin `smtp`, `update`, `breached_passwords` ve `"site_uploads": true`. `site_uploads` ile panel statik site yükleyebilir (varsayılan olarak kapalı; bkz. [Statik dosyalar](/tr/guides/static-files/#siteyi-güncelleme)). Tüm anahtarlar [INSTALLER.md](https://github.com/ployrix/gateway/blob/main/docs/admin/INSTALLER.md) içinde listelenir.
 
@@ -175,37 +179,45 @@ Sırlar bir dosyadan ya da standart girdiden (`-`) okunur, asla argümandan değ
 | `/etc/ployrix-gateway/gateway.json` | Yapılandırma (yalnızca headless mod). |
 | `/etc/ployrix-gateway/admin-token` | Gateway'in yönetim API'sinin belirteci. |
 | `/etc/ployrix-gateway/install.json` | Kurulum kaydı (kip, yanıtlar, kurulan programların özetleri). |
-| `/usr/local/bin/ployrix-gateway-installer` | Panel ve terminal kipinde durum, yükseltme ve onarım için saklanan kurulum programı (headless kipte yok). |
+| `/usr/local/bin/ployrix-gateway-installer` | Panel ve terminal kipinde durum, onarım ve kaldırma için saklanan kurulum programı (headless kipte yok). |
 | `ployrix-gateway.service`, `ployrix-gateway-admin.service`, `ployrix-gateway-host.path`, `ployrix-gateway-host.service` | systemd birimleri. Headless kipte yalnızca ilki vardır. Admin birimi paneldir; terminal kipinde yönetim hizmetidir. Host birimleri panelin isteklerini (yükseltme, rota kaynakları) yerine getirir. |
 | `/var/lib/ployrix-gateway` | ACME verisi ve son geçerli yapılandırma. |
 | `/var/lib/ployrix-gateway-admin` | Panel hesapları, oturumlar, geçmiş, denetim kaydı. |
+| `/var/log/ployrix-gateway` | İsteklerin günlüğü: `access.log` ve ondan önceki dolu dosyalar ([Erişim günlüğü](/tr/operate/observability/#erişim-günlüğü)). |
 
 Gateway'in yönetim API'si bir Unix soketinde, `/run/ployrix-gateway/admin.sock` üzerinde dinler; hiçbir ağ portunda değil. Panel, TLS'li bir host adı verene kadar `127.0.0.1:9443` üzerinde dinler. Bilgisayarınızdan ulaşmak için: `ssh -L 9443:127.0.0.1:9443 sunucu`, sonra `http://127.0.0.1:9443` adresini açın (panel başka bir adresi reddeder).
 
-Durumu istediğiniz an görün (headless kipte sürüm klasöründeki kurulum programını kullanın):
+Durumu istediğiniz an görün:
 
 ```bash
-sudo ployrix-gateway-installer status
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- status    # her kip
+sudo ployrix-gateway-installer status                                 # panel ve terminal kipi, indirme yapmadan
 ```
 
 ## Yükseltme, onarım, kaldırma
 
 ```bash
-sudo ./ployrix-gateway-installer-linux-$(uname -m) upgrade     # yeni sürümün klasöründen
-sudo ployrix-gateway-installer repair                          # panel ve terminal kipi
-sudo ployrix-gateway-installer uninstall                       # veriyi korur
-sudo ./ployrix-gateway-installer-linux-$(uname -m) uninstall --purge  # veriyi ve servis hesaplarını da siler; sürüm klasöründen
+curl -fsSL https://get.ployrix.com/gateway | sudo sh                                # son sürüme günceller
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- repair                   # hizmetleri yeniden yazar ve başlatır
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- uninstall                # veriyi korur
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- uninstall --purge        # veriyi ve servis hesaplarını da siler
 ```
 
-Headless kipte saklanan bir kopya yoktur: `repair` ve `uninstall` komutlarını da `upgrade` gibi sürüm klasöründeki kurulum programıyla çalıştırın. Düz bir `uninstall`, geride bıraktıklarının (veri klasörleri, oluşturduğu hesaplar, değiştirilen dosyalar, `/etc/ployrix-gateway/tls` içindeki panel sertifika dosyaları) küçük bir kaydını tutar. Düz bir `uninstall` kurulum programının kurulu kopyasını (`/usr/local/bin/ployrix-gateway-installer`) da kaldırır; bu yüzden sonraki temizliği sürüm klasöründen çalıştırın: `sudo ./ployrix-gateway-installer-linux-$(uname -m) uninstall --purge` veri klasörlerini ve hesapları da siler. Düz `uninstall` bitince bu komutu yazdırır. Çalışan bir kurulumda `uninstall --purge` bunları tek seferde siler. Her iki sırada da kurulumdan sonra değiştirdiğiniz dosyalar korunur, bir hesap yalnızca kurulum programının verdiği kullanıcı kimliğini (UID) hâlâ taşıyorsa silinir ve çıktı korunanları adlarıyla bildirir.
+Aynı satır her kipte çalışır. Önce bir sürüm indirip doğrular: güncelleme için son sürümü; `repair`, `uninstall` ve `status` için kurulu olan sürümü. Panel ve terminal kipinde `sudo ployrix-gateway-installer repair`, `uninstall` ve `status` aynı işi indirme yapmadan görür.
 
-`repair` ve yeniden kurulum systemd birimlerini yeniden yazar (headless bir yeniden kurulum `gateway.json` dosyasını da yazar). Orada sizin değiştirdiğiniz bir dosya önce sonuna `.bak` eklenmiş aynı ada kopyalanır (örneğin `/etc/systemd/system/ployrix-gateway.service.bak`) ve çıktı bu kopyayı adıyla bildirir. Uninstall ve purge bu kopyalara dokunmaz.
+Elinizde sürüm klasörü varsa kurulum programını o klasörde çalıştırın: yeni sürümün klasöründe `sudo ./ployrix-gateway-installer-linux-$(uname -m) upgrade`, kurulu sürümün klasöründe `repair`, `status` ya da `uninstall`.
+
+Düz bir `uninstall`, geride bıraktıklarının (veri klasörleri, isteklerin günlüğü, oluşturduğu hesaplar, değiştirilen dosyalar, `/etc/ployrix-gateway/tls` içindeki panel sertifika dosyaları) küçük bir kaydını tutar. Sunucuda kurulum programının kopyası kalmaz. Veri klasörlerini, günlüğü ve hesapları sonradan silmek için yukarıdaki son satırı çalıştırın: o kaydı okur (düz `uninstall` bitince bu satırı yazdırır). Çalışan bir kurulumda `uninstall --purge` bunları tek seferde siler. Her iki sırada da kurulumdan sonra değiştirdiğiniz dosyalar korunur, bir hesap yalnızca kurulum programının verdiği kullanıcı kimliğini (UID) hâlâ taşıyorsa silinir ve çıktı korunanları adlarıyla bildirir.
+
+`repair` ve yeniden kurulum systemd birimlerini yeniden yazar (headless bir yeniden kurulum `gateway.json` dosyasını da yazar). Orada sizin değiştirdiğiniz bir dosya önce sonuna `.bak` eklenmiş aynı ada kopyalanır (örneğin `/etc/systemd/system/ployrix-gateway.service.bak`) ve çıktı bu kopyayı adıyla bildirir. Uninstall ve purge bu kopyalara dokunmaz. Yeni bir sürümün yeni seçenekleri olabileceği için `upgrade` de birimleri yazar; ama gateway'in sizin değiştirdiğiniz birimini olduğu gibi bırakır ve onda eksik olan seçenekleri adlarıyla bildirir. Kendi seçeneklerinizin yeri, kurulum programının hiç dokunmadığı bir ek dosyadır (drop-in, `sudo systemctl edit ployrix-gateway`).
 
 ### Düz bir uninstall sonrasında yeniden kurulum
 
-Sürüm klasöründen `sudo ./ployrix-gateway-installer-linux-$(uname -m) install --answers answers.json` (ya da sihirbaz), düz bir `uninstall` komutunun koruduklarını kaydının (`/etc/ployrix-gateway/uninstalled.json`) adlandırdığı biçimde yeniden kullanır: panelin hesapları parolaları ve ikinci doğrulama adımlarıyla, ayarları ve yapılandırma geçmişi, ayrıca gateway'in durumu. Korunan yapılandırma kendi sürümüyle gateway'e yeniden gönderilir; böylece geçmiş 1. sürümden yeniden başlamaz (gateway bunu reddederdi), korunan sürümden devam eder. Yanıtlardaki panel adresi ve SMTP ayarları korunanların üzerine yazılmaz; bunları panelde değiştirin.
+İlk seferki gibi yeniden kurun: sihirbazla ya da `install --answers answers.json` ile. Yeni kurulum, düz bir `uninstall` komutunun koruduklarını kaydının (`/etc/ployrix-gateway/uninstalled.json`) adlandırdığı biçimde yeniden kullanır: panelin hesapları parolaları ve ikinci doğrulama adımlarıyla, ayarları ve yapılandırma geçmişi, ayrıca gateway'in durumu. Korunan yapılandırma kendi sürümüyle gateway'e yeniden gönderilir; böylece geçmiş 1. sürümden yeniden başlamaz (gateway bunu reddederdi), korunan sürümden devam eder. Yanıtlardaki panel adresi ve SMTP ayarları korunanların üzerine yazılmaz; bunları panelde değiştirin.
 
 **Panel, erişildiği biçimde sunulur.** Uninstall panele nasıl erişildiğini kaydeder (kayıttaki `exposure`: `panel_host`, `panel_port`, `http_port`, `https_port`, `tls`) ve yeniden kullanım paneli tam olarak öyle sunar: panel biriminin `--public-url` ve `--proxy-socket` değerleri, gateway'in panel soketine giden yönlendirmesi ve `__Host-` oturum çerezi birbirine bağlıdır. Korunan değerleri almak için bu anahtarları yanıtlara yazmayın (çıktı `The kept panel is served as it was: …` der) ya da eskisi gibi verin. Başka bir erişim isteyen yanıtlar (örneğin kendi ana makine adındaki bir panelden sonra TLS'siz loopback'teki panel) hiçbir şey değişmeden reddedilir; mesaj korunan değerleri verilecek anahtarlar olarak adlandırır ve yeni yanıtlarla baştan başlamak için `--fresh` önerir. Bu karşılaştırma yanıtların genel denetiminden önce yapılır; bu yüzden korunan bir ana makine adı için `"tls": null`, "the panel's hostname needs a certificate" yerine korunan sertifikayı ve `--fresh` seçeneğini adlandırır. Kurulum programının kurulu bir panele erişimi sonradan değiştiren bir komutu yoktur. Sihirbazdaki "Keep the existing accounts" panel ana makine adı ve sertifika adımlarını atlar ve korunan değerleri gösterir. `exposure` içermeyen bir kayıt (onu daha eski bir kurulum programı yazmıştır) panel kipinde yeniden kullanılmaz.
+
+**Portlar korunan yapılandırmanınkilerdir.** Panel ve terminal kiplerinde gateway, uninstall öncesinde nerede dinliyorsa yine orada dinler. 8080 portundan 80 portuna taşındıysa bu, `http_port` ne derse desin 80 portudur. Çıktı ve sihirbaz bu portları gösterir. Birini başka bir program kullanıyorsa kurulum programı o programı adlandırır ve hiçbir şey kurmaz.
 
 **Panelin sertifika dosyaları da korunur.** Panelin ana makine adı sertifikasını dosya olarak aldıysa korunan yapılandırma `/etc/ployrix-gateway/tls/admin-panel.crt` ve `.key` dosyalarını adlandırır ve gateway onlarsız bu yapılandırmayla başlamaz; bu yüzden düz bir `uninstall` onları SHA-256 değerleriyle birlikte kayda geçirip korur. Yanıtları sertifika dosyası veren bir yeniden kurulum onları denetlemeden değiştirir ve çıktısı korunan dosyaların denetlenmediğini ve kullanılmadığını söyler; korunan erişimi alan bir yeniden kurulum onları denetledikten sonra olduğu gibi kullanır: kayıt onları adlandırır, her biri kayıttaki SHA-256 değerinin söylediğini tam olarak içerir, klasörler ve sertifika root'a aittir ve başkası yazamaz, anahtar root'a ya da gateway'in hesabına aittir ve kipi 0600'dür, hiçbir bağ izlenmez. Korunan yapılandırma, panelin yönlendirmesi dahil, olduğu gibi sunulur. Dosyalar yoksa ya da denetimden geçmezse kurulum hiçbir şey değişmeden reddedilir: sertifikayı yanıtlarda verin ya da `--fresh` ile baştan başlayın. `--fresh` onları hiçbir zaman benimsemez: bunu söyler ve onları kullanılmadan olduğu gibi bırakır (dosya veren yanıtlar onları değiştirir).
 
@@ -216,7 +228,7 @@ Sürüm klasöründen `sudo ./ployrix-gateway-installer-linux-$(uname -m) instal
 Kurulum programı ayrıca hiçbir şeyi değiştirmeden şu durumlarda da reddeder: `/var/lib/ployrix-gateway-admin`, `/var/lib/ployrix-gateway` ya da `/var/lib/ployrix-gateway-geoip` var ama hiçbir uninstall kaydı onu adlandırmıyor, panelin verisi başka bir kipe (terminal ya da panel) ait ya da etkin bir sahibi yok, ya da gateway'in durumu (`/var/lib/ployrix-gateway`) panelin verisinin göndereceğinden daha yeni bir yapılandırma sürümü çalıştırmış (örneğin yalnızca panelin klasörünü taşıdıysanız). Her ret klasörü adlandırır, nedenini söyler ve baştan başlatan komutu verir:
 
 ```bash
-sudo ./ployrix-gateway-installer-linux-$(uname -m) install --fresh --answers answers.json --admin-password-file pw
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- install --fresh --answers answers.json --admin-password-file pw.txt
 ```
 
 `--fresh`, `/var/lib/ployrix-gateway-admin`, `/var/lib/ployrix-gateway` ve `/var/lib/ployrix-gateway-geoip` klasörlerini `<klasör>.old-<1970'ten beri saniye>` adıyla kenara taşır ve yeni bir sahiple kurar; hiçbir şey silinmez, taşınan klasörleri saklamak ya da silmek size kalır.

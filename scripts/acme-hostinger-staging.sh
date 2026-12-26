@@ -182,7 +182,7 @@ log "  - x.$NAME: $(served "x.$NAME")"
 log "  - $NAME: $(served "$NAME")"
 S1="$(serial "x.$NAME")"
 [ -n "$S1" ] && [ "$(serial "$NAME")" = "$S1" ] || die "the wildcard and the apex do not share one certificate"
-served "x.$NAME" | grep -q STAGING || die "not a staging certificate"
+served "x.$NAME" | grep STAGING >/dev/null || die "not a staging certificate"
 check_zone issued
 
 # 2. Restart: no new order.

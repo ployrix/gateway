@@ -56,11 +56,11 @@ An exact name beats a wildcard, and both beat `*`. A host name belongs to one [t
 | Field | Default | What it does |
 |---|---|---|
 | `path_prefix` | `/` | The prefix this route covers. |
-| `path_exact` | `false` | `true`: the path must equal `path_prefix`. Exact paths are tried before prefixes. |
+| `path_exact` | `false` | `true`: the path must equal `path_prefix`, which may end with `/` then. Exact paths are tried before prefixes. |
 | `path_regex` | none | A regular expression the path must match too, for example `^/users/[0-9]+$`. |
 | `priority` | `0` | A number. Higher wins among routes for the same kind of host. |
 | `methods` | all | A list such as `["GET", "POST"]`. A request with another method goes on to the next route. |
-| `headers` | none | A list of `{"name": "...", "value": "..."}`. The request must carry every one with exactly that value. `{"name": "...", "regex": "..."}` takes any value the regular expression is found in, for example `(?i)bot`. |
+| `headers` | none | A list of `{"name": "...", "value": "..."}`. The request must carry every one with exactly that value. `{"name": "...", "regex": "..."}` takes any value the regular expression is found in, for example `(?i)bot`. A header sent on several lines matches when one of them does; with `"joined": true` all its lines are one value, with `, ` between them, as NGINX reads it. |
 | `query` | none | A list of `{"name": "...", "value": "..."}`. The address must have every parameter with exactly that value: `v` = `2` matches `/page?v=2`. |
 
 A path in the configuration must start with `/`, must not end with `/` (except `/` itself), and must not contain `?`, `#`, `%`, `\` or `.` and `..` segments. A path that breaks this makes the document invalid.
@@ -85,7 +85,7 @@ Two routes may not have the same listener, host, path prefix and priority. The d
 
 - Without `^` and `$` it may match anywhere in the path. `(?i)` at the beginning ignores case. `^/admin$` is not `/admin/`: write `^/admin/?$` for both.
 - Look-around (`(?!…)`) and back-references are not supported. Very large expressions are refused.
-- It is as close as the plain text it begins with: `^/api/v[0-9]+/` comes before the prefix `/api`, `\.php$` only before `/`. A rule for `/private` therefore also holds for `/private/x.php`. Give the expression a `priority` if it should come first.
+- It is as close as the text it begins with (letters of either case with `(?i)` count too): `^/api/v[0-9]+/` comes before the prefix `/api`, `\.php$` only before `/`. A rule for `/private` therefore also holds for `/private/x.php`. Give the expression a `priority` if it should come first.
 
 ## Rewrites
 
@@ -104,6 +104,15 @@ Change the path sent to the backend with `rewrite` on a `forward` action. The qu
 |---|---|---|
 | `replace_prefix` | `with` | The route's prefix is replaced by `with`. With the route above `/api/users` becomes `/v1/users`. With `"with": "/"` the prefix is removed: `/api/users` becomes `/users`. |
 | `replace` | `path` | Every request goes to this one path, for example `/maintenance`. |
+| `replace_regex` | `regex`, `with` | What the expression finds is replaced by `with`, where `$1` is the first part in brackets. |
+
+With an expression, `/api/v2/users` can go to the backend as `/users/v2`:
+
+```json
+{"type": "replace_regex", "regex": "^/api/v([0-9]+)/(.*)$", "with": "/$2/v$1"}
+```
+
+A path the expression is not found in goes on unchanged. Only the first place it is found in is replaced, so begin it with `^` when you mean the start of the path. Write `${1}0` when a digit follows a part.
 
 The removed prefix is sent to the backend in the `X-Forwarded-Prefix` header, so an application can build correct links.
 

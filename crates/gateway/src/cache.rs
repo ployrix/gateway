@@ -24,7 +24,7 @@ use ployrix_gateway_config::{CachePolicy, CacheSettings};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -33,7 +33,9 @@ use tokio::sync::Notify;
 mod disk;
 
 const SHARDS: usize = 16;
-const MAX_VARIANTS: usize = 4;
+/// Answers kept for one page: one for each coding an application chooses,
+/// and for what else its answers vary by.
+const MAX_VARIANTS: usize = 8;
 const MAX_VARY: usize = 4;
 const MAX_TAGS: usize = 64;
 /// Requests whose path and query are longer are not cached.
@@ -652,15 +654,12 @@ fn vary_names(h: &HeaderMap) -> Option<Vec<HeaderName>> {
 }
 
 /// A request header's value as a `Vary` match sees it. Accept-Encoding is
-/// reduced to the coding the gateway would choose.
+/// reduced to the codings an application chooses from: many lists are one.
+/// (What it did choose is looked at besides: [`Entry::matches`].)
 fn vary_value(req: &HeaderMap, name: &HeaderName) -> Option<Box<[u8]>> {
     #[cfg(feature = "compression")]
     if name == header::ACCEPT_ENCODING {
-        return crate::compress::negotiate(req).map(|c| match c {
-            crate::compress::Coding::Brotli => b"br".to_vec().into(),
-            crate::compress::Coding::Zstd => b"zstd".to_vec().into(),
-            crate::compress::Coding::Gzip => b"gzip".to_vec().into(),
-        });
+        return crate::compress::choice(req).map(|c| c.as_bytes().into());
     }
     let mut out = Vec::new();
     for (i, v) in req.get_all(name).iter().enumerate() {
@@ -672,8 +671,67 @@ fn vary_value(req: &HeaderMap, name: &HeaderName) -> Option<Box<[u8]>> {
     (!out.is_empty()).then(|| out.into())
 }
 
+/// Whether the client can read a stored body with the headers `h`. An
+/// application that says that its answers vary by Accept-Encoding may have
+/// chosen a coding that another client with the same [`vary_value`] does not
+/// take. (One that does not say so means its answer for everybody.)
+fn readable(req: &HeaderMap, h: &HeaderMap) -> bool {
+    #[cfg(feature = "compression")]
+    if h.contains_key(header::CONTENT_ENCODING)
+        && vary_names(h).is_some_and(|names| names.contains(&header::ACCEPT_ENCODING))
+    {
+        return crate::compress::takes_encoded(req, h);
+    }
+    let _ = (req, h);
+    true
+}
+
 /// The request header values a variant was stored for.
 type VaryKey = Box<[(HeaderName, Option<Box<[u8]>>)]>;
+
+/// Whether answers that vary by the header are told apart by the sets of
+/// codings they are for ([`Entry::serves`]) and not by its value. By value,
+/// a client could ask for a page with one list after another and push out
+/// what is kept of it for everybody else.
+fn by_coding(name: &HeaderName) -> bool {
+    cfg!(feature = "compression") && name == header::ACCEPT_ENCODING
+}
+
+/// A request as the variants of a page see it.
+struct Asked<'a> {
+    headers: &'a HeaderMap,
+    /// The set of codings it takes, as a bit; made when it is asked for.
+    set: std::cell::OnceCell<u8>,
+}
+
+impl<'a> Asked<'a> {
+    fn by(headers: &'a HeaderMap) -> Self {
+        Self {
+            headers,
+            set: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn set(&self) -> u8 {
+        *self.set.get_or_init(|| {
+            #[cfg(feature = "compression")]
+            return 1 << crate::compress::codings(self.headers);
+            #[cfg(not(feature = "compression"))]
+            u8::MAX
+        })
+    }
+}
+
+/// The sets of codings whose clients an answer to `req` is for; all of them
+/// when it does not vary by Accept-Encoding.
+fn serves(req: &HeaderMap, h: &HeaderMap, vary: &VaryKey) -> u8 {
+    #[cfg(feature = "compression")]
+    if vary.iter().any(|(n, _)| by_coding(n)) {
+        return crate::compress::answers(crate::compress::codings(req), h);
+    }
+    let _ = (req, h, vary);
+    u8::MAX
+}
 
 /// A stored response.
 #[derive(Debug)]
@@ -682,6 +740,10 @@ pub struct Entry {
     headers: HeaderMap,
     body: Bytes,
     vary: VaryKey,
+    /// The sets of codings whose clients it is for, a bit for each; only
+    /// changed under the shard's lock. Where two variants of a page are for
+    /// the same set, the newer one is meant.
+    serves: AtomicU8,
     stored: Instant,
     fresh: Freshness,
     tags: Box<[Box<str>]>,
@@ -770,10 +832,29 @@ impl Entry {
         (v != 0).then(|| self.age().saturating_sub(Duration::from_secs(v - 1)))
     }
 
-    fn matches(&self, req: &HeaderMap) -> bool {
-        self.vary
-            .iter()
-            .all(|(n, v)| vary_value(req, n).as_deref() == v.as_deref())
+    fn matches(&self, asked: &Asked<'_>) -> bool {
+        self.vary.iter().all(|(n, v)| {
+            if by_coding(n) {
+                self.serves.load(Ordering::Relaxed) & asked.set() != 0
+            } else {
+                vary_value(asked.headers, n).as_deref() == v.as_deref()
+            }
+        }) && readable(asked.headers, &self.headers)
+    }
+
+    /// Whether the two differ, at the most, by the codings they are for.
+    fn varies_as(&self, other: &Self) -> bool {
+        self.vary.len() == other.vary.len()
+            && self
+                .vary
+                .iter()
+                .zip(&other.vary)
+                .all(|(a, b)| a.0 == b.0 && (a.1 == b.1 || by_coding(&a.0)))
+    }
+
+    fn coded_as(&self, other: &Self) -> bool {
+        let coding = |e: &Self| e.headers.get(header::CONTENT_ENCODING).cloned();
+        coding(self) == coding(other)
     }
 
     /// Whether `stale-if-error` still allows serving this entry.
@@ -1733,9 +1814,16 @@ impl Cache {
         let Some(group) = shard.groups.get_mut(key) else {
             return Found::Miss;
         };
-        let Some(entry) = group.variants.iter().find(|e| e.matches(req)).cloned() else {
+        let asked = Asked::by(req);
+        let found = group.variants.iter().enumerate();
+        // Several, when the application has changed what its answers vary by.
+        let Some((at, entry)) = found
+            .filter(|(_, e)| e.matches(&asked))
+            .max_by_key(|(_, e)| e.stored)
+        else {
             return Found::Miss;
         };
+        let entry = entry.clone();
         let age = entry.age();
         let f = entry.fresh;
         // A visitor's page is never stale-served nor revalidated with the
@@ -1745,6 +1833,8 @@ impl Cache {
             return Found::Miss;
         }
         if again {
+            // The one that nobody asked for longest is the first to go.
+            group.variants[at..].rotate_left(1);
             shard.used(key, tick);
         }
         if age < f.ttl {
@@ -1793,6 +1883,9 @@ impl Cache {
         let Ok(Some(mut r)) = read else {
             return found;
         };
+        if !readable(req, &r.headers) {
+            return found;
+        }
         if !r.tags.is_empty()
             && let Ok(v) = HeaderValue::from_str(&r.tags.join(","))
         {
@@ -1983,8 +2076,10 @@ impl Cache {
             });
         #[cfg(feature = "compression")]
         let compressible = crate::compress::cacheable_encoding(status, &headers, body.len());
+        let asked = Asked::by(req);
         let entry = Arc::new(Entry {
             status,
+            serves: AtomicU8::new(serves(req, &headers, &vary)),
             headers,
             body,
             vary,
@@ -2014,14 +2109,25 @@ impl Cache {
             return None;
         }
         // Read slowly, or from the disk, while a newer one was stored.
-        if let Some(group) = shard.groups.get(&**key)
-            && group
-                .variants
-                .iter()
-                .any(|e| e.vary == entry.vary && e.stored > stored)
+        let mut mine = entry.serves.load(Ordering::Relaxed);
+        for newer in shard
+            .groups
+            .get(&**key)
+            .iter()
+            .flat_map(|g| &g.variants)
+            .filter(|e| e.stored > stored && e.varies_as(&entry))
         {
+            if newer.coded_as(&entry) {
+                // It is for the clients of this one as well.
+                newer.serves.fetch_or(mine, Ordering::Relaxed);
+                return None;
+            }
+            mine &= !newer.serves.load(Ordering::Relaxed);
+        }
+        if mine & asked.set() == 0 {
             return None;
         }
+        entry.serves.store(mine, Ordering::Relaxed);
         let tick = self.tick.fetch_add(1, Ordering::Relaxed);
         let shard = &mut *shard;
         let new_group = !shard.groups.contains_key(&**key);
@@ -2047,11 +2153,21 @@ impl Cache {
         shard.order.insert(group.place, key.clone());
         let mut freed = 0;
         group.variants.retain(|e| {
-            let same = e.vary == entry.vary;
-            if same {
+            if !e.varies_as(&entry) {
+                return true;
+            }
+            let theirs = e.serves.load(Ordering::Relaxed);
+            let left = if e.coded_as(&entry) {
+                entry.serves.fetch_or(theirs, Ordering::Relaxed);
+                0
+            } else {
+                theirs & !mine
+            };
+            e.serves.store(left, Ordering::Relaxed);
+            if left == 0 {
                 freed += e.weight();
             }
-            !same
+            left != 0
         });
         if group.variants.len() >= MAX_VARIANTS {
             freed += group.variants.remove(0).weight();
@@ -5070,6 +5186,143 @@ mod tests {
             &"t".into(),
             false
         ));
+    }
+
+    /// Stores an answer that is `age` seconds old; whether it was kept.
+    fn answered(
+        c: &Cache,
+        asked: &[(&'static str, &str)],
+        h: HeaderMap,
+        body: &str,
+        age: u64,
+    ) -> bool {
+        c.insert_at(
+            &key("t", "r", "h", false, "/p", None),
+            &hm(asked),
+            StatusCode::OK,
+            h,
+            Bytes::copy_from_slice(body.as_bytes()),
+            fresh60(),
+            &"t".into(),
+            Duration::from_secs(age),
+            true,
+            false,
+        )
+    }
+
+    /// What a client gets of the page [`answered`] stores.
+    fn found(c: &Cache, asked: &[(&'static str, &str)]) -> Option<String> {
+        match c.lookup(&key("t", "r", "h", false, "/p", None), &hm(asked)) {
+            Found::Fresh(e) => Some(String::from_utf8_lossy(&e.body).into_owned()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "compression")]
+    fn coded(coding: &str) -> HeaderMap {
+        let mut h = hm(&[("vary", "Accept-Encoding")]);
+        if !coding.is_empty() {
+            h.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_str(coding).expect("value"),
+            );
+        }
+        h
+    }
+
+    /// What the application chose for one client it chooses for those who
+    /// take less as well, not for those who take more.
+    #[cfg(feature = "compression")]
+    #[test]
+    fn an_answer_is_for_all_who_would_have_been_given_it() {
+        let all = [("accept-encoding", "gzip, br, zstd")];
+        let two = [("accept-encoding", "gzip, br")];
+        let gzip = [("accept-encoding", "gzip")];
+        let c = small_cache();
+        assert!(answered(&c, &two, coded("br"), "br", 0));
+        assert_eq!(found(&c, &two).as_deref(), Some("br"));
+        assert_eq!(
+            found(&c, &[("accept-encoding", "br")]).as_deref(),
+            Some("br")
+        );
+        for other in [&all[..], &gzip, &[]] {
+            assert_eq!(found(&c, other), None, "{other:?}");
+        }
+        // The same coding for one who takes more: one answer for both.
+        assert!(answered(&c, &all, coded("br"), "br 2", 0));
+        for one in [&all[..], &two] {
+            assert_eq!(found(&c, one).as_deref(), Some("br 2"), "{one:?}");
+        }
+        // And back: the newer one is for all who had the older.
+        assert!(answered(&c, &two, coded("br"), "br 3", 0));
+        assert_eq!(found(&c, &all).as_deref(), Some("br 3"));
+        // Another coding takes over whom it is for, and nobody else.
+        assert!(answered(&c, &two, coded("gzip"), "gz", 0));
+        for one in [&two[..], &gzip] {
+            assert_eq!(found(&c, one).as_deref(), Some("gz"), "{one:?}");
+        }
+        assert_eq!(found(&c, &all).as_deref(), Some("br 3"));
+        // Uncompressed for one who takes everything: for everybody.
+        assert!(answered(&c, &all, coded(""), "plain", 0));
+        for one in [&all[..], &two, &gzip, &[]] {
+            assert_eq!(found(&c, one).as_deref(), Some("plain"), "{one:?}");
+        }
+        let one = c.shard(&key("t", "r", "h", false, "/p", None)).lock();
+        let one = one.expect("lock");
+        assert_eq!(
+            one.groups.values().map(|g| g.variants.len()).sum::<usize>(),
+            1
+        );
+        let weight = |g: &Group| g.variants.iter().map(|e| e.weight()).sum::<u64>();
+        assert_eq!(one.bytes, one.groups.values().map(weight).sum::<u64>());
+    }
+
+    /// One that was read slowly, or from the disk.
+    #[cfg(feature = "compression")]
+    #[test]
+    fn an_older_answer_takes_nobody_from_a_newer() {
+        let all = [("accept-encoding", "gzip, br, zstd")];
+        let two = [("accept-encoding", "gzip, br")];
+        let gzip = [("accept-encoding", "gzip")];
+        let c = small_cache();
+        assert!(answered(&c, &two, coded("br"), "new", 0));
+        assert!(!answered(&c, &two, coded("gzip"), "old", 9));
+        assert_eq!(found(&c, &two).as_deref(), Some("new"));
+        // The same coding for others: the newer one is for them as well.
+        assert!(!answered(&c, &all, coded("br"), "old", 9));
+        assert_eq!(found(&c, &all).as_deref(), Some("new"));
+        // Another: for those only who have no newer one.
+        let c = small_cache();
+        assert!(answered(&c, &two, coded("br"), "new", 0));
+        assert!(answered(&c, &all, coded("gzip"), "old", 9));
+        for one in [&all[..], &gzip] {
+            assert_eq!(found(&c, one).as_deref(), Some("old"), "{one:?}");
+        }
+        assert_eq!(found(&c, &two).as_deref(), Some("new"));
+    }
+
+    /// A client can name anything in a header that answers vary by: what
+    /// others ask for goes last.
+    #[test]
+    fn what_is_asked_for_outlives_what_is_not() {
+        let c = small_cache();
+        let vary = || hm(&[("vary", "X-Lang")]);
+        assert!(answered(&c, &[("x-lang", "en")], vary(), "en", 0));
+        for n in 0..100 {
+            let lang = format!("x{n}");
+            assert!(answered(&c, &[("x-lang", &lang)], vary(), &lang, 0));
+            assert_eq!(found(&c, &[("x-lang", "en")]).as_deref(), Some("en"), "{n}");
+        }
+        assert_eq!(found(&c, &[("x-lang", "x0")]), None);
+        assert_eq!(found(&c, &[("x-lang", "x99")]).as_deref(), Some("x99"));
+        // An application that begins to vary: the newer answer is meant.
+        let c = small_cache();
+        assert!(answered(&c, &[], hm(&[]), "for all", 5));
+        assert!(answered(&c, &[("x-lang", "en")], vary(), "en", 0));
+        for _ in 0..3 {
+            assert_eq!(found(&c, &[("x-lang", "de")]).as_deref(), Some("for all"));
+            assert_eq!(found(&c, &[("x-lang", "en")]).as_deref(), Some("en"));
+        }
     }
 
     #[test]

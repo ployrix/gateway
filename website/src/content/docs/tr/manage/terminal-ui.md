@@ -27,7 +27,7 @@ Adres loopback değilse düz HTTP reddedilir.
 
 ## Ekranlar
 
-Bir ekrana atlamak için rakam tuşuna basın ya da ekranlar arasında `Tab` ve `←` `→` ok tuşlarıyla gezinin.
+Bir ekrana atlamak için rakam tuşuna basın ya da ekranlar arasında `←` `→` ok tuşlarıyla gezinin. `Tab` tuşları kenar çubuğuna geçirir ve geri getirir.
 
 | Tuş | Ekran | Ne gösterir |
 |---|---|---|
@@ -49,7 +49,8 @@ Altı ekrana daha `Tab` ya da komut paletiyle ulaşılır: Containers, Traffic, 
 | Tuş | Eylem |
 |---|---|
 | `?` veya `F1` | Ekranın tüm tuşlarını gösterir. |
-| `Tab`, `←` `→` | Ekran değiştirir. |
+| `←` `→` | Ekran değiştirir. |
+| `Tab` | Kenar çubuğuna geçer ve geri döner. |
 | `1`-`9`, `0` | Bir ekrana atlar. |
 | `↑` `↓` veya `j` `k` | Bir satır seçer. |
 | `PgUp` `PgDn` | Bir sayfa kaydırır. |
@@ -71,7 +72,7 @@ Altı ekrana daha `Tab` ya da komut paletiyle ulaşılır: Containers, Traffic, 
 | Routes | `Enter` veya `e` düzenle, `n` yeni, `a` alan adı ekle, `m` middleware, `o` middleware sırası, `p` uygulama hazır ayarı, `d` sil |
 | Upstreams | `Enter` veya `e` düzenle, `n` yeni, `c` canary, `d` sil |
 | Certificates | `i` içe aktar, `n` yenile |
-| Middleware | `m` bir set aç, `a` bir seti rotalara uygula, `x` bir seti sil |
+| Middleware | `m` seçili rotanın bir middleware'ini ekle ya da değiştir, `a` bir seti rotalara uygula, `x` bir seti sil |
 | Cache | `p` temizle |
 | History | `R` seçili sürüme geri dön |
 | Diagnostics | `Enter` veya `f` düzelt: bir bulgunun önerdiği değişikliği önizle |
@@ -84,13 +85,13 @@ Formlarda: `Tab` veya `↑` `↓` alanlar arasında geçer, `←` `→` bir değ
 
 ## Değişiklikler önizlenir
 
-Her değişiklik, uygulanmadan önce neyin değişeceğini gösterir: eklenen değerler yeşil, silinenler kırmızı, değişenler kehribar renginde. Alt satırda `y applies · any other key cancels` yazar. Uygulamak için `y` tuşuna basın. Başka herhangi bir tuş iptal eder. Değişiklik okuduğunuz sürüme karşı uygulanır; bu arada başka biri yapılandırmayı değiştirdiyse hiçbir şey değişmez ve yeniden okursunuz.
+Her değişiklik, uygulanmadan önce neyin değişeceğini gösterir: eklenen değerler yeşil, silinenler kırmızı, değişenler kehribar renginde. Alt satır tuşları söyler: `y` uygular, `Esc` yazdıklarınıza geri götürür, `n` değişikliği bırakır. Başka bir tuş hiçbir şey yapmaz; yanlışlıkla basılan bir tuş değişikliği ne uygular ne de siler. Değişiklik okuduğunuz sürüme karşı uygulanır; bu arada başka biri yapılandırmayı değiştirdiyse hiçbir şey değişmez ve yeniden okursunuz.
 
 ## Deneyin
 
 1. Rotaları görmek için `2` tuşuna basın. Süzmek için `/` tuşuna basıp bir host adının bir kısmını yazın.
 2. Bir rota seçip `e` tuşuna basın. Bir değeri değiştirip `Enter` tuşuna basın.
-3. Önizlemeyi okuyun. Uygulamak için `y`, iptal etmek için başka bir tuşa basın.
+3. Önizlemeyi okuyun. Uygulamak için `y`, bir şeyi değiştirmek için `Esc`, vazgeçmek için `n` tuşuna basın.
 4. History için `8` tuşuna basın. Yeni sürüm en üsttedir. Bir değişikliğin hemen ardından geri almak için `Z` tuşuna basın ya da daha eski bir sürüm seçip `R` tuşuna basın.
 
 ## Renkler ve görünüm

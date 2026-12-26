@@ -17,6 +17,41 @@ pub struct Handoff {
 const ADMIN: &str = "ployrix-gateway-admin";
 const INSTALLER: &str = "ployrix-gateway-installer";
 
+/// The admin binary's commands.
+const ADMIN_COMMANDS: [&str; 24] = [
+    "commands",
+    "status",
+    "config",
+    "route",
+    "domain",
+    "app",
+    "middleware",
+    "container",
+    "certificate",
+    "cache",
+    "doctor",
+    "backup",
+    "user",
+    "security",
+    "rollout",
+    "migrate",
+    "site",
+    "node",
+    "diagnostics",
+    "traffic",
+    "upstream",
+    "topology",
+    "alert",
+    "settings",
+];
+
+/// Every management command there is.
+pub fn commands() -> impl Iterator<Item = &'static str> {
+    ["setup", "manage", "update", "upgrade", "uninstall"]
+        .into_iter()
+        .chain(ADMIN_COMMANDS)
+}
+
 /// The management command in `args` (the process arguments without the
 /// program name), if the first one is one. Proxy options start with `-`,
 /// so they never collide with these words.
@@ -32,12 +67,20 @@ pub fn handoff(args: &[String]) -> Option<Handoff> {
         "manage" => to(INSTALLER, vec!["manage".into()]),
         "update" | "upgrade" => to(INSTALLER, vec!["upgrade".into()]),
         "uninstall" => to(INSTALLER, vec!["uninstall".into()]),
-        "status" | "config" | "route" | "domain" | "app" | "middleware" | "container"
-        | "certificate" | "cache" | "doctor" | "backup" | "user" | "security" | "rollout"
-        | "migrate" | "site" | "node" | "diagnostics" | "traffic" | "upstream" | "topology"
-        | "alert" | "settings" => to(ADMIN, vec![first.clone()]),
+        command if ADMIN_COMMANDS.contains(&command) => to(ADMIN, vec![first.clone()]),
         _ => None,
     }
+}
+
+/// Where the program of a command belongs: next to `exe`, and in a
+/// downloaded release under the release's name for it, as `exe` has one
+/// (`ployrix-gateway-installer-linux-x86_64`).
+fn beside(binary: &str, exe: &Path) -> Option<PathBuf> {
+    let own = exe.file_name()?.to_str()?;
+    let system = own
+        .strip_prefix("ployrix-gateway")
+        .filter(|s| s.starts_with("-linux-"));
+    Some(exe.with_file_name(format!("{binary}{}", system.unwrap_or_default())))
 }
 
 /// The sibling binary next to this executable. Only that directory is
@@ -55,7 +98,7 @@ pub fn handoff(args: &[String]) -> Option<Handoff> {
 fn sibling(binary: &str, exe: &Path) -> Result<PathBuf, String> {
     let exe = std::fs::canonicalize(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     let dir = exe.parent().ok_or("this program has no directory")?;
-    let p = dir.join(binary);
+    let p = beside(binary, &exe).ok_or("this program has no name")?;
     let meta = std::fs::symlink_metadata(&p)
         .map_err(|_| format!("{binary} is not installed next to {}", exe.display()))?;
     if !meta.is_file() {
@@ -104,6 +147,31 @@ fn node_problem(uid: u32, mode: u32, owner: u32) -> Option<String> {
     None
 }
 
+/// What brings a release to a server: it downloads the latest one, checks
+/// its signature and runs its installer.
+const ONE_LINE: &str = "curl -fsSL https://get.ployrix.com/gateway | sudo sh";
+
+/// What to do where the program of a command is not there. Headless mode
+/// keeps neither of the two, and the container image has only the gateway.
+fn instead(h: &Handoff) -> String {
+    let word = h.args.first().map_or("setup", String::as_str);
+    if h.binary == ADMIN || word == "manage" {
+        return format!(
+            "`{word}` is for panel and terminal mode. In headless mode and in the container image the gateway has only its configuration file: change that, and check it with --check-config <file>."
+        );
+    }
+    let (rest, does) = match word {
+        "uninstall" if h.args.iter().any(|a| a == "--purge") => (
+            " -s -- uninstall --purge",
+            "removes the gateway and its data",
+        ),
+        "uninstall" => (" -s -- uninstall", "removes the gateway"),
+        "upgrade" => ("", "updates the gateway"),
+        _ => ("", "installs the gateway on a server"),
+    };
+    format!("`{ONE_LINE}{rest}` {does}, with a release that is downloaded and checked first.")
+}
+
 /// Runs the handoff, replacing this process where the platform allows.
 pub fn run(h: &Handoff) -> ExitCode {
     let exe = match std::env::current_exe() {
@@ -117,6 +185,11 @@ pub fn run(h: &Handoff) -> ExitCode {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
+            let there = std::fs::canonicalize(&exe).ok();
+            let there = there.and_then(|exe| beside(h.binary, &exe));
+            if there.is_some_and(|p| std::fs::symlink_metadata(p).is_err()) {
+                eprintln!("{}", instead(h));
+            }
             return ExitCode::from(1);
         }
     };
@@ -126,6 +199,10 @@ pub fn run(h: &Handoff) -> ExitCode {
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(&path).args(&args).exec();
         eprintln!("{}: {err}", path.display());
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            // A download is no program yet.
+            eprintln!("Make it one with: chmod +x {}", path.display());
+        }
         ExitCode::from(1)
     }
     #[cfg(not(unix))]
@@ -235,6 +312,62 @@ mod tests {
             let e = sibling(ADMIN, Path::new("/bin/sh")).expect_err("no helper there");
             assert!(e.contains("is not installed next to"), "{e}");
         }
+    }
+
+    /// A server in headless mode and the image have no such program; what
+    /// was asked for has another way there, or needs another mode.
+    #[test]
+    fn where_the_program_is_not_there_the_way_is_named() {
+        let said = |words: &[&str]| instead(&handoff(&s(words)).unwrap());
+        let one_line = "`curl -fsSL https://get.ployrix.com/gateway | sudo sh";
+        for (words, end) in [
+            (&["setup"][..], "`"),
+            (&["update"], "`"),
+            (&["uninstall"], " -s -- uninstall`"),
+            (&["uninstall", "--purge"], " -s -- uninstall --purge`"),
+        ] {
+            let said = said(words);
+            assert!(said.contains(&format!("{one_line}{end}")), "{said}");
+        }
+        for words in [&["manage"][..], &["domain", "add", "example.com"]] {
+            let said = said(words);
+            assert!(said.contains(&format!("`{}`", words[0])), "{said}");
+            assert!(said.contains("configuration file"), "{said}");
+            assert!(!said.contains(one_line), "{said}");
+        }
+    }
+
+    /// The programs of a downloaded release carry its system in their names.
+    #[test]
+    fn a_downloaded_release_finds_its_own_programs() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let dir = Path::new(&home).join(format!(".pgw-release-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let of = |p: &Path, m| {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+                };
+                of(&dir, 0o755);
+                of(&p, 0o755);
+            }
+            std::fs::canonicalize(p).unwrap()
+        };
+        let released = program("ployrix-gateway-linux-x86_64");
+        let installed = program("ployrix-gateway");
+        // Another system's is not taken.
+        program("ployrix-gateway-installer-linux-aarch64");
+        assert!(sibling(INSTALLER, &released).is_err());
+        let own = program("ployrix-gateway-installer-linux-x86_64");
+        assert_eq!(sibling(INSTALLER, &released), Ok(own));
+        assert!(sibling(INSTALLER, &installed).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

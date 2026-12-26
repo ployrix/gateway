@@ -34,13 +34,13 @@ For a real configuration use a file and check it first:
 
 ## Cargo features
 
-The defaults are `acme`, `post-quantum`, `hosting`, `compression`, `cache`, `geoip`, `api-gateway` and `mimalloc`. Other features you can add:
+The defaults are `acme`, `post-quantum`, `hosting`, `compression`, `cache`, `geoip`, `api-gateway` and `mimalloc`. Other features you can add (the released programs and images have `docker`, `http3`, `brotli`, `zstd`, `otel` and `dns-check` too):
 
 | Feature | Adds |
 |---|---|
 | `docker` | Routes from Docker labels, Swarm, Consul and Nomad. |
 | `ai-gateway` | Preview, not in the beta binaries and images: the [AI gateway](/configure/api-ai/#preview-ai-gateway-not-in-the-beta-builds). For the admin panel's pages, build with `--features ployrix-gateway/ai-gateway,ployrix-gateway-admin/ai-gateway`. |
-| `kubernetes` | The Gateway API controller. |
+| `kubernetes` | The Kubernetes controller. Not in the released programs: it has an image of its own, `<version>-kubernetes`. |
 | `http3` | HTTP/3 over QUIC. |
 | `otel` | OpenTelemetry trace export. |
 | `brotli`, `zstd` | More response compression. |

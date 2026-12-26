@@ -34,13 +34,13 @@ Gerçek bir yapılandırma için bir dosya kullanın ve önce onu denetleyin:
 
 ## Cargo özellikleri
 
-Varsayılanlar `acme`, `post-quantum`, `hosting`, `compression`, `cache`, `geoip`, `api-gateway` ve `mimalloc` özellikleridir. Ekleyebileceğiniz diğer özellikler:
+Varsayılanlar `acme`, `post-quantum`, `hosting`, `compression`, `cache`, `geoip`, `api-gateway` ve `mimalloc` özellikleridir. Ekleyebileceğiniz diğer özellikler (yayınlanan programlarda ve imajlarda `docker`, `http3`, `brotli`, `zstd`, `otel` ve `dns-check` da vardır):
 
 | Özellik | Ekledikleri |
 |---|---|
 | `docker` | Docker etiketlerinden, Swarm'dan, Consul'dan ve Nomad'dan rotalar. |
 | `ai-gateway` | Önizleme, beta programlarında ve imajlarında yok: [AI gateway](/tr/configure/api-ai/#önizleme-ai-gateway-beta-derlemelerinde-yok). Yönetim panelinin sayfaları için `--features ployrix-gateway/ai-gateway,ployrix-gateway-admin/ai-gateway` ile derleyin. |
-| `kubernetes` | Gateway API denetleyicisi. |
+| `kubernetes` | Kubernetes denetleyicisi. Yayınlanan programlarda yoktur, kendi imajı vardır: `<sürüm>-kubernetes`. |
 | `http3` | QUIC üzerinden HTTP/3. |
 | `otel` | OpenTelemetry iz (trace) aktarımı. |
 | `brotli`, `zstd` | Daha fazla yanıt sıkıştırma yöntemi. |

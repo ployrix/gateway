@@ -41,13 +41,13 @@ ployrix-gateway --check-config gateway.json
 sudo systemctl reload ployrix-gateway
 ```
 
-This is for a gateway that reads a file (headless mode, or one you started with `--config`). In panel and terminal mode there is no such file, and `config apply` replaces the whole configuration, the panel's own routes included. Start from the current configuration, add the parts of this guide to it, then check and apply. In terminal mode use `sudo`; in panel mode the command needs an API token ([Use the CLI with an API token](/guides/cli-token/)):
+This is for a gateway that reads a file (headless mode, or one you started with `--config`). In panel and terminal mode there is no such file, and `config apply` replaces the whole configuration, the panel's own routes included. Start from the current configuration, add the parts of this guide to it, then check and apply. On the server itself use `sudo`; from another computer the command needs an API token ([Use the CLI with an API token](/guides/cli-token/)):
 
 ```bash
-ployrix-gateway config export --output gateway.json
-# edit gateway.json and add the parts shown above
-ployrix-gateway config validate gateway.json
-ployrix-gateway config apply gateway.json --note "what you changed"
+ployrix-gateway config export --output running.json
+# edit running.json and add the parts shown above
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "what you changed"
 ```
 
 ## 3. Try it

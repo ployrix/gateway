@@ -9,6 +9,7 @@
   import LiveRoutes from './traffic/LiveRoutes.svelte';
   import Topology from './traffic/Topology.svelte';
   import { api } from '../lib/api';
+  import { describeRoute } from '../lib/forms';
   import { dateTime } from '../lib/format';
   import { Loader } from '../lib/loader.svelte';
   import { pathNote } from '../lib/middleware';
@@ -30,6 +31,7 @@
   type L = NonNullable<GatewayDoc['listeners']>[number];
   type R = NonNullable<GatewayDoc['routes']>[number];
   type T = NonNullable<GatewayDoc['tcp_routes']>[number];
+  type D = NonNullable<GatewayDoc['udp_routes']>[number];
   type U = NonNullable<GatewayDoc['upstreams']>[number];
   interface C {
     name: string;
@@ -54,6 +56,12 @@
     { id: 'id', label: 'Route', sort: (r) => r.id },
     { id: 'listeners', label: 'Listeners', class: 'whitespace-nowrap' },
     { id: 'sni', label: 'SNI' },
+    { id: 'tls', label: 'TLS', class: 'hidden sm:table-cell whitespace-nowrap' },
+    { id: 'upstream', label: 'Upstream', sort: (r) => r.upstream },
+  ];
+  const udpCols: Column<D>[] = [
+    { id: 'id', label: 'Route', sort: (r) => r.id },
+    { id: 'listeners', label: 'Listeners', class: 'whitespace-nowrap' },
     { id: 'upstream', label: 'Upstream', sort: (r) => r.upstream },
   ];
   const upstreamCols: Column<U>[] = [
@@ -72,27 +80,9 @@
     ...(doc?.certificates ?? []).map((c) => ({ name: c.default ? `${c.name} (default)` : c.name, source: 'files', hosts: c.hosts })),
     ...(doc?.acme?.certificates ?? []).map((c) => ({ name: c.name, source: c.challenge ? `ACME (${c.challenge})` : 'ACME', hosts: c.hosts })),
   ]);
-
-  function action(a: R['action']): string {
-    switch (a.type) {
-      case 'forward':
-        return `forward → ${a.upstream}`;
-      case 'redirect_https':
-        return `redirect to HTTPS${a.status ? ` (${a.status})` : ''}`;
-      case 'redirect':
-        return `redirect ${a.status ?? 302} → ${typeof a.to === 'string' ? a.to : ''}`;
-      case 'respond':
-        return `respond ${a.status}`;
-      case 'static':
-      case 'php':
-        return `${a.type} ${a.root ?? ''}`.trim();
-      default:
-        return a.type;
-    }
-  }
 </script>
 
-<PageHeader title="Traffic" description="Read from the running configuration{cfg.data?.version != null ? ` (version ${cfg.data.version})` : ''}. Change it under Configuration." />
+<PageHeader title="Traffic" description="Read from the running configuration{cfg.data?.version != null ? ` (version ${cfg.data.version})` : ''}. Change it under Routes and Upstreams." />
 
 {#if cfg.loading && !cfg.data}
   <PageState kind="loading" />
@@ -123,13 +113,13 @@
 
     <section>
       <h2 class="h2 mb-2">Routes</h2>
-      <DataTable label="Routes" rows={doc.routes ?? []} columns={routeCols} key={(r) => r.id} text={(r) => `${r.id} ${r.hosts.join(' ')} ${r.path_prefix ?? ''} ${action(r.action)}`} searchPlaceholder="Search routes…" empty={{ title: 'No routes' }}>
+      <DataTable label="Routes" rows={doc.routes ?? []} columns={routeCols} key={(r) => r.id} text={(r) => `${r.id} ${r.hosts.join(' ')} ${r.path_prefix ?? ''} ${describeRoute(r)}`} searchPlaceholder="Search routes…" empty={{ title: 'No routes' }}>
       {#snippet cell(r, c)}
         {#if c.id === 'id'}<span class="inline-block min-w-[8rem] [overflow-wrap:anywhere]">{r.id}</span><p class="text-[13px] text-muted">{r.tenant}</p>
         {:else if c.id === 'hosts'}<span class="mono inline-block min-w-[10rem] [overflow-wrap:anywhere]">{r.hosts.join(', ')}</span>
         {:else if c.id === 'path'}<span class="mono inline-block min-w-[5rem] [overflow-wrap:anywhere]">{r.path_prefix ?? '/'}{pathNote(r)}</span>{#if r.methods?.length}<p class="text-[13px] text-muted">{r.methods.join(', ')}</p>{/if}
         {:else if c.id === 'listeners'}{#each r.listeners as l (l)}<span class="chip mr-1">{l}</span>{/each}
-        {:else}<span class="mono break-words">{action(r.action)}</span>{/if}
+        {:else}<span class="mono break-words">{describeRoute(r)}</span>{/if}
       {/snippet}
     </DataTable>
     </section>
@@ -141,6 +131,19 @@
         {#snippet cell(r, c)}
           {#if c.id === 'id'}{r.id}{:else if c.id === 'listeners'}{r.listeners.join(', ')}
           {:else if c.id === 'sni'}<span class="mono break-words">{r.sni?.length ? r.sni.join(', ') : 'catch-all'}</span>
+          {:else if c.id === 'tls'}{r.tls ? 'ends here' : 'passed on'}
+          {:else}<span class="mono">{r.upstream}</span>{/if}
+        {/snippet}
+      </DataTable>
+      </section>
+    {/if}
+
+    {#if doc.udp_routes?.length}
+      <section>
+        <h2 class="h2 mb-2">UDP routes</h2>
+        <DataTable label="UDP routes" rows={doc.udp_routes} columns={udpCols} key={(r) => r.id}>
+        {#snippet cell(r, c)}
+          {#if c.id === 'id'}{r.id}{:else if c.id === 'listeners'}{r.listeners.join(', ')}
           {:else}<span class="mono">{r.upstream}</span>{/if}
         {/snippet}
       </DataTable>

@@ -95,7 +95,7 @@ Beklenen çıktı: ilk seferde `x-cache: MISS`, ikinci seferde `x-cache: HIT` (a
 İçeriği değiştirdikten sonra eski kopyanın gitmesini isteyebilirsiniz. Komut satırından (yönetim API'si):
 
 ```bash
-ployrix-gateway cache purge --tenant me --url /blog/post --soft
+ployrix-gateway cache purge --tenant me --host blog.example.com --url /blog/post --soft
 ployrix-gateway cache purge --tenant me --all --yes
 ployrix-gateway cache stats --tenant me
 ```

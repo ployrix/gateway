@@ -35,12 +35,7 @@ if [ "$target" = ployrix-gateway ] && [ -z "${PROFILE_BINARY:-}" ]; then
   toolchain="${GATEWAY_TOOLCHAIN_IMAGE:-$(sed -n 's/^ARG RUST_IMAGE=//p' "$here/Dockerfile.source" | head -1)}"
   target_dir="${GATEWAY_PROFILING_TARGET:-$here/target/gateway-linux-profiling}"
   mkdir -p "$target_dir"
-  features=""
-  IFS=',' read -r -a wanted <<<"${GATEWAY_FEATURES:-}"
-  for f in ${wanted[@]+"${wanted[@]}"}; do
-    [[ "$f" =~ ^[a-z0-9-]+$ ]] || { echo "GATEWAY_FEATURES: bad feature '$f'" >&2; exit 1; }
-    features="${features:+$features,}ployrix-gateway/$f"
-  done
+  features="$(sh "$here/scripts/features.sh" "${GATEWAY_FEATURES-release}")"
   docker run --rm --label dev.ployrix.gateway-build=1 \
     -v "$here":/src -v "$target_dir":/target \
     -v "${CARGO_HOME:-$HOME/.cargo}/registry":/usr/local/cargo/registry \
@@ -114,7 +109,7 @@ loadgen() { # conns secs warmup
     /loadgen "$addr" bench.test / "$1" "$2" "$3"
 }
 for _ in $(seq 1 50); do
-  if loadgen 1 1 0 2>/dev/null | grep -q '"errors":0'; then break; fi
+  if loadgen 1 1 0 2>/dev/null | grep '"errors":0' >/dev/null; then break; fi
   sleep 0.2
 done
 

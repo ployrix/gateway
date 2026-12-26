@@ -144,10 +144,9 @@ fn normalize_owned(raw: &str) -> Result<String, HostError> {
         if !(after.is_empty() || valid_port(after.strip_prefix(':').ok_or(HostError::Invalid)?)) {
             return Err(HostError::Invalid);
         }
-        inner
-            .parse::<std::net::Ipv6Addr>()
-            .map_err(|_| HostError::Invalid)?;
-        return Ok(format!("[{}]", inner.to_ascii_lowercase()));
+        // In the one spelling the configuration has.
+        let ip: std::net::Ipv6Addr = inner.parse().map_err(|_| HostError::Invalid)?;
+        return Ok(format!("[{ip}]"));
     } else {
         match raw.rsplit_once(':') {
             Some((h, port)) if valid_port(port) => h,
@@ -286,6 +285,9 @@ mod tests {
             Ok("example.com".into())
         );
         assert_eq!(request_host(&req("/", &["[::1]:80"])), Ok("[::1]".into()));
+        // As a document spells it.
+        let long = req("/", &["[2001:0DB8:0::0.0.0.1]"]);
+        assert_eq!(request_host(&long), Ok("[2001:db8::1]".into()));
         assert_eq!(
             request_host(&req("/", &["10.0.0.1"])),
             Ok("10.0.0.1".into())

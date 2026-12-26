@@ -1300,6 +1300,67 @@ async fn a_change_is_judged_against_the_version_it_replaces() {
 }
 
 // ---------------------------------------------------------------------------
+// What a plan says about a site's visitors
+// ---------------------------------------------------------------------------
+
+/// A plan says what keeps visitors from a site, also from one without HTTPS.
+#[actix_web::test]
+async fn a_plan_says_what_a_site_without_https_lacks() {
+    use std::net::IpAddr;
+    let resolver = ployrix_gateway_admin::guard::Resolver::custom(|host, _| async move {
+        match host.as_str() {
+            "alone.example" | "both.example" | "www.both.example" => {
+                Ok(vec![IpAddr::from([203, 0, 113, 7])])
+            }
+            "silent.example" | "www.silent.example" => Err(std::io::Error::other("no answer")),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    });
+    let env = start_full(None, resolver).await;
+    let _ = owner(&env).await;
+    let mut op = member(&env, "op@example.com", Role::Operator).await;
+    let mut plan = async |domain: &str| {
+        let ask = json!({"domain": domain, "https": false, "upstream": "u"});
+        let (s, p) = op.post("/api/v1/domains/plan", ask).await;
+        assert_eq!(s, StatusCode::OK, "{domain}: {p}");
+        p
+    };
+    let said = |p: &Value, list: &str| {
+        let all = p[list].as_array().expect("a list");
+        all.iter()
+            .map(|w| w.as_str().expect("text").to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // DNS has neither name yet.
+    let p = plan("new.example").await;
+    let warnings = said(&p, "warnings");
+    assert_eq!(warnings.len(), 2, "{p}");
+    assert!(warnings[0].starts_with("new.example has no address in DNS yet"));
+    assert!(warnings[1].starts_with("www.new.example has no address in DNS yet"));
+    // It has the one that was given. The other is there once DNS has it.
+    let p = plan("alone.example").await;
+    assert_eq!(p["names"], json!(["alone.example", "www.alone.example"]));
+    let warnings = said(&p, "warnings");
+    assert_eq!(warnings.len(), 1, "{p}");
+    assert!(warnings[0].starts_with("www.alone.example has no address in DNS yet"));
+    // It did not answer.
+    let warnings = said(&plan("silent.example").await, "warnings");
+    assert!(warnings[0].starts_with("DNS gave no answer about silent.example"));
+
+    // It has both. Nobody outside reaches the listener all the same.
+    let p = plan("both.example").await;
+    assert_eq!(p["warnings"], json!([]), "{p}");
+    assert_eq!(p["url"], "http://both.example/", "{p}");
+    assert_eq!(p["local_only"], true, "{p}");
+    let notes = said(&p, "notes").join("\n");
+    assert!(
+        notes.contains("plain HTTP listens on this machine's own address only (web)"),
+        "{notes}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Addresses the panel itself connects to
 // ---------------------------------------------------------------------------
 

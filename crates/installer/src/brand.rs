@@ -109,6 +109,10 @@ pub fn lighten(buf: &mut Buffer) {
     }
 }
 
+/// The light parts of a QR code on its dark ones. Of the 256 colours: a
+/// theme gives its own white and black, some too much alike for a camera.
+pub const QR: Style = Style::new().fg(Color::Indexed(231)).bg(Color::Indexed(16));
+
 /// Whether `NO_COLOR` asks for no colour (set and not empty, as
 /// no-color.org defines it), read once.
 pub fn no_color() -> bool {
@@ -118,9 +122,13 @@ pub fn no_color() -> bool {
 
 /// Takes every colour out of `buf`, keeping what the colours meant: a
 /// selected or chosen row is reversed, failures bold, warnings underlined,
-/// secondary text dim. The terminal's own colours show through.
+/// secondary text dim. The terminal's own colours show through, but not in
+/// a QR code: a camera needs its black and white.
 pub fn uncolour(buf: &mut Buffer) {
     for cell in &mut buf.content {
+        if (Some(cell.fg), Some(cell.bg)) == (QR.fg, QR.bg) {
+            continue;
+        }
         let mut m = cell.modifier;
         if matches!(cell.bg, c if c == SELECTED || c == NAV_ON || c == ACCENT) {
             m |= Modifier::REVERSED;
@@ -187,6 +195,9 @@ static DEPTH: std::sync::OnceLock<Depth> = std::sync::OnceLock::new();
 /// the programs that draw on a real terminal before their first frame.
 /// Until then (tests, `TestBackend`) frames stay in full colour.
 pub fn detect_depth() {
+    // With `NO_COLOR` the terminal library would drop every colour, those of
+    // a QR code too. `uncolour` leaves no others.
+    crossterm::style::force_color_output(true);
     DEPTH.get_or_init(|| {
         let v = |k| std::env::var(k).ok();
         Depth::detect(
@@ -595,6 +606,45 @@ mod tests {
         assert!(b[(1, 0)].modifier.contains(Modifier::BOLD));
         assert!(b[(2, 0)].modifier.contains(Modifier::UNDERLINED));
         assert!(b[(3, 0)].modifier.contains(Modifier::DIM));
+    }
+
+    /// What a terminal is sent with `NO_COLOR`. The variable is read once, so
+    /// this runs again in a process that has it.
+    #[test]
+    fn a_qr_code_stays_black_and_white_without_colour() {
+        use ratatui::backend::CrosstermBackend;
+        use ratatui::{Terminal, TerminalOptions, Viewport};
+        const NAME: &str = "brand::tests::a_qr_code_stays_black_and_white_without_colour";
+        if !no_color() {
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.args(["--exact", NAME]).env("NO_COLOR", "1");
+            let said = again.output().unwrap();
+            let text =
+                String::from_utf8_lossy(&said.stdout) + String::from_utf8_lossy(&said.stderr);
+            assert!(said.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        detect_depth();
+        let mut sent = Vec::new();
+        let area = Rect::new(0, 0, 3, 1);
+        let viewport = Viewport::Fixed(area);
+        let backend = CrosstermBackend::new(&mut sent);
+        let mut t = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
+        t.draw(|f| {
+            paint(f, area);
+            let line = vec![Span::styled("a", Style::new().fg(BAD)), Span::raw(" ")];
+            f.render_widget(Line::from(line), area);
+            f.render_widget(Line::styled("█", QR), Rect { x: 2, ..area });
+            finish(f);
+        })
+        .unwrap();
+        drop(t);
+        let sent = String::from_utf8(sent).unwrap();
+        assert!(sent.contains("38;5;231;48;5;16m█"), "{sent:?}");
+        assert!(
+            !sent.contains("38;2;") && !sent.contains("48;2;"),
+            "{sent:?}"
+        );
     }
 
     #[test]

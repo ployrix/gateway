@@ -73,7 +73,9 @@ sudo systemctl start ployrix-gateway-admin
 
 - Refused while the panel runs (it holds a lock on the data directory).
 - The file is verified first; a damaged or foreign file changes nothing.
-- The current database is kept as `admin.db.before-restore-<time>`.
+- The current database is kept as `admin.db.before-restore-<time>`, and its
+  log, if it has one, as `admin.db.before-restore-<time>-wal`: to undo the
+  restore, put both back together.
 - Every session in the restored database is ended; API tokens stay as they
   were at backup time.
 - An older backup is migrated forward when the panel opens it; a backup

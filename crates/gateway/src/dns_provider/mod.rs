@@ -10,10 +10,12 @@
 //! read-modify-write of providers that store a name's values as one set
 //! never races with itself.
 
+mod acme_dns;
 mod cloudflare;
 mod hostinger;
 mod http;
 mod records;
+mod rfc2136;
 mod route53;
 mod rrsets;
 
@@ -123,6 +125,10 @@ pub mod fuzzing {
     pub fn enc(s: &str) -> String {
         super::enc(s)
     }
+    /// An answer to a DNS UPDATE; one nobody signed is never a yes.
+    pub fn update_answer(msg: &[u8]) {
+        super::rfc2136::fuzz(msg);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,6 +155,8 @@ async fn run(p: &DnsProvider, name: &str, value: &str, op: Op) -> Result<(), Str
         DnsProviderKind::Route53 => route53::change_for(p, &secret(p).await?, name, value, op)
             .await
             .map(drop),
+        DnsProviderKind::Rfc2136 => rfc2136::run(p, name, value, op).await,
+        DnsProviderKind::AcmeDns => acme_dns::run(p, name, value, op).await,
     }
 }
 
@@ -272,6 +280,7 @@ mod tests {
             api_token_file: big.clone(),
             zone_id: None,
             zone: None,
+            server: None,
             api_url: None,
             propagation_seconds: 0,
             propagation_check: None,
@@ -308,6 +317,7 @@ mod tests {
             api_token_file: "/t".into(),
             zone_id: None,
             zone: None,
+            server: None,
             api_url: None,
             propagation_seconds: 0,
             propagation_check: None,

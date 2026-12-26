@@ -4,6 +4,7 @@
   import Layout from './components/Layout.svelte';
   import PageState from './components/PageState.svelte';
   import PasswordPrompt from './components/PasswordPrompt.svelte';
+  import { keepFocus } from './lib/keepfocus';
   import { modules } from './lib/modules.svelte';
   import { router } from './lib/router.svelte';
   import { session } from './lib/session.svelte';
@@ -11,6 +12,7 @@
   import Overview from './pages/Overview.svelte';
 
   onMount(() => void session.load());
+  onMount(() => keepFocus(document));
   const page = $derived(router.page);
   // The module list drives navigation: read once per signed-in session.
   $effect(() => {

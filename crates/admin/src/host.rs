@@ -255,13 +255,14 @@ impl Sources {
                 if let Some(p) = &c.token_file {
                     abs_path("token file", p)?;
                 }
-                if let Some(p) = &c.tls_ca {
-                    if !c.url.starts_with("https://") {
-                        return Err("a catalog CA goes with an https:// address".into());
-                    }
-                    abs_path("catalog CA", p)?;
+                // (`docker::client::http_endpoint` of the gateway: with
+                // anything else it does not start.)
+                match (&c.tls_ca, c.url.starts_with("https://")) {
+                    (Some(p), true) => abs_path("catalog CA", p),
+                    (None, false) => Ok(()),
+                    (Some(_), false) => Err("a catalog CA goes with an https:// address".into()),
+                    (None, true) => Err("an https:// catalog address needs the file with its CA: the gateway trusts no public authority for it".into()),
                 }
-                Ok(())
             }
         }
     }
@@ -456,6 +457,8 @@ impl Installation {
 mod tests {
     use super::*;
 
+    const CA: &str = "/etc/ployrix-gateway/sources/ca.pem";
+
     #[test]
     fn the_panel_never_turns_on_docker_or_reads_files_outside_its_folder() {
         let docker = |endpoint: &str| {
@@ -494,7 +497,7 @@ mod tests {
             Sources::Consul(Catalog {
                 url: url.into(),
                 token_file: token.map(str::to_owned),
-                tls_ca: None,
+                tls_ca: url.starts_with("https://").then(|| CA.to_owned()),
             })
         };
         for (url, token, ok) in [
@@ -530,6 +533,24 @@ mod tests {
         assert!(Sources::None.check_from_panel(&local).is_ok());
     }
 
+    /// The gateway starts with no other catalog.
+    #[test]
+    fn an_https_catalog_needs_its_ca() {
+        let catalog = |url: &str, ca: Option<&str>| {
+            let c = Catalog {
+                url: url.into(),
+                token_file: None,
+                tls_ca: ca.map(str::to_owned),
+            };
+            (Sources::Consul(c.clone()).check()).and(Sources::Nomad(c).check())
+        };
+        assert_eq!(catalog("https://10.0.0.5:8501", Some(CA)), Ok(()));
+        assert_eq!(catalog("http://10.0.0.5:8500", None), Ok(()));
+        let e = catalog("https://10.0.0.5:8501", None).expect_err("no CA");
+        assert!(e.contains("needs the file with its CA"), "{e}");
+        catalog("http://10.0.0.5:8500", Some(CA)).expect_err("nothing to check");
+    }
+
     /// A token file root placed is sent only where root installed it for.
     #[test]
     fn the_panel_cannot_send_an_installed_catalog_token_elsewhere() {
@@ -537,7 +558,9 @@ mod tests {
         let catalog = |url: &str, token: Option<&str>, ca: Option<&str>| Catalog {
             url: url.into(),
             token_file: token.map(str::to_owned),
-            tls_ca: ca.map(str::to_owned),
+            tls_ca: ca
+                .or(url.starts_with("https://").then_some(CA))
+                .map(str::to_owned),
         };
         let installed = Sources::Consul(catalog("https://consul.internal:8501", Some(TOKEN), None));
         let refused = |s: Sources, current: &Sources| {
@@ -576,15 +599,15 @@ mod tests {
                 current,
             );
         }
-        // Kept as installed (letter case aside), with
-        // or without a CA bundle; and without the token, anywhere.
+        // Kept as installed (letter case aside), with the same CA bundle or
+        // another; and without the token, anywhere.
         for (url, token, ca) in [
             ("https://consul.internal:8501", Some(TOKEN), None),
             ("https://Consul.Internal:8501", Some(TOKEN), None),
             (
                 "https://consul.internal:8501",
                 Some(TOKEN),
-                Some("/etc/ployrix-gateway/sources/ca.pem"),
+                Some("/etc/ployrix-gateway/sources/other.pem"),
             ),
             ("https://consul.example.com:8501", None, None),
         ] {

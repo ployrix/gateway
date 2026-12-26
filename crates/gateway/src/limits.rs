@@ -46,6 +46,16 @@ impl ClientCounter {
     /// Takes one slot for `ip` unless it already holds `limit` (0: no
     /// limit, nothing is counted).
     pub fn acquire(self: &Arc<Self>, ip: IpAddr, limit: u32) -> Result<Option<Slot>, OverLimit> {
+        self.acquire_many(ip, 1, limit)
+    }
+
+    /// [`Self::acquire`] for something that counts `units` times.
+    pub fn acquire_many(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        units: u32,
+        limit: u32,
+    ) -> Result<Option<Slot>, OverLimit> {
         if limit == 0 {
             return Ok(None);
         }
@@ -55,16 +65,17 @@ impl ClientCounter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let n = m.entry(key).or_insert(0);
-        if *n >= limit {
+        if n.saturating_add(units) > limit {
             if *n == 0 {
                 m.remove(&key);
             }
             return Err(OverLimit);
         }
-        *n += 1;
+        *n += units;
         Ok(Some(Slot {
             table: self.clone(),
             key,
+            units,
         }))
     }
 
@@ -86,6 +97,7 @@ pub struct OverLimit;
 pub struct Slot {
     table: Arc<ClientCounter>,
     key: IpAddr,
+    units: u32,
 }
 
 impl Drop for Slot {
@@ -96,7 +108,7 @@ impl Drop for Slot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(n) = m.get_mut(&self.key) {
-            *n = n.saturating_sub(1);
+            *n = n.saturating_sub(self.units);
             if *n == 0 {
                 m.remove(&self.key);
             }
@@ -114,6 +126,8 @@ pub struct BodyState {
     /// Milliseconds after `started` of the last piece of the body.
     progress_ms: AtomicU64,
     started: Option<Instant>,
+    /// The target the request is a trial for, and when that went out.
+    trial: std::sync::OnceLock<(Arc<crate::health::TargetHealth>, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +137,13 @@ pub enum BodyEnd {
     TooLarge,
     TooSlow,
     ClientError,
+}
+
+impl BodyEnd {
+    /// The body went over a limit or broke off.
+    pub fn is_the_clients_fault(self) -> bool {
+        matches!(self, Self::TooLarge | Self::TooSlow | Self::ClientError)
+    }
 }
 
 impl BodyState {
@@ -141,6 +162,15 @@ impl BodyState {
             4 => BodyEnd::ClientError,
             _ => BodyEnd::Sending,
         }
+    }
+
+    /// The request is a trial of its target ([`Attempt::trial_with_body`]):
+    /// that learns when it has all of the body.
+    ///
+    /// [`Attempt::trial_with_body`]: crate::balancer::Attempt
+    pub(crate) fn on_trial(&self, trial: (Arc<crate::health::TargetHealth>, u32)) {
+        // (Set already: an earlier target could not be reached.)
+        let _ = self.trial.set(trial);
     }
 
     /// When the body ended, if it did.
@@ -176,6 +206,9 @@ impl BodyState {
                 u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX)
             });
             self.done_ms.store(ms, Ordering::Release);
+            if let Some((target, began)) = self.trial.get() {
+                target.has_all_of_trial(*began, crate::health::now_ms());
+            }
         }
         let v = match end {
             BodyEnd::Sending => 0,
@@ -385,6 +418,15 @@ mod tests {
         drop((s1, s2, s3));
         assert_eq!(t.clients(), 0, "released entries are removed");
         assert!(t.acquire(a, 0).unwrap().is_none(), "0 counts nothing");
+        assert_eq!(t.clients(), 0);
+        // Several at once, all or nothing.
+        let s4 = t.acquire_many(c, 5, 8).unwrap();
+        assert!(t.acquire_many(c, 4, 8).is_err());
+        let s5 = t.acquire_many(c, 3, 8).unwrap();
+        assert!(t.acquire(c, 8).is_err());
+        drop(s4);
+        assert!(t.acquire_many(c, 5, 8).is_ok());
+        drop(s5);
         assert_eq!(t.clients(), 0);
     }
 }

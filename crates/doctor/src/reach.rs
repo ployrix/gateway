@@ -125,10 +125,12 @@ mod tests {
         let open = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("bind")
-            .local_addr()
-            .expect("addr");
+        // Kept, and not listening: a port that is let go may be another
+        // test's a moment later.
+        let held = tokio::net::TcpSocket::new_v4().expect("socket");
+        held.bind("127.0.0.1:0".parse().expect("address"))
+            .expect("bind");
+        let closed = held.local_addr().expect("addr");
         let cfg = GatewayConfig::from_json(serde_json::json!({"version": 1, "upstreams": [
             {"id": "up", "tenant": "t", "targets": [{"address": open.local_addr().expect("addr").to_string()}]},
             {"id": "down", "tenant": "t", "targets": [{"address": closed.to_string()}]}]})

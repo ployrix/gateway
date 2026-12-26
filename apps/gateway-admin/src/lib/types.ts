@@ -141,7 +141,8 @@ export interface GatewayDoc {
     query?: { name: string; value?: string }[];
     action: { type: string; upstream?: string; status?: number; root?: string; [k: string]: unknown };
   }[];
-  tcp_routes?: { id: string; tenant: string; listeners: string[]; sni?: string[]; upstream: string }[];
+  tcp_routes?: { id: string; tenant: string; listeners: string[]; sni?: string[]; upstream: string; tls?: { alpn?: string[] } }[];
+  udp_routes?: { id: string; tenant: string; listeners: string[]; upstream: string; idle_timeout_seconds?: number }[];
   acme?: { certificates?: { name: string; hosts: string[]; challenge?: string }[]; [k: string]: unknown };
   /** The gateway's built-in error pages; omitted when `branding` is true (the default). */
   error_pages?: ErrorPageSettings;

@@ -13,7 +13,7 @@
 //! OIDC, LDAP, quotas) and the route-specific redirect are not allowed in a set:
 //! they belong to one route and some hold secrets.
 
-use ployrix_gateway_config::{GatewayConfig, Middlewares};
+use ployrix_gateway_config::{GatewayConfig, Middlewares, unreadable};
 use serde_json::{Map, Value};
 
 /// Fields a set may carry, with their labels. Access checks (address
@@ -74,7 +74,8 @@ pub fn check(description: &str, middlewares: &Value) -> Result<Value, Refused> {
     if obj.is_empty() {
         return Err(refused("middlewares: give at least one"));
     }
-    if serde_json::to_vec(middlewares).map_or(usize::MAX, |b| b.len()) > MAX_BYTES {
+    let text = serde_json::to_vec(middlewares).map_err(|e| refused(e.to_string()))?;
+    if text.len() > MAX_BYTES {
         return Err(refused("middlewares: too large (64 KiB at most)"));
     }
     for k in obj.keys() {
@@ -84,8 +85,8 @@ pub fn check(description: &str, middlewares: &Value) -> Result<Value, Refused> {
             )));
         }
     }
-    let parsed: Middlewares = serde_json::from_value(middlewares.clone())
-        .map_err(|e| refused(format!("middlewares: {e}")))?;
+    let parsed: Middlewares = serde_json::from_slice(&text)
+        .map_err(|e| refused(format!("middlewares: {}", unreadable(&e, &text))))?;
     GatewayConfig::validate_middlewares(&parsed).map_err(|e| refused(e.to_string()))?;
     // Stored as the gateway writes them (defaults filled in), limited to
     // the fields given, so comparing with a running route is exact.
@@ -324,6 +325,28 @@ mod tests {
         }
         assert!(check_name("Bad Name").is_err());
         assert!(check_name("headers-strict").is_ok());
+    }
+
+    /// The answer can stand in the log of a pipeline, and what a header is
+    /// set to can be a password.
+    #[test]
+    fn a_value_in_the_wrong_place_is_not_repeated() {
+        for (wrong, place) in [
+            (
+                json!({"compress": true, "request_headers": "x-key: s3cret"}),
+                "in request_headers",
+            ),
+            (
+                json!({"request_headers": {"x-key": {"value": "s3cret"}}}),
+                "in request_headers.x-key",
+            ),
+            (json!({"rate_limit": ["s3cret"]}), "in rate_limit"),
+        ] {
+            let e = check("", &wrong).unwrap_err().0;
+            assert!(!e.contains("s3cret"), "{e}");
+            assert!(e.starts_with("middlewares: "), "{e}");
+            assert!(e.contains(place), "{e}");
+        }
     }
 
     #[test]

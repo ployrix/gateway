@@ -1,5 +1,5 @@
 //! Watches a cluster and keeps a gateway in step with its Gateway API
-//! objects (feature `controller`).
+//! objects and Ingresses (feature `controller`).
 //!
 //! One loop: wait until every watched kind has been listed once, then on
 //! each change (coalesced) take a snapshot, write the referenced TLS
@@ -13,18 +13,22 @@
 //! document to itself, and since translation is deterministic they write
 //! the same status (a write is skipped when the status is already right).
 
+pub use crate::ingress_status::{Address, Held};
 pub use {k8s_openapi, kube};
 
+use crate::ingress;
+use crate::ingress_status::{self as about, Told};
 use crate::model::*;
+use crate::read::Read;
 use crate::translate::{
-    self, Condition, Key, LeftOut, Options, RouteKind, RouteParentStatus, Translation, digest,
+    self, Condition, GatewayStatus, Key, LeftOut, Options, RouteKind, RouteParentStatus,
+    Translation, digest, host_in,
 };
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service as K8sService};
-use k8s_openapi::api::discovery::v1::EndpointSlice as K8sSlice;
-use kube::api::{
-    ApiResource, DynamicObject, GroupVersionKind, ListParams, PartialObjectMeta, Patch, PatchParams,
-};
+use k8s_openapi::api::discovery::v1::{Endpoint, EndpointSlice as K8sSlice};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use kube::api::{ApiResource, GroupVersionKind, ListParams, PartialObjectMeta, Patch, PatchParams};
 use kube::runtime::reflector::{self, Store, store::Writer};
 use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Client, Resource};
@@ -37,7 +41,7 @@ use std::hash::Hash;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// A ConfigMap that could not be read is asked for again after this.
@@ -89,8 +93,12 @@ pub struct Settings {
     /// Certificates and keys of referenced TLS Secrets are written below
     /// `<state_dir>/kubernetes-tls` (directories 0700, files 0600).
     pub state_dir: PathBuf,
-    /// Write status to GatewayClasses, Gateways and routes.
+    /// Write status to GatewayClasses, Gateways, routes and Ingresses, and
+    /// what goes with it.
     pub write_status: bool,
+    /// Where visitors reach the gateway, for the status of Gateways and
+    /// Ingresses. Empty: the addresses of its LoadBalancer Service.
+    pub addresses: Vec<Address>,
     /// How long the first listing of everything watched may take: [`run`]
     /// gives up after it ([`START_LIMIT`]).
     pub start_limit: Duration,
@@ -129,25 +137,32 @@ const GROUP: &str = translate::GROUP;
 /// TLS to backends; the newest version the cluster serves is watched.
 const BACKEND_TLS: &str = "BackendTLSPolicy";
 
-/// Gateway API kinds: (kind, version, namespaced, required).
-const KINDS: [(&str, &str, bool, bool); 9] = [
-    ("GatewayClass", "v1", false, true),
-    ("Gateway", "v1", true, true),
-    ("HTTPRoute", "v1", true, true),
-    ("GRPCRoute", "v1", true, false),
-    ("ReferenceGrant", "v1beta1", true, false),
-    ("TLSRoute", "v1alpha2", true, false),
-    ("TCPRoute", "v1alpha2", true, false),
-    (BACKEND_TLS, "v1", true, false),
-    (BACKEND_TLS, "v1alpha3", true, false),
+const INGRESS_GROUP: &str = "networking.k8s.io";
+const INGRESS: &str = "Ingress";
+const INGRESS_CLASS: &str = "IngressClass";
+
+/// What is watched as it is: (group, kind, version, required). The kinds of
+/// Ingress come first: with them a cluster needs no Gateway API.
+const KINDS: [(&str, &str, &str, bool); 11] = [
+    (INGRESS_GROUP, INGRESS_CLASS, "v1", false),
+    (INGRESS_GROUP, INGRESS, "v1", false),
+    (GROUP, "GatewayClass", "v1", true),
+    (GROUP, "Gateway", "v1", true),
+    (GROUP, "HTTPRoute", "v1", true),
+    (GROUP, "GRPCRoute", "v1", false),
+    (GROUP, "ReferenceGrant", "v1beta1", false),
+    (GROUP, "TLSRoute", "v1alpha2", false),
+    (GROUP, "TCPRoute", "v1alpha2", false),
+    (GROUP, BACKEND_TLS, "v1", false),
+    (GROUP, BACKEND_TLS, "v1alpha3", false),
 ];
 
-fn resource(kind: &str, version: &str) -> ApiResource {
-    ApiResource::from_gvk(&GroupVersionKind::gvk(GROUP, version, kind))
+fn resource(group: &str, kind: &str, version: &str) -> ApiResource {
+    ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind))
 }
 
 struct Watched {
-    dynamic: BTreeMap<&'static str, (ApiResource, Store<DynamicObject>)>,
+    dynamic: BTreeMap<&'static str, (ApiResource, Store<Read>)>,
     services: Store<K8sService>,
     slices: Store<K8sSlice>,
     secrets: Store<Secret>,
@@ -155,7 +170,55 @@ struct Watched {
     /// Which ConfigMaps there are and their versions, never what is in
     /// them; None when no BackendTLSPolicy can name one.
     config_maps: Option<Store<PartialObjectMeta<ConfigMap>>>,
+    /// The one with the host names of Ingresses ([`Held`]).
+    held: Option<Store<ConfigMap>>,
     backend_tls_unread: bool,
+}
+
+impl Watched {
+    /// About how many bytes what [`objects`] does not read takes, and once
+    /// more as the [`Cluster`] of a translation: what is left is for routes.
+    /// Every replica has to find the same, so it is not asked of the system.
+    fn size(&self) -> usize {
+        let services = self.services.state().into_iter().map(|s| {
+            let ports = s.spec.iter().flat_map(|s| &s.ports).flatten().count();
+            size_of_meta(&s.metadata) + 1_024 + ports * 384
+        });
+        let slices = self
+            .slices
+            .state()
+            .into_iter()
+            .map(|s| size_of_meta(&s.metadata) + s.endpoints.len() * 768 + 256);
+        let secrets = self.secrets.state().into_iter().map(|s| {
+            let data = s.data.iter().flatten().map(|(_, v)| v.0.len());
+            size_of_meta(&s.metadata) + 1_024 + data.sum::<usize>()
+        });
+        let namespaces = self.namespaces.state().into_iter();
+        let namespaces = namespaces.map(|n| size_of_meta(&n.metadata) + 256);
+        let maps = self.config_maps.iter().flat_map(Store::state);
+        let maps = maps.map(|m| size_of_meta(&m.metadata));
+        (services.chain(slices))
+            .chain(secrets)
+            .chain(namespaces)
+            .chain(maps)
+            .sum()
+    }
+}
+
+/// An object without its data.
+fn size_of_meta(m: &ObjectMeta) -> usize {
+    2_048 + size_of_texts(m.annotations.as_ref()) + size_of_texts(m.labels.as_ref())
+}
+
+fn size_of_texts(of: Option<&BTreeMap<String, String>>) -> usize {
+    of.map_or(0, |t| {
+        size_of_map(t.iter().map(|(k, v)| k.len() + v.len() + 32), t.len())
+    })
+}
+
+/// A map has its entries in nodes of eleven, about two thirds full.
+fn size_of_map(entries: impl Iterator<Item = usize>, len: usize) -> usize {
+    entries.sum::<usize>() + len.div_ceil(7) * 640
 }
 
 /// What could not be watched at the start.
@@ -176,7 +239,7 @@ impl Missing {
         loop {
             tokio::time::sleep(look_again).await;
             for ar in &self.kinds {
-                let api: Api<DynamicObject> = Api::all_with(client.clone(), ar);
+                let api: Api<Read> = Api::all_with(client.clone(), ar);
                 if let Ok(Ok(_)) = tokio::time::timeout(READ_AGAIN, api.list(&probe)).await {
                     tracing::info!(kind = %ar.kind, version = %ar.version, "served by the cluster now; reading it anew");
                     return;
@@ -193,6 +256,12 @@ impl Missing {
     }
 }
 
+/// An object has up to 1.5 MB, and an answer of the API server is in memory
+/// as a whole before it is read.
+fn listing() -> watcher::Config {
+    watcher::Config::default().page_size(100)
+}
+
 fn watch<K>(
     api: Api<K>,
     cfg: watcher::Config,
@@ -200,6 +269,7 @@ fn watch<K>(
     changed: &Arc<Notify>,
     tasks: &mut tokio::task::JoinSet<()>,
     what: &'static str,
+    trim: fn(&mut K),
 ) -> Store<K>
 where
     K: Resource + Clone + serde::de::DeserializeOwned + Debug + Send + Sync + 'static,
@@ -208,7 +278,15 @@ where
     let writer = Writer::new(dyntype);
     let reader = writer.as_reader();
     let changed = changed.clone();
-    let stream = reflector::reflector(writer, watcher(api, cfg).default_backoff());
+    // What nothing here reads is most of an object.
+    let events = watcher(api, cfg).default_backoff().modify(move |o| {
+        o.meta_mut().managed_fields = None;
+        if let Some(a) = &mut o.meta_mut().annotations {
+            a.remove("kubectl.kubernetes.io/last-applied-configuration");
+        }
+        trim(o);
+    });
+    let stream = reflector::reflector(writer, events);
     tasks.spawn(async move {
         stream
             .for_each(|event| {
@@ -252,19 +330,30 @@ pub async fn client_from(path: &Path) -> Result<Client, Error> {
 }
 
 /// Runs until the process ends. Returns early only when a required
-/// Gateway API resource is missing, the API cannot be reached at start, or
+/// Gateway API resource is missing and Ingresses cannot be read either, the API cannot be reached at start, or
 /// the first listing is not complete within [`Settings::start_limit`]; its
-/// watches have ended then, so it can be called again.
-pub async fn run(client: Client, settings: Settings, applier: impl Applier) -> Result<(), Error> {
+/// watches have ended then, so it can be called again, with what it `held`.
+pub async fn run(
+    client: Client,
+    settings: Settings,
+    applier: impl Applier,
+    held: &mut Held,
+) -> Result<(), Error> {
     loop {
-        follow(&client, &settings, &applier).await?;
+        follow(&client, &settings, &applier, held).await?;
     }
 }
 
 /// Keeps the gateway as the cluster says. Returns when something it could
 /// not watch can be.
-async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) -> Result<(), Error> {
+async fn follow(
+    client: &Client,
+    settings: &Settings,
+    applier: &impl Applier,
+    held: &mut Held,
+) -> Result<(), Error> {
     let changed = Arc::new(Notify::new());
+    let map_changed = Arc::new(Notify::new());
     let deadline = tokio::time::Instant::now() + settings.start_limit;
     let not_listed = |missing: String| Error::NotListed {
         missing,
@@ -276,20 +365,20 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
     let mut dynamic = BTreeMap::new();
     let mut absent = Missing::default();
     let mut backend_tls_unread = false;
-    for (kind, version, _, required) in KINDS {
+    for (group, kind, version, required) in KINDS {
         if dynamic.contains_key(kind) {
             continue;
         }
-        let ar = resource(kind, version);
-        let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
+        let ar = resource(group, kind, version);
+        let api: Api<Read> = Api::all_with(client.clone(), &ar);
         match tokio::time::timeout_at(deadline, api.list(&probe()))
             .await
             .map_err(|_| not_listed(kind.into()))?
         {
             Ok(_) => {}
             Err(kube::Error::Api(e)) if e.code == 404 => {
-                if required {
-                    return Err(Error::MissingCrd(format!("{GROUP}/{version} {kind}")));
+                if required && !dynamic.contains_key(INGRESS) {
+                    return Err(Error::MissingCrd(format!("{group}/{version} {kind}")));
                 }
                 tracing::info!(kind, version, "not served by this cluster; skipped");
                 absent.kinds.push(ar);
@@ -303,15 +392,21 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
                 backend_tls_unread = true;
                 break;
             }
+            Err(kube::Error::Api(e)) if e.code == 403 && group == INGRESS_GROUP => {
+                tracing::warn!(kind, error = %e, "may not be read, so no Ingress is served; apply the current manifest's ClusterRole");
+                absent.kinds.push(ar);
+                continue;
+            }
             Err(e) => return Err(e.into()),
         }
         let store = watch(
             api,
-            watcher::Config::default(),
+            listing(),
             ar.clone(),
             &changed,
             &mut tasks,
             kind,
+            |_| {},
         );
         dynamic.insert(kind, (ar, store));
     }
@@ -323,11 +418,12 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
         {
             Ok(_) => Some(watch(
                 api,
-                watcher::Config::default(),
+                listing(),
                 (),
                 &changed,
                 &mut tasks,
                 "ConfigMap",
+                |_| {},
             )),
             Err(kube::Error::Api(e)) if e.code == 403 => {
                 tracing::warn!(error = %e, "ConfigMaps may not be read: Services whose BackendTLSPolicy names one are not reached; apply the current manifest's ClusterRole");
@@ -339,41 +435,82 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
     } else {
         None
     };
+    let ingresses = dynamic.contains_key(INGRESS) && dynamic.contains_key(INGRESS_CLASS);
+    let held_map = if ingresses && settings.write_status {
+        let api: Api<ConfigMap> = Api::default_namespaced(client.clone());
+        let one = format!("metadata.name={}", about::CONFIG_MAP);
+        let probe = ListParams::default().fields(&one);
+        match tokio::time::timeout_at(deadline, api.list(&probe))
+            .await
+            .map_err(|_| not_listed("ConfigMap".into()))?
+        {
+            Ok(_) => Some(watch(
+                api,
+                listing().fields(&one),
+                (),
+                &map_changed,
+                &mut tasks,
+                "ConfigMap",
+                |_| {},
+            )),
+            Err(kube::Error::Api(e)) if e.code == 403 => None,
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
     let w = Watched {
         dynamic,
         config_maps,
+        held: held_map,
         backend_tls_unread,
         services: watch(
             Api::all(client.clone()),
-            watcher::Config::default(),
+            listing(),
             (),
             &changed,
             &mut tasks,
             "Service",
+            |_| {},
         ),
         slices: watch(
             Api::all(client.clone()),
-            watcher::Config::default(),
+            listing(),
             (),
             &changed,
             &mut tasks,
             "EndpointSlice",
+            |s| {
+                for e in &mut s.endpoints {
+                    *e = Endpoint {
+                        addresses: std::mem::take(&mut e.addresses),
+                        conditions: e.conditions.take(),
+                        ..Default::default()
+                    };
+                }
+            },
         ),
         secrets: watch(
             Api::all(client.clone()),
-            watcher::Config::default().fields("type=kubernetes.io/tls"),
+            listing().fields("type=kubernetes.io/tls"),
             (),
             &changed,
             &mut tasks,
             "Secret",
+            |s| {
+                if let Some(data) = &mut s.data {
+                    data.retain(|k, _| k == "tls.crt" || k == "tls.key");
+                }
+            },
         ),
         namespaces: watch(
             Api::all(client.clone()),
-            watcher::Config::default(),
+            listing(),
             (),
             &changed,
             &mut tasks,
             "Namespace",
+            |_| {},
         ),
     };
     // Past the deadline a kind that was listed still counts as listed, so
@@ -395,6 +532,9 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
             match &w.config_maps {
                 Some(s) => listed(s, deadline).await,
                 None => true,
+            } && match &w.held {
+                Some(s) => listed(s, deadline).await,
+                None => true,
             },
         ),
     ] {
@@ -405,7 +545,13 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
     if !missing.is_empty() {
         return Err(not_listed(missing.join(", ")));
     }
-    tracing::info!(controller = %settings.options.controller_name, "cluster listed; serving Gateway API");
+    let controller = settings.options.controller_name.as_str();
+    tracing::info!(
+        controller,
+        gateways = w.dynamic.contains_key("Gateway"),
+        ingresses,
+        "cluster listed; serving it"
+    );
 
     let appeared = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if !absent.none() {
@@ -422,15 +568,40 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
     let mut last: Option<gc::GatewayConfig> = None;
     let mut checked = CheckedCertificates::default();
     let mut authorities = Authorities::default();
+    let mut told = Told::default();
+    let (mut full, mut lost) = (false, false);
+    let mut linger = Linger::default();
+    // What the last round said each listener and route has.
+    let mut given: Option<(Listeners, Lists)> = None;
     loop {
-        let (mut cluster, raw) = snapshot(&w);
-        cluster.serving = serving(&raw, &settings.options.controller_name);
-        match write_secrets(
-            &tls_dir,
-            &w.secrets,
-            &cluster,
-            &settings.options.controller_name,
-        ) {
+        linger.look(&w, Instant::now());
+        let (mut cluster, raw) = snapshot(&w, &linger, controller);
+        // Without statuses those there are are of an earlier run and do not
+        // change any more.
+        if settings.write_status || given.is_none() {
+            cluster.serving = serving(&raw, controller);
+        }
+        // One that was made anew has no status yet.
+        for (of, what) in given.iter().flat_map(|(listeners, _)| listeners) {
+            let said = cluster.serving.listeners.entry(of.clone());
+            said.or_insert_with(|| what.clone());
+        }
+        tracing::debug!(bytes = cluster.size, "memory of the cluster's objects");
+        let large = cluster.size as u64 > settings.options.memory / 2;
+        if large && !std::mem::replace(&mut full, large) {
+            tracing::warn!(
+                objects_mib = cluster.size >> 20,
+                limit_mib = settings.options.memory >> 20,
+                "the cluster's objects take more than half of the memory this process may use, so few routes fit; give the pod more"
+            );
+        }
+        full = large;
+        let map = w.held.as_ref().and_then(|s| s.state().pop());
+        let (hosts, unsure) = held.read(map.as_deref(), controller);
+        cluster.serving.unsure = unsure;
+        let of_routes = given.iter().flat_map(|(_, routes)| routes);
+        with_known(&mut cluster.serving, hosts, of_routes);
+        match write_secrets(&tls_dir, &w.secrets, &cluster, controller) {
             Ok(files) => cluster.secrets = files,
             Err(e) => {
                 tracing::error!(error = %e, "cannot write certificates; HTTPS listeners stay without them")
@@ -448,8 +619,8 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
         }
         // Tasks that ended; the watches never do.
         while tasks.try_join_next().is_some() {}
-        let mut left_out = checked.left_out(&cluster, applier);
-        if let Some(t) = apply(
+        let mut left_out = checked.left_out(&cluster, controller, applier);
+        if let Some(mut t) = apply(
             &settings.options,
             &cluster,
             applier,
@@ -457,14 +628,75 @@ async fn follow(client: &Client, settings: &Settings, applier: &impl Applier) ->
             &mut left_out,
         )
         .await
-            && settings.write_status
         {
-            write_status(client, &settings.options.controller_name, &raw, &t).await;
+            if t.names_lost && !lost {
+                tracing::warn!(
+                    limit_mib = settings.options.memory >> 20,
+                    "no room for all host names that are served: nothing is served for every host, as their visitors would come there; give the pod more memory"
+                );
+            }
+            lost = t.names_lost;
+            let mut oldest: Vec<&Meta> = cluster.ingresses.iter().map(|i| &i.meta).collect();
+            oldest.sort_by_key(|m| translate::age(m));
+            let oldest: Vec<Key> = (oldest.iter())
+                .map(|m| (m.namespace.clone(), m.name.clone()))
+                .collect();
+            // The rest is not needed any more, and takes much memory.
+            drop(cluster);
+            if settings.write_status {
+                let addresses = if settings.addresses.is_empty() {
+                    about::addresses(
+                        &w.services.state(),
+                        &w.slices.state(),
+                        client.default_namespace(),
+                        &settings.options.own_ips,
+                    )
+                } else {
+                    settings.addresses.clone()
+                };
+                write_status(client, controller, &raw, &t, &addresses).await;
+                let ingresses = &mut t.status.ingresses;
+                held.keep(ingresses);
+                held.write(client, map.as_deref(), controller, &oldest, &t.refused)
+                    .await;
+                let due = told.due(ingresses, controller, &now(), |k| {
+                    raw.get(INGRESS, k)?.metadata.uid.clone()
+                });
+                if !due.is_empty() {
+                    tasks.spawn(told.write(client, due));
+                }
+            } else {
+                held.keep(&mut t.status.ingresses);
+            }
+            given = Some((
+                served_listeners(&t.status.gateways, controller),
+                translate::served_lists(std::mem::take(&mut t.status.routes)),
+            ));
+        } else {
+            let of_ingresses =
+                |((kind, ns, name), hosts)| (kind == INGRESS).then_some(((ns, name), hosts));
+            held.again(cluster.serving.routes.into_iter().filter_map(of_ingresses));
         }
+        // What this process wrote itself is nothing new.
+        let foreign = async {
+            loop {
+                map_changed.notified().await;
+                let map = w.held.as_ref().and_then(|s| s.state().pop());
+                if !held.has_read(map.as_deref(), controller) {
+                    break;
+                }
+            }
+        };
+        let now = Instant::now();
+        let lingers = (linger.until()).map(|at| at.saturating_duration_since(now));
         tokio::select! {
             () = changed.notified() => {}
+            () = foreign => {}
             // The port may be free by then; nothing else would tell.
             () = tokio::time::sleep(PORT_AGAIN), if !left_out.ports.is_empty() => {}
+            () = tokio::time::sleep(about::SAY_AGAIN), if told.any() => {}
+            () = tokio::time::sleep(lingers.unwrap_or_default()), if lingers.is_some() => {}
+            () = tokio::time::sleep(about::WRITE_EVERY), if held.waits() => {}
         }
         if appeared.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
@@ -480,13 +712,17 @@ struct CheckedCertificates(BTreeMap<PathBuf, (bool, BTreeMap<String, bool>)>);
 
 impl CheckedCertificates {
     /// The Secrets of `c` the gateway cannot use, and the host names of
-    /// listeners the certificates of the others are not valid for: found
-    /// before applying, so that a listener with the wrong one costs nobody
-    /// else that Secret, or the configuration.
-    fn left_out(&mut self, c: &Cluster, applier: &impl Applier) -> LeftOut {
+    /// listeners and Ingresses the certificates of the others are not valid
+    /// for: found before applying, so that a listener with the wrong one
+    /// costs nobody else that Secret, or the configuration.
+    fn left_out(&mut self, c: &Cluster, controller: &str, applier: &impl Applier) -> LeftOut {
         self.0
             .retain(|p, _| c.secrets.values().any(|f| f.cert_path == *p));
+        let ingresses = translate::ingress_secrets(c, controller);
         let mut hosts: BTreeMap<Key, BTreeSet<&str>> = BTreeMap::new();
+        for (key, (_, of)) in &ingresses {
+            hosts.insert(key.clone(), of.iter().map(String::as_str).collect());
+        }
         for g in &c.gateways {
             for l in &g.spec.listeners {
                 let first = l.tls.as_ref().and_then(|t| t.certificate_refs.first());
@@ -523,7 +759,7 @@ impl CheckedCertificates {
                 }));
             }
             for (host, _) in valid.iter().filter(|(_, ok)| !**ok) {
-                tracing::warn!(namespace = %key.0, secret = %key.1, %host, "the certificate is not valid for the listener's host name; leaving the listener out");
+                tracing::warn!(namespace = %key.0, secret = %key.1, %host, "the certificate is not valid for the host name; leaving that out");
                 out.hosts.insert((key.clone(), host.clone()));
             }
         }
@@ -551,14 +787,10 @@ fn checked_translation(
 ) -> Translation {
     loop {
         let t = beside_the_rest(|| translate::translate_without(cluster, options, left_out));
-        let mut told: BTreeMap<&Key, Vec<String>> = BTreeMap::new();
-        for (key, host) in &t.told {
-            told.entry(key).or_default().push(host.clone());
-        }
         let mut again = false;
-        for (key, hosts) in told {
+        for (key, hosts) in &t.told {
             let files = cluster.secrets.get(key);
-            for h in files.map_or_else(Vec::new, |f| applier.not_valid_for(f, &hosts)) {
+            for h in files.map_or_else(Vec::new, |f| applier.not_valid_for(f, hosts)) {
                 again |= left_out.hosts.insert((key.clone(), h));
             }
         }
@@ -705,10 +937,18 @@ impl Authorities {
 struct Raw {
     /// The version each kind is watched, and so written, in.
     resources: BTreeMap<&'static str, ApiResource>,
-    objects: BTreeMap<(&'static str, String, String), Arc<DynamicObject>>,
+    objects: BTreeMap<(&'static str, String, String), Arc<Read>>,
+    /// About how many bytes the objects take ([`Watched::size`]).
+    size: usize,
 }
 
-fn meta_of(o: &DynamicObject) -> Meta {
+impl Raw {
+    fn get(&self, kind: &'static str, key: &Key) -> Option<&Arc<Read>> {
+        self.objects.get(&(kind, key.0.clone(), key.1.clone()))
+    }
+}
+
+fn meta_of(o: &Read) -> Meta {
     Meta {
         namespace: o.metadata.namespace.clone().unwrap_or_default(),
         name: o.metadata.name.clone().unwrap_or_default(),
@@ -722,47 +962,201 @@ fn meta_of(o: &DynamicObject) -> Meta {
     }
 }
 
+/// How long what Ingresses and routes hang on is taken as there after it was
+/// deleted.
+const LINGER: Duration = Duration::from_secs(10);
+const LINGERS: [&str; 3] = ["GatewayClass", "Gateway", INGRESS_CLASS];
+/// So many of a kind in one namespace: who makes and deletes them in turn
+/// would fill the memory.
+const MAX_GONE: usize = 32;
+
+type Named = (&'static str, Key);
+
+/// The Gateways and classes that were deleted a moment ago. `kubectl replace
+/// --force` and the like delete them and make them anew: what is served
+/// through them goes on, and nobody else gets the host names in between.
+#[derive(Default)]
+struct Linger {
+    there: BTreeMap<Named, Arc<Read>>,
+    gone: BTreeMap<Named, (Arc<Read>, Instant)>,
+}
+
+impl Linger {
+    fn look(&mut self, w: &Watched, now: Instant) {
+        let mut there = BTreeMap::new();
+        for kind in LINGERS {
+            for o in w.dynamic.get(kind).iter().flat_map(|(_, all)| all.state()) {
+                let meta = meta_of(&o);
+                there.insert((kind, (meta.namespace, meta.name)), o);
+            }
+        }
+        self.gone
+            .retain(|of, (_, since)| !there.contains_key(of) && now - *since < LINGER);
+        for (of, o) in std::mem::take(&mut self.there) {
+            let same = |(kind, (ns, _)): &&Named| *kind == of.0 && *ns == of.1.0;
+            if !there.contains_key(&of) && self.gone.keys().filter(same).count() < MAX_GONE {
+                let (kind, (namespace, name)) = &of;
+                tracing::info!(kind, %namespace, %name, "deleted: what it serves ends in ten seconds, unless it is made anew");
+                self.gone.insert(of, (o, now));
+            }
+        }
+        self.there = there;
+    }
+
+    /// All of a kind, and whether they are still there. A round asks here and
+    /// not the stores again: they go on meanwhile, and one that was deleted
+    /// just then would be missing.
+    fn all(&self, kind: &str) -> Vec<(Arc<Read>, bool)> {
+        let there = self.there.iter().map(|(of, o)| (of, (o.clone(), true)));
+        let gone = (self.gone.iter()).map(|(of, (o, _))| (of, (o.clone(), false)));
+        let of_kind = there.chain(gone).filter(|(of, _)| of.0 == kind);
+        of_kind.map(|(_, o)| o).collect()
+    }
+
+    #[cfg(test)]
+    fn seen(w: &Watched) -> Self {
+        let mut linger = Self::default();
+        linger.look(w, Instant::now());
+        linger
+    }
+
+    /// When the first of them is over.
+    fn until(&self) -> Option<Instant> {
+        self.gone.values().map(|(_, since)| *since + LINGER).min()
+    }
+}
+
+/// The objects of a kind. Those that are not for this controller (`ours`)
+/// are not taken into the [`Cluster`] and count what their text takes; the
+/// others that and what is read from it. The status of these is written here
+/// and depends on what fits: it counts the same whatever it says.
 fn objects<S: serde::de::DeserializeOwned>(
     w: &Watched,
     kind: &'static str,
+    linger: &Linger,
     raw: &mut Raw,
+    ours: impl Fn(&Read, &S) -> bool,
 ) -> Vec<Object<S>> {
     let Some((resource, store)) = w.dynamic.get(kind) else {
         return Vec::new();
     };
     raw.resources.insert(kind, resource.clone());
     let mut out = Vec::new();
-    for o in store.state() {
+    let all = match LINGERS.contains(&kind) {
+        true => linger.all(kind),
+        false => store.state().into_iter().map(|o| (o, true)).collect(),
+    };
+    for (o, there) in all {
         let meta = meta_of(&o);
-        let spec = o.data.get("spec").cloned().unwrap_or(Value::Null);
-        match serde_json::from_value::<S>(spec) {
-            Ok(spec) => {
-                raw.objects
-                    .insert((kind, meta.namespace.clone(), meta.name.clone()), o.clone());
-                out.push(Object { meta, spec });
+        let (spec, status) = o.len();
+        let mut size = spec + status;
+        match o.spec::<S>() {
+            Ok(read) => {
+                // (There is no status to write to one that is gone.)
+                if there {
+                    let of = (kind, meta.namespace.clone(), meta.name.clone());
+                    raw.objects.insert(of, o.clone());
+                }
+                if ours(&o, &read) {
+                    size = 6 * spec + 1_024;
+                    out.push(Object { meta, spec: read });
+                }
             }
             Err(e) => {
                 tracing::warn!(kind, namespace = %meta.namespace, name = %meta.name, error = %e, "spec not understood; ignored")
             }
         }
+        raw.size += size_of_meta(&o.metadata) + size;
     }
     out
 }
 
-fn snapshot(w: &Watched) -> (Cluster, Raw) {
+/// The Ingresses of `classes`, with their annotations.
+fn ingresses(
+    w: &Watched,
+    linger: &Linger,
+    raw: &mut Raw,
+    classes: &BTreeSet<&str>,
+) -> Vec<Ingress> {
+    let all: Vec<Object<IngressSpec>> =
+        objects(w, INGRESS, linger, raw, |o, spec: &IngressSpec| {
+            let class = ingress::class(o.metadata.annotations.as_ref(), spec);
+            class.is_some_and(|c| classes.contains(c))
+        });
+    let mut copied = 0;
+    let with = |o: Object<IngressSpec>| {
+        let key = (o.meta.namespace.clone(), o.meta.name.clone());
+        let read = raw.get(INGRESS, &key);
+        let annotations = read.and_then(|r| r.metadata.annotations.clone());
+        // These are there twice then.
+        copied += size_of_texts(annotations.as_ref());
+        Ingress {
+            meta: o.meta,
+            annotations: annotations.unwrap_or_default(),
+            spec: o.spec,
+        }
+    };
+    let all = all.into_iter().map(with).collect();
+    raw.size += copied;
+    all
+}
+
+fn snapshot(w: &Watched, linger: &Linger, controller: &str) -> (Cluster, Raw) {
     let mut raw = Raw::default();
+    let classes = objects(
+        w,
+        "GatewayClass",
+        linger,
+        &mut raw,
+        |_, _: &GatewayClassSpec| true,
+    );
+    let ours = |k: &&Object<GatewayClassSpec>| k.spec.controller_name == controller;
+    let of_ours = classes.iter().filter(ours).map(|k| k.meta.name.as_str());
+    let of_ours: BTreeSet<&str> = of_ours.collect();
+    let gateways = objects(w, "Gateway", linger, &mut raw, |_, g: &GatewaySpec| {
+        of_ours.contains(g.gateway_class_name.as_str())
+    });
+    let there = gateways.iter().map(|g: &Object<GatewaySpec>| &g.meta);
+    let there: BTreeSet<Key> = there
+        .map(|m| (m.namespace.clone(), m.name.clone()))
+        .collect();
+    // A route of another controller's Gateways alone is nothing to us.
+    let named = |o: &Read, parents: &[ParentRef]| {
+        let ns = o.metadata.namespace.as_deref().unwrap_or_default();
+        let mut all = parents.iter().filter_map(|p| translate::parent_of(p, ns));
+        all.any(|p| there.contains(&p))
+    };
+    let ingress_classes = objects(
+        w,
+        INGRESS_CLASS,
+        linger,
+        &mut raw,
+        |_, _: &IngressClassSpec| true,
+    );
+    let ours = |k: &&Object<IngressClassSpec>| k.spec.controller == controller;
+    let of_ours = ingress_classes.iter().filter(ours);
+    let of_ours = of_ours.map(|k| k.meta.name.as_str()).collect();
     let mut c = Cluster {
-        classes: objects(w, "GatewayClass", &mut raw),
-        gateways: objects(w, "Gateway", &mut raw),
-        http_routes: objects(w, "HTTPRoute", &mut raw),
-        grpc_routes: objects(w, "GRPCRoute", &mut raw),
-        tls_routes: objects(w, "TLSRoute", &mut raw),
-        tcp_routes: objects(w, "TCPRoute", &mut raw),
-        grants: objects(w, "ReferenceGrant", &mut raw),
-        backend_tls: objects(w, BACKEND_TLS, &mut raw),
+        http_routes: objects(w, "HTTPRoute", linger, &mut raw, |o, r: &HttpRouteSpec| {
+            named(o, &r.parent_refs)
+        }),
+        grpc_routes: objects(w, "GRPCRoute", linger, &mut raw, |o, r: &GrpcRouteSpec| {
+            named(o, &r.parent_refs)
+        }),
+        tls_routes: objects(w, "TLSRoute", linger, &mut raw, |o, r: &StreamRouteSpec| {
+            named(o, &r.parent_refs)
+        }),
+        tcp_routes: objects(w, "TCPRoute", linger, &mut raw, |o, r: &StreamRouteSpec| {
+            named(o, &r.parent_refs)
+        }),
+        grants: objects(w, "ReferenceGrant", linger, &mut raw, |_, _| true),
+        backend_tls: objects(w, BACKEND_TLS, linger, &mut raw, |_, _| true),
         backend_tls_unread: w.backend_tls_unread,
+        ingresses: ingresses(w, linger, &mut raw, &of_ours),
         ..Default::default()
     };
+    (c.classes, c.ingress_classes, c.gateways) = (classes, ingress_classes, gateways);
+    c.size = raw.size + w.size();
     for s in w.services.state() {
         let Some(spec) = &s.spec else { continue };
         c.services.push(Service {
@@ -824,12 +1218,88 @@ fn snapshot(w: &Watched) -> (Cluster, Raw) {
     (c, raw)
 }
 
+/// What the statuses say each listener has.
+type Listeners = BTreeMap<(Key, String), String>;
+
+fn served_listeners(gateways: &BTreeMap<Key, GatewayStatus>, controller: &str) -> Listeners {
+    let ours = format!(" ({controller})");
+    let mut out = Listeners::new();
+    for (gateway, status) in gateways {
+        for l in &status.listeners {
+            let said = l.conditions.iter().find(|c| c.kind == translate::SERVES);
+            if let Some(what) = said.and_then(|c| c.message.strip_suffix(&ours)) {
+                out.insert((gateway.clone(), l.name.clone()), what.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// What they say each route has.
+type Lists = BTreeMap<(&'static str, String, String), Vec<String>>;
+
+/// Adds what Ingresses have (`of_ingresses`), and what the last round gave to
+/// routes and no status says: a status may not be written yet, and a route
+/// takes its own along when it is deleted. (Others of its namespace may ask
+/// for the same, with a new name.)
+fn with_known<'a>(
+    serving: &mut Serving,
+    of_ingresses: impl IntoIterator<Item = (Key, Vec<String>)>,
+    of_routes: impl IntoIterator<Item = (&'a (&'static str, String, String), &'a Vec<String>)>,
+) {
+    for ((ns, name), hosts) in of_ingresses {
+        serving.routes.insert((INGRESS, ns, name), hosts);
+    }
+    let mut unsaid: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    for (of, lists) in of_routes {
+        let given: Vec<String> = (lists.iter())
+            .flat_map(|l| translate::listed_hosts(l))
+            .collect();
+        match serving.routes.get_mut(of) {
+            Some(said) if *said == given => {}
+            Some(said) => {
+                let of_status: BTreeSet<&str> = said.iter().map(|h| host_in(h)).collect();
+                let (both, new): (Vec<_>, Vec<_>) =
+                    (given.into_iter()).partition(|h| of_status.contains(host_in(h)));
+                translate::both_know(said, both);
+                for h in new {
+                    let at = unsaid.entry(host_in(&h).to_owned()).or_default();
+                    at.push((of, h));
+                }
+            }
+            None => {
+                for h in given {
+                    let at = unsaid.entry(host_in(&h).to_owned()).or_default();
+                    at.push((of, h));
+                }
+            }
+        }
+    }
+    if unsaid.is_empty() {
+        return;
+    }
+    // Not what a status says is another's since; a port of a host may be new
+    // to its namespace.
+    for ((_, ns, _), all) in &serving.routes {
+        for h in all.iter().map(|h| host_in(h)) {
+            if let Some(of) = unsaid.get_mut(h) {
+                of.retain(|((_, of, _), _)| of == ns && !h.starts_with("*:"));
+            }
+        }
+    }
+    for (of, h) in unsaid.into_values().flatten() {
+        serving.routes.entry(of.clone()).or_default().push(h);
+    }
+}
+
 /// What the statuses this controller wrote say is served.
 fn serving(raw: &Raw, controller: &str) -> Serving {
     let mut out = Serving::default();
-    let list = |o: &DynamicObject, at: &str| -> Vec<Value> {
-        let list = o.data.pointer(at).and_then(Value::as_array);
-        list.cloned().unwrap_or_default()
+    let list = |o: &Read, at: &str| -> Vec<Value> {
+        match o.status().get_mut(at).map(Value::take) {
+            Some(Value::Array(all)) => all,
+            _ => Vec::new(),
+        }
     };
     let said = |of: &Value| -> Option<String> {
         let mut all = of["conditions"].as_array()?.iter();
@@ -840,7 +1310,7 @@ fn serving(raw: &Raw, controller: &str) -> Serving {
     let ours = format!(" ({controller})");
     for ((kind, ns, name), o) in &raw.objects {
         if *kind == "Gateway" {
-            for l in list(o, "/status/listeners") {
+            for l in list(o, "listeners") {
                 let what = said(&l).and_then(|m| m.strip_suffix(&ours).map(str::to_owned));
                 if let (Some(n), Some(m)) = (l["name"].as_str(), what) {
                     let gateway = (ns.clone(), name.clone());
@@ -849,7 +1319,11 @@ fn serving(raw: &Raw, controller: &str) -> Serving {
             }
             continue;
         }
-        let parents = list(o, "/status/parents").into_iter();
+        // Ingresses have no such status: theirs is in the ConfigMap.
+        if *kind == INGRESS {
+            continue;
+        }
+        let parents = list(o, "parents").into_iter();
         let hosts: Vec<String> = parents
             .filter(|p| p["controllerName"] == controller)
             .filter_map(|p| said(&p))
@@ -862,9 +1336,9 @@ fn serving(raw: &Raw, controller: &str) -> Serving {
     out
 }
 
-/// Secrets named by listeners of Gateways of this controller's classes,
-/// and whether one of these is served already: no other private key is
-/// written to disk.
+/// Secrets named by listeners of Gateways and by Ingresses of this
+/// controller's classes, and whether one of these is served already: no
+/// other private key is written to disk.
 fn referenced_secrets(c: &Cluster, controller: &str) -> BTreeMap<Key, bool> {
     let ours: BTreeSet<&str> = c
         .classes
@@ -872,7 +1346,9 @@ fn referenced_secrets(c: &Cluster, controller: &str) -> BTreeMap<Key, bool> {
         .filter(|k| k.spec.controller_name == controller)
         .map(|k| k.meta.name.as_str())
         .collect();
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<Key, bool> = (translate::ingress_secrets(c, controller).into_iter())
+        .map(|(key, (served, _))| (key, served))
+        .collect();
     for g in c
         .gateways
         .iter()
@@ -1159,7 +1635,7 @@ fn same_conditions(a: &Value, b: &Value) -> bool {
 /// Merge-patches the status, conditioned on the version that was read:
 /// a write by someone else in between makes it fail (409), and the next
 /// round works from the new version instead of overwriting it.
-async fn patch(client: &Client, raw: &Raw, kind: &'static str, o: &DynamicObject, status: Value) {
+async fn patch(client: &Client, raw: &Raw, kind: &'static str, o: &Read, status: Value) {
     let ns = o.metadata.namespace.as_deref().unwrap_or_default();
     let name = o.metadata.name.as_deref().unwrap_or_default();
     let Some(version_of_read) = o.metadata.resource_version.as_deref() else {
@@ -1168,7 +1644,7 @@ async fn patch(client: &Client, raw: &Raw, kind: &'static str, o: &DynamicObject
     let Some(ar) = raw.resources.get(kind) else {
         return;
     };
-    let api: Api<DynamicObject> = if ns.is_empty() {
+    let api: Api<Read> = if ns.is_empty() {
         Api::all_with(client.clone(), ar)
     } else {
         Api::namespaced_with(client.clone(), ns, ar)
@@ -1194,7 +1670,30 @@ async fn patch(client: &Client, raw: &Raw, kind: &'static str, o: &DynamicObject
     }
 }
 
-async fn write_status(client: &Client, controller: &str, raw: &Raw, t: &Translation) {
+async fn write_status(
+    client: &Client,
+    controller: &str,
+    raw: &Raw,
+    t: &Translation,
+    addresses: &[Address],
+) {
+    for (key, st) in &t.status.ingresses {
+        let Some(o) = raw.get(INGRESS, key) else {
+            continue;
+        };
+        let new: Vec<Value> = match st.served {
+            true if addresses.is_empty() => continue,
+            true => addresses.iter().map(Address::of_ingress).collect(),
+            false => Vec::new(),
+        };
+        let old = o.status();
+        let old = old.pointer("/loadBalancer/ingress");
+        let old = old.and_then(Value::as_array).cloned().unwrap_or_default();
+        if old != new {
+            let status = json!({ "loadBalancer": { "ingress": new } });
+            patch(client, raw, INGRESS, o, status).await;
+        }
+    }
     for (class, cond) in &t.status.classes {
         let Some(o) = raw
             .objects
@@ -1203,7 +1702,8 @@ async fn write_status(client: &Client, controller: &str, raw: &Raw, t: &Translat
             continue;
         };
         let generation = o.metadata.generation.unwrap_or(0);
-        let old = o.data.pointer("/status/conditions");
+        let old = o.status();
+        let old = old.get("conditions");
         let new = conditions(std::slice::from_ref(cond), generation, old);
         if old.is_some_and(|old| same_conditions(old, &new)) {
             continue;
@@ -1215,10 +1715,8 @@ async fn write_status(client: &Client, controller: &str, raw: &Raw, t: &Translat
             continue;
         };
         let generation = o.metadata.generation.unwrap_or(0);
-        let old_listeners = o
-            .data
-            .pointer("/status/listeners")
-            .and_then(Value::as_array);
+        let old = o.status();
+        let old_listeners = old["listeners"].as_array();
         let listeners: Vec<Value> = st
             .listeners
             .iter()
@@ -1234,11 +1732,16 @@ async fn write_status(client: &Client, controller: &str, raw: &Raw, t: &Translat
                 })
             })
             .collect();
-        let new = json!({
-            "conditions": conditions(&st.conditions, generation, o.data.pointer("/status/conditions")),
+        let mut new = json!({
+            "conditions": conditions(&st.conditions, generation, old.get("conditions")),
             "listeners": listeners,
         });
-        if gateway_status_same(o.data.get("status"), &new) {
+        if !addresses.is_empty() {
+            // The API takes 16 of them.
+            let all = addresses.iter().take(16).map(Address::of_gateway);
+            new["addresses"] = all.collect();
+        }
+        if gateway_status_same(Some(&old), &new) {
             continue;
         }
         patch(client, raw, "Gateway", o, new).await;
@@ -1258,10 +1761,8 @@ async fn write_status(client: &Client, controller: &str, raw: &Raw, t: &Translat
             .map(Vec::as_slice)
             .unwrap_or_default();
         let generation = o.metadata.generation.unwrap_or(0);
-        let old: Vec<Value> = o
-            .data
-            .pointer("/status/parents")
-            .and_then(Value::as_array)
+        let old = o.status()["parents"]
+            .as_array()
             .cloned()
             .unwrap_or_default();
         let had_ours = old.iter().any(|p| p["controllerName"] == controller);
@@ -1299,10 +1800,8 @@ async fn write_status(client: &Client, controller: &str, raw: &Raw, t: &Translat
             continue;
         }
         let ours = t.status.policies.get(&(ns.clone(), name.clone()));
-        let old: Vec<Value> = o
-            .data
-            .pointer("/status/ancestors")
-            .and_then(Value::as_array)
+        let old = o.status()["ancestors"]
+            .as_array()
             .cloned()
             .unwrap_or_default();
         let new = ancestors(&old, controller, ours, o.metadata.generation.unwrap_or(0));
@@ -1348,6 +1847,9 @@ fn gateway_status_same(old: Option<&Value>, new: &Value) -> bool {
     if !same_conditions(&old["conditions"], &new["conditions"]) {
         return false;
     }
+    if !new["addresses"].is_null() && old["addresses"] != new["addresses"] {
+        return false;
+    }
     let (Some(a), Some(b)) = (old["listeners"].as_array(), new["listeners"].as_array()) else {
         return false;
     };
@@ -1375,6 +1877,18 @@ fn same_entries(old: &[Value], new: &[Value], at: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A request to the API server and its answer: a status and a body.
+    type Answer = dyn Fn(&str, &str, &str) -> (u16, Value) + Send + Sync;
+
+    fn empty() -> Value {
+        json!({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": "1"}, "items": []})
+    }
+
+    fn refusal(code: u16) -> (u16, Value) {
+        let body = json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "message": "no", "reason": "No", "code": code});
+        (code, body)
+    }
+
     /// An API server on loopback: empty lists, watches that stay open, 403
     /// for paths that contain `denied`; with `silent` it accepts and never
     /// answers.
@@ -1383,51 +1897,71 @@ mod tests {
     }
 
     /// `denied` is until `allowed`.
-    #[allow(deprecated)] // the ring provider, as in the gateway's tls.rs
     fn api_server_until(
         denied: &'static str,
         allowed: Arc<std::sync::atomic::AtomicBool>,
         silent: bool,
     ) -> Client {
+        let answer = move |_: &str, path: &str, _: &str| {
+            let allowed = allowed.load(std::sync::atomic::Ordering::SeqCst);
+            if !denied.is_empty() && !allowed && path.contains(denied) {
+                refusal(403)
+            } else {
+                (200, empty())
+            }
+        };
+        api_server_with(Arc::new(answer), silent)
+    }
+
+    /// `answer` is given the method, the path and the body.
+    #[allow(deprecated)] // the ring provider, as in the gateway's tls.rs
+    fn api_server_with(answer: Arc<Answer>, silent: bool) -> Client {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}", l.local_addr().expect("addr"));
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { return };
-                let allowed = allowed.load(std::sync::atomic::Ordering::SeqCst);
+                let answer = answer.clone();
                 std::thread::spawn(move || {
-                    let mut head = Vec::new();
+                    let mut got = Vec::new();
                     let mut b = [0u8; 4096];
-                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let (head, body) = loop {
+                        let end = got.windows(4).position(|w| w == b"\r\n\r\n");
+                        if let Some(end) = end {
+                            let head = String::from_utf8_lossy(&got[..end]).into_owned();
+                            let len = head
+                                .to_ascii_lowercase()
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("content-length:")?.trim().parse().ok()
+                                })
+                                .unwrap_or(0);
+                            if got.len() >= end + 4 + len {
+                                break (
+                                    head,
+                                    String::from_utf8_lossy(&got[end + 4..]).into_owned(),
+                                );
+                            }
+                        }
                         match s.read(&mut b) {
-                            Ok(n) if n > 0 => head.extend_from_slice(&b[..n]),
+                            Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
                             _ => return,
                         }
-                    }
-                    let head = String::from_utf8_lossy(&head).into_owned();
-                    let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+                    };
+                    let mut words = head.split(' ');
+                    let method = words.next().unwrap_or("").to_owned();
+                    let path = words.next().unwrap_or("").to_owned();
                     if silent || path.contains("watch=") {
                         // Held open until the client goes.
                         let _ = s.read(&mut b);
                         return;
                     }
-                    let (status, body) = if !denied.is_empty() && !allowed && path.contains(denied)
-                    {
-                        (
-                            "403 Forbidden",
-                            json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "message": "forbidden", "reason": "Forbidden", "code": 403}),
-                        )
-                    } else {
-                        (
-                            "200 OK",
-                            json!({"apiVersion": "v1", "kind": "List", "metadata": {"resourceVersion": "1"}, "items": []}),
-                        )
-                    };
+                    let (status, body) = answer(&method, &path, &body);
                     let body = body.to_string();
                     let _ = write!(
                         s,
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                 });
@@ -1436,7 +1970,136 @@ mod tests {
         // Workspace builds hold more than one provider: name it, as the
         // gateway does. Another test may have been first.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        Client::try_from(kube::Config::new(url.parse().expect("url"))).expect("client")
+        let mut config = kube::Config::new(url.parse().expect("url"));
+        config.default_namespace = "gw".into();
+        Client::try_from(config).expect("client")
+    }
+
+    /// A cluster with Ingresses and without the Gateway API: `good` can be
+    /// served, `bad` asks for a sign-in, and `late` of another namespace,
+    /// older than `good`, wants the host that `good` has.
+    fn with_ingresses(wrote: Arc<std::sync::Mutex<Vec<(String, Value)>>>) -> Client {
+        let list = |items: Value| {
+            let mut l = empty();
+            l["items"] = items;
+            l
+        };
+        let ingress = |ns: &str, name: &str, host: &str, since: &str, set: Value| {
+            json!({ "metadata": { "namespace": ns, "name": name, "uid": name, "resourceVersion": "7",
+                    "creationTimestamp": since, "annotations": set },
+                "spec": { "ingressClassName": "ployrix", "rules": [{ "host": host, "http": { "paths": [
+                    { "path": "/", "pathType": "Prefix", "backend": { "service": { "name": "web", "port": { "number": 80 } } } }] } }] },
+                "status": { "loadBalancer": { "ingress": [{ "ip": "198.51.100.1" }] } } })
+        };
+        let held = about::entries_of(
+            "example.test/gateway",
+            &[("b", "other", "x.test"), ("a", "good", "a.test")],
+        );
+        let answer = move |method: &str, path: &str, body: &str| {
+            if method != "GET" {
+                let body: Value = serde_json::from_str(body).unwrap_or_default();
+                let path = path.split('?').next().unwrap_or_default().to_owned();
+                wrote
+                    .lock()
+                    .unwrap()
+                    .push((format!("{method} {path}"), body));
+                return (200, json!({ "metadata": { "name": "x" } }));
+            }
+            if path.contains("gateway.networking.k8s.io") {
+                return refusal(404);
+            }
+            let items = if path.contains("/ingressclasses") {
+                json!([{ "metadata": { "name": "ployrix" }, "spec": { "controller": "example.test/gateway" } }])
+            } else if path.contains("/ingresses") {
+                json!([
+                    ingress("a", "good", "a.test", "2026-03-01T00:00:00Z", json!({})),
+                    ingress(
+                        "a",
+                        "bad",
+                        "b.test",
+                        "2026-02-01T00:00:00Z",
+                        json!({ "nginx.ingress.kubernetes.io/auth-url": "https://x" })
+                    ),
+                    ingress("b", "late", "a.test", "2026-01-01T00:00:00Z", json!({}))
+                ])
+            } else if path.contains("/services") {
+                json!([
+                    { "metadata": { "namespace": "a", "name": "web" }, "spec": { "ports": [{ "port": 80 }] } },
+                    { "metadata": { "namespace": "gw", "name": "lb" }, "spec": { "type": "LoadBalancer" },
+                      "status": { "loadBalancer": { "ingress": [{ "ip": "203.0.113.7" }] } } }
+                ])
+            } else if path.contains("/endpointslices") {
+                let slice = |ns: &str, of: &str, ip: &str| {
+                    json!({ "metadata": { "namespace": ns, "name": of, "labels": { "kubernetes.io/service-name": of } },
+                        "addressType": "IPv4", "ports": [{ "port": 8080 }],
+                        "endpoints": [{ "addresses": [ip], "conditions": { "ready": true } }] })
+                };
+                json!([slice("a", "web", "10.0.0.1"), slice("gw", "lb", "10.0.0.9")])
+            } else if path.contains("/configmaps") {
+                json!([{ "metadata": { "namespace": "gw", "name": about::CONFIG_MAP, "resourceVersion": "9" },
+                    "binaryData": held }])
+            } else {
+                json!([])
+            };
+            (200, list(items))
+        };
+        api_server_with(Arc::new(answer), false)
+    }
+
+    #[tokio::test]
+    async fn ingresses_are_served_and_reported_without_the_gateway_api() {
+        let wrote = Arc::<std::sync::Mutex<Vec<(String, Value)>>>::default();
+        let client = with_ingresses(wrote.clone());
+        let mut s = settings(Duration::from_secs(5));
+        s.write_status = true;
+        s.options.own_ips = ["10.0.0.9".parse().expect("address")].into();
+        s.state_dir = s.state_dir.join("ingress");
+        let _ = std::fs::create_dir_all(&s.state_dir);
+        let gw = Strict::default();
+        let ran = tokio::time::timeout(
+            Duration::from_secs(3),
+            follow(&client, &s, &gw, &mut Held::default()),
+        )
+        .await;
+        assert!(ran.is_err(), "still running: {ran:?}");
+        let _ = std::fs::remove_dir_all(&s.state_dir);
+        let live = gw.live.lock().unwrap().clone().expect("live");
+        let routes: Vec<_> = live.routes.iter().map(|r| (&r.tenant, &r.hosts)).collect();
+        assert!(
+            routes.iter().any(|(_, h)| h.contains(&"a.test".to_owned())),
+            "{routes:?}"
+        );
+        let wrote = wrote.lock().unwrap().clone();
+        let to = |at: &str| -> Vec<&Value> {
+            (wrote.iter().filter(|(p, _)| p.contains(at)).map(|(_, b)| b)).collect()
+        };
+        let addresses = |name: &str| {
+            let all = to(&format!("/namespaces/a/ingresses/{name}/status"));
+            all.first()
+                .map(|b| b["status"]["loadBalancer"]["ingress"].clone())
+        };
+        assert_eq!(addresses("good"), Some(json!([{ "ip": "203.0.113.7" }])));
+        assert_eq!(addresses("bad"), Some(json!([])));
+        let maps = to("/namespaces/gw/configmaps/ployrix-gateway-ingress");
+        assert_eq!(maps[0]["metadata"]["resourceVersion"], "9");
+        let entries = &maps[0]["binaryData"];
+        // (What is there already stays as it is and is not sent.)
+        assert_eq!(entries["example.test-gateway.b.gz"], Value::Null, "gone");
+        assert_eq!(entries.as_object().map(serde_json::Map::len), Some(1));
+        let events = to("/events/");
+        let said = |of: &str| {
+            events
+                .iter()
+                .find(|e| e["involvedObject"]["uid"] == of)
+                .map(|e| e["message"].to_string())
+        };
+        assert!(said("bad").expect("an Event").contains("auth-url"));
+        assert!(
+            said("late")
+                .expect("an Event")
+                .contains("another namespace")
+        );
+        assert_eq!(said("good"), None);
     }
 
     /// A permission given later counts without a restart, and until then the
@@ -1449,7 +2112,8 @@ mod tests {
         s.look_again = Duration::from_millis(300);
         let dir = s.state_dir.clone();
         let client = api_server_until("/backendtlspolicies", allowed.clone(), false);
-        let runs = follow(&client, &s, &applied);
+        let mut held = Held::default();
+        let runs = follow(&client, &s, &applied, &mut held);
         tokio::pin!(runs);
         let early = tokio::time::timeout(Duration::from_secs(2), &mut runs).await;
         assert!(early.is_err(), "nothing has changed: {early:?}");
@@ -1457,7 +2121,11 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(10), runs).await;
         assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
         // With everything there is nothing to look for.
-        let ran = tokio::time::timeout(Duration::from_secs(2), follow(&client, &s, &applied)).await;
+        let ran = tokio::time::timeout(
+            Duration::from_secs(2),
+            follow(&client, &s, &applied, &mut Held::default()),
+        )
+        .await;
         assert!(ran.is_err(), "still running: {ran:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1489,9 +2157,11 @@ mod tests {
                 template: gc::GatewayConfig::from_json(br#"{"version":1}"#).expect("template"),
                 reserved_ports: Default::default(),
                 own_ips: Default::default(),
+                memory: 16 << 30,
             },
             state_dir: std::env::temp_dir().join(format!("pgw-k8s-start-{}", std::process::id())),
             write_status: false,
+            addresses: Vec::new(),
             start_limit,
             look_again: LOOK_AGAIN,
         }
@@ -1504,7 +2174,12 @@ mod tests {
         let applied = Applied::default();
         let ended = tokio::time::timeout(
             Duration::from_secs(20),
-            run(client, settings(limit), applied.clone()),
+            run(
+                client,
+                settings(limit),
+                applied.clone(),
+                &mut Held::default(),
+            ),
         )
         .await
         .expect("gives up at its limit");
@@ -1515,7 +2190,7 @@ mod tests {
     #[tokio::test]
     async fn an_api_server_that_never_answers_ends_the_start() {
         let e = start_error(api_server("", true)).await;
-        assert!(e.contains("still missing: GatewayClass ("), "{e}");
+        assert!(e.contains("still missing: IngressClass ("), "{e}");
     }
 
     #[tokio::test]
@@ -1531,7 +2206,12 @@ mod tests {
         let dir = s.state_dir.clone();
         let ran = tokio::time::timeout(
             Duration::from_secs(7),
-            run(api_server("", false), s, applied.clone()),
+            run(
+                api_server("", false),
+                s,
+                applied.clone(),
+                &mut Held::default(),
+            ),
         )
         .await;
         let _ = std::fs::remove_dir_all(dir);
@@ -1549,7 +2229,12 @@ mod tests {
             let dir = s.state_dir.clone();
             let ran = tokio::time::timeout(
                 Duration::from_secs(3),
-                run(api_server(denied, false), s, applied.clone()),
+                run(
+                    api_server(denied, false),
+                    s,
+                    applied.clone(),
+                    &mut Held::default(),
+                ),
             )
             .await;
             let _ = std::fs::remove_dir_all(dir);
@@ -1670,6 +2355,110 @@ mod tests {
                 (("a".to_owned(), "mine".to_owned()), false)
             ])
         );
+    }
+
+    /// What nobody reads here counts what it takes, and a status, which says
+    /// what fits, never changes what does.
+    #[test]
+    fn objects_count_what_they_take() {
+        use kube::runtime::watcher::Event as Seen;
+        let kinds = [
+            INGRESS,
+            INGRESS_CLASS,
+            "GatewayClass",
+            "Gateway",
+            "HTTPRoute",
+        ];
+        let mut stores: BTreeMap<_, _> = (KINDS.iter())
+            .filter(|k| kinds.contains(&k.1))
+            .map(|(group, kind, version, _)| {
+                let ar = resource(group, kind, version);
+                (*kind, (ar.clone(), Writer::<Read>::new(ar)))
+            })
+            .collect();
+        let note = std::cell::Cell::new(0);
+        let mut put = |kind: &str, ns: &str, name: &str, spec: Value, status: usize| {
+            let notes = json!({ "note": "x".repeat(note.get()) });
+            let o = json!({ "metadata": { "namespace": ns, "name": name, "annotations": notes },
+                            "spec": spec, "status": { "said": "x".repeat(status) } });
+            let o: Read = serde_json::from_str(&o.to_string()).unwrap();
+            stores
+                .get_mut(kind)
+                .unwrap()
+                .1
+                .apply_watcher_event(&Seen::Apply(o));
+            let dynamic = stores
+                .iter()
+                .map(|(k, (ar, w))| (*k, (ar.clone(), w.as_reader())));
+            let w = Watched {
+                dynamic: dynamic.collect(),
+                services: Writer::new(()).as_reader(),
+                slices: Writer::new(()).as_reader(),
+                secrets: Writer::new(()).as_reader(),
+                namespaces: Writer::new(()).as_reader(),
+                config_maps: None,
+                held: None,
+                backend_tls_unread: false,
+            };
+            snapshot(&w, &Linger::seen(&w), "ours")
+        };
+        put(INGRESS_CLASS, "", "a", json!({ "controller": "ours" }), 0);
+        put(INGRESS_CLASS, "", "b", json!({ "controller": "theirs" }), 0);
+        put(
+            "GatewayClass",
+            "",
+            "a",
+            json!({ "controllerName": "ours" }),
+            0,
+        );
+        put(
+            "GatewayClass",
+            "",
+            "b",
+            json!({ "controllerName": "theirs" }),
+            0,
+        );
+        let gateway = |class: &str| json!({ "gatewayClassName": class, "listeners": [] });
+        put("Gateway", "x", "a", gateway("a"), 0);
+        let mut last = put("Gateway", "x", "b", gateway("b"), 0).0.size;
+        let hosts: Vec<Value> = (0..1_000)
+            .map(|i| json!({ "host": format!("h{i}.test") }))
+            .collect();
+        let names: Vec<String> = (0..1_000).map(|i| format!("h{i}.test")).collect();
+        let ingress = |class: &str| json!({ "ingressClassName": class, "rules": hosts });
+        let route = |to: &str| json!({ "parentRefs": [{ "name": to }], "hostnames": names });
+        for (kind, of) in [
+            (INGRESS, &ingress as &dyn Fn(&str) -> Value),
+            ("HTTPRoute", &route),
+        ] {
+            for (class, factor) in [("b", 1), ("a", 6)] {
+                let spec = of(class);
+                let text = spec.to_string().len();
+                let (c, raw) = put(kind, "x", class, spec.clone(), 0);
+                let took = c.size - last;
+                assert!(
+                    (factor * text..factor * text + 6_000).contains(&took),
+                    "{took}"
+                );
+                let ours = c.ingresses.len() + c.http_routes.len();
+                assert_eq!(
+                    ours,
+                    usize::from(kind != INGRESS) + usize::from(class == "a")
+                );
+                // The status of both may have to be written.
+                assert!(raw.get(kind, &("x".into(), class.into())).is_some());
+                let more = put(kind, "x", class, spec, 5_000).0.size - c.size;
+                assert_eq!(more, if class == "a" { 0 } else { 5_000 });
+                last = put(kind, "x", class, of(class), 0).0.size;
+                // The cluster has the annotations of our Ingresses once more.
+                note.set(5_000);
+                let more = put(kind, "x", class, of(class), 0).0.size - last;
+                let twice = kind == INGRESS && class == "a";
+                assert_eq!(more, if twice { 10_000 } else { 5_000 });
+                note.set(0);
+                last = put(kind, "x", class, of(class), 0).0.size;
+            }
+        }
     }
 
     #[test]
@@ -1811,7 +2600,7 @@ mod tests {
         let mut checked = CheckedCertificates::default();
         let mut last = None;
         for _ in 0..2 {
-            let mut left_out = checked.left_out(&c, &gw);
+            let mut left_out = checked.left_out(&c, "me", &gw);
             assert!(left_out.secrets.is_empty());
             let t = apply(&options, &c, &gw, &mut last, &mut left_out)
                 .await
@@ -1837,7 +2626,7 @@ mod tests {
         c.gateways[1].spec.listeners[0].hostname = Some("new.b.test".into());
         assert!(
             !checked
-                .left_out(&c, &gw)
+                .left_out(&c, "me", &gw)
                 .hosts
                 .iter()
                 .any(|(_, h)| h == "new.b.test")
@@ -1853,7 +2642,7 @@ mod tests {
         };
         let mut raw = Raw::default();
         let mut add = |kind: &'static str, name: &str, status: Value| {
-            let o: DynamicObject = serde_json::from_value(json!({
+            let o: Read = serde_json::from_value(json!({
                 "metadata": { "namespace": "a", "name": name }, "status": status
             }))
             .expect("object");
@@ -1889,9 +2678,247 @@ mod tests {
                 (of("shut"), "HTTP on port 81".to_owned())
             ])
         );
-        let route = ("HTTPRoute", "a".to_owned(), "r".to_owned());
-        let hosts = ["a.test", "b.test", "c.test"].map(str::to_owned).to_vec();
-        assert_eq!(got.routes, BTreeMap::from([(route, hosts)]));
+        let route = |name: &str| ("HTTPRoute", "a".to_owned(), name.to_owned());
+        let list = |hosts: &[&str]| -> Vec<String> { hosts.iter().map(|h| (*h).into()).collect() };
+        let hosts = list(&["a.test", "b.test", "c.test"]);
+        assert_eq!(got.routes, BTreeMap::from([(route("r"), hosts.clone())]));
+
+        // What the last round gave and no status says is there once more.
+        let mut got = got;
+        let last = Lists::from([
+            (route("r"), list(&["a.test, new.test, *:80/01"])),
+            (
+                route("gone"),
+                list(&["g.test, h.test:80", "c.test:443, j.test"]),
+            ),
+            (
+                ("HTTPRoute", "b".to_owned(), "gone".to_owned()),
+                list(&["a.test:443"]),
+            ),
+        ]);
+        let of_ingress = (("a".to_owned(), "gone".to_owned()), list(&["j.test"]));
+        with_known(&mut got, [of_ingress], &last);
+        let ingress = (INGRESS, "a".to_owned(), "gone".to_owned());
+        let of_r = ["*:80/01", "a.test", "b.test", "c.test", "new.test"];
+        let all = [
+            (route("r"), list(&of_r)),
+            (
+                route("gone"),
+                list(&["c.test:443", "g.test", "h.test:80", "j.test"]),
+            ),
+            (ingress, list(&["j.test"])),
+        ];
+        got.routes.values_mut().for_each(|h| h.sort_unstable());
+        assert_eq!(got.routes, BTreeMap::from(all));
+
+        // A port is what both know: the status may be an old one.
+        let last = Lists::from([(route("r"), list(&["a.test:80+443, b.test:443, c.test:-"]))]);
+        let said = ["a.test:80+8080", "b.test:80+443", "c.test"];
+        let mut got = Serving::default();
+        got.routes.insert(route("r"), list(&said));
+        with_known(&mut got, [], &last);
+        let both = ["a.test", "b.test:443", "c.test:-"];
+        assert_eq!(got.routes[&route("r")], list(&both));
+    }
+
+    /// Gateways and classes that are made anew are there all the time, and
+    /// what hangs on them; for good they go ten seconds after.
+    #[test]
+    fn a_gateway_that_is_made_anew_is_not_missed() {
+        use kube::runtime::watcher::Event as Seen;
+        let mut stores: BTreeMap<_, _> = (KINDS.iter())
+            .map(|(group, kind, version, _)| {
+                let ar = resource(group, kind, version);
+                (*kind, (ar.clone(), Writer::<Read>::new(ar)))
+            })
+            .collect();
+        let object = |kind: &str, day: &str| -> Read {
+            let (ns, spec) = match kind {
+                "GatewayClass" => ("", json!({ "controllerName": "me" })),
+                "Gateway" => ("a", json!({ "gatewayClassName": "x", "listeners": [] })),
+                INGRESS_CLASS => ("", json!({ "controller": "me" })),
+                "HTTPRoute" => ("a", json!({ "parentRefs": [{ "name": "x" }] })),
+                _ => ("a", json!({ "ingressClassName": "x" })),
+            };
+            let meta = json!({ "namespace": ns, "name": "x", "creationTimestamp": day });
+            serde_json::from_str(&json!({ "metadata": meta, "spec": spec }).to_string())
+                .expect("object")
+        };
+        let watched = |stores: &BTreeMap<&'static str, (ApiResource, Writer<Read>)>| Watched {
+            dynamic: (stores.iter())
+                .map(|(k, (ar, w))| (*k, (ar.clone(), w.as_reader())))
+                .collect(),
+            services: Writer::new(()).as_reader(),
+            slices: Writer::new(()).as_reader(),
+            secrets: Writer::new(()).as_reader(),
+            namespaces: Writer::new(()).as_reader(),
+            config_maps: None,
+            held: None,
+            backend_tls_unread: false,
+        };
+        let (old, new) = ("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z");
+        for kind in ["HTTPRoute", INGRESS].into_iter().chain(LINGERS) {
+            let put = &mut stores.get_mut(kind).expect("kind").1;
+            put.apply_watcher_event(&Seen::Apply(object(kind, old)));
+        }
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut linger = Linger::default();
+        let mut there = |stores: &_, now: Instant| {
+            let w = watched(stores);
+            linger.look(&w, now);
+            let (c, raw) = snapshot(&w, &linger, "me");
+            let counts = (c.gateways.len(), c.http_routes.len(), c.ingresses.len());
+            let created = c.gateways.first().map(|g| g.meta.created.clone());
+            // None of those that are gone has a status to write.
+            let named = LINGERS.map(|k| raw.objects.keys().filter(|o| o.0 == k).count());
+            (counts, created, named, linger.until(), c.size)
+        };
+        let all = there(&stores, at(0));
+        assert_eq!((all.0, all.2, all.3), ((1, 1, 1), [1, 1, 1], None));
+        for (kind, without) in [
+            ("GatewayClass", (0, 0, 1)),
+            ("Gateway", (0, 0, 1)),
+            (INGRESS_CLASS, (1, 1, 0)),
+        ] {
+            let change = |stores: &mut BTreeMap<_, (ApiResource, Writer<Read>)>, e| {
+                stores
+                    .get_mut(kind)
+                    .expect("kind")
+                    .1
+                    .apply_watcher_event(&e);
+            };
+            for (from, back) in [(100, Some(109)), (200, None)] {
+                change(&mut stores, Seen::Delete(object(kind, old)));
+                for s in [0, 5] {
+                    let now = there(&stores, at(from + s));
+                    assert_eq!((now.0, now.4), (all.0, all.4), "{kind}");
+                    assert_eq!(now.3, Some(at(from + 10)), "{kind}");
+                    assert_eq!(now.2.iter().sum::<usize>(), 2, "{kind}");
+                }
+                if let Some(back) = back {
+                    change(&mut stores, Seen::Apply(object(kind, new)));
+                    let now = there(&stores, at(back));
+                    assert_eq!((now.0, now.2, now.3), (all.0, all.2, None), "{kind}");
+                    let of = if kind == "Gateway" { new } else { old };
+                    assert_eq!(now.1.as_deref(), Some(of));
+                } else {
+                    let now = there(&stores, at(from + 10));
+                    assert_eq!((now.0, now.3), (without, None), "{kind}");
+                }
+                change(&mut stores, Seen::Apply(object(kind, old)));
+                there(&stores, at(from + 20));
+            }
+        }
+    }
+
+    /// The stores go on while a round reads them.
+    #[test]
+    fn a_round_sees_gateways_once() {
+        use kube::runtime::watcher::Event as Seen;
+        let ar = resource("gateway.networking.k8s.io", "Gateway", "v1");
+        let class = resource("gateway.networking.k8s.io", "GatewayClass", "v1");
+        let mut gateways = Writer::<Read>::new(ar.clone());
+        let mut classes = Writer::<Read>::new(class.clone());
+        let object = |ns: &str, day: &str, spec: Value| -> Read {
+            let meta = json!({ "namespace": ns, "name": "x", "creationTimestamp": day });
+            serde_json::from_str(&json!({ "metadata": meta, "spec": spec }).to_string())
+                .expect("object")
+        };
+        let gateway = |day: &str| {
+            object(
+                "a",
+                day,
+                json!({ "gatewayClassName": "x", "listeners": [] }),
+            )
+        };
+        let (old, new) = ("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z");
+        classes.apply_watcher_event(&Seen::Apply(object(
+            "",
+            old,
+            json!({ "controllerName": "me" }),
+        )));
+        gateways.apply_watcher_event(&Seen::Apply(gateway(old)));
+        let w = Watched {
+            dynamic: BTreeMap::from([
+                ("Gateway", (ar, gateways.as_reader())),
+                ("GatewayClass", (class, classes.as_reader())),
+            ]),
+            services: Writer::new(()).as_reader(),
+            slices: Writer::new(()).as_reader(),
+            secrets: Writer::new(()).as_reader(),
+            namespaces: Writer::new(()).as_reader(),
+            config_maps: None,
+            held: None,
+            backend_tls_unread: false,
+        };
+        let there = |linger: &Linger| {
+            let (c, _) = snapshot(&w, linger, "me");
+            let all = c.gateways.iter().map(|g| g.meta.created.clone());
+            all.collect::<Vec<_>>()
+        };
+        let mut linger = Linger::seen(&w);
+        gateways.apply_watcher_event(&Seen::Delete(gateway(old)));
+        assert_eq!(there(&linger), [old]);
+        linger.look(&w, Instant::now());
+        gateways.apply_watcher_event(&Seen::Apply(gateway(new)));
+        assert_eq!(there(&linger), [old]);
+        linger.look(&w, Instant::now());
+        assert_eq!(there(&linger), [new]);
+    }
+
+    /// Not without end where somebody makes and deletes them in turn.
+    #[test]
+    fn so_many_are_missed() {
+        use kube::runtime::watcher::Event as Seen;
+        let ar = resource("gateway.networking.k8s.io", "Gateway", "v1");
+        let mut w = Writer::<Read>::new(ar.clone());
+        let mut linger = Linger::default();
+        let start = Instant::now();
+        let look = |w: &Writer<Read>, linger: &mut Linger, at: u64| {
+            let watched = Watched {
+                dynamic: BTreeMap::from([("Gateway", (ar.clone(), w.as_reader()))]),
+                services: Writer::new(()).as_reader(),
+                slices: Writer::new(()).as_reader(),
+                secrets: Writer::new(()).as_reader(),
+                namespaces: Writer::new(()).as_reader(),
+                config_maps: None,
+                held: None,
+                backend_tls_unread: false,
+            };
+            linger.look(&watched, start + Duration::from_secs(at));
+            linger.gone.len()
+        };
+        let gateway = |ns: &str, i: usize| -> Read {
+            let meta = json!({ "namespace": ns, "name": format!("g{i}") });
+            serde_json::from_str(&json!({ "metadata": meta, "spec": {} }).to_string())
+                .expect("object")
+        };
+        for ns in ["a", "b"] {
+            for i in 0..40 {
+                w.apply_watcher_event(&Seen::Apply(gateway(ns, i)));
+            }
+        }
+        assert_eq!(look(&w, &mut linger, 0), 0);
+        for i in 0..40 {
+            w.apply_watcher_event(&Seen::Delete(gateway("a", i)));
+        }
+        assert_eq!(look(&w, &mut linger, 1), MAX_GONE);
+        w.apply_watcher_event(&Seen::Delete(gateway("b", 0)));
+        assert_eq!(look(&w, &mut linger, 5), MAX_GONE + 1);
+        assert_eq!(look(&w, &mut linger, 11), 1);
+        assert_eq!(look(&w, &mut linger, 15), 0);
+    }
+
+    /// The listeners of a Gateway that is made anew have what they had.
+    #[test]
+    fn what_listeners_have_is_remembered() {
+        let mut c = crate::tests::cluster();
+        let t = translate::translate(&c, &crate::tests::options());
+        crate::tests::remember(&mut c, &t);
+        assert!(!c.serving.listeners.is_empty());
+        let given = served_listeners(&t.status.gateways, crate::tests::CONTROLLER);
+        assert_eq!(given, c.serving.listeners);
     }
 
     #[test]

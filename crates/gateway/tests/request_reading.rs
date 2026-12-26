@@ -1381,6 +1381,10 @@ async fn a_request_cannot_add_or_break_access_log_lines() {
             (b"/ctl\x01\x1f\x7fend".to_vec(), b""),
             (b"/tab\there".to_vec(), b""),
             (b"/high\xff\xfe".to_vec(), b""),
+            // More control characters. The second is allowed in a path, and
+            // a terminal that shows the file obeys it as it does ESC [.
+            (b"/del\x7fete".to_vec(), b""),
+            ("/csi-\u{9b}2J".as_bytes().to_vec(), b""),
             // Logged headers.
             (b"/ua".to_vec(), b"User-Agent: ua\"},{\"RequestPath\":\"/forged4\",\"x\":\"\\\r\n"),
             (b"/ua-high".to_vec(), b"User-Agent: \xff\xfe\x80 \"\r\nReferer: \"ref\"\\\r\n"),
@@ -1403,6 +1407,13 @@ async fn a_request_cannot_add_or_break_access_log_lines() {
         let served = statuses.iter().filter(|s| *s == "200").count();
         let text = log_text(&path, served).await;
         eprintln!("{mode:?} statuses: {statuses:?}");
+        assert!(
+            cases
+                .iter()
+                .zip(&statuses)
+                .any(|((target, _), status)| target.starts_with(b"/csi-") && status == "200"),
+            "{mode:?}: the control character is refused, and proves nothing here"
+        );
         let mut paths = Vec::new();
         for line in text.lines() {
             let v: Value = serde_json::from_str(line)
@@ -1414,8 +1425,8 @@ async fn a_request_cannot_add_or_break_access_log_lines() {
                 line.len()
             );
             assert!(
-                !line.bytes().any(|b| b < 0x20 || b == 0x7f),
-                "{mode:?}: a raw control byte in {line:?}"
+                !line.contains(char::is_control),
+                "{mode:?}: a raw control character in {line:?}"
             );
             let p = v["RequestPath"].as_str().unwrap_or("").to_owned();
             assert!(

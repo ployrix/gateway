@@ -3,16 +3,19 @@
 //! when it is signed by the installation's key, newer, and intact.
 
 use base64::Engine;
+use ployrix_gateway_admin::gateway::GatewayApi;
 use ployrix_gateway_admin::host::{
     self, Catalog, Docker, Envelope, Request, Sources, Status, UpdateSource,
 };
 use ployrix_gateway_admin::release;
-use ployrix_gateway_installer::apply::{self, Live};
+use ployrix_gateway_installer::apply::{self, Health, LeftOut, Live};
 use ployrix_gateway_installer::plan::{self, Answers, Manifest, Mode};
 use ployrix_gateway_installer::requests::{apply_request, set_sources};
-use ployrix_gateway_installer::sys::{Host, System};
+use ployrix_gateway_installer::sys::{Host, Output, Runner, System};
 use ring::signature::{Ed25519KeyPair, KeyPair};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -80,6 +83,7 @@ fn installed(root: &Path, version: &str, public: &str) {
         extra_units: vec![plan::HOST_PATH_UNIT.into()],
         release_version_unknown: false,
         sites_dir_created: false,
+        kept_database: None,
     };
     let rec = h.path(plan::MANIFEST);
     std::fs::create_dir_all(rec.parent().expect("dir")).expect("dir");
@@ -341,6 +345,61 @@ async fn malformed_and_oversized_requests_are_refused() {
     }
 }
 
+/// systemd starts a service five times in ten seconds and then no more until
+/// `reset-failed`, also when somebody asked for each of the starts.
+#[derive(Clone, Default)]
+struct StartLimit(Arc<Mutex<BTreeMap<String, u32>>>);
+
+impl Runner for StartLimit {
+    fn run(&self, _: &str, args: &[&str]) -> Output {
+        let mut starts = self.0.lock().expect("lock");
+        let mut ok = true;
+        match args {
+            ["reset-failed", unit] => {
+                starts.remove(*unit);
+            }
+            ["restart", unit] => {
+                let n = starts.entry((*unit).to_owned()).or_default();
+                *n += 1;
+                ok = *n <= 5;
+            }
+            _ => {}
+        }
+        Output {
+            ok,
+            ..Output::default()
+        }
+    }
+}
+
+/// A refused start leaves the service stopped: with one restart too many the
+/// sites would be down.
+#[tokio::test]
+async fn systemd_refuses_no_restart_that_was_asked_for() {
+    let (_, public) = keypair();
+    let root = tmp("restarts");
+    installed(&root, env!("CARGO_PKG_VERSION"), &public);
+    let server = Host {
+        runner: Box::new(StartLimit::default()),
+        live: true,
+        ..host(&root)
+    };
+    let (healthy, _) = Systemd::server(&root, || {});
+    for _ in 0..6 {
+        request(&root, Request::RestartGateway);
+        let done = apply_request(&server, &healthy).await;
+        done.expect("restarted by the panel");
+    }
+    let mut m = record(&root);
+    m.answers.mode = Mode::Headless;
+    let text = serde_json::to_vec(&m).expect("json");
+    std::fs::write(server.path(plan::MANIFEST), text).expect("record");
+    for _ in 0..6 {
+        let done = apply::repair(&server, &healthy, &mut |_| {}).await;
+        done.expect("repaired");
+    }
+}
+
 #[tokio::test]
 async fn route_sources_rewrite_the_gateway_unit() {
     let (_, public) = keypair();
@@ -429,4 +488,170 @@ async fn route_sources_rewrite_the_gateway_unit() {
         !unit.contains("--docker") && !unit.contains("docker"),
         "{unit}"
     );
+}
+
+/// A server whose systemd goes on with the unit it has read until it is
+/// told to read again, and does not start one that has crashed too often.
+/// Its gateway has no Docker provider.
+#[derive(Clone)]
+struct Systemd {
+    root: PathBuf,
+    gateway: Arc<Mutex<Unit>>,
+    /// Called at each start of the gateway.
+    on_restart: fn(),
+}
+
+impl Systemd {
+    /// The server under `root` with this systemd.
+    fn server(root: &Path, on_restart: fn()) -> (Self, Host) {
+        let systemd = Self {
+            root: root.to_path_buf(),
+            gateway: Arc::default(),
+            on_restart,
+        };
+        let server = Host {
+            runner: Box::new(systemd.clone()),
+            live: true,
+            ..host(root)
+        };
+        (systemd, server)
+    }
+}
+
+/// Route sources that the gateway of [`Systemd`] does not start with.
+fn local_docker() -> Sources {
+    Sources::Docker(Docker {
+        endpoint: "unix:///var/run/docker.sock".into(),
+        swarm: false,
+        network: None,
+        constraints: Vec::new(),
+        allow_hosts: Vec::new(),
+        tls_ca: None,
+        tls_cert: None,
+        tls_key: None,
+    })
+}
+
+#[derive(Default)]
+struct Unit {
+    /// As it was read, and as it was started.
+    read: String,
+    started: String,
+    crashed: bool,
+}
+
+impl Runner for Systemd {
+    fn run(&self, _: &str, args: &[&str]) -> Output {
+        let mut unit = self.gateway.lock().expect("lock");
+        let mut ok = true;
+        match args {
+            ["daemon-reload"] => {
+                let file = host(&self.root).path(plan::UNIT_GATEWAY);
+                unit.read = std::fs::read_to_string(file).expect("unit");
+            }
+            ["reset-failed", "ployrix-gateway.service"] => unit.crashed = false,
+            ["restart", "ployrix-gateway.service"] if unit.crashed => ok = false,
+            ["restart", "ployrix-gateway.service"] => {
+                unit.started = unit.read.clone();
+                unit.crashed = unit.started.contains("--docker");
+                (self.on_restart)();
+            }
+            _ => {}
+        }
+        Output {
+            ok,
+            ..Output::default()
+        }
+    }
+}
+
+impl Health for Systemd {
+    async fn gateway(&self, _: &GatewayApi) -> Result<(), String> {
+        if self.gateway.lock().expect("lock").crashed {
+            return Err("this build has no Docker provider".into());
+        }
+        Ok(())
+    }
+    async fn gateway_configured(&self, _: &GatewayApi, _: u32) -> Result<(), String> {
+        Ok(())
+    }
+    async fn gateway_left_out(&self, _: &GatewayApi) -> Result<LeftOut, String> {
+        Ok(LeftOut::default())
+    }
+    async fn panel_route(&self, _: &GatewayApi) -> Result<(), String> {
+        Ok(())
+    }
+    async fn http(&self, _: u16, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn socket(&self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// A gateway that does not start with new route sources runs with those of
+/// before again: systemd reads the unit that was put back.
+#[tokio::test]
+async fn sources_a_gateway_does_not_start_with_are_undone() {
+    let (_, public) = keypair();
+    let root = tmp("sources-undone");
+    installed(&root, "0.1.0", &public);
+    let before = std::fs::read_to_string(host(&root).path(plan::UNIT_GATEWAY)).expect("unit");
+    let (systemd, server) = Systemd::server(&root, || {});
+    let e = set_sources(&server, &local_docker(), false, &systemd, &mut |_| {})
+        .await
+        .expect_err("undone");
+    assert!(e.contains("no Docker provider"), "{e}");
+    assert!(e.contains("the gateway is healthy again"), "{e}");
+    assert_eq!(systemd.gateway.lock().expect("lock").started, before);
+    assert_eq!(record(&root).answers.sources, Sources::None);
+}
+
+/// Ctrl-C, a closed terminal and a plain kill while the gateway starts with
+/// new route sources: ended there, a gateway that does not start with them
+/// would stay down with every site.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_change_of_the_sources_that_has_begun_is_not_ended_by_a_signal() {
+    use rustix::process::{Signal, getpid, kill_process};
+    let (_, public) = keypair();
+    let root = tmp("sources-signals");
+    installed(&root, "0.1.0", &public);
+    let before = std::fs::read_to_string(host(&root).path(plan::UNIT_GATEWAY)).expect("unit");
+    let (systemd, server) = Systemd::server(&root, || {
+        for s in [Signal::INT, Signal::HUP, Signal::TERM] {
+            kill_process(getpid(), s).expect("sent");
+        }
+    });
+    let mut said = Vec::new();
+    let r = set_sources(&server, &local_docker(), false, &systemd, &mut |m| {
+        said.push(m.to_owned());
+    })
+    .await;
+    assert!(r.expect_err("undone").contains("healthy again"));
+    assert_eq!(systemd.gateway.lock().expect("lock").started, before);
+    // Before anything is changed, so that nobody waits for Ctrl-C to work.
+    assert!(said[0].contains("Ctrl-C does not stop"), "{said:?}");
+}
+
+/// A step that cannot be shown, because the terminal is closed, ends
+/// nothing half-way either.
+#[cfg(unix)]
+#[test]
+fn sources_are_changed_to_the_end_without_a_terminal() {
+    let (_, public) = keypair();
+    let root = tmp("sources-no-terminal");
+    installed(&root, "0.1.0", &public);
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    std::process::Command::new(env!("CARGO_BIN_EXE_ployrix-gateway-installer"))
+        .args(["sources", "--json"])
+        .arg(serde_json::to_string(&local_docker()).expect("json"))
+        .arg("--root")
+        .arg(&root)
+        .stdout(writer)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("runs");
+    assert_eq!(record(&root).answers.sources, local_docker());
 }

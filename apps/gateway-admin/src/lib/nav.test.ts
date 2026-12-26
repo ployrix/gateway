@@ -13,6 +13,7 @@ describe('navigation', () => {
     expect(at('config', 'upstreams')).toBe('Upstreams');
     expect(at('config', 'acme')).toBe('Certificates');
     expect(at('config', 'tcp')).toBe('Listeners');
+    expect(at('config', 'udp')).toBe('Listeners');
     expect(at('config', 'versions')).toBe('History and rollback');
     expect(at('config', 'json')).toBe('Gateway settings');
     expect(at('config', 'sets')).toBe('Gateway settings');

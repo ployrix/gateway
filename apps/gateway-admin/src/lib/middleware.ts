@@ -13,6 +13,8 @@ export interface Row {
   value: string;
   /** A condition: `value` is a regular expression looked for in the header. */
   regex?: boolean;
+  /** A condition: several lines of the header are one value. Kept as it came. */
+  joined?: boolean;
 }
 export interface UserRow {
   username: string;
@@ -54,12 +56,16 @@ export function rowsToHeaders(rows: readonly Row[]): Record<string, string> | un
   const named = rows.filter((r) => r.name.trim() !== '');
   return named.length ? Object.fromEntries(named.map((r) => [r.name.trim(), r.value])) : undefined;
 }
-export function matchRowsToList(rows: readonly Row[]): { name: string; value?: string; regex?: string }[] | undefined {
+export function matchRowsToList(rows: readonly Row[]): { name: string; value?: string; regex?: string; joined?: boolean }[] | undefined {
   const named = rows.filter((r) => r.name.trim() !== '');
-  return named.length ? named.map((r) => ({ name: r.name.trim(), [r.regex ? 'regex' : 'value']: r.value })) : undefined;
+  return named.length ? named.map((r) => ({ name: r.name.trim(), [r.regex ? 'regex' : 'value']: r.value, ...(r.joined ? { joined: true } : {}) })) : undefined;
 }
 export function listToMatchRows(list: unknown): Row[] {
-  return Array.isArray(list) ? list.filter(isObject).map((h) => (typeof h.regex === 'string' ? { name: str(h, 'name'), value: h.regex, regex: true } : { name: str(h, 'name'), value: str(h, 'value') })) : [];
+  if (!Array.isArray(list)) return [];
+  return list.filter(isObject).map((h) => {
+    const row: Row = typeof h.regex === 'string' ? { name: str(h, 'name'), value: h.regex, regex: true } : { name: str(h, 'name'), value: str(h, 'value') };
+    return h.joined === true ? { ...row, joined: true } : row;
+  });
 }
 
 // ---- addresses -------------------------------------------------------------------------------
@@ -210,9 +216,10 @@ export interface MiddlewareForm {
   redirect_to: string;
   /** 301, 302, 307 or 308. */
   redirect_status: RedirectStatus;
-  /** What becomes of the path: kept, always `redirect_path`, or that instead of the route's prefix. */
-  redirect_path_kind: '' | 'replace' | 'replace_prefix';
+  /** What becomes of the path: kept, always `redirect_path`, or that instead of the route's prefix or of what `redirect_regex` finds. */
+  redirect_path_kind: '' | 'replace' | 'replace_prefix' | 'replace_regex';
   redirect_path: string;
+  redirect_regex: string;
   users: UserRow[];
   /** Only clients with a certificate of these authorities (`client_certificate`). */
   cc_on: boolean;
@@ -308,7 +315,7 @@ export const REDIRECT_STATUSES = ['301', '302', '307', '308'] as const;
 export type RedirectStatus = (typeof REDIRECT_STATUSES)[number];
 
 /** The status a redirect answers with: `status` when set, else 301 or 302 from `permanent`. */
-function redirectStatus(rd: Item | null): RedirectStatus {
+export function redirectStatus(rd: Item | null): RedirectStatus {
   const s = String(rd?.status ?? '');
   if ((REDIRECT_STATUSES as readonly string[]).includes(s)) return s as RedirectStatus;
   return rd?.permanent === true ? '301' : '302';
@@ -317,6 +324,7 @@ function redirectStatus(rd: Item | null): RedirectStatus {
 function redirectPath(f: MiddlewareForm): Item | undefined {
   const v = f.redirect_path.trim();
   if (f.redirect_path_kind === '') return undefined;
+  if (f.redirect_path_kind === 'replace_regex') return { type: 'replace_regex', regex: f.redirect_regex.trim(), with: v };
   return f.redirect_path_kind === 'replace' ? { type: 'replace', path: v } : { type: 'replace_prefix', with: v };
 }
 
@@ -364,8 +372,9 @@ export function middlewareToForm(m: Item | null): MiddlewareForm {
     redirect_on: rd !== null,
     redirect_to: str(rd ?? {}, 'to'),
     redirect_status: redirectStatus(rd),
-    redirect_path_kind: rdPath === null ? '' : rdPath.type === 'replace' ? 'replace' : 'replace_prefix',
+    redirect_path_kind: rdPath === null ? '' : rdPath.type === 'replace' || rdPath.type === 'replace_regex' ? rdPath.type : 'replace_prefix',
     redirect_path: str(rdPath ?? {}, 'path') || str(rdPath ?? {}, 'with'),
+    redirect_regex: str(rdPath ?? {}, 'regex'),
     users: Array.isArray(m?.basic_auth) ? m.basic_auth.filter(isObject).map((u) => ({ username: str(u, 'username'), hash: str(u, 'hash'), password: '' })) : [],
     cc_on: cc !== null,
     cc_ca: str(cc ?? {}, 'ca'),
@@ -656,7 +665,13 @@ export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
   if (f.redirect_on) {
     const p = redirectOriginProblem(f.redirect_to.trim());
     if (p) e.redirect_to = p;
-    if (f.redirect_path_kind !== '') {
+    if (f.redirect_path_kind === 'replace_regex') {
+      const bytes = (v: string) => new TextEncoder().encode(v.trim()).length;
+      if (f.redirect_regex.trim() === '') e.redirect_regex = 'Required.';
+      else if (bytes(f.redirect_regex) > 1024) e.redirect_regex = 'At most 1,024 bytes.';
+      if (/[?#%;\\\s]/.test(f.redirect_path.trim())) e.redirect_path = 'No spaces and none of ? # % ; \\.';
+      else if (bytes(f.redirect_path) > 1024) e.redirect_path = 'At most 1,024 bytes.';
+    } else if (f.redirect_path_kind !== '') {
       const v = f.redirect_path.trim();
       const why = pathPrefixProblem(v.length > 1 && v.endsWith('/') ? v.slice(0, -1) : v);
       if (why) e.redirect_path = why;
@@ -685,7 +700,7 @@ export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
       if (!TOKEN.test(of)) e[`${key}.${i}`] = 'Not an HTTP header name.';
       else if (host && originProblem(`http://${r.value}`)) e[`${key}.${i}`] = 'Host is a host name or address, with a port if it needs one: app.internal:8080.';
       else if (of !== lower && r.value === '') e[`${key}.${i}`] = 'An added header needs a value.';
-      else if (RESERVED_HEADERS.includes(of) && !host) e[`${key}.${i}`] = `'${n}' cannot be set by a middleware.`;
+      else if (RESERVED_HEADERS.includes(of) && !host && !(key === 'req' && of === 'x-forwarded-prefix')) e[`${key}.${i}`] = `'${n}' cannot be set by a middleware.`;
       else if (seen.has(lower)) e[`${key}.${i}`] = `'${n}' is listed twice (names ignore case).`;
       else if (r.value.length > 1024 || [...r.value].some((c) => c !== '\t' && (c.charCodeAt(0) < 32 || c.charCodeAt(0) > 126))) e[`${key}.${i}`] = 'The value is at most 1024 printable ASCII characters.';
       seen.add(lower);
@@ -719,7 +734,7 @@ export function validateMiddleware(f: MiddlewareForm): Record<string, string> {
     const paths = splitList(f.c_paths);
     if (paths.length > 64) e.c_paths = 'At most 64 entries.';
     else {
-      const bad = paths.map(pathPrefixProblem).find(Boolean);
+      const bad = paths.map((p) => pathPrefixProblem(p)).find(Boolean);
       if (bad) e.c_paths = bad;
     }
   }

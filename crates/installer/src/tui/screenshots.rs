@@ -10,6 +10,7 @@ use super::*;
 use crate::sys::{Output, Runner};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::style::Color;
 use std::fmt::Write as _;
 use std::path::Path;
 

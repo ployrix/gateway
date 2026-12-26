@@ -102,9 +102,12 @@ def ok(msg):
 # ---- the request set -----------------------------------------------------
 # id: (scheme, host, path, extra headers, auth, times). auth: None, "good",
 # "bad". gw_only: asked of the gateway only (its own routes before the import).
+# BODY among the headers: a POST with so many bytes. A list: so many lines.
+BODY = "(body)"
 LONG = "p" * 1500
 REQUESTS = [
     ("old-http",       "http",  "old.mig.test",     "/before",            {}, None, 1),
+    ("own-http",       "http",  "behind.mig.test",  "/own/x",             {}, None, 1),
     ("https-redirect", "http",  "app.mig.test",     "/x?q=1",             {}, None, 1),
     ("www-http",       "http",  "www.app.mig.test", "/y?q=1",             {}, None, 1),
     ("www-https",      "https", "www.app.mig.test", "/y?q=1",             {}, None, 1),
@@ -119,6 +122,8 @@ REQUESTS = [
     ("allow-denied",   "https", "app.mig.test",     "/internal/",         {}, None, 1),
     ("allow-allowed",  "https", "app.mig.test",     "/lan/",              {}, None, 1),
     ("rate-limit",     "https", "app.mig.test",     "/limited/",          {}, None, 4),
+    ("small-body",     "https", "app.mig.test",     "/small/",            {BODY: "1024"}, None, 1),
+    ("large-body",     "https", "app.mig.test",     "/small/",            {BODY: "1025"}, None, 1),
     ("bots-bad",       "https", "app.mig.test",     "/bots/",             {"User-Agent": "badbot/1.0"}, None, 1),
     ("bots-ok",        "https", "app.mig.test",     "/bots/",             {}, None, 1),
     ("robots",         "https", "app.mig.test",     "/robots.txt",        {}, None, 1),
@@ -129,15 +134,94 @@ REQUESTS = [
     ("open-redir-2",   "https", "www.app.mig.test", "//evil.example/x",   {}, None, 1),
     ("host-spoof",     "http",  "evil.example",     "/",                  {}, None, 1),
 ]
-GW_ONLY = {"old-http"}
-IMPORTED_HOSTS = {"app.mig.test", "www.app.mig.test", "plain.mig.test"}
+GW_ONLY = {"old-http", "own-http"}
+# What only one of the fixtures has. "https-alt": the proxy's port 8443,
+# which is the gateway's HTTPS listener like any other.
+FORWARDED, FORWARDED_PORT = "X-Forwarded-Proto", "X-Forwarded-Port"
+OWN_REQUESTS = {
+    "nginx": [
+        ("both-http",      "http",  "both.mig.test",    "/z?q=1",             {}, None, 1),
+        ("both-https",     "https", "both.mig.test",    "/z?q=1",             {}, None, 1),
+        ("quic-http",      "http",  "quic.mig.test",    "/z",                 {}, None, 1),
+        ("quic-https",     "https", "quic.mig.test",    "/z",                 {}, None, 1),
+        ("behind-http",    "http",  "behind.mig.test",  "/z?q=1",             {FORWARDED: "http"}, None, 1),
+        ("behind-https",   "http",  "behind.mig.test",  "/z",                 {FORWARDED: "https"}, None, 1),
+        ("behind-none",    "http",  "behind.mig.test",  "/z",                 {}, None, 1),
+        ("behind-lines",   "http",  "behind.mig.test",  "/z",                 {FORWARDED: ["https", "http"]}, None, 1),
+        ("relay-plain",    "http",  "relay.mig.test",   "/z?q=1",             {}, None, 1),
+        ("relay-http",     "https", "relay.mig.test",   "/z?q=1",             {FORWARDED: "http"}, None, 1),
+        ("relay-https",    "https", "relay.mig.test",   "/z",                 {FORWARDED: "https"}, None, 1),
+        ("relay-none",     "https", "relay.mig.test",   "/z",                 {}, None, 1),
+        ("relay-port",     "https", "relay.mig.test",   "/z",                 {FORWARDED: "https", FORWARDED_PORT: "8443"}, None, 1),
+        ("relay-both",     "https", "relay.mig.test",   "/z",                 {FORWARDED: "http", FORWARDED_PORT: "8443"}, None, 1),
+        ("strict-none",    "http",  "strict.mig.test",  "/z",                 {}, None, 1),
+        ("strict-https",   "http",  "strict.mig.test",  "/z",                 {FORWARDED: "https"}, None, 1),
+        ("strict-other",   "http",  "strict.mig.test",  "/z",                 {FORWARDED: "HTTPS"}, None, 1),
+        ("strict-lines-1", "http",  "strict.mig.test",  "/z",                 {FORWARDED: ["https", "http"]}, None, 1),
+        ("strict-lines-2", "http",  "strict.mig.test",  "/z",                 {FORWARDED: ["http", "https"]}, None, 1),
+        ("strict-group",   "http",  "strict.mig.test",  "/group",             {FORWARDED: "https"}, None, 1),
+        ("strict-case",    "http",  "strict.mig.test",  "/case/",             {FORWARDED: "https", "X-Case": "1"}, None, 1),
+        ("strict-no-case", "http",  "strict.mig.test",  "/case/",             {FORWARDED: "https"}, None, 1),
+        ("strict-on",      "http",  "strict.mig.test",  "/handed-on/",        {FORWARDED: "https"}, None, 1),
+        ("flag-none",      "http",  "flag.mig.test",    "/z",                 {}, None, 1),
+        ("flag-https",     "http",  "flag.mig.test",    "/z",                 {FORWARDED: "https"}, None, 1),
+        ("flag-test",      "http",  "flag.mig.test",    "/test",              {FORWARDED: "https"}, None, 1),
+        ("flag-down",      "http",  "flag.mig.test",    "/down/",             {FORWARDED: "https"}, None, 1),
+        ("words-http",     "http",  "words.mig.test",   "/z?q=1",             {FORWARDED: "http"}, None, 1),
+        ("words-first",    "http",  "words.mig.test",   "/z",                 {FORWARDED: "http,https"}, None, 1),
+        ("words-lines",    "http",  "words.mig.test",   "/z",                 {FORWARDED: ["http", "https"]}, None, 1),
+        ("words-second",   "http",  "words.mig.test",   "/z",                 {FORWARDED: "https,http"}, None, 1),
+        ("words-case",     "http",  "words.mig.test",   "/z",                 {FORWARDED: "HTTP"}, None, 1),
+        ("words-none",     "http",  "words.mig.test",   "/z",                 {}, None, 1),
+        ("mapped-none",    "http",  "mapped.mig.test",  "/z",                 {}, None, 1),
+        ("mapped-https",   "http",  "mapped.mig.test",  "/z",                 {FORWARDED: "HTTPS"}, None, 1),
+        ("mapped-other",   "http",  "mapped.mig.test",  "/z",                 {FORWARDED: "http"}, None, 1),
+        ("scheme-http",    "http",  "scheme.mig.test",  "/z",                 {}, None, 1),
+        ("scheme-https",   "https", "scheme.mig.test",  "/z",                 {}, None, 1),
+        ("scheme-said",    "http",  "scheme.mig.test",  "/z",                 {FORWARDED: "https"}, None, 1),
+        ("scheme-denied",  "https", "scheme.mig.test",  "/z",                 {FORWARDED: "http"}, None, 1),
+        ("quoted-digits",  "http",  "quoted.mig.test",  "/12/private",        {}, None, 1),
+        ("quoted-letters", "http",  "quoted.mig.test",  "/ab/private",        {}, None, 1),
+        ("quoted-dollar",  "http",  "quoted.mig.test",  "/u/bob/$meta",       {}, None, 1),
+        ("quoted-dot",     "http",  "quoted.mig.test",  "/x.git",             {}, None, 1),
+        ("quoted-no-dot",  "http",  "quoted.mig.test",  "/legit",             {}, None, 1),
+        ("quoted-host",    "http",  "words12.mig.test", "/z",                 {}, None, 1),
+        ("escaped-space",  "http",  "quoted.mig.test",  "/my%20files/x",      {}, None, 1),
+        ("joined",         "http",  "quoted.mig.test",  "/joined",            {}, None, 1),
+        ("dollar-path",    "http",  "quoted.mig.test",  "/$Recycle.Bin/x",    {}, None, 1),
+        ("dollar-small",   "http",  "quoted.mig.test",  "/$recycle.bin/x",    {}, None, 1),
+        ("ipv4-only",      "http",  "six.mig.test",     "/z",                 {}, None, 1),
+        ("ipv4-default",   "http",  "only6.mig.test",   "/z",                 {}, None, 1),
+    ],
+    "traefik": [
+        ("moved",          "http",  "plain.mig.test",   "/moved/x?q=1",       {}, None, 1),
+        ("header-none",    "http",  "header.mig.test",  "/z?q=1",             {}, None, 1),
+        ("header-said",    "http",  "header.mig.test",  "/z",                 {FORWARDED: "https"}, None, 1),
+        ("header-https",   "https", "header.mig.test",  "/z",                 {}, None, 1),
+    ],
+    "caddy": [
+        ("port-http",      "http",  "port.mig.test",    "/z",                 {}, None, 1),
+        ("port-https",     "https-alt", "port.mig.test", "/z",                {}, None, 1),
+        ("header-none",    "http",  "header.mig.test",  "/z",                 {}, None, 1),
+        ("header-http",    "http",  "header.mig.test",  "/z",                 {FORWARDED: "http"}, None, 1),
+    ],
+}
+OWN_HOSTS = {"nginx": {"both.mig.test", "quic.mig.test", "behind.mig.test", "relay.mig.test", "strict.mig.test",
+                       "flag.mig.test", "six.mig.test", "only6.mig.test", "words.mig.test", "words12.mig.test",
+                       "mapped.mig.test", "scheme.mig.test", "quoted.mig.test"},
+             "traefik": {"header.mig.test"}, "caddy": {"port.mig.test", "header.mig.test"}}
+HTTPS_ONLY = {"app.mig.test", "www.app.mig.test", "both.mig.test", "quic.mig.test", "relay.mig.test", "port.mig.test"}
+# Served by plain HTTP too, or (Traefik) sent to HTTPS by a router.
+HTTPS_TOO = {"nginx": {"scheme.mig.test"}, "traefik": {"header.mig.test"}}
+def imported_hosts(source):
+    return {"app.mig.test", "www.app.mig.test", "plain.mig.test"} | OWN_HOSTS.get(source, set())
 
 def password():
     with open(os.path.join(WORK, "secret", "password")) as f:
         return f.read().strip()
 
 def connect(port, scheme, host, cafile):
-    if scheme == "https":
+    if scheme != "http":
         ctx = ssl.create_default_context(cafile=cafile)
         raw = socket.create_connection(("127.0.0.1", port), timeout=15)
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
@@ -148,15 +232,19 @@ def connect(port, scheme, host, cafile):
 def ask(port, scheme, host, path, headers, auth, cafile, conn=None):
     h = {"Host": host, "User-Agent": "migrate-e2e/1", "Accept-Encoding": "identity"}
     h.update(headers)
+    sent = "x" * int(h.pop(BODY, "0"))
+    if sent:
+        h["Content-Length"] = str(len(sent))
     if auth:
         pw = password() if auth == "good" else "wrong-" + password()
         h["Authorization"] = "Basic " + base64.b64encode(("migtest:" + pw).encode()).decode()
     try:
         c = conn or connect(port, scheme, host, cafile)
-        c.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
+        c.putrequest("POST" if sent else "GET", path, skip_host=True, skip_accept_encoding=True)
         for k, v in h.items():
-            c.putheader(k, v)
-        c.endheaders()
+            for line in v if isinstance(v, list) else [v]:
+                c.putheader(k, line)
+        c.endheaders(sent.encode() or None)
         r = c.getresponse()
         body = r.read()
         hd = {k.lower(): v for k, v in r.getheaders()}
@@ -176,7 +264,7 @@ def ask(port, scheme, host, path, headers, auth, cafile, conn=None):
     for line in text.splitlines():
         if line.startswith("Name: "):
             seen["backend"] = line[6:].strip()
-        elif line.startswith("GET ") and "path" not in seen:
+        elif line.startswith(("GET ", "POST ")) and "path" not in seen:
             seen["path"] = line.split(" ")[1]
         elif line.lower().startswith("x-env: "):
             seen["x-env"] = line[7:].strip()
@@ -191,12 +279,14 @@ def ask(port, scheme, host, path, headers, auth, cafile, conn=None):
         **seen,
     }
 
-def record(out, http_port, https_port, cafile, which):
+def record(out, http_port, https_port, cafile, which, source=""):
     res = {}
-    for rid, scheme, host, path, headers, auth, times in REQUESTS:
+    for rid, scheme, host, path, headers, auth, times in REQUESTS + OWN_REQUESTS.get(source, []):
         if which == "proxy" and rid in GW_ONLY:
             continue
-        port = int(https_port if scheme == "https" else http_port)
+        port = int(https_port if scheme != "http" else http_port)
+        if scheme == "https-alt" and which == "proxy":
+            port = int(os.environ["MIG_PROXY_ALT"])
         # Repeated asks share one connection, as a browser's would: with
         # one connection per request every NGINX worker starts its own
         # round robin on the first backend.
@@ -253,12 +343,18 @@ EXPECTED = {
         "rate-limit": "limit_req becomes the gateway's rate limit: the same requests pass, but the gateway refuses the rest with 429 where NGINX answers 503 (limit_req_status)",
         "bots-ok": "the refusing `if` is not converted: the location answers 403 for every client (fails closed)",
         "host-spoof": "NGINX's default server redirects any Host to https://<that host>; the gateway has no route for an unknown host (404)",
+        "quic-http": "a site served by HTTPS only: NGINX's default server sends every name there (301), the import a redirect of its own (308)",
+        "relay-plain": "a site served by HTTPS only, as above",
+        "ipv4-default": "a server for IPv6 only: by IPv4 NGINX's default server answers for its name (301); the gateway serves a name on every address alike, and the report names it",
+        "strict-no-case": "whether the variable was set is known with the request only: the location answers 403 for every client (fails closed)",
     },
     "traefik": {
         "auth-legacy": "an APR1 (MD5) basicAuth user is not converted (only bcrypt): the router answers 403 even with the right password",
     },
     "caddy": {
         "allow-allowed": "remote_ip matchers are not converted: /lan answers 403 for every client (fails closed) where Caddy lets private addresses in",
+        "header-none": "a header matcher is not converted: the site answers 403 for every client (fails closed)",
+        "header-http": "as above: 403 instead of the redirect to HTTPS",
         "host-spoof": "Caddy's HTTP to HTTPS redirect answers any Host on port 80 (https://evil.example/); the gateway has no route for an unknown host (404)",
     },
 }
@@ -285,6 +381,9 @@ def compare(source, proxy_file, gw_file):
         else:
             bad += fail(f"{source} {rid}: proxy {sp} / gateway {sg}")
             rows.append((rid, "DIFFERS"))
+    for rid in sorted(GW_ONLY):
+        if g[rid][0].get("backend") != "backend-a":
+            bad += fail(f"{source} {rid}: a route from before the import does not answer as before: {g[rid][0]}")
     print(f"-- {source}: proxy and gateway, request by request")
     for rid, what in rows:
         print(f"   {rid:15} {what}")
@@ -308,7 +407,7 @@ def security(source, proxy_file, gw_file):
             loc = a.get("location")
             if loc:
                 host = loc.split("://", 1)[-1].split("/", 1)[0].split(":")[0]
-                if not loc.startswith("https://") or host not in IMPORTED_HOSTS:
+                if not loc.startswith("https://") or host not in imported_hosts(source):
                     bad += fail(f"{source} {rid}: the gateway redirects to {loc}")
     # A refusal of the proxy is never a backend's answer at the gateway.
     for rid in p:
@@ -316,7 +415,8 @@ def security(source, proxy_file, gw_file):
             if pa["status"] in (401, 403, 429, 503) and ga.get("backend"):
                 bad += fail(f"{source} {rid}: the proxy refused ({pa['status']}) but the gateway served {ga.get('backend')}")
     # HTTPS-only sites: plain HTTP answers a redirect to HTTPS, nothing else.
-    for rid in ("https-redirect", "tls-only-admin", "tls-only-api", "www-http"):
+    own = [r[0] for r in OWN_REQUESTS.get(source, []) if r[1] == "http" and r[2] in HTTPS_ONLY]
+    for rid in ("https-redirect", "tls-only-admin", "tls-only-api", "www-http", *own):
         for a in g[rid]:
             if a.get("backend") or (a["status"] in (301, 302, 307, 308) and not (a.get("location") or "").startswith("https://")):
                 bad += fail(f"{source} {rid}: an HTTPS-only route answered plain HTTP: {a}")
@@ -376,18 +476,19 @@ def check_plan(source, plan_file):
     one = [u for u in ups.values() if [t["address"] for t in u["targets"]] == [f"127.0.0.1:{pc}"]]
     want(len(two) == 1 and len(one) == 1, f"upstreams: one balanced over two backends, one single ({sorted(ups)})")
     hosts = {h for r in doc["routes"] if r["id"].startswith("import-") for h in r["hosts"]}
-    want(hosts == IMPORTED_HOSTS, f"domains: {sorted(hosts)}")
+    want(hosts == imported_hosts(source), f"domains: {sorted(hosts)}")
     certs = {c["name"]: c["hosts"] for c in doc.get("acme", {}).get("certificates", [])}
-    want(any("app.mig.test" in h for h in certs.values()) and any("www.app.mig.test" in h for h in certs.values())
-         and not any("plain.mig.test" in h for h in certs.values()),
+    named = {h for hosts in certs.values() for h in hosts}
+    want(named - {"old.mig.test"} == (HTTPS_ONLY & imported_hosts(source)) | HTTPS_TOO.get(source, set()),
          f"ACME certificates for the HTTPS sites only ({certs})")
     # HTTP to HTTPS.
     r = route(doc, "app.mig.test", "/", "web")
     want(r is not None and r["action"]["type"] == "redirect_https", "http://app.mig.test redirects to HTTPS")
     # Every HTTPS-only route stays on the https listener.
-    leaks = [r["id"] for r in doc["routes"] if r["id"].startswith("import-") and "app.mig.test" in r["hosts"]
-             and "web" in r["listeners"] and r["action"]["type"] != "redirect_https"]
-    want(not leaks, f"no route of the HTTPS-only site on the plain HTTP listener ({leaks})")
+    leaks = [r["id"] for r in doc["routes"] if r["id"].startswith("import-") and HTTPS_ONLY & set(r["hosts"])
+             and "web" in r["listeners"] and r["action"]["type"] != "redirect_https"
+             and "redirect" not in r.get("middlewares", {})]
+    want(not leaks, f"no route of an HTTPS-only site on the plain HTTP listener ({leaks})")
     p = route(doc, "plain.mig.test", "/", "web")
     want(p is not None and p["action"]["type"] == "forward" and p["action"]["upstream"] == one[0]["id"] if one else False,
          "plain.mig.test stays plain HTTP, forwarded to its backend")
@@ -401,6 +502,8 @@ def check_plan(source, plan_file):
     api_r = route(doc, "app.mig.test", "/api", "websecure")
     want(api_r is not None and api_r["action"].get("rewrite") == {"type": "replace_prefix", "with": "/"},
          f"/api strips its prefix ({(api_r or {}).get('action')})")
+    small = route(doc, "app.mig.test", "/small", "websecure")
+    want(small and small.get("limits", {}).get("max_request_body_bytes") == 1024, "/small keeps its limit for request bodies")
     internal = route(doc, "app.mig.test", "/internal", "websecure")
     adm = route(doc, "app.mig.test", "/admin", "websecure")
     www = [r for r in doc["routes"] if r["id"].startswith("import-") and r["hosts"] == ["www.app.mig.test"]]
@@ -420,7 +523,8 @@ def check_plan(source, plan_file):
         want(lim and lim.get("middlewares", {}).get("rate_limit") == {"average": 1, "burst": 2, "period_seconds": 60},
              f"limit_req (1r/m, burst=1) becomes a rate limit of 1 per 60 s with a bucket of 2 ({(lim or {}).get('middlewares')})")
         for words, what in [(("if ",), "the refusing if"), (("auth_basic_user_file",), "the password file"),
-                            (("ssl_certificate",), "certificate files")]:
+                            (("ssl_certificate",), "certificate files"),
+                            (("only6.mig.test", "does not listen on every address"), "a name that NGINX redirects by IPv4")]:
             want(reported(*words), f"reported: {what}")
     elif source == "traefik":
         want(internal and internal.get("middlewares", {}).get("ip_allowlist") == ["203.0.113.0/24"], "ipAllowList on /internal")
@@ -435,7 +539,8 @@ def check_plan(source, plan_file):
              "redirectRegex www to apex: a permanent redirect to https://app.mig.test on HTTP and HTTPS")
         for words, what in [
                             (("stsseconds",), "headers.stsSeconds/frameDeny"), (("user migtest", "bcrypt"), "the APR1 user"),
-                            (("tls (certificates",), "the tls section")]:
+                            (("tls (certificates",), "the tls section"),
+                            (("header.mig.test", "all of them are sent there"), "a redirect to HTTPS that goes by a header")]:
             want(reported(*words), f"reported: {what}")
     else:
         users = (adm or {}).get("middlewares", {}).get("basic_auth", [])
@@ -448,7 +553,8 @@ def check_plan(source, plan_file):
         robots = [r for r in doc["routes"] if r["id"].startswith("import-") and r.get("path_prefix") == "/robots.txt"]
         want(not robots, "respond /robots.txt, sorted after the catch-all handle, is not converted (Caddy never reaches it)")
         for words, what in [(("never reached",), "the unreachable respond"),
-                            (("not matcher",), "the remote_ip (not) matchers")]:
+                            (("not matcher",), "the remote_ip (not) matchers"),
+                            (("header.mig.test", "does not match"), "what comes after a header matcher")]:
             want(reported(*words), f"reported: {what}")
     print(f"note  {source} report: {rep['routes']} routes, {rep['upstreams']} upstreams, "
           f"{sum(not s['harmless'] for s in skipped)} items to review, {sum(s['harmless'] for s in skipped)} covered by defaults")
@@ -518,7 +624,7 @@ leaf() { # name san
   openssl x509 -req -in "$pki/$1.csr" -CA "$pki/ca.pem" -CAkey "$pki/ca.key" -CAcreateserial \
     -days 2 -extfile "$pki/$1.ext" -out "$pki/$1.crt" 2>/dev/null
 }
-leaf site "DNS:app.mig.test,DNS:www.app.mig.test,DNS:plain.mig.test"
+leaf site "DNS:app.mig.test,DNS:www.app.mig.test,DNS:plain.mig.test,DNS:both.mig.test,DNS:quic.mig.test,DNS:relay.mig.test,DNS:port.mig.test,DNS:scheme.mig.test,DNS:header.mig.test"
 leaf panel "IP:127.0.0.1"
 rm -f "$pki/ca.key"
 # The proxies' containers read the site pair as another user.
@@ -542,12 +648,14 @@ chmod 0644 "$work/conf"/*
 # them from the proxy and from the gateway alike.
 echo "== backends and Pebble"
 drun -d --name "$run-a" -p "127.0.0.1:$MIG_PORT_A:$MIG_PORT_A" -p "127.0.0.1:$MIG_PORT_B:$MIG_PORT_B" \
-  -p "127.0.0.1:$MIG_PORT_C:$MIG_PORT_C" -p 127.0.0.1::80 -p 127.0.0.1::443 \
+  -p "127.0.0.1:$MIG_PORT_C:$MIG_PORT_C" -p 127.0.0.1::80 -p 127.0.0.1::443 -p 127.0.0.1::8443 \
   "$WHOAMI_IMAGE" -port "$MIG_PORT_A" -name backend-a >/dev/null
 drun -d --name "$run-b" --network "container:$run-a" "$WHOAMI_IMAGE" -port "$MIG_PORT_B" -name backend-b >/dev/null
 drun -d --name "$run-c" --network "container:$run-a" "$WHOAMI_IMAGE" -port "$MIG_PORT_C" -name backend-c >/dev/null
 PROXY_HTTP=$(docker port "$run-a" 80/tcp | head -1 | sed 's/.*://')
 PROXY_HTTPS=$(docker port "$run-a" 443/tcp | head -1 | sed 's/.*://')
+MIG_PROXY_ALT=$(docker port "$run-a" 8443/tcp | head -1 | sed 's/.*://')
+export MIG_PROXY_ALT
 
 # Pebble: ACME test server for the gateway's certificates (every order valid:
 # no DNS for the test names is needed).
@@ -601,6 +709,8 @@ cat >"$work/conf/base.json" <<JSON
           "ca_bundle": "$pki/minica.pem", "certificates": [{"name": "old", "hosts": ["old.mig.test"]}]},
  "upstreams": [{"id": "old", "tenant": "mig", "targets": [{"address": "127.0.0.1:$MIG_PORT_A"}]}],
  "routes": [{"id": "old", "tenant": "mig", "listeners": ["web", "websecure"], "hosts": ["old.mig.test"],
+             "action": {"type": "forward", "upstream": "old"}},
+            {"id": "own", "tenant": "mig", "listeners": ["web"], "hosts": ["behind.mig.test"], "path_prefix": "/own",
              "action": {"type": "forward", "upstream": "old"}}]}
 JSON
 before=$(cli --json config apply "$work/conf/base.json" --note "before the import" |
@@ -642,7 +752,7 @@ sources=(nginx traefik caddy)
 for src in "${sources[@]}"; do
   echo "== $src"
   start_proxy "$src"
-  py record "$work/out/$src-proxy.json" "$PROXY_HTTP" "$PROXY_HTTPS" "$pki/ca.pem" proxy
+  py record "$work/out/$src-proxy.json" "$PROXY_HTTP" "$PROXY_HTTPS" "$pki/ca.pem" proxy "$src"
   # What the import reads: NGINX's text, Traefik's JSON, `caddy adapt` of the Caddyfile.
   case "$src" in
     nginx) input="$work/conf/nginx.conf" ;;
@@ -660,10 +770,16 @@ for src in "${sources[@]}"; do
   else
     cat "$work/out/$src-apply.txt" >&2; die "$src: the import was not applied"
   fi
-  for h in app.mig.test www.app.mig.test; do
+  own=()
+  case "$src" in
+    nginx) own=(both.mig.test quic.mig.test relay.mig.test scheme.mig.test) ;;
+    traefik) own=(header.mig.test) ;;
+    caddy) own=(port.mig.test) ;;
+  esac
+  for h in app.mig.test www.app.mig.test ${own[@]+"${own[@]}"}; do
     py wait-tls "$GW_HTTPS" "$h" "$pki/pebble-root.pem" 90 || fails=$((fails + 1))
   done
-  py record "$work/out/$src-gateway.json" "$GW_HTTP" "$GW_HTTPS" "$pki/pebble-root.pem" gateway
+  py record "$work/out/$src-gateway.json" "$GW_HTTP" "$GW_HTTPS" "$pki/pebble-root.pem" gateway "$src"
   py compare "$src" "$work/out/$src-proxy.json" "$work/out/$src-gateway.json" || fails=$((fails + $?))
   py security "$src" "$work/out/$src-proxy.json" "$work/out/$src-gateway.json" || fails=$((fails + $?))
 

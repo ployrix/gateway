@@ -65,13 +65,7 @@ impl Held {
                             Ok::<_, Infallible>(http::Response::new(Full::new(Bytes::from("done"))))
                         }
                     });
-                    // HTTP/1.1, or HTTP/2 for an `h2c` upstream (which the
-                    // gateway sends over one connection: room for every
-                    // held stream).
-                    let mut b = hyper_util::server::conn::auto::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    );
-                    b.http2().max_concurrent_streams(1_024);
+                    let b = hyper::server::conn::http1::Builder::new();
                     let _ = b.serve_connection(TokioIo::new(s), svc).await;
                 });
             }
@@ -959,12 +953,6 @@ async fn under_a_profile_one_client_cannot_fill_a_shared_route() {
     c["limits"]["protection"] = json!("standard");
     c["listeners"][0]["trusted_proxies"] = json!(["127.0.0.0/8"]);
     c["listeners"][0]["proxy_protocol"] = json!(true);
-    // Multiplexed to the backend: 256 held requests over HTTP/1.1 would be
-    // 256 simultaneous connects, more than a busy host's listen queue
-    // takes (128 on macOS), and a reset connect fails the request with 502
-    // and frees its client slot. This test is about the client's share,
-    // not the backend's accept queue.
-    c["upstreams"][0]["protocol"] = json!("h2c");
     let (_gw, addr) = start(c).await;
     let mut a = Vec::new();
     for _ in 0..4 {
@@ -980,9 +968,14 @@ async fn under_a_profile_one_client_cannot_fill_a_shared_route() {
                     Err(e) => panic!("stream failed: {e}"),
                 }
             }));
+            // Each is a connection to the backend, and its listen queue takes
+            // 128 at once on macOS: one more fails its request and gives its
+            // place back. This is about the client's share.
+            if a.len() % 50 == 0 {
+                backend.holding(a.len().min(256)).await;
+            }
         }
     }
-    backend.holding(256).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(backend.in_flight.load(Ordering::SeqCst), 256);
     // Another client still gets through.

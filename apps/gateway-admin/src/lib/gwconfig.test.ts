@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addSite, commonTenant, list, merge, parseDoc, removeAt, slug, summarize, uniqueId, upsert, usedBy, type Doc } from './gwconfig';
+import { commonTenant, list, merge, parseDoc, removeAt, slug, summarize, uniqueId, upsert, usedBy, type Doc } from './gwconfig';
 
 const doc: Doc = {
   version: 1,
@@ -54,6 +54,9 @@ describe('references', () => {
     expect(usedBy({ ...doc, routes: [{ id: 'r', mirror: { upstream: 'm' }, middlewares: { forward_auth: { upstream: 'auth' } } }] }, 'upstreams', 'auth')).toEqual(['route r (forward auth)']);
     expect(usedBy({ ...doc, routes: [{ id: 'r', mirror: { upstream: 'm' } }] }, 'upstreams', 'm')).toEqual(['route r (mirror)']);
     expect(usedBy({ ...doc, tcp_routes: [{ id: 't', upstream: 'app', listeners: ['web'] }] }, 'upstreams', 'app')).toEqual(['route app', 'tcp route t']);
+    const dns = { ...doc, udp_routes: [{ id: 'u', upstream: 'app', listeners: ['web'] }] };
+    expect(usedBy(dns, 'upstreams', 'app')).toEqual(['route app', 'udp route u']);
+    expect(usedBy(dns, 'listeners', 'web')).toEqual(['route app', 'udp route u']);
     expect(usedBy(doc, 'certificates', 'c')).toEqual([]);
   });
 });
@@ -73,23 +76,12 @@ describe('ids', () => {
   });
   it('finds the usual tenant', () => {
     expect(commonTenant(doc)).toBe('acme');
-    expect(commonTenant({})).toBe('');
+    expect(commonTenant({})).toBe('default');
+    // The panel's own items are nobody's example, also where they are the most.
+    const own = [{ tenant: 'system' }, { tenant: 'system' }];
+    expect(commonTenant({ routes: own })).toBe('default');
+    expect(commonTenant({ routes: own, upstreams: [{ tenant: 'shop' }] })).toBe('shop');
     expect(commonTenant({ routes: [{ tenant: 'a' }, { tenant: 'b' }, { tenant: 'b' }] })).toBe('b');
-  });
-});
-
-describe('addSite', () => {
-  it('creates an upstream and a forward route', () => {
-    const r = addSite(doc, { domains: ['shop.example.com', 'www.shop.example.com'], targets: ['10.0.0.9:3000'], listeners: ['web'], tenant: 'acme' });
-    expect(r.upstreamId).toBe('shop.example.com');
-    expect(list(r.doc, 'upstreams')[1]).toEqual({ id: 'shop.example.com', tenant: 'acme', targets: [{ address: '10.0.0.9:3000' }] });
-    expect(list(r.doc, 'routes')[1]).toEqual({ id: 'shop.example.com', tenant: 'acme', listeners: ['web'], hosts: ['shop.example.com', 'www.shop.example.com'], path_prefix: '/', action: { type: 'forward', upstream: 'shop.example.com' } });
-    expect(r.doc.limits).toEqual(doc.limits);
-  });
-  it('avoids existing ids', () => {
-    const r = addSite(doc, { domains: ['app'], targets: ['a:1'], listeners: ['web'], tenant: 't' });
-    expect(r.upstreamId).toBe('app-2');
-    expect(r.routeId).toBe('app-2');
   });
 });
 

@@ -24,7 +24,7 @@ sudo the socket refuses the connection, and so it does for the panel's own
 service account.
 
 A token is for managing from elsewhere (another machine, or the panel's
-address through an SSH tunnel): create it in the panel under Security → API tokens. Give it only the
+address through an SSH tunnel): create it in the panel under Users and access → API tokens. Give it only the
 scopes you need: `read` shows the screens, `config_write` allows route edits
 and rollbacks, `audit`, `users` and `settings` add those sections, `requests` lets `traffic requests` show visitors' requests. A token
 changes in the configuration what its scopes allow, whoever made it: the
@@ -90,7 +90,7 @@ a rail of keys and initials (the main area's title names the screen), and
 below 56 the screens are one line at the top. From 151 columns a details
 panel beside the table shows every column of the selected row and the
 screen's actions. Below 40×10 the screen says it is too small instead of
-drawing a cut-off layout. The sidebar has its own ground with white entries; the
+drawing a cut-off layout, and only `q` and `Ctrl-C` work, which both quit. The sidebar has its own ground with white entries; the
 selected screen is a brand-orange row. Tables have a header row on its own
 ground, every other row striped, numbers aligned on the right, and an
 orange mark beside the selected row. The screens paint the panel's
@@ -98,7 +98,8 @@ dark ground themselves, so they read the same on light and dark terminal
 themes; every text colour meets WCAG AA (4.5:1) on it.
 `PLOYRIX_GATEWAY_THEME=light` draws on a light ground instead, with colours
 that meet the same ratio. With `NO_COLOR` set the screens use no colour at all
-and show the selection reversed, failures bold and warnings underlined.
+and show the selection reversed, failures bold and warnings underlined; only
+a QR code stays black on white.
 Colours follow what the terminal shows: 24-bit with `COLORTERM=truecolor`
 (or a terminal known for it: kitty, WezTerm, Alacritty), the 256-colour
 palette for `TERM=*-256color` without it (macOS Terminal, most SSH
@@ -157,14 +158,18 @@ selection. In dialogs a click focuses a form field and puts the cursor
 where it lands, a click on `◂`/`▸` (or on the value of a choice field in
 focus) changes the choice, and the buttons (`Preview`, `Apply`, `Cancel`,
 `Choose`) are pressed with a click; the wheel moves between fields, entries
-or preview lines. While a dialog is open only it gets the mouse: a click
+or preview lines, and scrolls the window of the middleware order. While a dialog is open only it gets the mouse: a click
 beside it does nothing. Where the terminal reports where a click lands is
 read from the frame just drawn, so it stays right after a resize. While
 the mouse is read the terminal cannot select text, so `M` turns it off and
 on, and it is off on its own while text meant to be copied (labels, an
 invite code, a row) is shown.
-Routes: `n` new, `a` add a domain (served by an upstream or a new target,
-or redirected to a URL: every name of the domain, `www` and the apex
+An action chosen in the palette goes to the screen it works on: "Add a
+domain" opens its form there, one for a selected row says which key to
+press. On a gateway without routes the overview offers `a`, too.
+Routes: `n` new, `a` add a domain (its name, where the application runs and
+HTTPS come first; or an upstream that is there already, or a redirect to a
+URL: every name of the domain, `www` and the apex
 included, then answers one redirect to that URL in a single hop, while the
 domain engine still lays out the listeners and the certificate), `p` set the selected route up for an
 application, `e` edit, `o` order its middlewares (see
@@ -204,7 +209,7 @@ cursor (by word with `Ctrl` or `Alt`), `Home`/`End` (or `Ctrl-A`/`Ctrl-E`)
 go to either end, `Backspace`/`Delete` remove a character either side,
 `Ctrl-W` (or `Alt-Backspace`) the word before, `Ctrl-U` everything before
 the cursor and `Ctrl-K` everything after; a paste goes in at the cursor
-(line breaks left out). The cursor moves by whole characters as they are
+(line breaks left out), whole or not at all: a field takes 65,536 characters. The cursor moves by whole characters as they are
 drawn (accents, emoji and CJK take the cells they show in), and a long
 value scrolls sideways (`‹`/`›` mark hidden text). Fields with choices
 (marked `◂▸`) cycle with `←→` and `Space` flips yes/no; typing a value
@@ -217,7 +222,9 @@ What was typed is never lost: when `Enter` is refused, by a check of the
 form or by the API (an invalid value, a refused plan, a 409 because
 another client changed the configuration), the form comes back as it was
 typed with the reason in red inside it. `Esc` on a preview opened from a
-form goes back to that form to change it; `n` drops the change.
+form, or `Enter` on its `Cancel`, goes back to that form to change it; `n`
+drops the change. The same goes for a text from `$EDITOR` and for a changed
+middleware order.
 
 ## Changing the configuration
 
@@ -227,12 +234,15 @@ example pipeline).
 
 Every change is previewed before it is applied: added values in green
 (`+`), removed ones in red (`-`), changed ones in amber as `old → new`;
-secrets are shown redacted. Arrows, `PgUp`/`PgDn`, `Home`/`End` and the
+secrets are shown redacted. The panel's warnings about the new configuration
+stand with them. Arrows, `PgUp`/`PgDn`, `Home`/`End` and the
 wheel scroll a long preview. `y` (or the `Apply` button) applies it; `Esc`
 or `n` (or `Cancel`) does not. `Tab` or `←→` move between the two buttons,
 `Enter` presses the one marked `▸`, which is `Cancel` when the dialog
 opens. Other keys do nothing, so a stray key neither applies nor drops a
-change.
+change. A `y` within a second after another letter is not taken, one answer
+is for one question, and the panel's answer waits while something else is
+in front.
 
 A route form edits a copy of the configuration fetched with its version. It
 shows ID, hosts, path prefix, upstream, tenant and listeners; everything
@@ -246,6 +256,11 @@ meanwhile, the API answers 409 and nothing changes; refresh and edit again.
 Rollbacks work the same way. Every change is a new configuration version
 with a note such as `terminal: edit route shop`, listed in History and the
 audit log.
+
+Some changes the server plans itself: an application's setup, a middleware
+set, an import, a rollout, an imported certificate. Where the account may
+not apply such a plan, the answer says why in `refused` (null otherwise), so
+that it can be shown to somebody who may.
 
 ## Certificates
 
@@ -299,6 +314,14 @@ A route that redirects to another origin is refused: set up the route it
 redirects to. The preview shows the notes and differences; applying uses
 `base` as above.
 
+PHP behind a socket needs one step outside the panel: PHP-FPM from a package
+opens its socket for `www-data` only (Debian, Ubuntu), and the gateway's
+account gets `Permission denied`. `sudo systemctl edit ployrix-gateway` with
+`[Service]` and `SupplementaryGroups=www-data`, then a restart of the
+service, lets it in; the preview's notes say so too. On Fedora and Red Hat the
+socket belongs to the group `root`, which the service must never have: add
+`ployrix-gateway` to `listen.acl_users` of the PHP pool there.
+
 ## Middleware sets
 
 A middleware set is a named group of route middlewares (address
@@ -310,7 +333,7 @@ order (access checks first); a set cannot reorder them. Credentials and
 identity (basic auth, API keys, JWT, introspection, OIDC, LDAP, quotas) and the
 origin redirect stay per route and are refused in a set.
 
-- Panel: **Configuration → Middleware sets**. **New set** starts from a
+- Panel: **Gateway settings → Middleware sets**. **New set** starts from a
   route: tick which of its middlewares to keep, adjust the JSON if needed,
   save. **Apply…** takes routes, shows the server's plan
   (`POST /middleware-sets/<name>/plan`) and applies it with `base`. The
@@ -349,8 +372,9 @@ times a minute. Each purge is audited (`cache.purged` or
 
 - Panel: **Cache**, purge form; purging everything asks for confirmation.
 - Terminal: Cache screen, `p`.
-- Command line: `cache purge --tenant <t> [--host <h>] (--all --yes |
-  --url <u>… | --tag <t>…) [--soft]`.
+- Command line: `cache purge --tenant <t> --host <h> --url <path>… [--soft]`
+  and `cache purge --tenant <t> [--host <h>] (--all --yes | --tag <t>…
+  [--soft])`.
 
 ## Live traffic by route
 
@@ -570,7 +594,7 @@ the Routes screen. The Route Inspector shows the effective order. Details:
 Start the panel with `--sites-dir <folder>` (a folder of its own, for example `/srv/ployrix-sites`, readable by the gateway's account; system folders and the panel's own files are refused). Then **Static sites** in the sidebar:
 
 - **Upload release**: a `.tar.gz`, `.tar` or `.zip` of the built site (at most 256 MiB, 1 GiB unpacked, 20,000 entries, 20 releases per site). Each upload becomes a new release that never changes; when everything is in one top-level folder (`dist/`), that folder is the site.
-- **Serve…** points a static route at the release and applies the configuration as a new version, so the switch is atomic on the gateway and **rolling back** is a version rollback (Configuration → Versions) or serving an older release.
+- **Serve…** points a static route at the release and applies the configuration as a new version, so the switch is atomic on the gateway and **rolling back** is a version rollback (History and rollback) or serving an older release.
 - Terminal: the Sites screen lists sites, releases and the routes serving each; `s` serves the selected release on a route (validated, previewed, applied only after `y`, the same document as `ployrix-gateway-admin site serve`). Uploads and deletes are not offered there.
 - **Delete** removes a release or a site that the running configuration does not serve. A version that names a deleted release can no longer be applied (409), so the site keeps serving what it serves.
 
@@ -584,30 +608,41 @@ Releases live on the panel's host. Every release has a content manifest (`<id>.f
 
 ## Retries and traffic mirroring
 
-Configuration → Routes → edit a forward route → **Retries & mirror**. Retries are off unless turned on; only requests without a body and with an idempotent method are retried, before anything reaches the client, within the route's budget (by default at most 20 % of its requests per 10 s, at least 3 per second). A mirror sends a share of the route's requests to a second upstream of the same tenant; credentials and the query string are never copied, writes and bodies only when turned on, and the client never waits for it. The routes table lists both next to the middlewares, and the Route Inspector shows them for the chosen route. Field reference: CONFIGURATION.md → RetryPolicy, MirrorPolicy.
+Routes → edit a forward route → **Retries & mirror**. A route's retries are off unless turned on (what the gateway sends again in any case: CONFIGURATION.md → RetryPolicy); only requests without a body and with an idempotent method are retried, before anything reaches the client, within the route's budget (by default at most 20 % of its requests per 10 s, at least 3 per second). A mirror sends a share of the route's requests to a second upstream of the same tenant; credentials and the query string are never copied, writes and bodies only when turned on, and the client never waits for it. The routes table lists both next to the middlewares, and the Route Inspector shows them for the chosen route. Field reference: CONFIGURATION.md → RetryPolicy, MirrorPolicy.
 
 ## Import from another proxy
 
 The migration assistant reads an NGINX, Traefik or Caddy configuration and plans the same upstreams and routes, with a report of everything it did not convert and why. It never runs or follows the text: included files, certificate files and password files are not read.
 
-- Panel: Configuration → Routes → **Import…**: choose the source, paste the text or pick a file (at most 256 KiB), Preview, then Apply. The report lists items to review (with where they are and why) and, folded, settings the gateway's own defaults already cover.
-- CLI: `migrate nginx|traefik|caddy <file> [--tenant <t>] [--dry-run]` prints the report and the routes, then applies (or not, with `--dry-run`).
-- API: `POST /api/v1/migrate/plan` with `{source, text, tenant?}` (config_write; certificates as well when HTTPS sites add ACME certificates) answers the plan, its changes and `report: {routes, upstreams, not_converted: [{at, what, reason, harmless}]}`.
+- Panel: Routes → **Import…**: choose the source, paste the text or pick a file (at most 256 KiB), Preview, then Apply. The report lists items to review (with where they are and why) and, folded, settings the gateway's own defaults already cover. It names a header, a variable or a condition without its value, and an address without the password in it (`…` and `***` stand for them).
+- CLI: `migrate nginx|traefik|caddy <file> [--tenant <t>] [--agree-tos [--email <address>] [--staging]] [--dry-run]` prints the report and the routes, then applies (or not, with `--dry-run`). With `--json` the answer holds the report as `report`, in the form below.
+- Sites with HTTPS need a listener for it and a certificate each. Where the configuration has no HTTPS listener, the import adds one on port 443 beside the plain one on port 80. Where automatic certificates are off, it turns them on once Let's Encrypt's terms are agreed to (a tick in the panel, `--agree-tos`); without that, sites that need a certificate are left out and named in the report. Neither is added when no imported site uses it.
+- API: `POST /api/v1/migrate/plan` with `{source, text, tenant?, acme?: {agree_to_terms, email?, staging?}}` (config_write; certificates as well when HTTPS sites add ACME certificates) answers the plan, its changes and `report: {routes, upstreams, not_converted: [{at, what, reason, harmless}]}`.
 
 What each source gives:
 
 | Source | Input | Converted |
 |---|---|---|
-| NGINX | `http` block or `server` blocks | `upstream` (weights, `least_conn`, `ip_hash`), `server_name` (exact, `*.x`, `.x`), `listen … ssl`, prefix, `=` and expression locations, `proxy_pass` (with a path: prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin with `$request_uri`), `root`/`index`/`try_files … /index.html`, static `proxy_set_header` and `add_header`, `allow …; deny all`, `gzip on`, `limit_req` with a `limit_req_zone` per client address (`rate=` in r/s or r/m; `burst` added to the bucket) |
-| Traefik | dynamic configuration as JSON (YAML: `yq -o=json`), or `/api/rawdata` | `Host`, `PathPrefix`, `Path`, `Method` rules with `&&`, `\|\|` and parentheses; `loadBalancer` services; `redirectScheme`, `redirectRegex` from www to the apex with the path kept (`^https?://www\.example\.com/(.*)` → `https://example.com/${1}`, or `^https?://www\.(.*)` → `https://${1}`), `stripPrefix`, `headers` (custom headers), `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address (whole-second periods up to 1 h), `chain` |
-| Caddy | JSON (`caddy adapt --config Caddyfile`) | host, `path` (with `*` anywhere) and `path_regexp` matchers, `reverse_proxy` (with `lb_policy`), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt, as `caddy adapt` writes it or base64), also for some paths only (`basic_auth /admin/* {…}`, `header /api/* …`: added to the later routes for those paths); servers on 443 get ACME certificates and Caddy's HTTP → HTTPS redirect |
+| NGINX | `http` block or `server` blocks, with the sites in it: an `nginx.conf` that only includes them is refused with the command that puts all into one file | `upstream` (weights, `least_conn`, `ip_hash`), `server_name` (exact, `*.x`, `.x`), `listen … ssl`, prefix, `=` and expression locations, `proxy_pass` (with a path: prefix rewrite), `return` (status, HTTPS redirect, redirect to another origin with `$request_uri`), `root`/`index`/`try_files … /index.html`, static `proxy_set_header` and `add_header`, `allow …; deny all`, `gzip on`, `limit_req` with a `limit_req_zone` per client address (`rate=` in r/s or r/m; `burst` added to the bucket), `if` about how a visitor came or by which name (see below). The `stream` block: `listen` (also `udp`), `proxy_pass` to an address or an `upstream`, `map $ssl_preread_server_name` with `ssl_preread on`, `proxy_protocol on`, `proxy_timeout`; listeners are added for its ports |
+| Traefik | dynamic configuration as JSON (YAML: `yq -o=json`), or `/api/rawdata` | `Host`, `PathPrefix`, `Path`, `Method` rules with `&&`, `\|\|` and parentheses; `loadBalancer` services; `redirectScheme`, `redirectRegex` from HTTP to HTTPS (`^http://(.*)` → `https://${1}`) or from www to the apex with the path kept (`^https?://www\.example\.com/(.*)` → `https://example.com/${1}`, or `^https?://www\.(.*)` → `https://${1}`), `stripPrefix`, `stripPrefixRegex`, `addPrefix`, `replacePath`, `replacePathRegex` (one of these per router), `headers` (custom headers), `ipAllowList`, `compress`, `basicAuth` (bcrypt), `rateLimit` per client address (whole-second periods up to 1 h), `chain`. TCP and UDP routers: `HostSNI` rules joined with `\|\|`, `tls` and `tls.passthrough`, `loadBalancer` services with `address`, `tls` and `proxyProtocol`; a listener with the entry point's name must exist |
+| Caddy | JSON (`caddy adapt --config Caddyfile`) | host, `path` (with `*` anywhere) and `path_regexp` matchers, `reverse_proxy` (with `lb_policy`), `handle_path`, `redir`, `respond`, `file_server` with `root`, `encode`, `header`, `basic_auth` (bcrypt, as `caddy adapt` writes it or base64), also for some paths only (`basic_auth /admin/* {…}`, `header /api/* …`: added to the later routes for those paths); servers that speak TLS (all but those on the HTTP port, `http_port`, unless `auto_https` is off) get ACME certificates and Caddy's HTTP → HTTPS redirect |
 
 Expressions for paths (`location ~`, `~*`, `PathRegexp`) become `path_regex`, in the order the source tries them.
 
-Not converted, always reported: expressions in rewrites and host names, conditions (`if`), named locations, variables and placeholders in addresses or headers, password files, forward authentication in NGINX (`auth_request`) and Caddy, other middlewares with no counterpart, TCP/UDP.
+Not converted, always reported: expressions in rewrites and host names, other conditions (`if`), named locations, variables and placeholders in addresses or headers, password files, forward authentication in NGINX (`auth_request`) and Caddy, other middlewares with no counterpart, TCP and UDP in Caddy (its layer4 module).
 
-An import never serves what the source refused. Where something that may restrict access is not converted, the route it covered answers 403 (or 404 for `internal`) instead of being left out, which would let a broader route serve its paths; a handler with no counterpart answers 503. In detail:
+What the source serves by HTTPS alone is never put on a plain HTTP listener. A name that is served there and has nothing for plain HTTP, in the source or of your own, gets a redirect to HTTPS (308): in the source that is often done for all names at once, by a default server or a setting of the entry point, which the import cannot see or does not carry over. Caddy servers with `disable_redirects` get none.
 
+An import is made not to serve what the source refused. Where something that may restrict access is not converted, the route it covered answers 403 (or 404 for `internal`) instead of being left out, which would let a broader route serve its paths; a handler with no counterpart answers 503. It is a translation all the same: read the report, and try what must stay closed before you move visitors. In detail:
+
+- NGINX: an `if` that asks how a visitor came (`$scheme`, `$https`, `$server_port`, `$ssl_protocol`) or by which name (`$host`, `$http_host`) is settled when the text is read, also through `map` and `set`: a server's lines are read once for each kind of visitor its conditions tell apart. So `if ($scheme != https) { return 301 … }` in a server for both ports becomes a redirect on plain HTTP and the site on HTTPS, and the two servers certbot writes become what they do. A variable that some conditions may have changed is followed with each value it may have. What depends on the request is not guessed: a variable that may also be written by a group of an expression, a location that hands requests on by a `rewrite`, a script that runs before or another directive (`auth_request_set`, `geo`), and the port of a server that only some visitors reach by the usual one. An `if` about it that refuses closes its scope (403); one that sends to HTTPS does so with everybody who comes by plain HTTP.
+- NGINX: an `if` about the header by which a proxy in front says how visitors came (`$http_x_forwarded_proto`, `X-Forwarded-Ssl`, `CF-Visitor`, `CloudFront-Forwarded-Proto` and others) becomes routes with that header as a condition, tried before those without it, for plain HTTP and for HTTPS: the proxy may speak either to this server. There is one for each value and each expression that has an answer of its own, and one for any other value where that has. Two such headers are read together, and several lines of one are one value, as in NGINX. Where the header does not tell (an expression with look-around, or one of two that may both be found), the condition is treated like the unknown ones above and named, but nobody of whom the proxy says that they came by HTTPS is sent there again. As in the source, the header is believed whoever sends it. The report says so for each site: put the proxy's addresses in the listener's `trusted_proxies`, and let nobody else reach the port.
+- NGINX: beside routes of your own on the same host, each route that needs such a header stands right before the imported one for the same path. A path that your own route serves stays with it, and the report names it. Where yours asks for another header or a parameter, only a route that refuses or redirects is put before it. A redirect to HTTPS for a header the assistant does not know is left out for those who come by HTTPS already, and the report names it.
+- NGINX: a server without a name of its own (`server_name _`) is for every other name. One that only sends to HTTPS, or refuses, is not missed: the gateway does both by itself. Another is reported, and a route for `*` is left to you.
+- Whether a server speaks TLS is decided as the sources do it: in NGINX for a socket as soon as one server of it says `ssl` (or `quic`), and with the older `ssl on;`; in Caddy for every port but `http_port`, when it has a name to get a certificate for or `tls_connection_policies`. A name whose connections those policies refuse answers 403.
+- TCP and UDP: a port or router with rules for who may connect (`allow`, `deny`, `ssl_verify_client`, `ClientIP`, middlewares, client certificates) or with anything the assistant does not know is left out as a whole. Its port stays closed, unless a listener of yours has it already: then only the route is missing. A server that ends TLS with files of its own (`listen … ssl`) is left to you, because the files are not read.
+- TCP and UDP: names that are left out take what is wider with them. Where the router for `db.example.com` is not converted, `*.example.com` and the route for all names on that listener are left out too, as they would get its connections. The report names each. Where an NGINX server is not converted, the others on its address and port are left out too; when its `listen` cannot be read, all of the same kind (TCP or UDP) are.
+- TCP and UDP: a server on one address (`listen 10.0.0.5:5432`) is not put on a listener that takes the port on all addresses, and one for IPv6 only (`listen [::]:5432` alone) is left out: a listener for all addresses takes IPv4 too.
 - Access rules, authentication and `internal` are inherited from the `http` level, each kept on its own: `auth_basic off` lifts only `auth_basic`, never `internal` or `limit_except`. Nested locations are converted with what they inherit.
 - A location that restricts access and has nothing the gateway can do (its files come from another handler) becomes a route that answers 403. One that restricts nothing answers 404, or 503 when it goes on in a named location or by a `rewrite`: NGINX does not look for a broader location either.
 - NGINX: a redirect that may lead to a sign-in page (302, 303, 307, a `return` with a variable, `rewrite … redirect`) and cannot be converted answers 403, also in front of a `proxy_pass`; one for some paths only (`rewrite ^/admin/ /login redirect`) closes these paths. A permanent one answers 503 in the same way. So do paths a `rewrite … last` sends to a location that refuses clients or only answers, also in several steps (403); inside an `if` it closes the location. `rewrite ^ https://$host$request_uri? permanent` becomes an HTTPS redirect.
@@ -617,15 +652,17 @@ An import never serves what the source refused. Where something that may restric
 - Prefixes match inside names in NGINX (`location /admin` also covers `/admin.php`), Traefik (`PathPrefix(/admin)`) and Caddy (`/admin*`); the gateway matches whole path segments. A refused or restricted one becomes a path expression (`^/admin`) where another route would serve the rest. Beside routes of your own on the same host, expressions are left to you: imported routes that would serve such paths answer 403 until then.
 - NGINX: a directive the assistant does not know closes its scope (403), because it may be a sign-in module (`auth_jwt`, `auth_pam`, a firewall). Set to `off` it does not. Directives next to the `http` block are only reported.
 - NGINX: `allow` and `deny` lists beside `real_ip` close their scope: they are about an address in a header, and here the listener's `trusted_proxies` decide who the client is.
-- One server is converted for each host name and scheme, as the sources have one per port: the one on 80 or 443, else the one with the widest address. The report names the others.
+- One server is converted for each host name and scheme, as the sources have one per port: the one on 80 or 443, else the one with the widest address. An NGINX server on `[::]` alone is for IPv6 only and gives way to one for every address. The report names the others. It also names a host name that NGINX refuses or redirects on some address, because the name's own server does not listen there: the gateway serves a name on every address alike.
 - Caddy: patterns ignore letter case, so a route that refuses `/admin/*` refuses `/ADMIN/x` too. A pattern that cannot be converted (placeholders, `%`, sets of characters) closes the paths around it when it refuses clients. A sign-in or an unknown handler in a `route` or `handle` block holds for what follows it, as in Caddy. Two different `basic_auth` on the same path answer 403, since a client had to pass both.
 - Caddy: `forward_auth` (a `reverse_proxy` whose `handle_response` goes on after a good answer) is not converted. The routes behind it answer 403 until you add `forward_auth` to them by hand.
 - Caddy: a route without a host applies to every name of its server, in the order of the source, and a wildcard's restriction that comes first holds for the names under it too.
 - NGINX and Caddy: a name with a server of its own beside a wildcard (`a.example.com` and `*.example.com`) answers 404 where its own server has nothing for a path. The wildcard's server does not take over. When only the wildcard's server listens on the usual port (80 or 443), it answers for the name, as in the source.
 - An `if` about the visitor in NGINX that hands the request to another backend or script closes its location, because the visitor may be refused there.
 - On a host where you have routes of your own, a restricted prefix is not turned into an expression, as it could take paths from them. The report names the other spellings (`/admin.php`) to look at.
-- A text that needs too much work (hundreds of names times hundreds of locations, very many expressions or long lists) is refused as a whole. Split it per site.
+- A text that needs too much work (hundreds of names times hundreds of locations, very many expressions or long lists, more than 10,000 TCP and UDP servers) is refused as a whole. Split it per site.
+- Request bodies: a limit of the source is taken over (`client_max_body_size`, Traefik's `buffering.maxRequestBodyBytes`, Caddy's `request_body`). Traefik and Caddy have none by themselves, while the gateway stops at `limits.max_request_body_bytes` (100 MiB): raise it where larger uploads are expected.
 - Traefik: an `ipAllowList` with an `ipStrategy` makes the router answer 403: it is about an address in a header.
+- Traefik: a router that sends plain HTTP to HTTPS counts too where it names no host or its rule is not converted (`Header`, `HostRegexp`, a negation). Where it is not known which visitors it takes, all of them are sent to HTTPS, for the names that have a router for HTTPS. Names without one stay on plain HTTP, because a proxy in front may end their HTTPS, and the report says so.
 - An `include` of a file the assistant does not know closes its scope until you paste the file's content in its place; `proxy_params`, `fastcgi_params`, `mime.types` and similar files of settings are only reported.
 - A refusing `if`, an `alias`, an unconverted `proxy_pass`, `fastcgi_pass` or other handler closes or answers 503 for its path rather than falling back to files.
 - A server that listens only on loopback gets an allow list for loopback; one bound to another single address answers 403 (the gateway serves every address). The same applies to Caddy `listen` addresses and to Traefik routers on entry points other than `web` and `websecure`.
@@ -634,28 +671,30 @@ An import never serves what the source refused. Where something that may restric
 - Traefik: the `accessControl*` options of a `headers` middleware become `cors`. Origins given as regular expressions, or `*` with credentials, are reported and not converted: browsers then get no permission.
 - Sticky cookies (Traefik `sticky.cookie`, NGINX `sticky cookie`, Caddy `lb_policy cookie`) become `sticky` with their name and lifetime. The values differ, so each visitor is balanced once more.
 - Client certificates are not converted. An NGINX server or location with `ssl_verify_client` (any value but `off`), a Traefik router whose TLS options have `clientAuth` or are not in the configuration, and a Caddy server with `client_authentication` answer 403 until you add `client_certificate`. Traefik's *default* TLS options are only reported when the configuration does not have them, as `/api/rawdata` never does: if yours have `clientAuth`, add `client_certificate` before you apply.
-- Traefik: a `forwardAuth` becomes `forward_auth`, its `address` an upstream. One at an `https://` address, a second one on the same router, one beside `basicAuth`, one with `authResponseHeadersRegex` or one after a `stripPrefix` makes the router answer 403. Its other options without a counterpart are reported.
-- Traefik: routers are read in the order of their priority (their own, or the length of the rule), and one that a higher priority hides is left out. When a router that may refuse visitors has a rule that cannot be converted, its hosts answer 403 as a whole (every host, when the rule does not name them). A protected router without `tls` of its own is kept on both HTTP and HTTPS where it listens on both. A route whose backend is not converted answers 503. Middlewares of an entry point are only visible in `/api/rawdata`.
-- Traefik: a `rateLimit` by header, host or forwarded address (`sourceCriterion`), a period under a second, another `redirectRegex`, or a `stripPrefix` that does not match the rule's `PathPrefix` make the router answer 403. NGINX: a `limit_req` whose zone counts something other than the client address, or several `limit_req` in one location, close the location (403).
+- Traefik: a `forwardAuth` becomes `forward_auth`, its `address` an upstream. One at an `https://` address, a second one on the same router, one beside `basicAuth`, one with `authResponseHeadersRegex` or one after a middleware that changes the path makes the router answer 403. Its other options without a counterpart are reported.
+- Traefik and Caddy: settings count in any letter case (`PassHostHeader`), as in those programs. One that is there twice in different letters stops the import: which of the two counts is not known.
+- Traefik: a setting of a router that the assistant does not know makes the router answer 403 (TCP, UDP: leaves it out), and the report names it. So does a protected router without a service.
+- Traefik: routers are read in the order of their priority (their own, or the length of the rule), and one that a higher priority hides is left out. When a router that may refuse visitors has a rule that cannot be converted, its hosts answer 403 as a whole (every host, when the rule does not name them). A router without `tls` of its own that listens on both `web` and `websecure` is kept on both when it is protected or sends plain HTTP to HTTPS; any other is served by HTTPS alone. A route whose backend is not converted answers 503. Middlewares of an entry point are only visible in `/api/rawdata`.
+- Traefik: a `rateLimit` by header, host or forwarded address (`sourceCriterion`), a period under a second, another `redirectRegex`, a `stripPrefix` that does not match the rule's `PathPrefix`, two middlewares that change the path, or a `replacePathRegex` whose expression neither begins with `^` nor ends with `$` (Traefik replaces every place it is found in, the gateway the first) make the router answer 403. NGINX: a `limit_req` whose zone counts something other than the client address, or several `limit_req` in one location, close the location (403).
 - A rate limit the source counted once for several routes (an NGINX zone used by several locations, a Traefik router with several rules) is counted per route by the gateway; the report says so.
-- Caddy runs routes in order and stops at the first that answers; a later route for the same requests (one sorted after a catch-all `handle`, a `handle /admin/public/*` after `handle /admin/*`) is never reached there, so it is reported and not converted (the gateway would prefer its longer path). Two converted routes for the same host and path keep the first, with a note.
+- Caddy runs routes in order and stops at the first that answers; a later route for the same requests (one sorted after a catch-all `handle`, a `handle /admin/public/*` after `handle /admin/*`) is never reached there, so it is reported and not converted (the gateway would prefer its longer path). A route whose matcher is not converted refuses everything on its paths, so what Caddy serves there after it is reported and not converted either. Two converted routes for the same host and path keep the first, with a note.
 - Caddy: what a `handle` block matches and nothing in it answers (`handle /metrics {}`, or `handle /admin/*` with a proxy for `/admin/public/*` only) is not for the blocks after it. Caddy sends an empty page there; the import makes a route that answers 404. The same goes for the other routes of a `group` after the first that matches, and for a name whose own site answers nothing beside a wildcard's.
 - Caddy: what follows a `route` or `handle` block in the same handler list gets the requests the block leaves, with the sign-in that came before it.
 - Caddy: a redirect the import cannot make (to one fixed address, with another path) answers 503, and a temporary one (302, 303, 307) answers 403: it may lead to a sign-in page.
 - Traefik's `tls` section (certificate files, options, stores) is reported: HTTPS uses ACME or an imported certificate.
 - A source that would take more than 100,000 conversion steps is refused as a whole, never returned in part.
 
-HTTPS sites need an HTTPS listener and ACME set up first; they get one ACME certificate per site. Ids start with `import-`, so importing the same text again replaces only what the import made (no changes); a host and path that one of your own routes already serves is reported, never taken.
+The names of sites with HTTPS get an ACME certificate each, so that one that does not lead here yet holds up no other. With more than 100 names, or more than 20 under one domain, the names of a site share one, as authorities give out only so many a week. A name with a `*` needs DNS validation (`acme.dns_provider` or `acme.dns_hook`) or a certificate of your own; without either its site is reported and left out. On an installation without HTTPS the import also adds the listener on port 443 and, once Let's Encrypt's terms of service are agreed to (a tick in the panel, `--agree-tos` on the command line), automatic certificates; without the agreement those sites are reported and left out. Ids start with `import-`. Importing the same text again changes nothing, and a longer one adds what is new. A host whose imported routes are not what the source says now (you set a password on one since, deleted one, or the source changed) keeps the routes it has, and the report names them: to take the source's, delete them and import again. Only routes for HTTPS are added to a host that has none, as they may have had to wait for a certificate. Upstreams an earlier import made are not changed either. A host and path that one of your own routes already serves is reported, never taken.
 
-Known differences after an import (none of them opens what the source refused): the gateway forwards the client's `Host` to backends (NGINX sends the upstream's name unless `proxy_set_header Host` is set); over the limit it answers 429 (NGINX's `limit_req` default is 503); response headers of a route are added to the backend's answers, not to the gateway's own refusals (403, 401, 429); it keeps a double slash in a redirected path (Traefik merges it); and it answers 404 to a `Host` no route names, where NGINX's default server or Caddy's HTTP → HTTPS redirect would redirect to that host.
+Known differences after an import: the gateway forwards the client's `Host` to backends (NGINX sends the upstream's name unless `proxy_set_header Host` is set); over the limit it answers 429 (NGINX's `limit_req` default is 503); response headers of a route are added to the backend's answers, not to the gateway's own refusals (403, 401, 429); it keeps a double slash in a redirected path (Traefik merges it); and it answers 404 to a `Host` no route names, where NGINX's default server or Caddy's HTTP → HTTPS redirect would redirect to that host (the names of imported HTTPS sites have a redirect of their own).
 
-End-to-end check: `scripts/migrate-e2e.sh` runs the real NGINX, Traefik and Caddy (Docker, local images only) with the fixtures in `tests/fixtures/migrate/`, imports the same configurations through the panel's API and the CLI into a debug gateway (HTTPS certificates from Pebble), compares the answers to a fixed set of requests (redirects, load balancing, headers, compression, prefix strip and rewrite, basic auth, allow lists, rate limits, unsupported directives), checks that no refusal becomes an open route, that HTTPS-only routes stay HTTPS and that no redirect leaves the imported hosts, then rolls back and checks the earlier answers return. Each remaining difference is listed in the script with its reason.
+End-to-end check: `scripts/migrate-e2e.sh` runs the real NGINX, Traefik and Caddy (Docker, local images only) with the fixtures in `tests/fixtures/migrate/`, imports the same configurations through the panel's API and the CLI into a debug gateway (HTTPS certificates from Pebble), compares the answers to a fixed set of requests (redirects, load balancing, headers, compression, prefix strip and rewrite, basic auth, allow lists, rate limits, unsupported directives), checks that no refusal becomes an open route, that HTTPS-only sites stay off plain HTTP but for their redirect, and that no redirect leaves the imported hosts, then rolls back and checks the earlier answers return. Each remaining difference is listed in the script with its reason.
 
 ## Canary rollout
 
 A canary is one or more targets of an upstream that get a share of its new requests. The panel does it with the gateway's own target weights; nothing new runs in the gateway, and each step is a configuration version you can preview and roll back.
 
-- Panel: Configuration → Upstreams → **Canary…** on a row. Tick the canary targets (or add new addresses), then pick a step: a share (1, 5, 10, 25, 50 % or any whole percent), **Promote** (only the canary targets stay, weight 1) or **Abort** (the canary targets leave; the others keep their weights).
+- Panel: Upstreams → **Canary…** on a row. Tick the canary targets (or add new addresses), then pick a step: a share (1, 5, 10, 25, 50 % or any whole percent), **Promote** (only the canary targets stay, weight 1) or **Abort** (the canary targets leave; the others keep their weights).
 - CLI: `rollout set <upstream> <percent> --canary <address>…`, `rollout promote <upstream> --canary <address>…`, `rollout abort <upstream> --canary <address>…`; `--dry-run` shows the plan only.
 - API: `POST /api/v1/rollouts/plan` with `{upstream, canary: [addresses], percent}` answers the planned document, its changes and `share` (the share the whole-number weights give); apply it with `PUT /api/v1/config` and its `version` as `base`.
 
@@ -663,7 +702,7 @@ Weights are chosen within the gateway's bounds (1–1000 per target, 65,536 per 
 
 ## Security Center
 
-Security → Posture lists the panel's own posture. It names accounts, so it needs the `users` and `audit` permissions (owners and administrators).
+Users and access → Posture lists the panel's own posture. It names accounts, so it needs the `users` and `audit` permissions (owners and administrators).
 
 | Check | Looks at |
 |---|---|
@@ -750,7 +789,7 @@ it.
 
 | Workflow | Keys / palette | API |
 |---|---|---|
-| Route a container without labels: port (its exposed ports), network, domain, `www`/`apex`/`none`, HTTPS; then the application preset step for the new route | Containers `a`; *Route a domain to the selected container (no labels)* | `POST /domains/plan` with `target` (`address:port` on the chosen network), then `POST /presets/plan` |
+| Route a container without labels: port (its exposed ports), network, domain, `auto`/`www`/`apex`/`none`, HTTPS; then the application preset step for the new route | Containers `a`; *Route a domain to the selected container (no labels)* | `POST /domains/plan` with `target` (`address:port` on the chosen network), then `POST /presets/plan` |
 | Docker labels and Compose snippet for a container or a typed service: the panel's fields (hosts, port, path prefix and stripping, TLS, network, compression, browser cache); the API's refusal is shown in the form; the answer (labels, Compose, `docker run`) in a scrollable view, unindented so a selection pastes as it is; closing it returns to the form to change and build again. Nothing is applied | Containers `l` (or anywhere, for a typed service); *Docker labels and Compose snippet for a container* | `POST /containers/labels` |
 | Folder picker for server folders (route document root for static and PHP routes, preset document root): lists only what the API returns; links shown, never followed | `Ctrl-O` in such a field; `↑↓`, `Enter` open, `Backspace` up, `c` choose, `Esc` | `GET /browse/roots`, `GET /browse` |
 | Topology: listener, host, route, middlewares, upstream, targets with health | Topology screen; *Go to Topology* | `GET /config`, `GET /gateway/status` |
@@ -765,6 +804,10 @@ it.
 | Static sites: create, upload a release (`.tar.gz`, `.tgz`, `.tar`, `.zip`), delete a release or an empty site, serve a release | Sites `c`, `u`, `x`, `s`; *Create a static site*, *Upload a site release from an archive*, *Delete the selected site release* | `POST /sites`, `POST /sites/<site>/releases`, `DELETE …` |
 | Remote nodes: invite (code and enroll command shown once), remove a node or withdraw an invite, sync | Nodes `i`, `x`, `s`; *Invite a remote gateway node*, *Remove the selected node or withdraw its invite* | `POST /nodes/invites`, `DELETE /nodes/<name>`, `POST /nodes/sync` |
 
+The plans for an imported certificate, a preset, a middleware set, an import
+and a rollout answer `refused`: why the account that asks may not apply them,
+or `null`.
+
 What stays safe:
 
 - Passwords for basic auth are typed into a masked field, kept out of the
@@ -772,7 +815,8 @@ What stays safe:
   `/config/basic-auth-hash` (8 to 72 characters), and wiped after; only the
   hash enters the document.
 - The editor and export never write secrets the API redacts: basic-auth
-  hashes and request header values appear as `(redacted)` and are put back
+  hashes, API key hashes, request header values and the keys in the addresses
+  of lists appear as `(redacted)` or are left out, and are put back
   from the running document when the file is read again (a new entry with
   `(redacted)` is refused). The editor's file is created `0600` in a fresh
   `0700` folder under the temporary directory and both are removed after;
@@ -789,34 +833,151 @@ What stays safe:
   panel or with `ployrix-gateway-admin node invite` there.
 - Deleting an upstream that a route, a mirror, a TCP route or a fallback
   still uses is refused with the users' names, before any request.
-- The schema has no CORS middleware or address deny-list, so the builder
-  offers neither; set CORS headers with response headers. Other middlewares
-  (JWT, OIDC, LDAP, quotas, error pages, …) are edited with `E`.
+- The builder knows the common middlewares, address lists among them. The
+  others (`cors`, JWT, OIDC, LDAP, quotas, error pages, …) are edited with `E`.
 
 ## Domains from the command line
 
 The same domain engine is available to scripts:
 
 ```bash
-ployrix-gateway domain add example.com --upstream app --dry-run      # notes and changes only
-ployrix-gateway domain add example.com --upstream app                # canonical www, HTTPS, 308
-ployrix-gateway domain add api.example.com --target 10.0.0.5:9000 --canonical none --no-https
+ployrix-gateway domain add example.com --target 10.0.0.5:8080 --agree-tos --dry-run   # notes and changes only
+ployrix-gateway domain add example.com --target 10.0.0.5:8080 --agree-tos             # HTTPS, www. leads to it
+ployrix-gateway domain add app.example.com --target 3000                              # a program on this machine
+ployrix-gateway domain add docs.example.com --target /srv/www/docs                    # the files of a folder
+ployrix-gateway domain add old-example.com --redirect-to example.com                  # each page to the same page there
+ployrix-gateway domain add api.example.com --upstream app --no-https
 ```
 
-`--canonical www|apex|none` picks the name the other one redirects to (one
-hop, path and query kept), `--status 301|302|307|308` the HTTP to HTTPS
-redirect. The server plans and validates; the change is applied with the
-planned version as `base` (exit 4 when someone applied another version
-first). Running the same command again changes nothing.
+The name serves as it was typed. For a domain itself (`example.com`,
+`example.com.tr`) the name with or without `www.` leads to it with one
+redirect, path and query kept, unless DNS has the typed name and not the
+other; a name below a domain (`app.example.com`) stands alone. `--canonical
+www|apex|none` decides otherwise. `--status 301|302|307|308` is the status of
+the redirects.
 
-The same for applications and certificates:
+The first domain with HTTPS brings what is missing: an HTTPS listener on port
+443 beside the plain one on port 80, and the `acme` section, for which
+`--agree-tos` accepts Let's Encrypt's terms of service (`--email` is the
+account's address and may be left out, `--staging` gets certificates for
+tests; for real ones afterwards set `acme.directory_url` to
+`https://acme-v02.api.letsencrypt.org/directory`, with `config export` and
+`config apply` or under Certificates → Managed (ACME) in the panel). A certificate that is already there for a name, from a file or as a
+wildcard, is used instead. Each other name gets one of its own, so that a
+`www.` that does not lead here yet holds up nothing. HTTPS listeners on
+other ports than 443 are taken when there is no listener on 443 and the
+plain one is not on 80. The panel's own is not, where nothing else is on it
+and the panel's plain address leads to its port, as beside another web
+server: visitors of a site do not come there. The domain is refused until
+plain HTTP is on port 80, and an import names such sites in its report.
+
+A target is an address as in `upstreams[].targets`, or a port alone for this
+machine; several, separated by commas, share the traffic. A folder becomes a
+static site with compression: an operator may name one under `/var/www`,
+`/srv` or the panel's own folder for sites, only an owner another. An address holds no
+user name or password: one that does is refused, and not repeated in the
+message. The panel's own upstream is never offered. `--redirect-to <url>`
+sends the domain to another website (`redirect_to` in the API), each page to
+the same page there, path and query kept. `--keep none` (`keep` in the API)
+leads all of them to its first page, and `--keep query` does with what follows
+a `?`. The URL of one page (`https://example.com/moved`) is where all of them
+lead. The host may be written like a domain (`Çiçek.example`).
+
+A redirect that would bring its visitors back to an address they came from is
+refused. The plan follows the URL as the gateway would answer it: scheme, host
+and port, the closest route, and one redirect after the other. What it cannot
+be certain of is not refused: a path expression, a condition on a header, and a
+name that only a route for every host (`*`) would take. To lead a domain to its
+own `www.` name at another server, add `--canonical none`.
+
+The gateway looks at a folder before a site is made of it (`POST /folder` of
+its admin API). The plan says when it is missing, when the gateway's account
+cannot open it, and when it has no start page or only an `index.php`, which
+takes `app setup`. Folders in use that cannot be opened are listed by
+`ployrix-gateway status`.
+
+A domain that is there already can be planned again, with another target or
+other settings. Its routes keep what was set on them since (sign-in, address
+lists, cache, headers, the disabled ones included), and an upstream the domain
+brought is removed once nothing uses it. What cannot go with the new target (a
+cache, retries or a mirror, on a site that becomes a redirect) is taken off and
+named; a site that the WAF or API authentication protects is refused instead:
+take that off first. A route of your own for some of its paths (`/api`) stays
+as it is, and the notes name it. Where the site would come to answer on a
+listener without that route, the plan is refused, as the path would be the
+site's there. That is also so where only a redirect was before: a site that
+gives up HTTPS answers on port 80, so put the route for `/api` there first.
+Without `--canonical` a site keeps the main name it was set up with, whichever
+of its two names you type.
+
+It also stays where it is served. The listeners of the route that serves it
+say where that is; those of its redirects do not. Port 80 and port 443 of an
+address belong together: a site on the one gets HTTPS on the other, where a
+listener is added if there is none, and goes back with `--no-https`. A site
+that you left on another port goes to the one listener of the other kind at
+the same address, and is not put on port 80 or 443, also where nothing listens
+on the other of the two. (In a container with the ports 8080 and 443, a site
+that was added with `--no-https` has to be put on the HTTPS listener by hand;
+with 8080 and 8443 it goes there by itself.) An HTTPS listener for every
+address (`0.0.0.0`, `[::]`) is taken beside plain HTTP at a single one only
+for a site that is kept from nobody: whoever comes to a plain HTTP listener
+can come to it, it is not at private addresses alone, and you did not take it
+off HTTPS by hand. Where there is no such listener, or more than one, the plan
+is refused and says what is missing: add it, or put the route by hand on the
+listener you mean.
+
+The redirects of the site stay on the listeners they have, and where the site
+was by plain HTTP, the one to HTTPS takes its place. Host names that you added
+to one of these routes stay where they are, by a route of their own
+(`domain-shop-example-more`) if that one goes to other listeners. This route
+goes along when the site gets another target or tenant, unless you changed one
+of the two since or the site is not open to everyone who comes to its
+listeners. The notes say so either way. They also name each listener that is
+added, each that a route of the site comes to, and each on which one of its
+names has no route any more. A host belongs to one tenant alone: if a route of
+another tenant has one of the names, the plan is refused and names that route.
+
+The server plans and validates; the change is applied with the planned version
+as `base` (exit 4 when someone applied another version first). `POST
+/domains/plan` also answers `names`, `warnings` (names without an address in
+DNS, also for a site without HTTPS; with HTTPS also an address that Let's
+Encrypt cannot reach, and certificates that are over; and what the site's folder
+lacks), `url` (where the site is visited, with the port where that is not 443 or
+80) and `local_only` (`true` when only this machine's own address listens for
+it), and refuses at once what the account may not apply. Running the same
+command again changes nothing.
+
+`domain remove` takes away what `domain add` or a wizard made:
 
 ```bash
-ployrix-gateway app setup example-com wordpress --root /var/www/wp --fpm unix:/run/php/php-fpm.sock
-ployrix-gateway app setup example-com spa --root /srv/app/dist --dry-run
+ployrix-gateway domain remove example.com --dry-run    # what goes, and what stays
+ployrix-gateway domain remove example.com --yes        # without asking
+```
+
+The site's routes go, its automatic certificates, and the upstream that came
+with it once nothing else leads there. When that was the last certificate,
+the listener for HTTPS goes too: it needs one. A route that also serves
+another name keeps that name. Routes, upstreams and certificates that you made
+yourself stay and are named, and no file of a site is deleted. The command
+shows all this and asks; in a script it needs `--yes` or `--dry-run` (exit 2
+without). At the end it names the `config rollback` that brings the site back.
+
+Where a route for the wildcard above the name (`*.example.com`) or for every host
+(`*`) is left, it answers for the name from then on. The command names it, and
+before all else when the site asked something of its visitors, such as an address
+list or a password: that goes with the site. A route of its own that answers
+`404` keeps such a name closed.
+
+The same for applications and certificates. What `domain add example.com` made
+is called `domain-example-com`, the route and the certificate; `route list` and
+`certificate list` have all the names.
+
+```bash
+ployrix-gateway app setup domain-example-com wordpress --root /var/www/wp --fpm unix:/run/php/php-fpm.sock
+ployrix-gateway app setup domain-example-com spa --root /srv/app/dist --dry-run
 ployrix-gateway app setup api node --upstream api
 ployrix-gateway certificate list           # source, state, days left, problems
-ployrix-gateway certificate renew example-com
+ployrix-gateway certificate renew domain-example-com
 ployrix-gateway certificate import shop --cert shop.crt --key shop.key --hosts shop.example,www.shop.example
 ployrix-gateway certificate prune          # imported pairs nothing uses, 24 h old or more
 ployrix-gateway container list             # what the Docker provider sees
@@ -840,8 +1001,17 @@ ployrix-gateway site delete docs 20261201-101500-0001 --yes   # a release nothin
 ```
 
 `site serve` sets the route's action to a static root at that release and
-applies it as a new version, so `config rollback` undoes it. A served release
-or site is not deleted (exit 4). Uploads go through the same checks as in the
-panel: at most 256 MiB, no links, devices or paths outside the archive,
-hidden files left out, nothing executable.
+applies it as a new version, so `config rollback` undoes it. A route that led
+to an application or a PHP site serves the release instead: only an
+application can have retries, a mirror and a response cache, so they are taken
+off the route, and the command names them. One that was static keeps its index
+files, fallback and `Cache-Control`. What protects the route stays. The WAF
+and API authentication cannot stand before files, so a route with one of them
+is refused (exit 3), and so is a route that only redirects its visitors:
+nobody would get the files. The other name of a domain (`www.example.com`) has
+the site's files behind its redirect. Its route gets the new release too, and
+the command names it: a release that a route names is not deleted (exit 4), nor
+is its site. `app setup` takes that route along in the same way. Uploads
+go through the same checks as in the panel: at most 256 MiB, no links, devices
+or paths outside the archive, hidden files left out, nothing executable.
 

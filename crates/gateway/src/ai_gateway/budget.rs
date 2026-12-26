@@ -226,6 +226,8 @@ pub struct Used {
 pub struct BudgetStore {
     counters: Mutex<HashMap<Arc<str>, Counter>>,
     dirty: AtomicBool,
+    /// Held while they are written.
+    saving: Mutex<()>,
 }
 
 /// Held while a call is in flight: settled once with the real cost, or
@@ -390,13 +392,15 @@ impl BudgetStore {
     }
 
     /// Writes the current day's and month's counts when something changed
-    /// (temporary file, fsync, rename, directory fsync, mode 0600).
+    /// (temporary file, fsync, rename, directory fsync, mode 0600). One at
+    /// a time, so that older numbers never come after newer ones.
     pub fn save(&self, dir: &Path, now: u64) -> std::io::Result<bool> {
         #[derive(serde::Serialize)]
         struct File<'a> {
             version: u32,
             counters: Vec<(&'a str, Counter)>,
         }
+        let _turn = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return Ok(false);
         }
@@ -611,6 +615,15 @@ mod tests {
             .settle(7, 3, now);
         assert!(store.save(&dir, now).expect("saved"));
         assert!(!store.save(&dir, now).expect("unchanged"));
+        store.dirty.store(true, Ordering::Relaxed);
+        let held = store.saving.lock().expect("lock");
+        std::thread::scope(|s| {
+            let next = s.spawn(|| store.save(&dir, now));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!next.is_finished(), "beside one that a disk holds up");
+            drop(held);
+            assert!(next.join().expect("thread").expect("saved"));
+        });
         let again = BudgetStore::default();
         again.load(&dir, now + 10);
         let u = again.used(&b[0], now + 10);

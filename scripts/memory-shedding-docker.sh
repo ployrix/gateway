@@ -57,7 +57,7 @@ JSON
     --config /etc/ployrix-gateway/gateway.json --admin 0.0.0.0:9901 \
     --admin-token-file /etc/ployrix-gateway/admin-token >/dev/null
   for _ in $(seq 1 50); do
-    probe "http://$run-$1:9901/healthz" | grep -q "200" && break
+    probe "http://$run-$1:9901/healthz" | grep "200" >/dev/null && break
     sleep 0.2
   done
   sleep 1 # a few samples
@@ -73,7 +73,7 @@ used=$(metric calm gateway_memory_used_bytes)
 [ "$limit" = "67108864" ] || fail "limit read from the cgroup: got '$limit', want 67108864"
 [ -n "$used" ] && [ "$used" -gt 0 ] || fail "no memory use reported"
 [ "$(metric calm gateway_memory_shedding)" = "0" ] || fail "shedding without pressure"
-probe "http://$run-calm:8000/" mem.test | grep -q "HTTP/1.1 200" || fail "not served while calm"
+probe "http://$run-calm:8000/" mem.test | grep "HTTP/1.1 200" >/dev/null || fail "not served while calm"
 echo "calm: limit $limit bytes, working set $used bytes, serving"
 
 gateway tight 2 1
@@ -81,8 +81,8 @@ gateway tight 2 1
 # Raw HTTP: busybox wget hides the headers of an error response.
 out=$(docker run --rm --label "$label" --network "$run" "$alpine" sh -c \
   "printf 'GET / HTTP/1.1\\r\\nHost: mem.test\\r\\nConnection: close\\r\\n\\r\\n' | nc -w 3 $run-tight 8000" 2>&1 || true)
-echo "$out" | grep -q "HTTP/1.1 503" || fail "request not shed: $out"
-echo "$out" | grep -qi "Retry-After: 1" || fail "no Retry-After: $out"
-probe "http://$run-tight:9901/healthz" | grep -q "200" || fail "admin API refused while shedding"
+echo "$out" | grep "HTTP/1.1 503" >/dev/null || fail "request not shed: $out"
+echo "$out" | grep -i "Retry-After: 1" >/dev/null || fail "no Retry-After: $out"
+probe "http://$run-tight:9901/healthz" | grep "200" >/dev/null || fail "admin API refused while shedding"
 echo "tight: shedding, 503 + Retry-After, admin API answers"
 echo "PASS"

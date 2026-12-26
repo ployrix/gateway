@@ -1011,6 +1011,46 @@ async fn budgets_survive_a_restart() {
     assert_eq!(r["budgets"][0]["windows"][0]["spent"], "0.004");
 }
 
+/// What a call costs is known when it is answered. One that is answered while
+/// the gateway ends is counted as well: the budgets were saved before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_is_answered_while_the_gateway_ends_is_counted() {
+    let state = TempDir::new("ai-budget-late");
+    let f = Fake::start(Mode::Slow(1_000)).await;
+    let mut ai = budget_ai(
+        &f,
+        json!({"id": "acme-day", "scope": "consumer", "subject": "acme", "daily_spend": "1"}),
+    );
+    ai["flush_seconds"] = json!(3_600);
+    let d = doc(ai, None);
+    let gw = Gateway::new(Some(state.path().to_path_buf()));
+    gw.apply(config(d.clone())).await.expect("apply");
+    let c = HttpClient::new(gw.listener_addr("web").await.expect("addr"));
+    let mut req = hello();
+    req["max_tokens"] = json!(2);
+    let call = tokio::spawn(async move { post(&c, "/v1/chat/completions", req).await.0 });
+    for _ in 0..1_000 {
+        if f.calls() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(f.calls(), 1);
+    assert!(gw.drain(Duration::from_secs(10)).await);
+    assert!(gw.close_connections(Duration::from_secs(1)).await);
+    assert_eq!(call.await.expect("call"), StatusCode::OK);
+    let spent = |gw: &Gateway| {
+        let r = gw.ai_shared().budget_report(Some("acme"));
+        r["budgets"][0]["windows"][0]["spent"].clone()
+    };
+    let before = spent(&gw);
+    assert_ne!(before, "0");
+    drop(gw);
+    let gw = Gateway::new(Some(state.path().to_path_buf()));
+    gw.apply(config(d)).await.expect("apply");
+    assert_eq!(spent(&gw), before);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_files_and_addresses_are_checked() {
     let dir = TempDir::new("ai-secrets");

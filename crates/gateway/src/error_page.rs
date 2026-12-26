@@ -742,8 +742,14 @@ const MAX_DIR_ENTRIES: usize = 4_096;
 /// regular file (not a link), UTF-8, at most [`MAX_ERROR_PAGE_BYTES`], all
 /// together at most `budget` bytes. Other names are ignored. The
 /// directory itself must not be a link either: a tenant who can write
-/// its parent must not be able to point it elsewhere.
+/// its parent must not be able to point it elsewhere. Storage that does not
+/// answer is not waited for longer than [`crate::waiting::PATIENCE`].
 pub fn load_dir(dir: &Path, budget: usize) -> Result<BTreeMap<String, String>, String> {
+    crate::waiting::within(dir, move |dir| load_dir_here(dir, budget))
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+}
+
+fn load_dir_here(dir: &Path, budget: usize) -> Result<BTreeMap<String, String>, String> {
     use std::io::Read as _;
     let md = std::fs::symlink_metadata(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;

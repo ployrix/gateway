@@ -107,7 +107,7 @@ The finding id (`CFG-003`) names the check. Ids start with a group: `CFG` the do
 | `0` | Nothing above a recommendation. |
 | `1` | At least one warning, no critical finding. |
 | `2` | At least one critical finding. |
-| `3` | Doctor could not run: bad arguments, or an unreadable `--config` or `--ca-bundle`. |
+| `3` | Doctor could not run: bad arguments, or an unreadable `--config` or `--ca-bundle`. With `--json` the reason is in `error`. |
 
 Doctor never asks anything. A CI job can run `ployrix-gateway-admin doctor --config gateway.json --no-host --json` and fail on status `2`, or on `1` as well.
 

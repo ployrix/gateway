@@ -23,8 +23,7 @@ This complete document puts a site behind HTTPS with a redirect from HTTP, overl
   "upstreams": [{
     "id": "app", "tenant": "me",
     "targets": [{"address": "10.0.0.5:8080"}, {"address": "10.0.0.6:8080"}],
-    "health_check": {"path": "/health"},
-    "passive_health": {"max_failures": 5, "ejection_seconds": 30}
+    "health_check": {"path": "/health"}
   }],
   "routes": [
     {"id": "to-https", "tenant": "me", "listeners": ["web"], "hosts": ["example.com"],
@@ -82,7 +81,7 @@ Expected: `gateway.json: ok (2 listeners, 2 routes, 1 upstreams, 0 certificates)
 - [ ] **Validate before you apply:** `ployrix-gateway --check-config`, and Doctor. See [Doctor](/operate/doctor/).
 - [ ] **Back up** the panel data and keep `admin.key` apart from the backups. See [Backup](/manage/backup/).
 - [ ] **Updates:** set an update source or run the new installer's `upgrade` on a routine. Watch the repository's security advisories.
-- [ ] **Watch:** `/metrics`, the access log, `journalctl -u ployrix-gateway -u ployrix-gateway-admin`, and certificate expiry.
+- [ ] **Watch:** `/metrics`, the access log (`/var/log/ployrix-gateway/access.log`), `journalctl -u ployrix-gateway -u ployrix-gateway-admin`, and certificate expiry.
 - [ ] **Overload protection:** consider `"limits": {"protection": "standard"}`. See [Limits](/configure/limits/).
 
 ## How to read the checks

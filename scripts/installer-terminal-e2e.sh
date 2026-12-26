@@ -73,7 +73,7 @@ for want in "--listen off" "--root-socket $SOCK" "--no-web"; do
   grep -q -- "$want" <<<"$exec_start" || fail "admin unit lacks '$want': $exec_start"
 done
 ok "admin service: --listen off, --root-socket, --no-web"
-in_c journalctl --no-pager -u ployrix-gateway-admin | grep -q "listen=off root_socket=$SOCK" || fail "the admin service's start line does not say listen=off"
+in_c journalctl --no-pager -u ployrix-gateway-admin | grep "listen=off root_socket=$SOCK" >/dev/null || fail "the admin service's start line does not say listen=off"
 ok "start line says listen=off and names root's socket"
 
 # -- no port, no credential --
@@ -99,7 +99,7 @@ grep -q '"name"' <<<"$tokens" && fail "API tokens exist: $tokens"
 ok "no API token exists"
 
 out=$(in_c /usr/local/bin/ployrix-gateway domain add app.e2e.test --tenant e2e --target 127.0.0.1:8081 --no-https 2>&1) || fail "root change: $out"
-in_c /usr/local/bin/ployrix-gateway route list 2>&1 | grep -q "app.e2e.test" || fail "the new route is not listed"
+in_c /usr/local/bin/ployrix-gateway route list 2>&1 | grep "app.e2e.test" >/dev/null || fail "the new route is not listed"
 audit=$(in_c /usr/local/bin/ployrix-gateway security audit --json --limit 20 2>&1) || fail "audit: $audit"
 grep -q 'terminal@ployrix-gateway.local (root)' <<<"$audit" || fail "change not audited as root: $audit"
 ok "root's change applied and audited as 'terminal@ployrix-gateway.local (root)'"
@@ -146,7 +146,7 @@ in_c /usr/local/bin/ployrix-gateway status >/dev/null 2>&1 || fail "root socket 
 [[ "$(in_c stat -c %a "$SOCK")" == 600 ]] || fail "socket mode after restart"
 ok "admin killed: traffic answered, the service and its 0600 socket came back"
 
-in_c /usr/local/bin/ployrix-gateway route list 2>&1 | grep -q "app.e2e.test" || fail "the route was lost across the restart"
+in_c /usr/local/bin/ployrix-gateway route list 2>&1 | grep "app.e2e.test" >/dev/null || fail "the route was lost across the restart"
 ok "configuration kept across the restart"
 
 # -- repair removes a credential left by an older version --

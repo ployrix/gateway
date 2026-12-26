@@ -9,10 +9,10 @@
   import { api, errorMessage } from '../../lib/api';
   import type { ConfigDraft } from '../../lib/draft.svelte';
   import { ACTIONS, formToRoute, REDIRECT_CHOICES, routeToForm } from '../../lib/forms';
-  import { commonTenant, list, merge, str, strs, upsert, type Item } from '../../lib/gwconfig';
+  import { commonTenant, isRaw, list, merge, str, strs, upsert, type Item } from '../../lib/gwconfig';
   import { formToMiddlewares, matchFields, matchToForm, METHODS, middlewareSummary, middlewareToForm, ruledHeader, validateForwardAuth, validateMatch, validateMiddleware, type MatchForm, type MiddlewareForm } from '../../lib/middleware';
   import { formToRouteLimits, routeLimitPlaceholders, routeLimitsToForm, validateRouteLimits, type RouteLimitsForm } from '../../lib/routeLimits';
-  import { protectionOf, PROTECTIONS } from '../../lib/settings';
+  import { formatBytes, LIMIT_DEFAULTS, protectionOf, PROTECTIONS, SIZE_UNITS } from '../../lib/settings';
   import { securityProfileOf } from '../../lib/securityHeaders';
   import { hasErrors, splitList, validateRoute, type RouteForm } from '../../lib/validation';
   import { apiAuthFields, apiAuthToForm, configProblems, hasApiSettings, routeAuthErrors, validateApiAuth, type ApiAuthForm } from '../../lib/apigw';
@@ -72,7 +72,7 @@
   $effect(() => {
     if (!open) return;
     untrack(() => {
-      const web = listeners.filter((l) => str(l, 'protocol') !== 'tcp').map((l) => str(l, 'name'));
+      const web = listeners.filter((l) => !isRaw(l)).map((l) => str(l, 'name'));
       f = routeToForm(editing?.item ?? null, { tenant: commonTenant(doc), listeners: web });
       m = matchToForm(editing?.item ?? null);
       mw = middlewareToForm((editing?.item.middlewares as Item | undefined) ?? null);
@@ -92,11 +92,12 @@
   });
 
   const hosts = $derived(splitList(hostsText));
-  const general = $derived(validateRoute({ ...f, hosts }, { otherIds: routes.filter((_, i) => i !== editing?.index).map((r) => str(r, 'id')), listeners: listenerNames, upstreams: upstreamIds }));
+  const general = $derived(validateRoute({ ...f, hosts }, { otherIds: routes.filter((_, i) => i !== editing?.index).map((r) => str(r, 'id')), listeners: listenerNames, upstreams: upstreamIds, exact: m.path_exact }));
   const matching = $derived(validateMatch(m));
   const globalProtection = $derived(isObject(doc.limits) ? protectionOf(doc.limits.protection) : '');
   const limitErrors = $derived(validateRouteLimits(lim, globalProtection));
   const limitHints = $derived(routeLimitPlaceholders(lim, globalProtection));
+  const bodyLimit = $derived(formatBytes(isObject(doc.limits) && typeof doc.limits.max_request_body_bytes === 'number' ? doc.limits.max_request_body_bytes : LIMIT_DEFAULTS.max_request_body_bytes));
   const shownLimits = $derived(tried ? limitErrors : {});
   const upstreamTenants = $derived(list(doc, 'upstreams').map((u) => ({ id: str(u, 'id'), tenant: str(u, 'tenant') })));
   // Retries and mirrors belong to forward routes only; other actions drop them.
@@ -317,6 +318,14 @@
           <Field id="rt-maxq" label="Queue" error={shownLimits.max_queue} hint="Requests that may wait."><input id="rt-maxq" class="input mono" inputmode="numeric" bind:value={lim.max_queue} placeholder={limitHints.max_queue} autocomplete="off" aria-invalid={!!shownLimits.max_queue} /></Field>
           <Field id="rt-qto" label="Queue timeout (s)" error={shownLimits.queue_timeout} hint="Longest wait."><input id="rt-qto" class="input mono" inputmode="decimal" bind:value={lim.queue_timeout} placeholder="1" autocomplete="off" aria-invalid={!!shownLimits.queue_timeout} /></Field>
         </div>
+        <Field id="rt-body" label="Request body size" error={shownLimits.max_body} hint="Largest body of a request to this route, instead of the document's limit. Larger ones get 413. 0 refuses every body.">
+          <div class="flex max-w-xs gap-2">
+            <input id="rt-body" class="input mono min-w-0 flex-1" inputmode="decimal" bind:value={lim.max_body.value} placeholder={bodyLimit} autocomplete="off" aria-invalid={!!shownLimits.max_body} />
+            <select class="input w-24 shrink-0" bind:value={lim.max_body.unit} aria-label="Request body size unit">
+              {#each SIZE_UNITS as u (u)}<option value={u}>{u}</option>{/each}
+            </select>
+          </div>
+        </Field>
       {:else if section === 'order' && f.action !== 'redirect_https'}
         <PipelineFields middlewares={liveMiddlewares} route={liveRoute} bind:order={ord.order} bind:disabled={ord.disabled} />
       {:else if section === 'traffic' && forwards}

@@ -49,7 +49,23 @@ Ne yapar: üst düzeydeki `waf`, WAF'ın nerede olduğunu ve sağlık portunun h
 | route `waf.profile` | `none` | `wordpress`, WordPress ile çakıştığı bilinen kuralları kaldırır. |
 | route `waf.exclusions` | yok | Meşru bir istek işaretlenirse bir yol için bir kuralı ya da değişkeni kaldırır. |
 
-Diğer rehberlerdeki gibi `ployrix-gateway config apply gateway.json` ile ya da `systemctl reload ployrix-gateway` ile uygulayın.
+Dosyayı denetleyin ve uygulayın:
+
+```bash
+ployrix-gateway --check-config gateway.json
+sudo systemctl reload ployrix-gateway
+```
+
+Bu, bir dosyayı okuyan gateway içindir (headless mod ya da `--config` ile kendiniz başlattığınız gateway). Panel ve terminal modunda böyle bir dosya yoktur ve `config apply` diğer siteleriniz dahil tüm yapılandırmayı değiştirir. Mevcut yapılandırmadan başlayın, bu rehberdeki parçaları ona ekleyin, sonra denetleyip uygulayın. Sunucunun kendisinde `sudo` kullanın; başka bir bilgisayardan komut bir API belirteci ister ([CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/)):
+
+```bash
+ployrix-gateway config export --output running.json
+# running.json dosyasını düzenleyin ve yukarıda gösterilen parçaları ekleyin
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "WAF"
+```
+
+`ployrix-gateway config history` önceki sürümleri listeler, `ployrix-gateway config rollback <sürüm> --yes` birini geri getirir.
 
 ## 3. Bulduklarına bakın
 

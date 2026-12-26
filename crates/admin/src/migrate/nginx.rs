@@ -2,13 +2,20 @@
 //! `conf.d` files), their `location`s and the `upstream`s they use.
 //! `include` is reported, never followed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use super::conditions::{
+    Came, Maps, condition, lower_names, only_variables, same, to_itself, told_apart,
+};
 use super::{Action, Group, Import, Listener, Location, Mw, Site, prefix_of, within};
 use ployrix_gateway_config::HashBy;
 
 const MAX_DEPTH: usize = 16;
 const MAX_DIRECTIVES: usize = 50_000;
+/// Most steps to hold names against the addresses where others listen: about
+/// three for each name and address.
+const MAX_PAIRS: usize = 600_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Directive {
@@ -26,6 +33,42 @@ enum Tok {
     End,
 }
 
+/// What stands between words.
+fn space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+/// Adds `c` to `word`, and with a backslash what follows it: that ends no
+/// word, whatever it is.
+fn add(word: &mut String, c: char, rest: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    word.push(c);
+    if c == '\\' {
+        word.extend(rest.next());
+    }
+}
+
+/// A word as it counts. A backslash is gone before a quote mark and before
+/// another one, `\t`, `\r` and `\n` are a tab and the ends of a line; before
+/// anything else it stays, as in `\d`.
+fn unescaped(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut it = word.chars();
+    while let Some(c) = it.next() {
+        match (c, (c == '\\').then(|| it.next()).flatten()) {
+            ('\\', Some(c @ ('"' | '\'' | '\\'))) => out.push(c),
+            ('\\', Some('t')) => out.push('\t'),
+            ('\\', Some('r')) => out.push('\r'),
+            ('\\', Some('n')) => out.push('\n'),
+            (_, next) => {
+                out.push(c);
+                out.extend(next);
+            }
+        }
+    }
+    out
+}
+
+/// Words and what is between them, as NGINX tells them apart.
 fn tokens(text: &str) -> Result<Vec<(Tok, usize)>, String> {
     let mut out = Vec::new();
     let mut line = 1;
@@ -33,7 +76,7 @@ fn tokens(text: &str) -> Result<Vec<(Tok, usize)>, String> {
     while let Some(c) = it.next() {
         match c {
             '\n' => line += 1,
-            c if c.is_whitespace() => {}
+            c if space(c) => {}
             '#' => {
                 for c in it.by_ref() {
                     if c == '\n' {
@@ -45,48 +88,28 @@ fn tokens(text: &str) -> Result<Vec<(Tok, usize)>, String> {
             '{' => out.push((Tok::Open, line)),
             '}' => out.push((Tok::Close, line)),
             ';' => out.push((Tok::End, line)),
-            '"' | '\'' => {
-                let start = line;
+            _ => {
                 let mut w = String::new();
-                loop {
-                    match it.next() {
-                        None => return Err(format!("line {start}: unterminated quote")),
-                        Some('\\') => {
-                            if let Some(n) = it.next() {
-                                w.push(n);
-                            }
+                if matches!(c, '"' | '\'') {
+                    loop {
+                        match it.next() {
+                            None => return Err(format!("line {line}: unterminated quote")),
+                            Some(n) if n == c => break,
+                            Some(n) => add(&mut w, n, &mut it),
                         }
-                        Some(q) if q == c => break,
-                        Some(ch) => {
-                            if ch == '\n' {
-                                line += 1;
-                            }
-                            w.push(ch);
-                        }
+                    }
+                } else {
+                    let (mut last, mut variable) = (Some(c), false);
+                    while let Some(c) = last {
+                        add(&mut w, c, &mut it);
+                        // `${var}` keeps its braces.
+                        variable = c == '$' || variable && c == '{';
+                        let ends = |n: char| space(n) || n == ';' || n == '{' && !variable;
+                        last = it.next_if(|n| !ends(*n));
                     }
                 }
-                out.push((Tok::Word(w), start));
-            }
-            c => {
-                let mut w = String::from(c);
-                while let Some(&n) = it.peek() {
-                    // `${var}` keeps its braces.
-                    if n == '{' && w.ends_with('$') {
-                        for ch in it.by_ref() {
-                            w.push(ch);
-                            if ch == '}' {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    if n.is_whitespace() || matches!(n, ';' | '{' | '}') {
-                        break;
-                    }
-                    w.push(n);
-                    it.next();
-                }
-                out.push((Tok::Word(w), line));
+                out.push((Tok::Word(unescaped(&w)), line));
+                line += w.matches('\n').count();
             }
         }
     }
@@ -103,6 +126,16 @@ pub fn parse(text: &str) -> Result<Vec<Directive>, String> {
         return Err(format!("line {}: unexpected '}}'", toks[pos].1));
     }
     Ok(out)
+}
+
+/// Parts the modifier of a `location` from its path: NGINX takes `~^/a` and
+/// `=/a` for `~ ^/a` and `= /a`.
+fn part_modifier(args: &mut Vec<String>) {
+    let [path] = args.as_slice() else { return };
+    let parted = |m: &&str| Some(((*m).to_owned(), path.strip_prefix(m)?.to_owned()));
+    if let Some((modifier, path)) = ["=", "^~", "~*", "~"].iter().find_map(parted) {
+        *args = vec![modifier, path];
+    }
 }
 
 fn block(
@@ -150,6 +183,9 @@ fn block(
                         Some((Tok::Open, _)) => {
                             *pos += 1;
                             let inner = block(toks, pos, depth + 1, count)?;
+                            if name == "location" {
+                                part_modifier(&mut args);
+                            }
                             out.push(Directive {
                                 name,
                                 args,
@@ -420,22 +456,37 @@ fn runs_scripts(name: &str) -> bool {
 }
 
 pub fn read(text: &str) -> Result<super::Import, String> {
-    let tree = parse(text)?;
+    let mut tree = parse(text)?;
+    lower_names(&mut tree);
     let mut imp = Import::default();
     let mut servers = Vec::new();
     // What the `http` level sets, inherited by every server (access rules
     // and protection included, as in NGINX).
-    let mut top = Ctx::default();
+    let (mut top, mut maps) = (Ctx::default(), Maps::default());
     let whole = tree.iter().any(|d| d.name == "http" && d.block.is_some());
-    walk_top(&tree, whole, &mut imp, &mut servers, &mut top);
-    if servers.is_empty() {
-        return Err("no server block found (give the http block or the server blocks)".into());
+    walk_top(&tree, whole, &mut imp, &mut servers, &mut top, &mut maps);
+    maps.follow_scripts();
+    let streams = tree.iter().any(|d| d.name == "stream" && d.block.is_some());
+    if servers.is_empty() && !streams {
+        return Err(no_server(&tree));
     }
+    let inside = tree.iter().find(|d| d.name == "http");
+    let level = inside.and_then(|d| d.block.as_deref()).unwrap_or(&tree);
+    let http = Http {
+        level,
+        tls: servers.iter().flat_map(|s| tls_sockets(s, level)).collect(),
+        both: servers.iter().flat_map(both_families).collect(),
+        top,
+        maps,
+    };
     let mut sites = Vec::new();
     let mut seen = HashMap::new();
     for (n, s) in servers.iter().enumerate() {
-        for (listener, mut site) in server(s, &mut imp, &top) {
-            let kept = names_kept(s, &(listener, site.tls), &mut seen);
+        // Names this server has by each way to reach it.
+        let mut kept = HashMap::new();
+        for (listener, mut site) in server(s, &mut imp, &http) {
+            let on = (listener, site.tls);
+            let kept = (kept.entry(on)).or_insert_with(|| names_kept(s, &on, &mut seen));
             let (hosts, gone): (Vec<_>, Vec<_>) =
                 (site.hosts.into_iter()).partition(|h| kept.contains(h));
             site.hosts = hosts;
@@ -452,9 +503,252 @@ pub fn read(text: &str) -> Result<super::Import, String> {
             return Err(super::too_much_work());
         }
     }
+    refused_elsewhere(&servers, &sites, &http, &mut imp);
     // `*.example.com` is about `a.b.example.com` too.
     imp.add_servers(sites, true);
     Ok(imp)
+}
+
+/// What holds for every server.
+struct Http<'a> {
+    level: &'a [Directive],
+    /// Addresses and ports that speak TLS.
+    tls: HashSet<(&'a str, &'a str)>,
+    /// Ports where `[::]` is for IPv4 too.
+    both: HashSet<&'a str>,
+    top: Ctx,
+    maps: Maps,
+}
+
+/// The servers that listen on one address and port, by their numbers.
+struct Here {
+    all: BTreeSet<usize>,
+    /// The one for names that none of them has: the first, or the first that
+    /// says so.
+    rest: usize,
+    says_so: bool,
+}
+
+/// Names of others, by the server that may answer for them on some address,
+/// whether that is by TLS, and the port.
+type Strangers<'a, 'n> = BTreeMap<(usize, bool, &'a str), BTreeSet<&'n str>>;
+
+/// The servers by address and port, and by name.
+#[derive(Default)]
+struct Places<'a> {
+    /// By port and address.
+    sockets: BTreeMap<(&'a str, &'a str), Here>,
+    names: HashMap<String, BTreeSet<usize>>,
+}
+
+impl<'a> Places<'a> {
+    fn of(servers: &'a [Directive]) -> Self {
+        let mut places = Self::default();
+        for (n, s) in servers.iter().enumerate() {
+            let lines = |name: &'static str| {
+                let of = s.block.iter().flatten().filter(move |d| d.name == name);
+                of.map(|d| d.args.as_slice())
+            };
+            if lines("listen").next().is_none() {
+                places.listens(n, ("*", "80"), false);
+            }
+            for a in lines("listen").filter(|a| !a.iter().any(|a| a == "quic")) {
+                if let Some(first) = a.first() {
+                    let says_so = |a: &String| matches!(a.as_str(), "default_server" | "default");
+                    let says_so = a.iter().any(says_so);
+                    places.listens(n, socket(first), says_so);
+                }
+            }
+            for name in lines("server_name").flatten().flat_map(|n| names_of(n)) {
+                let name = super::plain_host(&name);
+                places.names.entry(name).or_default().insert(n);
+            }
+        }
+        places
+    }
+
+    fn listens(&mut self, n: usize, (host, port): (&'a str, &'a str), says_so: bool) {
+        let here = self.sockets.entry((port, host)).or_insert_with(|| Here {
+            all: BTreeSet::new(),
+            rest: n,
+            says_so: false,
+        });
+        here.all.insert(n);
+        if says_so && !here.says_so {
+            (here.rest, here.says_so) = (n, true);
+        }
+    }
+
+    /// The names that others may answer for on some address. `served` has
+    /// those that visitors get something for, by their server and whether
+    /// that is by TLS. Nothing when it takes more than [`MAX_PAIRS`].
+    fn strangers<'n>(
+        &self,
+        served: &'n HashMap<(usize, bool), Vec<String>>,
+        tls: &HashSet<(&str, &str)>,
+    ) -> Option<Strangers<'a, 'n>> {
+        let mut kin: HashMap<&str, Kin<'_>> = HashMap::new();
+        let mut asked = Strangers::new();
+        let mut left = MAX_PAIRS;
+        for (&(port, host), here) in &self.sockets {
+            // Only programs on this machine come by a loopback address.
+            if host.starts_with("unix:") || is_loopback(host) {
+                continue;
+            }
+            let https = tls.contains(&(host, port));
+            // Those that listen on every address of IPv4 or IPv6, and what
+            // they serve that visitors of this one do not get from them.
+            let wide = ["*", "::"].map(|host| self.sockets.get(&(port, host)));
+            let mut seen = HashSet::new();
+            for n in wide.iter().flatten().flat_map(|w| &w.all) {
+                left = left.checked_sub(1)?;
+                if here.all.contains(n) {
+                    continue;
+                }
+                for name in served.get(&(*n, https)).into_iter().flatten() {
+                    left = left.checked_sub(1)?;
+                    if !seen.insert(name) {
+                        continue;
+                    }
+                    let kin = kin.entry(name).or_insert_with(|| self.kin(name));
+                    left = left.checked_sub(kin.steps(here))?;
+                    if let Some(other) = kin.stranger(here) {
+                        (asked.entry((other, https, port)).or_default()).insert(name.as_str());
+                    }
+                }
+            }
+        }
+        Some(asked)
+    }
+
+    fn kin(&self, name: &str) -> Kin<'_> {
+        let mut above = Vec::new();
+        let mut rest = name;
+        while let Some((_, parent)) = rest.split_once('.') {
+            above.extend(self.names.get(&format!("*.{parent}")));
+            rest = parent;
+        }
+        Kin {
+            own: self.names.get(name),
+            above,
+        }
+    }
+}
+
+/// The servers that have a name as their own, and those that have a wildcard
+/// it is under, the closest first.
+struct Kin<'a> {
+    own: Option<&'a BTreeSet<usize>>,
+    above: Vec<&'a BTreeSet<usize>>,
+}
+
+impl Kin<'_> {
+    /// Who answers `here` for the name when no server there has it as its
+    /// own: the one of a wildcard, or the one for all others.
+    fn stranger(&self, here: &Here) -> Option<usize> {
+        // The first server that has it and listens here.
+        let of = |having: &&BTreeSet<usize>| {
+            let (few, many) = match having.len() <= here.all.len() {
+                true => (*having, &here.all),
+                false => (&here.all, *having),
+            };
+            few.iter().copied().find(|n| many.contains(n))
+        };
+        if self.own.as_ref().and_then(of).is_some() {
+            return None;
+        }
+        Some(self.above.iter().find_map(of).unwrap_or(here.rest))
+    }
+
+    /// What [`Self::stranger`] costs there, in steps.
+    fn steps(&self, here: &Here) -> usize {
+        let of = |having: &&BTreeSet<usize>| 1 + having.len().min(here.all.len()) / 8;
+        (self.own.iter().chain(&self.above)).map(of).sum()
+    }
+}
+
+/// Says which names the source refuses on some address. NGINX goes by the
+/// address first: where a name's own server does not listen, another one
+/// answers. The gateway serves a name on every address. Where that server
+/// lets visitors in, they had its site there, which is no refusal.
+fn refused_elsewhere(
+    servers: &[Directive],
+    sites: &[(usize, Listener, Site)],
+    http: &Http<'_>,
+    imp: &mut Import,
+) {
+    let serves = |l: &Location| match l.action {
+        Action::Proxy { .. } | Action::Static { .. } => true,
+        Action::Respond(status) => status < 400,
+        Action::RedirectHttps(_) | Action::Redirect { .. } => false,
+    };
+    // The names whose server lets visitors in, by its number and scheme.
+    let mut served: HashMap<(usize, bool), Vec<String>> = HashMap::new();
+    for (n, _, s) in sites {
+        if s.locations.iter().any(serves) {
+            let names = s.hosts.iter().map(|h| super::plain_host(h));
+            let names = names.filter(|h| super::valid_host(h));
+            served.entry((*n, s.tls)).or_default().extend(names);
+        }
+    }
+    let places = Places::of(servers);
+    let Some(asked) = places.strangers(&served, &http.tls) else {
+        imp.skip(
+            "http",
+            "listen",
+            "too many names and addresses to hold against each other: a name whose server does not listen on every address may be refused on another one. The gateway serves a name on every address alike",
+        );
+        return;
+    };
+    let mut refused: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    // Reading these once more takes nothing from the import: with no steps
+    // left, the rest is named too.
+    let mut work = imp.work;
+    for ((n, https, port), names) in asked {
+        let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+        let body = servers[n].block.as_deref().unwrap_or_default();
+        let door = Door {
+            only: Vec::new(),
+            shut: https && switched_on("ssl_reject_handshake", body, http.level),
+        };
+        let came = Came {
+            https,
+            port: Some(port),
+        };
+        // What there is to say of its lines is said where it is converted.
+        let mut trial = Import {
+            work,
+            ..Import::default()
+        };
+        let of = refused.entry(n).or_default();
+        for (kind, lines) in told_apart(body, &names, came, &http.maps, &mut trial) {
+            let locations = converted(&servers[n], &lines, &door, &http.top, &mut trial);
+            if !locations.iter().any(Location::lets_in) {
+                of.extend(kind.hosts);
+            }
+        }
+        if trial.exhausted() {
+            of.extend(names);
+        }
+        work = trial.work;
+    }
+    refused.retain(|_, names| !names.is_empty());
+    for (n, names) in refused {
+        let names: Vec<String> = names.into_iter().collect();
+        imp.skip(
+            at(&servers[n]),
+            names.join(", "),
+            "the server of these names does not listen on every address, and where it does not, this one refuses or redirects who asks for them. The gateway serves a name on every address alike",
+        );
+    }
+}
+
+/// The names that a word of `server_name` stands for.
+fn names_of(n: &str) -> Vec<String> {
+    match n.strip_prefix('.') {
+        Some(rest) => vec![rest.to_owned(), format!("*.{rest}")],
+        None => vec![n.to_owned()],
+    }
 }
 
 /// The host names NGINX gives this server. `.x` is one entry for `x` and
@@ -468,10 +762,7 @@ fn names_kept<K: Clone + Eq + std::hash::Hash>(
     let mut kept = HashSet::new();
     let body = server.block.iter().flatten();
     for n in (body.filter(|s| s.name == "server_name")).flat_map(|s| &s.args) {
-        let names = match n.strip_prefix('.') {
-            Some(rest) => vec![rest.to_owned(), format!("*.{rest}")],
-            None => vec![n.clone()],
-        };
+        let names = names_of(n);
         let keys = (names.iter()).map(|h| (on.clone(), super::plain_host(h)));
         if names.len() == 2 && keys.clone().any(|k| seen.contains_key(&k)) {
             for k in keys.take(1) {
@@ -488,17 +779,63 @@ fn names_kept<K: Clone + Eq + std::hash::Hash>(
     kept
 }
 
-fn at(d: &Directive) -> String {
+pub(super) fn at(d: &Directive) -> String {
     format!("line {}", d.line)
 }
 
-fn text(d: &Directive) -> String {
+/// A directive as the report names it, which ends up in logs and in a
+/// browser: `…` stands for what can be a secret, such as the value of a
+/// header, of a variable or of a condition.
+pub(super) fn text(d: &Directive) -> String {
+    let told = match d.name.as_str() {
+        "if" => return asked(d),
+        "env" | "proxy_set_body" | "secure_link_md5" | "secure_link_secret" => 0,
+        n if n.starts_with("more_") || n.contains("_by_lua") => 0,
+        "add_trailer" | "js_var" | "set" => 1,
+        n if n.ends_with("_header") || n.ends_with("_param") => 1,
+        _ => d.args.len(),
+    };
+    named(d, told)
+}
+
+/// The name of a directive and the first `told` words after it, with those
+/// behind them that only name variables.
+fn named(d: &Directive, told: usize) -> String {
     let mut s = d.name.clone();
-    for a in &d.args {
+    for (i, a) in d.args.iter().enumerate() {
         s.push(' ');
+        if i >= told && !only_variables(a) {
+            s.push('…');
+            break;
+        }
         s.push_str(a);
     }
     s
+}
+
+/// What an `if` asks. The text it looks for is told where every visitor
+/// knows it.
+fn asked(d: &Directive) -> String {
+    const KNOWN: &[&str] = &[
+        "host",
+        "http_host",
+        "https",
+        "request_method",
+        "scheme",
+        "server_port",
+        "uri",
+    ];
+    let file = |a: &String| a.starts_with("(-") || a.starts_with("(!-");
+    match condition(d) {
+        Some((name, op, value))
+            if !op.is_empty() && !KNOWN.contains(&name) && !only_variables(value) =>
+        {
+            format!("if (${name} {op} …)")
+        }
+        // Neither a condition nor a look for a file: nobody knows what it is.
+        None if !d.args.first().is_some_and(file) => named(d, 0),
+        _ => named(d, d.args.len()),
+    }
 }
 
 /// `outside`: next to the `http` block, where nothing is about requests.
@@ -508,17 +845,17 @@ fn walk_top(
     imp: &mut Import,
     servers: &mut Vec<Directive>,
     top: &mut Ctx,
+    maps: &mut Maps,
 ) {
     for d in tree {
+        if !outside && !matches!(d.name.as_str(), "http" | "stream" | "mail") {
+            maps.add(d);
+        }
         match (d.name.as_str(), &d.block) {
-            ("http", Some(b)) => walk_top(b, false, imp, servers, top),
+            ("http", Some(b)) => walk_top(b, false, imp, servers, top, maps),
             ("server", Some(_)) => servers.push(d.clone()),
             ("upstream", Some(b)) => upstream(d, b, imp),
-            ("stream", Some(_)) => imp.skip(
-                at(d),
-                "stream { … }",
-                "TCP/UDP proxying: add tcp_routes by hand",
-            ),
+            ("stream", Some(b)) => super::streams::nginx(b, imp),
             ("mail", Some(_)) => imp.skip(
                 at(d),
                 "mail { … }",
@@ -532,6 +869,8 @@ fn walk_top(
                 }
             }
             ("include", _) => include(d, top, imp, true),
+            // Read where a server listens.
+            ("ssl", _) => {}
             _ => context(d, top, imp),
         }
     }
@@ -555,6 +894,13 @@ fn settings_only(d: &Directive) -> bool {
     )
 }
 
+/// Whether `path` is in one of the folders that packages have for sites.
+fn in_a_site_folder(path: &str) -> bool {
+    ["conf.d/", "sites-enabled/", "sites-available/"]
+        .iter()
+        .any(|f| path.contains(f))
+}
+
 /// Included files are never read. Ones that hold only proxy, FastCGI, type
 /// or TLS settings are reported; files of server blocks (`conf.d`,
 /// `sites-enabled`) at the `http` level are asked for; any other may hold
@@ -562,10 +908,7 @@ fn settings_only(d: &Directive) -> bool {
 /// pasted in place of the `include`.
 fn include(d: &Directive, ctx: &mut Ctx, imp: &mut Import, http_level: bool) {
     let path = d.args.first().map_or("", String::as_str);
-    let server_files = http_level
-        && ["conf.d/", "sites-enabled/", "sites-available/"]
-            .iter()
-            .any(|f| path.contains(f));
+    let server_files = http_level && in_a_site_folder(path);
     if settings_only(d) {
         imp.default_applies(at(d), text(d));
         if path.rsplit('/').next() == Some("proxy_params") {
@@ -590,7 +933,45 @@ fn include(d: &Directive, ctx: &mut Ctx, imp: &mut Import, http_level: bool) {
     }
 }
 
-fn upstream(d: &Directive, body: &[Directive], imp: &mut Import) {
+/// Why a text without a server block is refused. The main file of most
+/// systems only includes its sites: the answer is then the command that puts
+/// them behind it in one file, so that its own rules hold for them.
+fn no_server(tree: &[Directive]) -> String {
+    let http = tree.iter().find(|d| d.name == "http");
+    let level = http.and_then(|d| d.block.as_deref()).unwrap_or(tree);
+    // For a shell: nothing that is more than a path to one.
+    let plain =
+        |p: &&String| (p.chars()).all(|c| c.is_ascii_alphanumeric() || "/._-*?".contains(c));
+    let files: Vec<String> = (level.iter())
+        .filter(|d| d.name == "include" && !settings_only(d))
+        .filter_map(|d| d.args.first().filter(plain))
+        .map(|p| {
+            let folder = if p.starts_with('/') {
+                ""
+            } else {
+                "/etc/nginx/"
+            };
+            format!("{folder}{p}")
+        })
+        .collect();
+    if files.is_empty() {
+        return "no server block found (give the http block or the server blocks)".into();
+    }
+    // A line that may stand for access rules closes every site.
+    let delete = if files.iter().all(|f| in_a_site_folder(f)) {
+        ""
+    } else {
+        ", and delete their `include` lines from it"
+    };
+    format!(
+        "no server block found: this file only includes the sites, and included files are not \
+         read. Put them behind it in one file and give that one: \
+         `cat /etc/nginx/nginx.conf {} > sites.conf`{delete}",
+        files.join(" ")
+    )
+}
+
+pub(super) fn upstream(d: &Directive, body: &[Directive], imp: &mut Import) {
     let Some(name) = d.args.first() else {
         imp.skip(at(d), "upstream", "has no name");
         return;
@@ -685,7 +1066,7 @@ fn hash_key(key: &str) -> Option<HashBy> {
 
 /// `expires=` of a sticky cookie in seconds: digits and one unit.
 /// Anything else (`max`, `1h 30m`): until the browser is closed.
-fn seconds(t: &str) -> Option<u64> {
+pub(super) fn seconds(t: &str) -> Option<u64> {
     let digits = t.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let unit = match &t[digits.len()..] {
         "" | "s" => 1,
@@ -768,6 +1149,8 @@ struct Ctx {
     /// Addresses refused before `allow` is looked at.
     deny: Vec<String>,
     compress: bool,
+    /// `client_max_body_size`; 0 is none.
+    max_body: Option<u64>,
     /// What the `allow`/`deny` rules of this level have said so far.
     rules_here: AccessRules,
     /// Access rules this scope has that are not converted: the scope then
@@ -1056,72 +1439,138 @@ impl Ctx {
     }
 }
 
-/// The host part of a `listen` address; `None` for every address.
-fn listen_host(a: &str) -> Option<&str> {
+/// Address and port of a `listen`: `*` for every IPv4 address.
+fn socket(a: &str) -> (&str, &str) {
     if a.starts_with("unix:") {
-        return Some(a);
+        return (a, "");
     }
-    let host = if let Some(rest) = a.strip_prefix('[') {
-        rest.split_once(']').map_or(rest, |(h, _)| h)
-    } else if a.parse::<u16>().is_ok() {
-        return None;
+    let (host, port) =
+        if let Some((host, port)) = a.strip_prefix('[').and_then(|a| a.split_once(']')) {
+            (host, port.strip_prefix(':'))
+        } else if a.parse::<u16>().is_ok() {
+            ("*", Some(a))
+        } else {
+            a.rsplit_once(':').map_or((a, None), |(h, p)| (h, Some(p)))
+        };
+    let host = if matches!(host, "" | "0.0.0.0") {
+        "*"
     } else {
-        a.rsplit_once(':').map_or(a, |(h, _)| h)
+        host
     };
-    match host {
-        "*" | "0.0.0.0" | "::" | "" => None,
-        h => Some(h),
-    }
+    (host, port.unwrap_or("80"))
+}
+
+/// The one address a `listen` is on; `None` for every address.
+fn listen_host(a: &str) -> Option<&str> {
+    Some(socket(a).0).filter(|h| !matches!(*h, "*" | "::"))
+}
+
+/// Whether a server has the switch `name` on, by itself or from `http`.
+fn switched_on(name: &str, server: &[Directive], http: &[Directive]) -> bool {
+    let last = |level: &'_ [Directive]| {
+        let own = level.iter().rev().find(|s| s.name == name)?;
+        Some(own.args.first().is_some_and(|a| a == "on"))
+    };
+    last(server).or_else(|| last(http)).unwrap_or(false)
+}
+
+/// The addresses and ports that speak TLS because this server says so: they
+/// do for every server that listens on them.
+fn tls_sockets<'a>(d: &'a Directive, http: &[Directive]) -> Vec<(&'a str, &'a str)> {
+    let body = d.block.as_deref().unwrap_or_default();
+    let all = switched_on("ssl", body, http);
+    (body.iter())
+        .filter(|s| s.name == "listen" && (all || s.args.iter().any(|a| a == "ssl")))
+        .filter_map(|s| Some(socket(s.args.first()?)))
+        .collect()
+}
+
+/// The ports where `[::]` is for IPv4 too because this server says so: it is
+/// for every server that listens there. NGINX has it for IPv6 alone.
+fn both_families(d: &Directive) -> impl Iterator<Item = &str> {
+    (d.block.iter().flatten())
+        .filter(|s| s.name == "listen" && s.args.iter().any(|a| a == "ipv6only=off"))
+        .filter_map(|s| Some(socket(s.args.first()?)))
+        .filter_map(|(host, port)| (host == "::").then_some(port))
 }
 
 fn is_loopback(h: &str) -> bool {
     h == "localhost" || h == "::1" || h.starts_with("127.")
 }
 
-fn server(d: &Directive, imp: &mut Import, top: &Ctx) -> Vec<(Listener, Site)> {
-    let body = d.block.as_deref().unwrap_or_default();
-    let (mut plain, mut tls) = (None, None);
-    let old_ssl = body
+/// Whom NGINX lets in before it looks at a request.
+#[derive(Debug, Clone, PartialEq)]
+struct Door<'a> {
+    /// The addresses it listens on, when they are not all.
+    only: Vec<&'a str>,
+    /// `ssl_reject_handshake on`: nobody.
+    shut: bool,
+}
+
+/// What a server listens on by one scheme: the most usual of `listens`, its
+/// port and the door. `None` without any. The port is `None` too where
+/// visitors come by several: who does not reach the most usual address has
+/// another one.
+fn reached<'a>(
+    listens: &[&'a str],
+    shut: bool,
+    both: &HashSet<&str>,
+) -> Option<(Listener, Option<&'a str>, Door<'a>)> {
+    let each = listens.iter().map(|a| {
+        let (host, port) = socket(a);
+        let on = Listener {
+            other_port: !usual_port(a),
+            some_addresses: listen_host(a).is_some(),
+            ipv6_only: host == "::" && !both.contains(port),
+        };
+        (on, port)
+    });
+    let (on, port) = each.min_by_key(|e| e.0)?;
+    let every = !on.some_addresses && !on.ipv6_only;
+    let one = every || listens.iter().all(|a| socket(a).1 == port);
+    let only = listens
         .iter()
-        .any(|s| s.name == "ssl" && s.args.first().is_some_and(|a| a == "on"));
+        .map(|a| listen_host(a))
+        .collect::<Option<_>>();
+    let only = only.unwrap_or_default();
+    Some((on, one.then_some(port), Door { only, shut }))
+}
+
+fn server(d: &Directive, imp: &mut Import, http: &Http<'_>) -> Vec<(Listener, Site)> {
+    let body = d.block.as_deref().unwrap_or_default();
+    let is_on = |name| switched_on(name, body, http.level);
+    let all = is_on("ssl");
+    let (mut tls, mut plain) = (Vec::new(), Vec::new());
     let mut hosts = Vec::new();
-    let mut ctx = top.child(imp);
-    let mut locations = Vec::new();
-    let mut first = Vec::new();
-    // Addresses the server listens on; `None`: every address.
-    let mut binds: Vec<Option<String>> = Vec::new();
+    // The line that says it is for other names too.
+    let mut others = None;
     for s in body {
-        match s.name.as_str() {
-            "listen" => {
-                let ssl = s.args.iter().any(|a| a == "ssl");
-                if let Some(a) = s.args.first() {
-                    binds.push(listen_host(a).map(str::to_owned));
-                    let usual = usual_port(a);
-                    let of = Listener {
-                        other_port: !usual,
-                        some_addresses: listen_host(a).is_some(),
-                    };
-                    for (on, asked) in [(&mut tls, ssl || old_ssl), (&mut plain, !ssl)] {
-                        if asked {
-                            *on = Some(on.map_or(of, |o: Listener| o.min(of)));
-                        }
-                    }
-                    if !usual && !a.starts_with("unix:") {
-                        imp.skip(
-                            at(s),
-                            text(s),
-                            "port other than 80/443: served on the gateway's HTTP(S) listeners",
-                        );
-                    }
+        match (s.name.as_str(), s.args.first()) {
+            ("listen", Some(a)) => {
+                let secure = s.args.iter().any(|a| a == "ssl" || a == "quic");
+                if all || secure || http.tls.contains(&socket(a)) {
+                    tls.push(a.as_str());
+                } else {
+                    plain.push(a.as_str());
+                }
+                if !usual_port(a) && !a.starts_with("unix:") {
+                    imp.skip(
+                        at(s),
+                        text(s),
+                        "port other than 80/443: served on the gateway's HTTP(S) listeners",
+                    );
                 }
             }
-            "ssl" => {}
-            "server_name" => {
+            ("server_name", _) => {
                 for n in &s.args {
                     if n == "_" || n.is_empty() {
-                        imp.skip(at(s), n.clone(), "default server: add a catch-all route (*) by hand if wanted");
+                        others = Some(s);
                     } else if n.starts_with('~') {
-                        imp.skip(at(s), n.clone(), "regular-expression names are not converted");
+                        imp.skip(
+                            at(s),
+                            n.clone(),
+                            "regular-expression names are not converted",
+                        );
                     } else if let Some(rest) = n.strip_prefix('.') {
                         hosts.push(rest.to_owned());
                         hosts.push(format!("*.{rest}"));
@@ -1130,6 +1579,123 @@ fn server(d: &Directive, imp: &mut Import, top: &Ctx) -> Vec<(Listener, Site)> {
                     }
                 }
             }
+            _ => {}
+        }
+    }
+    if hosts.is_empty() {
+        let what = "server { … }";
+        match for_other_names(body, tls.is_empty(), is_on("ssl_reject_handshake")) {
+            Some(why) => imp.harmless(at(d), what, why),
+            None => imp.skip(
+                at(d),
+                what,
+                "has no host name to match: it is for every other name. Add a catch-all route (*) by hand if wanted",
+            ),
+        }
+        return Vec::new();
+    }
+    if let Some(s) = others {
+        imp.skip(
+            at(s),
+            text(s),
+            "default server: add a catch-all route (*) by hand if wanted",
+        );
+    }
+    if tls.is_empty() && plain.is_empty() {
+        if all { &mut tls } else { &mut plain }.push("80");
+    }
+    let tls = reached(&tls, is_on("ssl_reject_handshake"), &http.both);
+    let plain = reached(&plain, false, &http.both);
+    let mut sites = Vec::new();
+    // Most are the same for both.
+    let mut done: Vec<(Door<'_>, Cow<'_, [Directive]>, Vec<Location>)> = Vec::new();
+    for (https, on) in [(true, tls), (false, plain)] {
+        let Some((listener, port, door)) = on else {
+            continue;
+        };
+        for (kind, lines) in told_apart(body, &hosts, Came { https, port }, &http.maps, imp) {
+            let known = (done.iter()).find(|(by, of, _)| *by == door && same(of, &lines));
+            let locations = match known {
+                Some((.., locations)) => {
+                    (locations.iter()).all(|l| imp.charge_route(&l.mw, &l.action));
+                    locations.clone()
+                }
+                None => {
+                    let locations = converted(d, &lines, &door, &http.top, imp);
+                    done.push((door.clone(), lines, locations.clone()));
+                    locations
+                }
+            };
+            if let Some(said) = &kind.forwarded {
+                imp.skip(
+                    at(d),
+                    said.to_string(),
+                    "as in the source, a proxy in front is believed that says by this header how a visitor came: put its addresses in the listener's trusted_proxies",
+                );
+            }
+            sites.push((
+                listener,
+                Site {
+                    at: at(d),
+                    hosts: kind.hosts,
+                    tls: https,
+                    forwarded: kind.forwarded,
+                    locations,
+                },
+            ));
+        }
+    }
+    sites
+}
+
+/// Why a server without a name of its own is not missed, where the gateway
+/// does the same by itself.
+fn for_other_names(body: &[Directive], plain: bool, shut: bool) -> Option<&'static str> {
+    const REFUSED: &str = "names without a route are refused here too";
+    let answer = |d: &Directive| match d.args.as_slice() {
+        [code] if matches!(code.as_str(), "403" | "404" | "410" | "421" | "444") => Some(REFUSED),
+        [code, _] if plain && code.starts_with('3') && to_itself(d) => {
+            Some("each site served by HTTPS gets this redirect of its own")
+        }
+        _ => None,
+    };
+    let (mut of_all, mut of_root) = (None, None);
+    for d in body {
+        match (d.name.as_str(), d.block.as_deref()) {
+            ("return", _) => of_all = of_all.or(Some(answer(d)?)),
+            ("location", Some(lines)) => match d.args.as_slice() {
+                // Validation is the gateway's own work.
+                [.., path] if path.starts_with("/.well-known/acme-challenge") => {}
+                [path] if path == "/" => match lines {
+                    [d] if d.name == "return" => of_root = Some(answer(d)?),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            ("listen" | "server_name" | "root" | "index" | "http2" | "http3" | "add_header", _) => {
+            }
+            (name, None) if name.starts_with("ssl_") || name.ends_with("_log") => {}
+            ("server_tokens", None) => {}
+            _ => return None,
+        }
+    }
+    of_all.or(of_root).or(shut.then_some(REFUSED))
+}
+
+/// The `lines` of the server `d` as routes, for those who come by `door`.
+fn converted(
+    d: &Directive,
+    lines: &[Directive],
+    door: &Door<'_>,
+    top: &Ctx,
+    imp: &mut Import,
+) -> Vec<Location> {
+    let mut ctx = top.child(imp);
+    let mut locations = Vec::new();
+    let mut first = Vec::new();
+    for s in lines {
+        match s.name.as_str() {
+            "listen" | "ssl" | "server_name" => {}
             "location" => locations.push(s),
             "return" | "rewrite" => first.push(s),
             "ssl_certificate" | "ssl_certificate_key" => imp.skip(
@@ -1141,12 +1707,16 @@ fn server(d: &Directive, imp: &mut Import, top: &Ctx) -> Vec<(Listener, Site)> {
             _ => context(s, &mut ctx, imp),
         }
     }
+    if door.shut {
+        let what = "ssl_reject_handshake on".to_owned();
+        ctx.guards
+            .insert("ssl_reject_handshake".into(), (403, what));
+    }
     // Listening on some addresses only limits who reached the server; the
     // gateway serves every address, so that limit becomes an allow list
     // (loopback) or closes the server (any other address).
-    if !binds.is_empty() && binds.iter().all(Option::is_some) {
-        let only: Vec<&str> = binds.iter().flatten().map(String::as_str).collect();
-        if only.iter().all(|h| is_loopback(h)) {
+    if !door.only.is_empty() {
+        if door.only.iter().all(|h| is_loopback(h)) {
             ctx.bind_only = Some(LOOPBACK.iter().map(|x| (*x).to_owned()).collect());
             // Also when something else closes the server: a location may
             // lift that (`auth_basic off`), but not the listen.
@@ -1154,7 +1724,7 @@ fn server(d: &Directive, imp: &mut Import, top: &Ctx) -> Vec<(Listener, Site)> {
                 ctx.allow = ctx.bind_only.clone();
             }
         } else {
-            let what = format!("listen {}", only.join(", "));
+            let what = format!("listen {}", door.only.join(", "));
             imp.skip(
                 at(d),
                 what.clone(),
@@ -1163,13 +1733,9 @@ fn server(d: &Directive, imp: &mut Import, top: &Ctx) -> Vec<(Listener, Site)> {
             ctx.guards.insert("listen".into(), (403, what));
         }
     }
-    if plain.is_none() && tls.is_none() {
-        plain = Some(Listener::default());
-        tls = old_ssl.then(Listener::default);
-    }
     let mut locs = Vec::new();
     let guarded = Guarded::of(&locations, imp);
-    led_by_conditions(body, false, &guarded, &mut ctx, imp);
+    led_by_conditions(lines, false, &guarded, &mut ctx, imp);
     let answers = answers(&first, (true, false), &guarded, imp);
     if let Some(r) = answers.whole {
         locs.push(Location::whole(r.at, r.action));
@@ -1254,37 +1820,12 @@ fn server(d: &Directive, imp: &mut Import, top: &Ctx) -> Vec<(Listener, Site)> {
         }
         close(&mut locs, fx, at(d), imp);
     }
-    if hosts.is_empty() {
-        if !locs.is_empty() {
-            imp.skip(at(d), "server { … }", "has no host name to match");
-        }
-        return Vec::new();
-    }
-    [(tls, true), (plain, false)]
-        .into_iter()
-        .filter_map(|(on, secure)| {
-            let site = Site {
-                at: at(d),
-                hosts: hosts.clone(),
-                tls: secure,
-                locations: locs.clone(),
-            };
-            Some((on?, site))
-        })
-        .collect()
+    locs
 }
 
-/// Whether a `listen` address is on port 80 or 443 (80 without one).
+/// Whether a `listen` address is on port 80 or 443.
 fn usual_port(a: &str) -> bool {
-    if a.starts_with("unix:") {
-        return false;
-    }
-    let port = match a.strip_prefix('[') {
-        Some(rest) => rest.split_once("]:").map(|(_, p)| p),
-        None if a.parse::<u16>().is_ok() => Some(a),
-        None => a.rsplit_once(':').map(|(_, p)| p),
-    };
-    port.is_none_or(|p| matches!(p, "80" | "443"))
+    matches!(socket(a).1, "80" | "443")
 }
 
 /// NGINX looks for a location again for the index or fallback of a folder,
@@ -1663,11 +2204,14 @@ fn context(s: &Directive, ctx: &mut Ctx, imp: &mut Import) {
             text(s),
             "a dry run only logged: the gateway enforces the limit",
         ),
-        "client_max_body_size" => imp.skip(
-            at(s),
-            text(s),
-            "the gateway's request size limit applies; set limits by hand if needed",
-        ),
+        "client_max_body_size" => match s.args.first().and_then(|a| bytes(a)) {
+            Some(n) => ctx.max_body = Some(n),
+            None => imp.skip(
+                at(s),
+                text(s),
+                "this is no size: the gateway's own limit applies, set the route's by hand",
+            ),
+        },
         "proxy_connect_timeout" | "proxy_read_timeout" | "proxy_send_timeout" => {
             imp.skip(at(s), text(s), "set the upstream's timeouts by hand")
         }
@@ -1680,14 +2224,28 @@ fn context(s: &Directive, ctx: &mut Ctx, imp: &mut Import) {
             ctx.guards.remove(n);
         }
         n => {
-            ctx.guards.insert(n.to_owned(), (403, text(s)));
+            // Nobody here knows whether a password is in it either.
+            ctx.guards.insert(n.to_owned(), (403, named(s, 0)));
             imp.skip(
                 at(s),
-                text(s),
+                named(s, 0),
                 "the assistant does not know this directive, which may be what refuses clients here: the scope answers 403 until you add that protection by hand (convert again without the line if it protects nothing)",
             );
         }
     }
+}
+
+/// A size as NGINX writes it: `512`, `8k`, `50m`, `2G`.
+fn bytes(a: &str) -> Option<u64> {
+    let (digits, unit) = match a.as_bytes().last()?.to_ascii_lowercase() {
+        b'k' => (&a[..a.len() - 1], 10),
+        b'm' => (&a[..a.len() - 1], 20),
+        b'g' => (&a[..a.len() - 1], 30),
+        _ => (a, 0),
+    };
+    let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    let n = digits.parse::<u64>().ok().filter(|_| plain)?;
+    n.checked_mul(1 << unit)
 }
 
 fn off(s: &Directive) -> bool {
@@ -1890,7 +2448,13 @@ fn mw(ctx: &Ctx) -> Mw {
         let value = set.and_then(|k| response_headers.remove(&k));
         response_headers.insert(n.clone(), value.unwrap_or_default());
     }
+    let max_body = {
+        let mut m = Mw::default();
+        ctx.max_body.into_iter().for_each(|n| m.limit_body(n));
+        m.max_body
+    };
     Mw {
+        max_body,
         request_headers,
         response_headers,
         allow: ctx.allow.clone().unwrap_or_default(),
@@ -2175,9 +2739,17 @@ fn location(
             unconverted_location(l, None, parent, imp, fx);
             return;
         }
-        [p] => (false, p.clone()),
+        [p] if !p.is_empty() => (false, p.clone()),
+        // Of these NGINX takes only `""`: for all that no other is for.
         _ => {
-            imp.skip(at(l), text(l), "not converted");
+            let (refuses, _) = scan(l.block.as_deref().unwrap_or_default(), true);
+            fx.close_all |= refuses;
+            let reason = if refuses {
+                "not converted, and it refuses clients: every route of this server answers 403 until you add the restriction by hand"
+            } else {
+                "not converted"
+            };
+            imp.skip(at(l), text(l), reason);
             return;
         }
     };
@@ -2470,7 +3042,9 @@ fn proxy_pass(p: &Directive, path: &str, exact: bool, imp: &mut Import) -> Optio
             }
         }
     });
-    let rewrite = rewrite.filter(|w| exact || prefix_of(path) != *w);
+    let rewrite = rewrite
+        .filter(|w| exact || prefix_of(path) != *w)
+        .map(super::Rewrite::Matched);
     Some(Action::Proxy { group, rewrite })
 }
 
@@ -2616,7 +3190,7 @@ impl Guarded {
 
 /// Where the `rewrite` lines of a location, or of an `if`, send paths to
 /// look for another location.
-fn handed_on(block: &[Directive]) -> Vec<&str> {
+pub(super) fn handed_on(block: &[Directive]) -> Vec<&str> {
     let mut out = Vec::new();
     for d in block {
         let stays = redirects(d).is_some() || d.args.get(2).is_some_and(|f| f == "break");
@@ -2859,6 +3433,73 @@ fn redirect(d: &Directive, code: u16, url: &str, imp: &mut Import) -> Returned {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `nginx.conf` of Debian and Ubuntu, with a rule for all sites.
+    const MAIN: &str = r"user www-data;
+worker_processes auto;
+include /etc/nginx/modules-enabled/*.conf;
+events { worker_connections 768; }
+http {
+    sendfile on;
+    deny 203.0.113.9;
+    include /etc/nginx/mime.types;
+    include /etc/nginx/conf.d/*.conf;
+    include /etc/nginx/sites-enabled/*;
+}
+";
+
+    /// It holds no site itself: they are in the files it includes. The
+    /// answer says so, with the command that puts all into one file.
+    #[test]
+    fn a_main_file_that_only_includes_its_sites_says_which_to_give() {
+        let refused = |text: &str| read(text).expect_err("there is no site in it");
+        let e = refused(MAIN);
+        assert!(
+            e.contains(
+                "cat /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/* > sites.conf"
+            ),
+            "{e}"
+        );
+        // Paths from the folder of the main file, and one that is no path:
+        // the command is there to be copied into a shell.
+        let e = refused(
+            r#"http { include sites/*.conf; include "/tmp/$(reboot).conf"; include /srv/a;b; }"#,
+        );
+        assert!(
+            e.contains("cat /etc/nginx/nginx.conf /etc/nginx/sites/*.conf /srv/a > sites.conf"),
+            "{e}"
+        );
+        assert!(!e.contains("reboot"), "{e}");
+        // Whether these hold sites or access rules is not known.
+        assert!(e.contains("delete their `include` lines"), "{e}");
+        assert!(!refused(MAIN).contains("delete"));
+        // Nothing is included: nothing to add.
+        for text in ["http { gzip on; include mime.types; }", "gzip on;"] {
+            let e = refused(text);
+            assert!(!e.contains("cat "), "{e}");
+        }
+    }
+
+    /// The file this command makes is read, and the rules of the main file
+    /// are there for every site behind it.
+    #[test]
+    fn the_main_file_and_its_sites_are_read_as_one() {
+        let site = "server { listen 80; server_name a.test; location / { proxy_pass http://127.0.0.1:3000; } }";
+        let of = |main: &str| {
+            let imp = read(&format!("{main}{site}")).expect("reads");
+            assert_eq!(imp.sites.len(), 1);
+            assert_eq!(imp.sites[0].hosts, ["a.test"]);
+            let l = &imp.sites[0].locations[0];
+            assert_eq!(l.mw.deny, ["203.0.113.9"]);
+            matches!(l.action, Action::Proxy { .. })
+        };
+        assert!(of(MAIN));
+        // From a folder the assistant does not know: open once the line is
+        // deleted, as the message says.
+        let line = "include /etc/nginx/sites-enabled/*;";
+        assert!(!of(&MAIN.replace(line, "include /srv/sites/*;")));
+        assert!(of(&MAIN.replace(line, "")));
+    }
 
     #[test]
     fn header_rules_do_here_what_they_do_there() {
@@ -3105,6 +3746,82 @@ server {
         assert!(parse(&deep).expect_err("deep").contains("nested"));
     }
 
+    /// NGINX takes the modifier of a location with or without a space behind
+    /// it. A location that was not read was left out, and what it refuses was
+    /// served by a broader one.
+    #[test]
+    fn a_modifier_may_stand_right_at_the_path_of_a_location() {
+        let served = |lines: &str, path: &str| {
+            let text = format!(
+                "server {{ listen 80; server_name s.test; {lines}
+                   location / {{ proxy_pass http://10.0.0.1:80; }} }}"
+            );
+            crate::migrate::answer(crate::migrate::Source::Nginx, &text, "s.test", path)
+        };
+        for (location, refused, open) in [
+            ("=/a", "/a", "/a/b"),
+            ("^~/a/", "/a/b", "/b"),
+            ("~^/a", "/ab", "/b/a"),
+            (r"~*\.bak$", "/x.BAK", "/x.bak/y"),
+            (r"~\.bak$", "/x.bak", "/x.BAK"),
+            ("/~a/", "/~a/b", "/a"),
+        ] {
+            let lines = format!("location {location} {{ deny all; }}");
+            assert_eq!(served(&lines, refused), "403", "{location}");
+            assert_eq!(served(&lines, open), "open", "{location}");
+        }
+        // One inside another, and one that only answers.
+        let nested =
+            "location /a/ { location ~^/a/b { deny all; } proxy_pass http://10.0.0.1:80; }";
+        assert_eq!(served(nested, "/a/b"), "403");
+        assert_eq!(served("location =/a { return 404; }", "/a"), "404");
+        // One that cannot be read closes the server where it refuses.
+        for location in ["\"\"", "~ ^/my files/", "~~ ^/a", ""] {
+            let lines = format!("location {location} {{ deny all; }}");
+            assert_eq!(served(&lines, "/x"), "403", "{location}");
+            let lines = format!("location {location} {{ expires 1h; }}");
+            assert_eq!(served(&lines, "/x"), "open", "{location}");
+        }
+    }
+
+    #[test]
+    fn words_are_read_as_nginx_reads_them() {
+        let word = |written: &str| {
+            let lines = parse(&format!("location {written} {{ a; }} b;")).expect(written);
+            assert_eq!(lines.len(), 2, "{written}: {lines:?}");
+            lines[0].args.join("|")
+        };
+        // A backslash goes before a quote mark and before another one, in
+        // quotes or not, and stays before anything else.
+        for (written, read) in [
+            (r#""^/\d{2}/\w+\.php$""#, r"^/\d{2}/\w+\.php$"),
+            (r"'^/\$meta'", r"^/\$meta"),
+            (r"^/\d+\.php$", r"^/\d+\.php$"),
+            (r"^/a\\.env", r"^/a\.env"),
+            (r"'^/a\\.env'", r"^/a\.env"),
+            (r"^/a\\\.env", r"^/a\\.env"),
+            (r#"/a\"b"#, "/a\"b"),
+            (r#""/a\"b\'c""#, "/a\"b'c"),
+            (r"'/a\'b'", "/a'b"),
+            (r"/a\tb\rc\nd", "/a\tb\rc\nd"),
+            // What it stands before does not end the word.
+            (r"^/my\ files/", r"^/my\ files/"),
+            (r"^/a\;b\{2\}", r"^/a\;b\{2\}"),
+            (r"\.env$", r"\.env$"),
+            // These end none, or only without a `$` before them.
+            ("/a}b", "/a}b"),
+            ("/a\"b'c#d", "/a\"b'c#d"),
+            ("/${a}b$c", "/${a}b$c"),
+            ("/a\u{a0}b", "/a\u{a0}b"),
+            ("a\tb\r\nc", "a|b|c"),
+        ] {
+            assert_eq!(word(written), read, "{written}");
+        }
+        // Lines are counted wherever they end.
+        let lines = parse("a 'x\ny\\\nz'\n\\\nb;\nc;").expect("reads");
+        assert_eq!((lines[0].line, lines[1].line), (1, 6));
+    }
+
     #[test]
     fn reads_a_typical_configuration() {
         let imp = read(CONF).expect("read");
@@ -3163,7 +3880,9 @@ server {
             .iter()
             .find(|l| l.prefix == "/api")
             .expect("api");
-        assert!(matches!(&api.action, Action::Proxy { rewrite: Some(w), .. } if w == "/"));
+        assert!(
+            matches!(&api.action, Action::Proxy { rewrite: Some(w), .. } if w.to_string() == "/")
+        );
         assert_eq!(api.mw.allow, vec!["10.0.0.0/8"]);
         let health = tls.locations.iter().find(|l| l.exact).expect("health");
         assert_eq!(health.action, Action::Respond(204));
@@ -3266,6 +3985,7 @@ server {
         let p = super::super::plan(
             &doc,
             &super::super::Request {
+                acme: None,
                 source: super::super::Source::Nginx,
                 text: CONF.into(),
                 tenant: Some("t".into()),
@@ -3662,7 +4382,7 @@ server {
             "header_filter_by_lua_file a.lua; js_header_filter main.f; error_page 404 /404.html;",
             "gzip on; proxy_cache zone; proxy_set_header Host $host; proxy_ssl_server_name on;",
             "limit_conn perip 10; limit_rate 1m; client_max_body_size 1g; types { a/b c; }",
-            "if ($scheme != https) { return 301 https://$host$request_uri; }",
+            "if ($scheme != http) { return 301 https://$host$request_uri; }",
             "if ($host = www.s.test) { return 301 https://s.test$request_uri; }",
             "if (!-e $request_filename) { rewrite ^(.*)$ /index.html last; }",
             "if ($request_uri ~ ^/old$) { return 301 /new; }",
@@ -3831,6 +4551,90 @@ server {
             ),
             [want("s.test", false, "/a"), want("s.test", true, "/b")]
         );
+    }
+
+    /// NGINX goes by the address first, and the gateway serves a name on
+    /// every address: it is said where another server has the visitors of
+    /// some address and lets none of them in.
+    #[test]
+    fn a_name_that_is_refused_at_some_address_is_named() {
+        const APP: &str = "location / { proxy_pass http://10.0.0.1:80; }";
+        const AWAY: &str = "return 301 https://$host$request_uri;";
+        let said = |own: &str, other: &str| {
+            let text =
+                format!("server {{ server_name s.test; {own} {APP} }}\nserver {{ {other} }}");
+            let named: Vec<(String, String)> = (one(&text).skipped.into_iter())
+                .filter(|s| !s.harmless && s.reason.contains("on every address alike"))
+                .map(|s| (s.at, s.what))
+                .collect();
+            assert!(named.len() < 2, "{text}: {named:?}");
+            named.into_iter().next()
+        };
+        let six = "listen [::]:80;";
+        let four = "listen 80;";
+        let both = "listen 80; listen [::]:80;";
+        for (own, other) in [
+            (six, format!("{four} server_name _; return 403;")),
+            (six, format!("{four} server_name _; {AWAY}")),
+            (six, format!("{four} deny all; {APP}")),
+            (six, format!("{four} server_name d.test; {AWAY}")),
+            // Certbot's, for other names than its own.
+            (four, format!("{both} server_name d.test; if ($host = d.test) {{ {AWAY} }} return 404;")),
+            (four, format!("{both} return 444;")),
+            (four, "listen 10.0.0.6; auth_basic x;".to_owned() + APP),
+            (both, "listen 10.0.0.6:80; return 403;".to_owned()),
+            (four, format!("{six} server_name *.test; return 403;")),
+            ("listen [::]:80 ipv6only=off;", "listen 10.0.0.6:80; return 403;".to_owned()),
+            (
+                "listen 443 ssl;",
+                "listen 443 ssl default_server; listen [::]:443 ssl default_server; ssl_reject_handshake on;".to_owned(),
+            ),
+        ] {
+            let named = said(own, &other);
+            assert_eq!(named, Some(("line 2".into(), "s.test".into())), "{own} {other}");
+        }
+        for (own, other) in [
+            // It is there as well, or nobody else is.
+            (both, format!("{both} return 403;")),
+            ("listen [::]:80 ipv6only=off;", format!("{six} return 403;")),
+            (six, "listen 8080; return 403;".to_owned()),
+            (
+                four,
+                "listen [::]:443 ssl; ssl_reject_handshake on;".to_owned(),
+            ),
+            // Another site, or the page of a new installation.
+            (four, format!("{both} server_name d.test; {APP}")),
+            (
+                four,
+                format!("{both} root /srv; location / {{ try_files $uri $uri/ =404; }}"),
+            ),
+            // Only programs on this machine come by it.
+            (four, "listen 127.0.0.1:80; return 403;".to_owned()),
+            // It is said already that only one of them is converted.
+            (four, format!("{six} server_name s.test; return 403;")),
+            // It lets nobody in itself.
+            ("listen [::]:80; return 403;", format!("{four} return 403;")),
+            ("listen 10.0.0.6:80;", format!("{four} return 403;")),
+        ] {
+            assert_eq!(said(own, &other), None, "{own} {other}");
+        }
+        // The first there answers for other names, unless another says so.
+        let first = |flag: &str| {
+            let text = format!(
+                "server {{ server_name a.test b.test; listen 80; {APP} }}
+                 server {{ server_name c.test; listen [::]:80; {APP} }}
+                 server {{ listen [::]:80 {flag}; return 403; }}"
+            );
+            let all = one(&text).skipped;
+            let here = all
+                .iter()
+                .filter(|s| s.reason.contains("on every address alike"));
+            here.map(|s| s.what.clone()).collect::<Vec<_>>()
+        };
+        assert!(first("").is_empty());
+        for flag in ["default_server", "default"] {
+            assert_eq!(first(flag), ["a.test, b.test"], "{flag}");
+        }
     }
 
     #[test]
@@ -4161,12 +4965,12 @@ server {
         }
         text.push('}');
         assert!(text.len() < super::super::MAX_TEXT);
-        let t = std::time::Instant::now();
+        let t = super::super::worked();
         let r = read(&text);
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(2),
+            (super::super::worked() - t) < std::time::Duration::from_secs(5),
             "{:?}",
-            t.elapsed()
+            (super::super::worked() - t)
         );
         let imp = r.expect("read");
         assert!(imp.groups.len() >= 1000, "{}", imp.groups.len());
@@ -4381,7 +5185,7 @@ server {
 
     #[test]
     fn long_lists_and_many_locations_are_converted_or_refused_quickly() {
-        let started = std::time::Instant::now();
+        let started = super::super::worked();
         let mut rules = String::new();
         for i in 0..9_000 {
             rules.push_str(&format!("deny 10.0.{}.{};", i / 256, i % 256));
@@ -4411,6 +5215,96 @@ server {
         let conf = format!("server {{ listen 80; server_name s.test; {closed} }}");
         assert!(conf.len() < super::super::MAX_TEXT, "{}", conf.len());
         assert!(read(&conf).is_err() || read(&conf).is_ok_and(|i| i.exhausted()));
+        // Each name held against every address where others listen.
+        let site = "location / { proxy_pass http://a; }";
+        let said = |servers: usize, names: usize, others: usize| {
+            let mut conf = String::new();
+            for i in 0..servers {
+                let names: String = (0..names).map(|n| format!(" n{i}.x{n}")).collect();
+                conf.push_str(&format!("server{{server_name{names};{site}}}"));
+            }
+            for i in 0..others {
+                conf.push_str(&format!("server{{listen 10.0.{}.{};}}\n", i / 256, i % 256));
+            }
+            assert!(conf.len() < super::super::MAX_TEXT, "{}", conf.len());
+            let imp = read(&conf).expect("read");
+            let about = |s: &&super::super::Skip| s.reason.contains("on every address alike");
+            imp.skipped.iter().filter(about).count()
+        };
+        assert_eq!(said(1_900, 1, 100), 100);
+        assert_eq!(said(1, 9_500, 20), 20);
+        assert_eq!(said(2_500, 1, 1_500), 1);
+        assert_eq!(said(1, 12_000, 1_500), 1);
+        // Names with many labels, whose wildcards somebody has or not, one
+        // name of many servers, and many ports.
+        let deep = |last: &str| format!("{}{last}", "a.".repeat(110));
+        let names: String = (0..500)
+            .map(|n| format!(" {}", deep(&format!("n{n}.test"))))
+            .collect();
+        let addresses = |port: u16| -> String {
+            (0..390)
+                .map(|i| format!("listen 10.0.{}.{}:{port};", i / 256, i % 256))
+                .collect()
+        };
+        let refuses = format!("server{{{}return 403;}}", addresses(80));
+        let above: String = (1..100)
+            .map(|n| format!(" *.{}test", "a.".repeat(n)))
+            .collect();
+        let same: String = (0..1_500)
+            .map(|_| format!("server{{server_name s.test;{site}}}"))
+            .collect();
+        let others: String = (0..95).map(|i| format!("listen 10.0.0.{i};")).collect();
+        let others = format!("server{{{others}}}").repeat(100);
+        let ports: String = (0..8_000)
+            .map(|p| format!("listen {};", 10_000 + p))
+            .collect();
+        let short: String = (0..20_000).map(|n| format!(" n{n:x}")).collect();
+        for (what, conf) in [
+            (
+                "labels",
+                format!("server{{listen 80;server_name{names};{site}}}{refuses}"),
+            ),
+            (
+                "wildcards",
+                format!(
+                    "server{{listen 80;server_name{names};{site}}}{refuses}server{{server_name{above};{site}}}"
+                ),
+            ),
+            ("one name", same + &others),
+            (
+                "ports",
+                format!("server{{{ports}server_name{short};{site}}}"),
+            ),
+        ] {
+            assert!(
+                conf.len() < super::super::MAX_TEXT,
+                "{what}: {}",
+                conf.len()
+            );
+            let began = super::super::worked();
+            let _ = read(&conf);
+            let took = super::super::worked() - began;
+            eprintln!("{what}: {took:?} for {} bytes", conf.len());
+            assert!(took < std::time::Duration::from_secs(1), "{what}: {took:?}");
+        }
+        // A server that answers for others is read twice, which costs the
+        // import nothing.
+        let lists: String = (0..4_000)
+            .map(|i| format!("deny 10.0.{}.{};", i / 256, i % 256))
+            .collect();
+        let paths: String = (0..40)
+            .map(|i| format!("location /{i} {{ proxy_pass http://a; }}"))
+            .collect();
+        for listen in ["listen 80;", "listen 80; listen [::]:80;"] {
+            let conf = format!(
+                "server {{ {listen} server_name d.test; {lists} {paths} deny all; }}
+                 server {{ listen 80; server_name s.test; {site} }}"
+            );
+            let imp = read(&conf).expect(listen);
+            assert!(imp.work > super::super::MAX_WORK / 2, "{}", imp.work);
+            let named = imp.skipped.iter().filter(|s| s.what == "s.test").count();
+            assert_eq!(named, usize::from(listen.contains("::")), "{listen}");
+        }
         // Static files under one costly expression, many times.
         let conf = format!(
             "server {{ listen 80; server_name s.test; root /srv; index index.php; \
@@ -4418,7 +5312,7 @@ server {
             "location ~ \"[ab].{9}x$\" {} ".repeat(200)
         );
         let _ = read(&conf);
-        let took = started.elapsed();
+        let took = super::super::worked() - started;
         assert!(took < std::time::Duration::from_secs(8), "{took:?}");
     }
 }

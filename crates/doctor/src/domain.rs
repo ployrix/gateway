@@ -217,6 +217,8 @@ struct Chain {
     hops: Vec<(Url, u16)>,
     last: Option<(Url, Response)>,
     problem: Option<(Severity, String)>,
+    /// An address that leads to itself.
+    to_itself: Option<Url>,
 }
 
 async fn follow<R: Resolve>(
@@ -231,10 +233,12 @@ async fn follow<R: Resolve>(
         hops: Vec::new(),
         last: None,
         problem: None,
+        to_itself: None,
     };
     loop {
         if !seen.insert(url.clone()) {
             c.problem = Some((Severity::Critical, format!("redirect loop back to {url}")));
+            c.to_itself = (c.hops.last().is_some_and(|(from, _)| *from == url)).then_some(url);
             return c;
         }
         let r = match client.get(dns, &url, false, read_body).await {
@@ -313,7 +317,15 @@ async fn redirects<R: Resolve>(
                 .map(|(u, r)| format!("{u} -> {}", r.status)),
         )
         .collect();
+    let ends_https = chain.to_itself.as_ref().is_some_and(|u| u.https);
     match &chain.problem {
+        // Who sends a visitor to the https:// address that was asked for
+        // got the request by plain HTTP.
+        Some((sev, why)) if ends_https => out.push(Finding::new("HTTP-002", *sev, host, "https:// redirects to itself")
+            .evidence(format!("{why}; {}", summary.join(", ")))
+            .expected("https:// answers with the site")
+            .explain("Browsers stop with \"too many redirects\". Most likely a CDN or load balancer in front of this server ends HTTPS and asks the server by plain HTTP, and what comes by plain HTTP is sent to HTTPS.")
+            .fix("Let the CDN or load balancer ask this server by HTTPS (Cloudflare: SSL/TLS encryption mode \"Full (strict)\"). If it can only speak plain HTTP, serve the site by plain HTTP here, without the redirect.")),
         Some((sev, why)) => out.push(Finding::new("HTTP-002", *sev, host, "the redirect chain from http:// is broken")
             .evidence(format!("{why}; {}", summary.join(", ")))
             .expected("http:// redirects once to https:// on the same name")
@@ -462,7 +474,7 @@ async fn page<R: Resolve>(client: &Client, dns: &Pinned<R>, host: &str, out: &mu
             .evidence("no h3 in Alt-Svc")
             .expected("Alt-Svc: h3=\":443\" when the gateway serves HTTP/3")
             .explain("HTTP/3 avoids head-of-line blocking on lossy mobile networks; browsers only try it after an Alt-Svc advertisement.")
-            .fix("Build the gateway with the http3 feature and set http3 on the HTTPS listener (UDP 443 open).")
+            .fix("Set http3 on the HTTPS listener and open UDP port 443 (a gateway built from source needs the feature http3).")
             .heuristic(),
     });
     let size = r.body.len();

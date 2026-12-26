@@ -78,6 +78,9 @@ The typeface is Geist, with Geist Mono for identifiers. Both are bundled, becaus
 - **Buttons:** `.btn` (secondary), `.btn-primary`, `.btn-tertiary`, `.btn-ghost` and `.btn-destructive`.
   - Fills are flat: no gradients and no glow.
   - States: hover, active, focus-visible (accent ring), disabled, and `aria-busy`.
+  - A button that waits for the answer to its own press is `aria-disabled`, not `disabled`:
+    that would send the keyboard focus back to the top of the page. Its handler ignores a second press.
+    One that is `disabled` all the same gets the focus back when it is on again (`lib/keepfocus.ts`).
 - **Inputs:** `.input`, `.input-sm`, `.input-lg`, `select.input`, `.input-wrap` (leading icon),
   checkbox, radio, `.switch`, `.code` (CodeEditor), `Field`, `.label`, `.field-hint`, `.field-error`.
   - `aria-invalid` turns a field red.

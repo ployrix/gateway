@@ -14,7 +14,7 @@ This starts the gateway, a read-only Docker socket proxy and one application. Re
 ```yaml
 services:
   gateway:
-    image: ployrix-gateway
+    image: ghcr.io/ployrix/gateway:0.1.0-beta.2
     command: ["--docker", "tcp://docker-proxy:2375", "--docker-network", "web",
               "--docker-allow-host", "*.example.com",
               "--email", "you@example.com", "--state-dir", "/var/lib/ployrix-gateway"]
@@ -49,15 +49,15 @@ docker run --rm --network container:<gateway container> -v "$PWD/admin-token:/t:
   curlimages/curl -s -H "Authorization: Bearer $(cat admin-token)" http://127.0.0.1:9901/providers
 ```
 
-## Build the image
+## The image
 
-From the `gateway/` folder of the repository:
+Every release has one for `linux/amd64` and `linux/arm64`: `ghcr.io/ployrix/gateway:<version>`. To build it yourself, from the `gateway/` folder of the repository:
 
 ```bash
 docker build -f Dockerfile.source -t ployrix-gateway .
 ```
 
-The image is `FROM scratch`. It holds the binary and the CA bundle for ACME. It runs as user `65532` and exposes ports 80 and 443. Its default command is:
+The image is `FROM scratch`. It holds the binary and the CA bundle for ACME. It runs as user `65532` and exposes ports 80 and 443. For HTTP/3 publish UDP as well: `-p 443:443/udp`. Its default command is:
 
 ```text
 --config /etc/ployrix-gateway/gateway.json --state-dir /var/lib/ployrix-gateway --admin 127.0.0.1:9901
@@ -66,7 +66,7 @@ The image is `FROM scratch`. It holds the binary and the CA bundle for ACME. It 
 Add features with a build argument (they are added to the defaults):
 
 ```bash
-docker build -f Dockerfile.source --build-arg FEATURES=docker,kubernetes -t ployrix-gateway .
+docker build -f Dockerfile.source --build-arg FEATURES=release,kubernetes -t ployrix-gateway .
 ```
 
 ## Run it
@@ -74,7 +74,7 @@ docker build -f Dockerfile.source --build-arg FEATURES=docker,kubernetes -t ploy
 ```bash
 docker run -d --name gateway -p 80:80 -p 443:443 --cap-add NET_BIND_SERVICE \
   -v /etc/ployrix-gateway:/etc/ployrix-gateway:ro -v gateway-state:/var/lib/ployrix-gateway \
-  ployrix-gateway
+  ghcr.io/ployrix/gateway:<version>
 ```
 
 - Reload: `docker kill -s HUP gateway`.
@@ -89,9 +89,23 @@ docker run -d --name gateway -p 80:80 -p 443:443 --cap-add NET_BIND_SERVICE \
   --proxy example.com=<host:port of your application> --email ops@example.com --acme-staging
 ```
 
-Drop `--acme-staging` once it works, to get a certificate that browsers trust.
+Put your own domain in place of `example.com`, and drop `--acme-staging` once it works, to get a certificate that browsers trust. In a container `127.0.0.1` is the container itself: name the application's container (both on one Docker network), or `host.docker.internal:<port>` for a program on the machine (on Linux with `--add-host host.docker.internal:host-gateway`). The log says at the start which application does not answer.
+
+A folder of files needs no application at all. Mount it and name it:
+
+```bash
+docker run -d --name gateway -p 8080:8080 -v "$PWD/public:/srv/www:ro" \
+  ghcr.io/ployrix/gateway:<version> --proxy :8080=/srv/www
+```
 
 The repository also has `deploy/docker/compose.yaml`. It runs the image read-only with all capabilities dropped except `NET_BIND_SERVICE`. It mounts the `deploy/examples` folder read-only, not a single file (many editors save by replacing the file, and a container that has the old file mounted keeps reading the old content), and picks `minimal.json` with `--config`.
+
+Before you start it, change the address under `targets` in `deploy/examples/minimal.json`. It is `127.0.0.1:8080`, which in a container is the container itself, so the gateway would answer everything with `503`. Write `<service>:<port>` for an application that you add to the Compose file, or `host.docker.internal:<port>` for a program on the machine. That program must listen on more than its own `127.0.0.1`. Then:
+
+```bash
+docker compose -f deploy/docker/compose.yaml up -d
+curl -i http://localhost/
+```
 
 ## Route containers with labels
 

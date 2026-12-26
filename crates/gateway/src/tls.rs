@@ -15,7 +15,7 @@ use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig};
 use rustls::sign::CertifiedKey;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CertError {
@@ -27,6 +27,13 @@ pub enum CertError {
     },
     #[error("certificate '{name}': {message}")]
     Invalid { name: String, message: String },
+}
+
+impl CertError {
+    /// Whether the storage the file is on did not answer.
+    pub(crate) fn is_silence(&self) -> bool {
+        matches!(self, Self::Read { source, .. } if source.kind() == std::io::ErrorKind::TimedOut)
+    }
 }
 
 /// A loaded store, each certificate's key, and the stamps of its files.
@@ -97,7 +104,14 @@ impl CertStore {
     /// certificates the gateway manages itself and will issue again.
     pub fn add_missing(&mut self, certs: &[Certificate], provider: &CryptoProvider) -> Vec<String> {
         let mut problems = Vec::new();
+        let mut silent = false;
         for c in certs {
+            // (They are in one folder: the others would be waited for in
+            // vain, too.)
+            if silent {
+                problems.push(format!("certificate '{}': not read either", c.name));
+                continue;
+            }
             match load_one(c, provider) {
                 Ok(ck) => {
                     let key = Arc::new(ck);
@@ -109,7 +123,10 @@ impl CertStore {
                         slot.or_insert_with(|| key.clone());
                     }
                 }
-                Err(e) => problems.push(e.to_string()),
+                Err(e) => {
+                    silent = e.is_silence();
+                    problems.push(e.to_string());
+                }
             }
         }
         problems
@@ -173,6 +190,11 @@ pub(crate) fn load_stamped(
         })
     };
     let cert = read(&c.cert_path, false);
+    // (Where the first does not answer, the second is not waited for, too.)
+    let cert = match cert {
+        Err(e) if e.is_silence() => return (Err(e), (None, None)),
+        cert => cert,
+    };
     let key = read(&c.key_path, true);
     let stamps = (
         cert.as_ref().ok().map(|r| r.1),
@@ -241,8 +263,17 @@ pub async fn read_credential_file_async(
 }
 
 /// The bytes of a regular file of at most `max` bytes, and the metadata
-/// of the file as opened (so what was checked is what was read).
+/// of the file as opened (so what was checked is what was read). Storage
+/// that does not answer is not waited for longer than
+/// [`crate::waiting::PATIENCE`].
 fn read_regular(
+    path: &std::path::Path,
+    max: u64,
+) -> std::io::Result<(zeroize::Zeroizing<Vec<u8>>, std::fs::Metadata)> {
+    crate::waiting::within(path, move |path| read_regular_here(path, max))?
+}
+
+fn read_regular_here(
     path: &std::path::Path,
     max: u64,
 ) -> std::io::Result<(zeroize::Zeroizing<Vec<u8>>, std::fs::Metadata)> {
@@ -497,6 +528,10 @@ impl ResolvesServerCert for SniResolver {
             Some(s) => Some(Cow::Owned(s.to_ascii_lowercase())),
             None => None,
         };
+        #[cfg(feature = "acme")]
+        if crate::tls_alpn::validates(&hello) {
+            return self.0.load().challenges.tls(sni.as_deref()?);
+        }
         self.0.load().certs.for_sni(sni.as_deref()).cloned()
     }
 }
@@ -520,7 +555,8 @@ pub fn provider() -> Arc<CryptoProvider> {
 }
 
 /// TLS 1.2 and 1.3 with rustls' safe defaults (no CBC, no RSA key exchange,
-/// no compression, no renegotiation) and ALPN `h2`, `http/1.1`.
+/// no compression, no renegotiation) and ALPN `h2`, `http/1.1`, and a CA's
+/// `acme-tls/1`.
 pub fn server_config(
     store: Arc<ArcSwap<Snapshot>>,
     provider: Arc<CryptoProvider>,
@@ -542,7 +578,40 @@ pub(crate) fn server_config_asking(
     }
     .with_cert_resolver(Arc::new(SniResolver(store)));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    #[cfg(feature = "acme")]
+    cfg.alpn_protocols.push(crate::tls_alpn::PROTOCOL.to_vec());
     Ok(cfg)
+}
+
+/// The TLS settings of TCP routes, by the protocols (ALPN) they agree on.
+/// They outlive a document, so clients resume their sessions after it.
+#[derive(Debug, Default)]
+pub struct RelayedTls(Mutex<HashMap<Vec<Vec<u8>>, Arc<ServerConfig>>>);
+
+impl RelayedTls {
+    /// More than a document has in use: what is left of earlier ones is
+    /// dropped.
+    const MOST: usize = 1024;
+
+    pub(crate) fn config(
+        &self,
+        alpn: &[Vec<u8>],
+        store: &Arc<ArcSwap<Snapshot>>,
+        provider: &Arc<CryptoProvider>,
+    ) -> Result<Arc<ServerConfig>, rustls::Error> {
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = known.get(alpn) {
+            return Ok(c.clone());
+        }
+        let mut made = server_config(store.clone(), provider.clone())?;
+        made.alpn_protocols = alpn.to_vec();
+        let made = Arc::new(made);
+        if known.len() >= Self::MOST {
+            known.clear();
+        }
+        known.insert(alpn.to_vec(), made.clone());
+        Ok(made)
+    }
 }
 
 #[cfg(all(test, unix))]

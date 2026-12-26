@@ -437,6 +437,23 @@ fn a_slow_target_gets_little_until_it_is_well_again() {
     assert!((0.30..0.36).contains(&after.share(1)), "{:?}", after.got);
 }
 
+/// The first page after a start takes long, whatever the target is like: it
+/// keeps its turns.
+#[test]
+fn a_slow_first_answer_says_little() {
+    for first in [60, 300, 2_000] {
+        for (n, rate) in [(2, 20), (2, 900), (3, 300)] {
+            let mut sim = Sim::new(n, Balancing::RoundRobin);
+            for (i, e) in sim.b.endpoints().iter().enumerate() {
+                let ms = if i == 1 { first } else { 20 };
+                e.health.answered_in(Some(ms), sim.now);
+            }
+            let part = sim.run(rate, 2, &vec![FINE; n]).share(1) * n as f64;
+            assert!(part > 0.9, "{first} ms, {n} at {rate}/s: {part}");
+        }
+    }
+}
+
 #[test]
 fn a_target_that_fails_quickly_does_not_draw_the_traffic() {
     for quick in [Does::Answers(500, 1), Does::Answers(503, 0)] {
@@ -514,7 +531,7 @@ fn the_own_breaker_never_takes_the_last_target() {
                 .pick_at(CLIENT.into(), &Tried::default(), 1_001)
                 .is_none()
         );
-        assert!(!written.any_available());
+        assert!(!written.any_available(&Tried::default()));
     }
 }
 
@@ -576,14 +593,241 @@ fn a_client_that_gives_up_says_something_about_the_target() {
     let near = |a: Option<f32>, b: f32| (a.expect("known") / b - 1.0).abs() < 0.01;
     h.no_answer_for(20, 5_000);
     assert_eq!(ms(5_000), None, "too short to say anything");
-    h.no_answer_for(4_000, 5_000);
-    assert!(near(ms(5_000), 4_000.0));
-    // Known to be slower than that.
+    // The first one does not count here either.
+    h.no_answer_for(9_000, 5_000);
+    h.no_answer_for(4_000, 5_100);
+    assert!(near(ms(5_100), 4_000.0));
+    // Who has less patience says nothing against that, but he waited too.
+    h.no_answer_for(1_000, 5_200);
+    let speed = h.recent(5_200).and_then(Recent::speed);
+    assert!(near(speed, 4_000.0), "{speed:?}");
     h.no_answer_for(1_000, 6_000);
     assert!(near(ms(6_000), 4_000.0));
-    let faded = h.faded(10_000).and_then(Recent::ms);
+    let faded = h.faded(5_200 + 5_000).and_then(Recent::ms);
     assert!(near(faded, 4_000.0 / std::f32::consts::E), "{faded:?}");
-    assert_eq!(ms(5_000 + 31_000), None, "too long ago");
+    assert_eq!(ms(5_200 + 31_000), None, "too long ago");
+}
+
+/// One of two targets never answers, and the only client there is always
+/// waits equally long: nearly all it asks for goes to the other one.
+#[test]
+fn a_target_that_hangs_is_found_out_by_one_patient_client() {
+    for patience in [1_000, 5_000, 10_000] {
+        let b = balancer(&[1, 1]);
+        let (mut now, mut hung, mut all) = (1_000, 0, 0);
+        while now < 600_000 {
+            let mut a = b
+                .pick_at(CLIENT.into(), &Tried::default(), now)
+                .expect("one");
+            all += 1;
+            if a.index() == 1 {
+                hung += 1;
+                now += patience;
+                a.over(|| now);
+                std::mem::forget(a);
+            } else {
+                now += 20;
+                a.answered_at(http::StatusCode::OK, Some(20), now);
+                a.report_at(true, now);
+            }
+            now += 200;
+        }
+        assert!(hung * 20 < all, "{patience} ms: {hung} of {all}");
+    }
+}
+
+/// The second and the third time weigh half each at least, however soon
+/// they come after the one before.
+#[test]
+fn early_times_weigh_more() {
+    let h = TargetHealth::new(true);
+    h.answered_in(Some(10), 1);
+    h.answered_in(Some(1_000), 33);
+    h.answered_in(Some(10), 49);
+    let speed = h.recent(49).and_then(Recent::speed).expect("known");
+    assert!((99.0..101.0).contains(&speed), "{speed}");
+}
+
+/// Pages that are not there say nothing about a target that was slow: it is
+/// asked again as soon as without them.
+#[test]
+fn requests_for_missing_pages_keep_no_target_out() {
+    let h = TargetHealth::new(true);
+    for i in 0..3 {
+        h.answered_in(Some(5_000), 1_000 + i * 16);
+    }
+    for i in 0..700 {
+        h.answered_in(None, 1_100 + i * 16);
+    }
+    let ms = h.faded(12_000).and_then(Recent::ms).expect("known");
+    assert!(ms < 5_000.0 / 7.0, "{ms}");
+    assert_eq!(h.recent(1_032 + 30_000), None, "nor for longer");
+    // They do say that it does not fail any more.
+    for i in 0..200 {
+        h.failed(40_000 + i * 16);
+    }
+    let failing = h.recent(43_200).expect("known").trouble();
+    for i in 0..700 {
+        h.answered_in(None, 43_200 + i * 16);
+    }
+    let after = h.recent(54_400).expect("known").trouble();
+    assert!(failing > 1_000.0 && after < 2.0, "{failing} {after}");
+}
+
+/// What is known of a target is void after a quiet day, also after two: the
+/// clock's steps come round in three.
+#[test]
+fn nothing_is_known_after_quiet_days() {
+    const HOUR: u64 = 3_600_000;
+    for hours in [1, 24, 36, 38, 48, 72, 74] {
+        let h = TargetHealth::new(true);
+        for i in 0..200 {
+            h.failed(HOUR + i * 16);
+        }
+        // (Another thread read its clock a little earlier.)
+        assert!(h.recent(HOUR).is_some());
+        let later = HOUR + hours * HOUR;
+        assert_eq!(h.recent(later), None, "{hours} h");
+        h.answered_in(Some(20), later);
+        let now = h.recent(later).expect("known");
+        assert_eq!((now.ms(), now.trouble()), (Some(20.0), 1.0), "{hours} h");
+    }
+}
+
+/// A target that its breaker keeps out until 2,000.
+fn ejected_until_2000(cfg: &PassiveHealth) -> TargetHealth {
+    let h = TargetHealth::new(true);
+    for _ in 0..cfg.max_failures {
+        h.passive_result(false, Kind::Normal, cfg, MAX_EJECTION_MS, 1_000);
+    }
+    assert!(h.is_ejected());
+    h
+}
+
+/// The one request let through after an ejection keeps others back for a
+/// second, the next one for two, and so on, while nobody knows how they
+/// end. And what one of them says later does not undo what another found
+/// out.
+#[test]
+fn trials_go_out_ever_more_seldom() {
+    let cfg = PassiveHealth {
+        max_failures: 2,
+        ejection_seconds: 1,
+    };
+    let h = ejected_until_2000(&cfg);
+    let says = |ok, kind, now| h.passive_result(ok, kind, &cfg, MAX_EJECTION_MS, now);
+    let trial = |at: u64| {
+        let may = h.may_admit(at, false);
+        let is = h.admit(at, false) == Admission::Trial(at as u32);
+        assert_eq!(may, is, "{at}");
+        is
+    };
+    assert!(!trial(1_999));
+    for (from, to) in [(2_000, 3_000), (3_000, 5_000), (5_000, 9_000)] {
+        assert!(trial(from), "{from}");
+        assert!(!trial(from), "one of two at once");
+        assert!(!trial(to - 1), "{to}");
+    }
+    assert!(trial(9_000));
+    // One of them fails: out for two seconds, whatever another says.
+    says(false, Kind::Trial, 9_100);
+    says(true, Kind::Trial, 9_200);
+    assert!(h.is_ejected());
+    says(false, Kind::Trial, 9_300);
+    assert!(!trial(11_099));
+    assert!(trial(11_100));
+    assert!(!trial(12_099));
+    assert!(trial(12_100), "it begins with a second again");
+    // Now it succeeds. The other's failure counts like any one failure.
+    says(true, Kind::Trial, 12_200);
+    says(false, Kind::Trial, 12_300);
+    assert_eq!(h.admit(12_300, false), Admission::Yes);
+    says(false, Kind::Normal, 12_400);
+    assert_eq!(h.admit(12_400, false), Admission::No);
+
+    // One that is given up frees the place, as if it had not been sent.
+    assert!(trial(13_400));
+    h.release_trial(13_400);
+    assert!(trial(13_401));
+    assert!(trial(14_401), "after one second, not two");
+    // But not the place of a later one.
+    h.release_trial(13_401);
+    assert!(!trial(14_500));
+    h.release_trial(14_401);
+    assert!(trial(14_501));
+    assert!(!trial(16_500), "two were out before");
+    assert!(trial(16_501));
+}
+
+/// Of requests that may stay open for as long as their client likes, one a
+/// second is let through where no other came, and keeps nobody else back:
+/// not until the target has everything of it.
+#[test]
+fn an_open_ended_trial_keeps_only_its_like_back() {
+    let cfg = PassiveHealth {
+        max_failures: 1,
+        ejection_seconds: 1,
+    };
+    let trial = |h: &TargetHealth, at: u64, open: bool| {
+        let may = h.may_admit(at, open);
+        let is = h.admit(at, open) == Admission::Trial(at as u32);
+        assert_eq!(may, is, "{at}");
+        is
+    };
+    let h = ejected_until_2000(&cfg);
+    assert!(!trial(&h, 2_999, true), "others first");
+    assert!(trial(&h, 3_000, true));
+    assert!(!trial(&h, 3_500, true), "one a second");
+    assert!(trial(&h, 3_500, false), "nobody else waits for it");
+    assert!(!trial(&h, 4_499, true), "but it waits for others");
+    assert!(trial(&h, 4_500, true));
+    h.release_trial(4_500);
+    assert!(trial(&h, 4_501, true), "given up");
+    // Its success is as good as any.
+    h.passive_result(true, Kind::Trial, &cfg, MAX_EJECTION_MS, 4_600);
+    assert_eq!(h.admit(4_600, true), Admission::Yes);
+
+    // The target has all of it and does not answer.
+    let h = ejected_until_2000(&cfg);
+    assert!(trial(&h, 3_000, true));
+    h.has_all_of_trial(3_000, 3_010);
+    assert!(!trial(&h, 3_999, false), "now others wait for it");
+    assert!(trial(&h, 4_000, true));
+    h.has_all_of_trial(4_000, 4_010);
+    assert!(!trial(&h, 5_999, false), "and longer for the second");
+    assert!(!trial(&h, 5_999, true));
+    // Its client leaves.
+    h.release_trial(4_000);
+    assert!(trial(&h, 5_999, false));
+    // What is said after the breaker closed does nothing.
+    h.passive_result(true, Kind::Trial, &cfg, MAX_EJECTION_MS, 6_000);
+    h.has_all_of_trial(5_999, 6_001);
+    assert_eq!(h.admit(6_001, false), Admission::Yes);
+}
+
+/// The same by way of the balancer, for a request with a body.
+#[test]
+fn a_request_with_a_body_is_a_trial_only_for_want_of_others() {
+    let cfg = PassiveHealth {
+        max_failures: 1,
+        ejection_seconds: 1,
+    };
+    let b = Balancer::new(endpoints(1), &[1], Balancing::RoundRobin, Some(cfg));
+    let (with_body, without) = (Tried::of(false), Tried::of(true));
+    let pick = |at: u64, tried: &Tried| b.pick_at(CLIENT.into(), tried, at);
+    let mut first = pick(1_000, &without).expect("closed");
+    first.report_at(false, 1_000);
+    assert!(pick(2_500, &with_body).is_none());
+    let slow = pick(3_100, &with_body).expect("a trial");
+    let (health, began) = slow.trial_with_body().expect("with a body");
+    assert_eq!(began, 3_100);
+    let mut quick = pick(3_200, &without).expect("not kept back by it");
+    assert!(quick.is_trial() && quick.trial_with_body().is_none());
+    quick.report_at(true, 3_300);
+    assert!(!health.is_ejected(), "back");
+    drop(slow);
+    let usual = pick(3_400, &with_body).expect("closed");
+    assert!(usual.trial_with_body().is_none());
 }
 
 #[test]
@@ -609,19 +853,25 @@ fn a_popular_key_does_not_drown_its_target() {
     assert_eq!(pick().index(), own, "back when there is room");
 }
 
-/// The three numbers survive being one word, and what is measured moves
+/// The four numbers survive being one word, and what is measured moves
 /// them as it should.
 #[test]
 fn what_is_known_of_a_target_fits_in_a_word() {
     let h = TargetHealth::new(true);
     let at = |t: u64| h.recent(t).expect("known");
-    h.answered_in(Some(0), 1);
-    assert_eq!(at(1).ms(), Some(1.0));
+    // The first time is forgotten, and two more say how quick it is.
+    h.answered_in(Some(900), 1);
+    assert_eq!((at(1).ms(), at(1).speed()), (Some(900.0), None));
     assert_eq!(at(1).trouble(), 1.0);
+    h.answered_in(Some(0), 33);
+    h.answered_in(None, 49);
+    assert_eq!((at(49).ms(), at(49).speed()), (Some(1.0), None));
+    h.answered_in(Some(0), 65);
+    assert_eq!(at(65).speed(), Some(1.0));
     // Everything takes 80 ms now: half way in about 3.5 s, on the scale
     // where twice as long is one step.
-    let mut t = 1;
-    while t < 3_466 {
+    let mut t = 65;
+    while t < 3_530 {
         t += 16;
         h.answered_in(Some(80), t);
     }

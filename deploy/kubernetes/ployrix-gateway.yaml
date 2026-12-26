@@ -1,13 +1,18 @@
-# Ployrix Gateway as a Kubernetes Gateway API implementation.
+# Ployrix Gateway as a Kubernetes Ingress controller and Gateway API
+# implementation.
 #
-# Needs the Gateway API CRDs (standard channel; TLSRoute and TCPRoute from
-# the experimental channel are used when installed) and an image built with
-# the `kubernetes` feature:
-#   GATEWAY_FEATURES=kubernetes scripts/build-image.sh <tag>
+# Ingresses need nothing more. For the Gateway API its CRDs must be there
+# (standard channel; TLSRoute and TCPRoute from the experimental channel are
+# used when installed); without them `kubectl apply` ends with "no matches
+# for kind GatewayClass", and all the rest of this file is applied. The image
+# must have the `kubernetes` feature, as the released one below does. One of
+# your own is made with
+#   GATEWAY_FEATURES=release,kubernetes scripts/build-image.sh <tag>
 #
 # The gateway serves every Gateway whose GatewayClass names the controller
-# `ployrix.dev/gateway`. Each Gateway listener port is opened in the pod;
-# the Service below must list the ports your Gateways use (80 and 443 here).
+# `ployrix.dev/gateway`, and every Ingress whose IngressClass does. Each
+# Gateway listener port is opened in the pod; the Service below must list the
+# ports your Gateways use (80 and 443 here, which Ingresses are served on).
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -21,27 +26,28 @@ metadata:
   name: ployrix-gateway
   namespace: ployrix-gateway
 ---
-# Read access to Gateway API objects and to what routes point at; status
-# writes only (patch; no create, update or delete anywhere).
+# Read access to Gateway API objects, Ingresses and what they point at.
+# Written are statuses (patch), Events about Ingresses, whose status has no
+# room for a reason, and one ConfigMap in this namespace (the Role below).
 #
 # Secrets: the last rule lets this service account read every Secret of the
 # cluster, which in most clusters is as good as cluster-admin, so treat the
 # account, its token and this namespace accordingly. A Gateway API
-# controller needs the read because a Gateway in any namespace may name a
-# TLS Secret (and, with a ReferenceGrant, one of another namespace), and
-# RBAC cannot grant "Secrets of type kubernetes.io/tls" or "Secrets some
-# Gateway names". What the controller does with it is narrower than the
+# controller needs the read because a Gateway or Ingress in any namespace may
+# name a TLS Secret (a Gateway, with a ReferenceGrant, one of another
+# namespace), and RBAC cannot grant "Secrets of type kubernetes.io/tls" or
+# "Secrets some Gateway names". What the controller does with it is narrower than the
 # rule: it asks the API server for type kubernetes.io/tls only, and keeps
-# only those named by Gateways of its own GatewayClass (docs/SECURITY.md,
-# Kubernetes Gateway API).
+# only those named by Gateways and Ingresses of its own classes
+# (docs/SECURITY.md, Kubernetes).
 #
 # The controller watches the whole cluster and has no option to watch
 # chosen namespaces, so the rule cannot be replaced by Roles in single
 # namespaces: its watch would be refused. To limit what the read is worth:
 # - keep this namespace for the gateway alone, with no one else allowed to
 #   create pods or read service account tokens in it;
-# - give `create` on Gateways only to namespaces you trust (a Gateway is
-#   what makes the controller load a Secret);
+# - give `create` on Gateways only to namespaces you trust (a Gateway may
+#   take any port and any host name nobody has yet; an Ingress the latter);
 # - keep long-lived service account token Secrets and other cluster-wide
 #   credentials out of the cluster's Secrets where you can (bound tokens,
 #   an external secret store);
@@ -58,6 +64,15 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: [gatewayclasses/status, gateways/status, httproutes/status, grpcroutes/status, tlsroutes/status, tcproutes/status, backendtlspolicies/status]
     verbs: [patch]
+  - apiGroups: ["networking.k8s.io"]
+    resources: [ingresses, ingressclasses]
+    verbs: [get, list, watch]
+  - apiGroups: ["networking.k8s.io"]
+    resources: [ingresses/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
   - apiGroups: [""]
     resources: [services, namespaces]
     verbs: [get, list, watch]
@@ -88,6 +103,49 @@ subjects:
     name: ployrix-gateway
     namespace: ployrix-gateway
 ---
+# Which Ingress has which host names, so that an older one that is changed
+# later takes none from it. The gateway fills it in.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ployrix-gateway-ingress
+  namespace: ployrix-gateway
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ployrix-gateway
+  namespace: ployrix-gateway
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [ployrix-gateway-ingress]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ployrix-gateway
+  namespace: ployrix-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ployrix-gateway
+subjects:
+  - kind: ServiceAccount
+    name: ployrix-gateway
+    namespace: ployrix-gateway
+---
+# Ingresses choose it with `ingressClassName: ployrix`. To have those
+# without a class served too, add the annotation
+# `ingressclass.kubernetes.io/is-default-class: "true"`.
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: ployrix
+spec:
+  controller: ployrix.dev/gateway
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
@@ -110,8 +168,9 @@ spec:
     spec:
       serviceAccountName: ployrix-gateway
       # preStop delay (5 s) + the gateway's drain on SIGTERM (--drain-seconds,
-      # default 30), with room to spare.
-      terminationGracePeriodSeconds: 45
+      # default 30) + up to 19 s for work that a disk, a trace collector or a
+      # large cluster holds up. Raise it with --drain-seconds.
+      terminationGracePeriodSeconds: 60
       # Replicas on different nodes where there are several, so losing one
       # node does not take every replica with it.
       topologySpreadConstraints:
@@ -139,7 +198,7 @@ spec:
           - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
       containers:
         - name: gateway
-          image: ployrix-gateway:dev
+          image: ghcr.io/ployrix/gateway:0.1.0-beta.2-kubernetes
           imagePullPolicy: IfNotPresent
           args:
             - --kubernetes-controller

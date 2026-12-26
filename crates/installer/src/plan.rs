@@ -41,6 +41,13 @@ pub const GEOIP_DIR: &str = "/var/lib/ployrix-gateway-geoip";
 /// Static sites uploaded in the panel (`site_uploads`): the panel's
 /// account writes releases, the gateway's group reads them (0750).
 pub const SITES_DIR: &str = "/srv/ployrix-sites";
+/// The requests' log and its older files. systemd makes the folder for the
+/// gateway's account (`LogsDirectory=`).
+pub const LOG_DIR: &str = "/var/log/ployrix-gateway";
+/// Requests have a file of their own: the journal takes so many lines a
+/// second from one service and drops the rest, and what it drops then are
+/// the gateway's own warnings.
+pub const ACCESS_LOG: &str = "/var/log/ployrix-gateway/access.log";
 /// What a plain `uninstall` left behind (data folders, accounts, files it
 /// could not remove), so a later `uninstall --purge` can remove exactly
 /// that.
@@ -280,6 +287,20 @@ impl Answers {
         vec![self.http_port, self.https_port]
     }
 
+    /// The keys of `given`, an answers file, that nothing here reads: a
+    /// mistyped one would leave the usual value without a word. Those that
+    /// begin with `_` or `$` are remarks. (Those inside `tls`, `smtp`,
+    /// `sources` and `update` are not looked at.)
+    pub fn unknown_keys(&self, given: &serde_json::Value) -> Vec<String> {
+        let read = serde_json::to_value(self).unwrap_or_default();
+        let given = given.as_object().into_iter().flatten();
+        let keys = given.map(|(key, _)| key.clone());
+        // (Written only where they are on: see `site_uploads`.)
+        keys.filter(|key| read.get(key).is_none() && key != "site_uploads")
+            .filter(|key| !key.starts_with(['_', '$']))
+            .collect()
+    }
+
     /// Everything wrong with the answers, for people.
     pub fn problems(&self) -> Vec<String> {
         let mut p = Vec::new();
@@ -399,9 +420,19 @@ pub fn gateway_document(a: &Answers) -> serde_json::Value {
         "targets": [{"address": format!("unix:{PANEL_SOCKET}")}],
         "health_check": {"path": "/api/v1/health"}
     }]);
+    let mut plain = json!({
+        "id": format!("{PANEL_ROUTE}-https"), "tenant": "system", "listeners": ["web"], "hosts": [host],
+        "action": {"type": "redirect_https"}
+    });
+    if a.https_port != 443 {
+        // That action names no port, and on 443 is another web server.
+        plain["action"] = json!({"type": "respond", "status": 404});
+        plain["middlewares"] = json!({
+            "redirect": {"to": a.public_url(), "permanent": true, "status": 308}
+        });
+    }
     doc["routes"] = json!([
-        {"id": format!("{PANEL_ROUTE}-https"), "tenant": "system", "listeners": ["web"], "hosts": [host],
-         "action": {"type": "redirect_https"}},
+        plain,
         {"id": PANEL_ROUTE, "tenant": "system", "listeners": ["websecure"], "hosts": [host],
          "action": {"type": "forward", "upstream": PANEL_ROUTE}}
     ]);
@@ -465,6 +496,11 @@ UMask=0077
 /// The gateway's unit. Panel and terminal mode: no configuration file
 /// (the admin process applies documents; the last known good one is served
 /// after restarts).
+///
+/// The gateway of an earlier release has to start with it too: whoever goes
+/// back with that release's installer, or puts its program back by hand,
+/// keeps this unit. So `ExecStart=` has no option that is newer than the
+/// others: a gateway ends at one it does not know, and passes over a variable.
 pub fn gateway_unit(a: &Answers) -> String {
     let config = if a.mode.has_api() {
         String::new()
@@ -510,6 +546,12 @@ Group={USER_GATEWAY}
 StateDirectoryMode=0700
 RuntimeDirectory=ployrix-gateway
 RuntimeDirectoryMode=0750
+# The log of requests, 600 MiB at most: the gateway sees to that itself.
+LogsDirectory=ployrix-gateway
+LogsDirectoryMode=0750
+Environment=GATEWAY_ACCESS_LOG_FILE={ACCESS_LOG}
+Environment=GATEWAY_ACCESS_LOG_MAX_MIB=100
+Environment=GATEWAY_ACCESS_LOG_KEEP=5
 ExecStart={BIN_GATEWAY}{config} \\
     --state-dir {STATE_DIR} \\
     --admin off \\
@@ -653,6 +695,11 @@ pub struct Manifest {
     /// accounts are kept).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub user_ids: BTreeMap<String, u32>,
+    /// The release before this one, when the panel's database is kept as
+    /// that release left it: `upgrade --allow-downgrade` to exactly it puts
+    /// that database back. One only; the next upgrade replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_database: Option<String>,
 }
 
 /// What a plain `uninstall` kept ([`LEFTOVERS`]): only paths and names the
@@ -677,6 +724,11 @@ pub struct Leftovers {
     /// created ([`Manifest::user_ids`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub user_ids: BTreeMap<String, u32>,
+    /// The requests' log ([`LOG_DIR`]) was kept. Not one of
+    /// [`Leftovers::dirs`]: an installer that does not know the folder
+    /// refuses the whole record for it, and then installs nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_dir: bool,
     /// The mode of the installation whose panel data ([`ADMIN_DATA_DIR`])
     /// was kept: a reinstall reuses that data only in the same mode.
     /// Records of older installers have none.
@@ -788,8 +840,23 @@ impl Exposure {
         })
     }
 
-    /// One line for people: the address, the certificate and the ports.
+    /// One line for people: the address, the certificate and the ports of
+    /// the installation.
     pub fn describe(&self) -> String {
+        let process = match &self.panel_host {
+            Some(_) => format!(", panel process on 127.0.0.1:{}", self.panel_port),
+            None => String::new(),
+        };
+        format!(
+            "{}; HTTP port {}, HTTPS port {}{process}",
+            self.reached(),
+            self.http_port,
+            self.https_port
+        )
+    }
+
+    /// The address and the certificate, for people.
+    pub fn reached(&self) -> String {
         let tls = match &self.tls {
             None => "no certificate".to_owned(),
             Some(Tls::Acme { email, staging, .. }) => format!(
@@ -807,14 +874,8 @@ impl Exposure {
         }
         .public_url();
         match &self.panel_host {
-            Some(h) => format!(
-                "{url}: panel hostname {h} through the gateway, {tls}; HTTP port {}, HTTPS port {}, panel process on 127.0.0.1:{}",
-                self.http_port, self.https_port, self.panel_port
-            ),
-            None => format!(
-                "{url}: loopback only (no panel hostname), {tls}; HTTP port {}, HTTPS port {}",
-                self.http_port, self.https_port
-            ),
+            Some(h) => format!("{url}: panel hostname {h} through the gateway, {tls}"),
+            None => format!("{url}: loopback only (no panel hostname), {tls}"),
         }
     }
 
@@ -885,6 +946,25 @@ pub const FRESH_ASIDE: [&str; 3] = [ADMIN_DATA_DIR, STATE_DIR, GEOIP_DIR];
 
 /// The data folders every installation may leave.
 pub const DATA_DIRS: [&str; 4] = [ADMIN_DATA_DIR, STATE_DIR, HOST_STATE_DIR, GEOIP_DIR];
+
+/// The files the installer writes outside the data folders. One it was
+/// writing when it was killed is left beside its place, under another name
+/// ([`crate::sys::write_owned`]); the next run removes it.
+pub const WRITTEN: [&str; 13] = [
+    BIN_GATEWAY,
+    BIN_ADMIN,
+    BIN_INSTALLER,
+    UNIT_GATEWAY,
+    UNIT_ADMIN,
+    UNIT_HOST_SERVICE,
+    UNIT_HOST_PATH,
+    GATEWAY_CONFIG,
+    GATEWAY_TOKEN,
+    PANEL_CERT,
+    PANEL_KEY,
+    MANIFEST,
+    LEFTOVERS,
+];
 
 /// Files the installer writes (and so may keep after a plain uninstall):
 /// its programs, its units, and files in its configuration folder.
@@ -983,6 +1063,13 @@ StartLimitIntervalSec=0
 Type=oneshot
 ExecStart={BIN_INSTALLER} apply-request
 TimeoutStartSec=20min
+# A stop is for the run alone, which ends by itself when it is half-way in
+# an update, and not for the command it waits for.
+KillMode=mixed
+# An update stops the panel for a while. However this ends (killed, out of
+# memory, too slow), the panel is started again; one that runs is left
+# alone, and one without its database says so and does not start.
+ExecStopPost=-/bin/systemctl start --no-block ployrix-gateway-admin.service
 # systemctl, run without CAP_SYS_PTRACE, cannot tell that it is not in a
 # chroot; told so, every systemd version carries the request out.
 Environment={ignore_chroot}=1
@@ -1136,6 +1223,57 @@ mod tests {
         }
     }
 
+    /// Requests go to a file of their own in both units, and the folder is
+    /// the gateway's account's alone.
+    #[test]
+    fn both_units_keep_the_requests_out_of_the_journal() {
+        let shipped = include_str!("../../../deploy/systemd/ployrix-gateway.service");
+        let ours = gateway_unit(&panel());
+        for unit in [shipped, &ours] {
+            assert_eq!(directive(unit, "LogsDirectory"), ["ployrix-gateway"]);
+            assert_eq!(directive(unit, "LogsDirectoryMode"), ["0750"]);
+            assert_eq!(
+                directive(unit, "Environment"),
+                [
+                    "GATEWAY_ACCESS_LOG_FILE=/var/log/ployrix-gateway/access.log",
+                    "GATEWAY_ACCESS_LOG_MAX_MIB=100",
+                    "GATEWAY_ACCESS_LOG_KEEP=5",
+                ]
+            );
+        }
+    }
+
+    /// The installer of the release before goes back to it and leaves the
+    /// unit, and so does whoever puts its program back by hand. That gateway
+    /// ends at an option it does not know.
+    #[test]
+    fn the_gateway_of_the_release_before_starts_with_both_units() {
+        let known = [
+            "--config",
+            "--state-dir",
+            "--admin",
+            "--admin-socket",
+            "--admin-token-file",
+            "--node-id",
+            "--drain-seconds",
+            "--log-format",
+        ];
+        let shipped = include_str!("../../../deploy/systemd/ployrix-gateway.service");
+        let headless = Answers {
+            mode: Mode::Headless,
+            ..Answers::default()
+        };
+        for unit in [shipped, &gateway_unit(&panel()), &gateway_unit(&headless)] {
+            let settings = unit.lines().filter(|l| !l.starts_with('#'));
+            let words = settings.flat_map(str::split_whitespace);
+            let options: Vec<&str> = words.filter(|w| w.starts_with("--")).collect();
+            assert!(options.contains(&"--log-format"), "{unit}");
+            for option in options {
+                assert!(known.contains(&option), "{option} is new: {unit}");
+            }
+        }
+    }
+
     #[test]
     fn the_root_helper_is_confined_to_what_a_request_needs() {
         let unit = host_service_unit();
@@ -1173,6 +1311,12 @@ mod tests {
         ] {
             assert_eq!(directive(&unit, on), ["yes"], "{on}");
         }
+        // The panel is not left stopped by an update that was killed.
+        assert_eq!(
+            directive(&unit, "ExecStopPost"),
+            ["-/bin/systemctl start --no-block ployrix-gateway-admin.service"]
+        );
+        assert_eq!(directive(&unit, "KillMode"), ["mixed"]);
         assert_eq!(directive(&unit, "SystemCallArchitectures"), ["native"]);
         assert_eq!(directive(&unit, "ProtectProc"), ["invisible"]);
         assert_eq!(directive(&unit, "ProcSubset"), ["pid"]);
@@ -1253,6 +1397,28 @@ mod tests {
             ployrix_gateway_config::GatewayConfig::from_json(doc.to_string().as_bytes())
                 .unwrap_or_else(|e| panic!("{e}: {doc}"));
         }
+    }
+
+    /// Who opens the panel's name by plain HTTP is led to the panel's own
+    /// port. On 443 may be another web server, and later the sites.
+    #[test]
+    fn the_panels_plain_address_leads_to_the_panel() {
+        let usual = gateway_document(&panel());
+        assert_eq!(usual["routes"][0]["action"]["type"], "redirect_https");
+        let a = Answers {
+            http_port: 8080,
+            https_port: 8443,
+            ..panel()
+        };
+        let doc = gateway_document(&a);
+        let read = ployrix_gateway_config::GatewayConfig::from_json(doc.to_string().as_bytes())
+            .unwrap_or_else(|e| panic!("{e}: {doc}"));
+        let route = &read.routes[0];
+        assert_eq!(route.id, "ployrix-admin-panel-https");
+        let to = route.middlewares.redirect.as_ref().expect("a redirect");
+        assert_eq!(to.to, a.public_url());
+        // (The page that was asked for, as `redirect_https` does it.)
+        assert_eq!((to.code(), to.path.is_none()), (308, true));
     }
 
     /// Both modes give root its socket (`sudo ployrix-gateway manage` with

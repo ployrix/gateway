@@ -4,7 +4,7 @@
 //! tokens. (Backups are `backup …` on the panel's host.)
 
 use super::{Failure, Opts, exit, plain, utc, write_new};
-use crate::client::{Client, json_line, sanitize};
+use crate::client::{Client, json_line, json_shown, sanitize};
 use crate::topology;
 use http::Method;
 use serde_json::{Value, json};
@@ -174,18 +174,14 @@ pub(super) async fn config_show(c: &Client, o: &Opts, version: i64) -> Result<u8
         .map_err(|e| Failure(exit::ERROR, e.to_string()))?;
     if let Some(p) = &o.output {
         write_new(p, format!("{text}\n").as_bytes())?;
-        if !o.json {
+        if o.json {
+            println!("{}", json_line(&json!({"ok": true})));
+        } else {
             println!("wrote version {version} to {}", p.display());
         }
         return Ok(exit::OK);
     }
-    println!(
-        "{}",
-        text.split('\n')
-            .map(sanitize)
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
+    println!("{}", json_shown(&text));
     Ok(exit::OK)
 }
 

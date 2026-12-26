@@ -6,6 +6,7 @@
 #   header -Server                    removing a header
 #   respond /robots.txt "…" 200       the answer's text
 #   @outside not remote_ip …          client-address matchers (fail closed)
+#   @http header …                    a header matcher (fails closed)
 #   tls <cert> <key>                  certificate files (HTTPS uses ACME)
 {
 	admin off
@@ -31,6 +32,12 @@ app.mig.test {
 	handle /admin/* {
 		reverse_proxy 127.0.0.1:@PORT_C@
 	}
+	handle /small/* {
+		request_body {
+			max_size 1KiB
+		}
+		reverse_proxy 127.0.0.1:@PORT_C@
+	}
 	handle /internal/* {
 		@outside not remote_ip 203.0.113.0/24
 		respond @outside 403
@@ -54,5 +61,18 @@ www.app.mig.test {
 }
 
 http://plain.mig.test {
+	reverse_proxy 127.0.0.1:@PORT_C@
+}
+
+# Behind a proxy that ends TLS and says how the visitor came.
+http://header.mig.test {
+	@http header X-Forwarded-Proto http
+	redir @http https://{host}{uri} permanent
+	reverse_proxy 127.0.0.1:@PORT_C@
+}
+
+# HTTPS on a port of its own.
+port.mig.test:8443 {
+	tls /tls/site.crt /tls/site.key
 	reverse_proxy 127.0.0.1:@PORT_C@
 }

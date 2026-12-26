@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { attention, certificateNote, certificateTotal, targetCounts } from './overview';
-import type { GatewayStatus } from './types';
+import { attention, beforeFirstSite, certificateNote, certificateTotal, targetCounts } from './overview';
+import type { GatewayDoc, GatewayStatus } from './types';
 
 const t = (address: string, health: 'healthy' | 'unhealthy' | 'failing' | 'unchecked') => ({ address, healthy: health !== 'unhealthy', health, responses: {} });
 const status = (over: Partial<GatewayStatus> = {}): GatewayStatus => ({
@@ -52,5 +52,28 @@ describe('managed certificates count', () => {
     expect(certificateNote(st, { listeners: [{ name: 'tls', address: ':443', protocol: 'https' }] })).toBeNull();
     expect(certificateTotal(st)).toEqual({ total: 1, files: 0, managed: 1 });
     expect(certificateTotal(status({ certificates: 2 }))).toEqual({ total: 2, files: 2, managed: 0 });
+  });
+});
+
+describe('beforeFirstSite', () => {
+  const http = (id: string, tenant: string) => ({ id, tenant, listeners: ['web'], hosts: [`${id}.example`], action: { type: 'forward', upstream: id } });
+  const doc: GatewayDoc = { routes: [http('panel', 'system')], tcp_routes: [], udp_routes: [] };
+  const database = { id: 'db', tenant: 't', listeners: ['db'], upstream: 'db' };
+
+  it('tells a gateway without routes from one that serves only its panel', () => {
+    expect(beforeFirstSite(status({ routes: 0 }), { routes: [] })).toBe('nothing');
+    expect(beforeFirstSite(status({ routes: 1 }), doc)).toBe('panel');
+    expect(beforeFirstSite(status({ routes: 2 }), { ...doc, routes: [http('panel', 'system'), http('shop', 't')] })).toBeNull();
+  });
+
+  it('goes by the number of routes alone while the document is not known', () => {
+    expect(beforeFirstSite(status({ routes: 0 }), null)).toBe('nothing');
+    expect(beforeFirstSite(status({ routes: 1 }), null)).toBeNull();
+  });
+
+  it('counts a database or another service without HTTP as something that is served', () => {
+    expect(beforeFirstSite(status({ routes: 1 }), { ...doc, tcp_routes: [database] })).toBeNull();
+    expect(beforeFirstSite(status({ routes: 1 }), { ...doc, udp_routes: [database] })).toBeNull();
+    expect(beforeFirstSite(status({ routes: 0 }), { routes: [], tcp_routes: [database] })).toBeNull();
   });
 });

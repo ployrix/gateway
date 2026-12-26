@@ -8,7 +8,7 @@ Ployrix Gateway is a reverse proxy for Ployrix (and later a standalone product).
 gateway/                      standalone Cargo workspace (ADR-G0001)
   crates/config/              ployrix-gateway-config: JSON schema + validation (serde only)
   crates/gateway/             ployrix-gateway: data plane, control path, admin API, binary
-  crates/kubernetes/          ployrix-gateway-kubernetes: Kubernetes Gateway API controller
+  crates/kubernetes/          ployrix-gateway-kubernetes: Kubernetes controller (Gateway API, Ingress)
   crates/admin/               ployrix-gateway-admin: separate admin control plane + embedded Svelte panel (ADR-G0008)
   crates/doctor/              ployrix-gateway-doctor: read-only diagnostics (DOCTOR.md),
                               run by `ployrix-gateway-admin doctor`, never by the data plane
@@ -91,6 +91,10 @@ Before routing, a request must have one unambiguous host (URI authority and Host
 
 `tcp` listeners carry `tcp_routes` instead. When a route on the listener names TLS server names, the first bytes must form a ClientHello, which rustls parses without answering; the route is the exact name, then the `*.` wildcard, then the listener's catch-all (a route without names). The bytes read are replayed to the upstream, so TLS is end to end (passthrough). Without named routes every connection goes to the catch-all as raw TCP.
 
+On a TCP route with `tls`, the ClientHello goes to rustls instead, with the certificates of the `https` listeners; what was inside is relayed. A PostgreSQL client's question for TLS is answered first.
+
+`udp` listeners (`udp.rs`) have one route each. A client's address and the local address it asked name a session: a socket connected to one target, so the kernel drops answers from anyone else. Sender addresses can be false, so a session is unproven until its client sends again after an answer. Unproven ones end after 30 seconds and are replaced first when places run out; UDP takes at most three quarters of `max_connections`. The sockets towards applications are remembered: a datagram from one of them is the gateway's own and is dropped, so routes that lead back here end. On Linux every worker has a socket of its own (`SO_REUSEPORT`).
+
 ## Upstreams
 
 - Smooth weighted round robin unrolled into a schedule at compile time; picking is one atomic increment.
@@ -101,7 +105,10 @@ Before routing, a request must have one unambiguous host (URI authority and Host
 
 ## Observability
 
-- Access log: one `tracing` event per request (target `access`): listener, peer IP, method, path (no query string), status, route, upstream, target, duration. JSON with `--log-format json`. Off by default when `--access-log-file` writes the same requests to a file (`RUST_LOG=info` turns it back on).
+- Process log (standard output, `process_log.rs`): what the gateway itself has to say, and a line per request (target `access`): listener, peer IP, method, path (no query string), status, route, upstream, target, duration. JSON with `--log-format json`.
+- Access log file (`--access-log-file`, `access_log.rs`): the requests as JSON in a file of their own, each when the body of its answer has ended. The process log then has no line per request (`RUST_LOG=info` turns them back on). `--access-log-max-mib` begins a new file when one is full. An installed gateway runs this way.
+- Each log has a bounded queue and one thread that formats and writes, in batches (`log_queue.rs`). The threads that serve requests hand their lines over and never wait for a disk or a reader; what finds the queue full is counted (`gateway_log_lines_lost_total`) and told once a minute, as are lines that a full disk keeps waiting. The gateway's own messages have places of their own in the queue, so requests do not push them out.
+- At the end the threads that serve connections end first, and with them the requests that the grace period has cut off: each has its line. Then the writers write what waits, and the process log says how many lines are missing.
 - Prometheus: requests by listener/route/status class, latency histogram, upstream errors by kind, target health, open connections, TLS handshake failures, config reloads and generation. Label values come only from configuration.
 
 ## Doctor

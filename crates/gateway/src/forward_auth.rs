@@ -18,6 +18,7 @@ use crate::balancer::{Sent, Tried};
 use crate::client::Body;
 use crate::metrics::{Metrics, UpstreamError};
 use crate::proxy::{ConnInfo, Origin, status, up_error};
+use crate::seldom::Seldom;
 use crate::snapshot::UpstreamRt;
 
 /// Marks a question, so that a service whose address leads back to a
@@ -60,6 +61,10 @@ pub struct ForwardAuth {
     slots: Semaphore,
     metrics: Arc<Metrics>,
     counters: Counters,
+    /// What the log hears of the service.
+    told: Seldom,
+    /// A visitor can bring this one about.
+    told_loop: Seldom,
 }
 
 /// Why a request got no answer from the service.
@@ -139,6 +144,8 @@ impl ForwardAuth {
                 timeout: counter("timeout"),
                 busy: counter("busy"),
             },
+            told: Seldom::default(),
+            told_loop: Seldom::default(),
         })
     }
 
@@ -154,9 +161,12 @@ impl ForwardAuth {
     ) -> Option<Response<Body>> {
         if req.headers().contains_key(&MARKER) {
             self.counters.failed.inc();
-            tracing::warn!(
-                "a forward_auth question came back to a guarded route: the service's address leads to this gateway"
-            );
+            self.told_loop.say(|not_logged| {
+                tracing::warn!(
+                    not_logged,
+                    "a forward_auth question came back to a guarded route: the service's address leads to this gateway"
+                );
+            });
             return Some(status(StatusCode::LOOP_DETECTED));
         }
         let question = self.question(req, conn, origin, host);
@@ -316,6 +326,7 @@ impl ForwardAuth {
             ),
         };
         let mut tried = Tried::default();
+        let mut lost = false;
         // Another target when one cannot be reached.
         let began = Instant::now();
         for tries in 0..Tried::MOST {
@@ -331,13 +342,17 @@ impl ForwardAuth {
             let req = self
                 .request(up, authority, headers.clone())
                 .ok_or(Failure::Broken)?;
-            let sent = up.client.request_upstream_at(&addr, req, Instant::now());
+            let sent = up
+                .client
+                .request_upstream_at(&addr, req, Instant::now(), &mut lost);
             match tokio::time::timeout_at(deadline, sent).await {
                 Err(_) => {
                     attempt.report(false);
                     attempt.count(StatusCode::GATEWAY_TIMEOUT);
                     up_error(up, UpstreamError::Timeout);
-                    tracing::warn!(upstream = %up.id, target = %addr, "the forward_auth service did not answer in time");
+                    self.told.say(|not_logged| {
+                        tracing::warn!(upstream = %up.id, target = %addr, not_logged, "the forward_auth service did not answer in time");
+                    });
                     return Err(Failure::Timeout);
                 }
                 Ok(Err(e)) => {
@@ -352,7 +367,9 @@ impl ForwardAuth {
                             UpstreamError::Protocol
                         },
                     );
-                    tracing::warn!(upstream = %up.id, target = %addr, error = %e, "the forward_auth service could not be asked");
+                    self.told.say(|not_logged| {
+                        tracing::warn!(upstream = %up.id, target = %addr, error = %e, not_logged, "the forward_auth service could not be asked");
+                    });
                     if !connect {
                         return Err(Failure::Broken);
                     }
@@ -366,7 +383,9 @@ impl ForwardAuth {
                         || code.is_client_error()
                         || (code.is_redirection() && code != StatusCode::NOT_MODIFIED);
                     if !decides {
-                        tracing::warn!(upstream = %up.id, target = %addr, status = code.as_u16(), "the forward_auth service answered with a status that decides nothing");
+                        self.told.say(|not_logged| {
+                            tracing::warn!(upstream = %up.id, target = %addr, status = code.as_u16(), not_logged, "the forward_auth service answered with a status that decides nothing");
+                        });
                         return Err(Failure::Broken);
                     }
                     let (parts, body) = resp.into_parts();

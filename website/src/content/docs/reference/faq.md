@@ -47,7 +47,7 @@ A request whose host and path match no route gets `404`. That is on purpose: not
 
 ### Why must port 80 be open when I only want HTTPS?
 
-Let's Encrypt checks your server with an HTTP request on port 80 (the HTTP-01 challenge). Without port 80, it cannot issue the certificate. Wildcard certificates use the DNS-01 challenge instead. See [TLS and ACME](/configure/tls-acme/).
+Let's Encrypt checks your server with an HTTP request on port 80 (the HTTP-01 challenge). If port 80 cannot be open, set `"challenge": "tls-alpn-01"` on the certificate: the check then happens on port 443. Wildcard certificates use the DNS-01 challenge instead. See [TLS and ACME](/configure/tls-acme/).
 
 ### How often are certificates renewed?
 
@@ -61,7 +61,7 @@ Yes. Put the files on disk and list them under `certificates`. See [TLS and ACME
 
 ### Where are the logs?
 
-With the installer, in the system journal: `sudo journalctl -u ployrix-gateway -f`. In a container, `docker logs`.
+With the installer, what the gateway itself says is in the system journal (`sudo journalctl -u ployrix-gateway -f`), and the requests are in `/var/log/ployrix-gateway/access.log`. In a container both are in `docker logs`. See [Logs, metrics and tracing](/operate/observability/).
 
 ### How do I know which version runs?
 

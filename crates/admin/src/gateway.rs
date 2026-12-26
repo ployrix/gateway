@@ -8,6 +8,7 @@ use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
+use ployrix_gateway_config::without_credentials;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -38,7 +39,7 @@ impl Endpoint {
         }
         s.parse()
             .map(Self::Tcp)
-            .map_err(|_| format!("{s}: use addr:port or unix:/path"))
+            .map_err(|_| format!("{}: use addr:port or unix:/path", without_credentials(s)))
     }
 }
 
@@ -115,7 +116,7 @@ pub fn line(text: &str) -> String {
 
 /// `host:port` or `[v6]:port`; the host is a DNS name or an IP address.
 pub fn split_host_port(s: &str) -> Result<(String, u16), String> {
-    let bad = || format!("{s}: use host:port");
+    let bad = || format!("{}: use host:port", without_credentials(s));
     let (host, port) = if let Some(v6) = s.strip_prefix('[') {
         let (h, rest) = v6.split_once(']').ok_or_else(bad)?;
         (h, rest.strip_prefix(':').ok_or_else(bad)?)

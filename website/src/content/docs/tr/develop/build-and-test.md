@@ -53,6 +53,7 @@ Sürüm ve CI araçlarının kendi denetimleri vardır. Yalnızca bash, git ve o
 scripts/check-workflows.sh
 scripts/test-check-workflows.sh
 scripts/test-check-release-ref.sh
+scripts/test-release-kind.sh
 scripts/test-verify-release.sh
 scripts/test-fuzz-script.sh
 ```

@@ -325,7 +325,8 @@
    *   .btn-ghost        no frame until hovered
    *   .btn-destructive  soft red, red label (.btn-danger is the same)
    * Sizes: .btn-sm 28 px, .btn 32 px, .btn-lg 40 px; .btn-icon makes any of them square.
-   * States: hover, :active, :focus-visible (accent ring), :disabled, aria-busy="true".
+   * States: hover, :active, :focus-visible (accent ring), :disabled, aria-disabled="true" (looks the
+   * same, but a pressed button that waits for the answer keeps the keyboard focus), aria-busy="true".
    */
   .btn {
     --btn-fill: var(--p-accent);
@@ -357,6 +358,12 @@
     border-color: var(--p-line) !important;
     color: var(--p-faint-ink) !important;
     box-shadow: none !important;
+  }
+  .btn[aria-disabled='true'] {
+    cursor: not-allowed;
+  }
+  .btn[aria-disabled='true']:focus-visible {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--btn-fill) 28%, transparent) !important;
   }
   .btn[aria-busy='true'] {
     cursor: progress;

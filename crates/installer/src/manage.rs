@@ -18,7 +18,8 @@ pub mod input;
 mod keys;
 mod live;
 mod picker;
-mod table;
+pub(crate) mod table;
+pub mod wrap;
 use ployrix_gateway_admin::topology;
 
 use crate::terminal_input;
@@ -28,7 +29,8 @@ use crossterm::event::{
 };
 use http::Method;
 use ployrix_gateway_admin::cli::{Change, diff};
-use ployrix_gateway_admin::client::{Client, ClientError, Target, sanitize};
+use ployrix_gateway_admin::client::{Client, ClientError, Target, sanitize, unknown_option};
+use ployrix_gateway_admin::domains::{Readiness, in_the_way, readiness, served_line};
 use ployrix_gateway_config::{AccessStep, GatewayConfig, MiddlewareKind, Route};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -90,6 +92,9 @@ fn sortable(s: Screen) -> bool {
 /// right after any resize; nothing is a fixed coordinate.
 #[derive(Default, Debug)]
 struct Hits {
+    /// The window was too small: it showed a note that says so, and nothing
+    /// else.
+    too_small: bool,
     nav: Vec<(Rect, Screen)>,
     rows: Option<(Rect, usize)>,
     /// The table's header cells and their columns.
@@ -101,6 +106,11 @@ struct Hits {
     clicks: Vec<(Rect, Click)>,
     /// How far the help overlay can scroll at the size last drawn.
     help_max: usize,
+    /// The same for the preview or the text in front; none before its first
+    /// frame, which holds back what goes too far.
+    text_max: Option<usize>,
+    /// The first row the order editor showed.
+    order_first: usize,
 }
 
 /// What has the keys and the mouse: a dialog, or the screen itself.
@@ -184,8 +194,59 @@ const WHEEL: usize = 3;
 
 /// Rows moved by PageUp and PageDown.
 const PAGE: usize = 10;
-/// The most characters one paste adds.
-const MAX_PASTE: usize = 4096;
+
+/// As [`sanitize`], which takes the first 2000 characters only, for a text
+/// of any length.
+fn sanitize_all(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while !rest.is_empty() {
+        let end = rest.char_indices().nth(1000).map_or(rest.len(), |(i, _)| i);
+        let (part, more) = rest.split_at(end);
+        out.push_str(&sanitize(part));
+        rest = more;
+    }
+    out
+}
+
+/// Where a key that scrolls moves a text whose first row shown is `at`;
+/// none for any other key. `max` is how far it could scroll at its last
+/// frame: a position past that would take keys to come back from.
+fn scrolled(code: KeyCode, at: usize, max: Option<usize>) -> Option<usize> {
+    let max = max.unwrap_or(usize::MAX);
+    let at = at.min(max);
+    let to = match code {
+        KeyCode::Down | KeyCode::Char('j') => at.saturating_add(1),
+        KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
+        KeyCode::PageDown => at.saturating_add(PAGE),
+        KeyCode::PageUp => at.saturating_sub(PAGE),
+        KeyCode::Home => 0,
+        KeyCode::End => max,
+        _ => return None,
+    };
+    Some(to.min(max))
+}
+
+/// The most characters a field takes: room for the 256 names or address
+/// ranges a route may have.
+const MAX_FIELD: usize = 64 * 1024;
+
+/// The same for a secret.
+const MAX_SECRET: usize = 100;
+
+/// The same for the command palette and the filter.
+const MAX_SEARCH: usize = 100;
+
+/// How many characters of one value a preview shows, and of all changes
+/// together: it is broken into rows anew for every frame. What is left out
+/// is said.
+const MAX_VALUE: usize = 20_000;
+const MAX_PREVIEW: usize = 100_000;
+
+/// How long after a letter that is no answer to a confirmation the next key
+/// still counts as part of the same word; and how long after an answer the
+/// same key still counts as that answer.
+const WORD: Duration = Duration::from_secs(1);
 
 /// Screens backed by an existing API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,14 +493,10 @@ pub fn rows(screen: Screen, v: &Value) -> Rows {
                 .flatten()
                 .map(|r| {
                     let kind = s(&r["action"]["type"]);
-                    let redirect = &r["middlewares"]["redirect"];
                     // An origin redirect answers every request before the
                     // action runs: that is what the route does.
-                    let action = if let Some(to) = redirect["to"].as_str() {
-                        let code = redirect["status"]
-                            .as_u64()
-                            .map_or_else(String::new, |c| format!(" {c}"));
-                        format!("redirect{code} → {}", sanitize(to))
+                    let action = if let Some((to, status)) = topology::away(r) {
+                        format!("redirect {status} → {}", sanitize(to))
                     } else {
                         let action = &r["action"];
                         match (action["upstream"].as_str(), action["to"].as_str()) {
@@ -462,7 +519,7 @@ pub fn rows(screen: Screen, v: &Value) -> Rows {
                     vec![
                         s(&r["id"]),
                         list(&r["hosts"]),
-                        r["path_prefix"].as_str().map_or("/".into(), sanitize),
+                        ployrix_gateway_admin::topology::shown_path(r),
                         action,
                     ]
                 })
@@ -1031,12 +1088,17 @@ fn inspector_rows(v: &Value) -> Rows {
     let mut rows = Vec::new();
     for l in arr(&v["listeners"]) {
         let name = s(&l["listener"]);
-        if l["protocol"] == "tcp" {
+        let raw = match l["protocol"].as_str() {
+            Some("tcp") => Some(("tcp", "routes by TLS server name")),
+            Some("udp") => Some(("udp", "one route for every datagram")),
+            _ => None,
+        };
+        if let Some((protocol, does)) = raw {
             rows.push(vec![
                 name,
-                "tcp".into(),
+                protocol.into(),
                 "-".into(),
-                "routes by TLS server name".into(),
+                does.into(),
                 String::new(),
             ]);
             continue;
@@ -1217,7 +1279,7 @@ pub fn summary(screen: Screen, v: &Value) -> Vec<String> {
         Screen::Sites => {
             let sites = &v["sites"];
             if sites["enabled"] == false {
-                out.push("Static sites are off: the panel was started without --sites-dir.".into());
+                out.push("Static sites are off. On the server: sudo ployrix-gateway-installer site-uploads --on".into());
             } else if sites.get("error").is_none() && !sites.is_null() {
                 let mib = |x: &Value| x.as_u64().map_or("-".into(), |b| (b >> 20).to_string());
                 let l = &sites["limits"];
@@ -1311,7 +1373,8 @@ fn joined(v: &Value) -> String {
 }
 
 /// Form values for route `id` of `doc`, or for a new route (tenant and
-/// listeners taken from the first route, as a starting point).
+/// listeners taken from the first route, as a starting point; never from the
+/// panel's own, which would lead a new site to the panel).
 pub fn route_form(doc: &Value, id: Option<&str>) -> Option<Vec<(&'static str, String)>> {
     let route = match id {
         Some(id) => Some(arr(&doc["routes"]).find(|r| r["id"] == id)?),
@@ -1334,21 +1397,17 @@ pub fn route_form(doc: &Value, id: Option<&str>) -> Option<Vec<(&'static str, St
             ]
         }
         None => {
-            let first = arr(&doc["routes"]).next();
+            let first = arr(&doc["routes"]).find(|r| r["tenant"] != "system");
+            let tenant = first.and_then(|r| r["tenant"].as_str());
             [
                 String::new(),
                 String::new(),
                 "/".into(),
-                arr(&doc["upstreams"])
-                    .next()
-                    .and_then(|u| u["id"].as_str())
-                    .unwrap_or("")
+                site_upstreams(doc).next().unwrap_or("").to_owned(),
+                tenant
+                    .unwrap_or_else(|| build::first_tenant(doc))
                     .to_owned(),
-                first
-                    .and_then(|r| r["tenant"].as_str())
-                    .unwrap_or("")
-                    .to_owned(),
-                first.map(|r| joined(&r["listeners"])).unwrap_or_default(),
+                first.map_or_else(|| web_listeners(doc), |r| joined(&r["listeners"])),
             ]
         }
     };
@@ -1361,13 +1420,23 @@ pub fn route_form(doc: &Value, id: Option<&str>) -> Option<Vec<(&'static str, St
     )
 }
 
+/// The names of the listeners that take HTTP requests.
+fn web_listeners(doc: &Value) -> String {
+    arr(&doc["listeners"])
+        .filter(|l| l["protocol"] != "tcp" && l["protocol"] != "udp")
+        .filter_map(|l| l["name"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The document with route `original` changed to the form's values, or
 /// with the form's route added (`original` `None`). Only what the form
 /// shows changes; everything else in the route (other middlewares and
 /// policy settings, header and method matches, rewrite) is kept, and an
 /// action kind the form does not build (php, ai) is kept as it is. The API
 /// validates the result; this only refuses what cannot be built (no ID, a
-/// taken ID, a missing route, a value that is not a number).
+/// taken ID, a missing route, a value that is not a number, a value the
+/// chosen action has no use for).
 pub fn with_route(
     doc: &Value,
     original: Option<&str>,
@@ -1378,6 +1447,7 @@ pub fn with_route(
     if id.is_empty() {
         return Err("the route needs an ID".into());
     }
+    let showed = route_form(doc, original).unwrap_or_default();
     let mut doc = doc.clone();
     if !doc.is_object() {
         return Err("no configuration to change; apply one first".into());
@@ -1405,6 +1475,7 @@ pub fn with_route(
     route["hosts"] = csv(get(1));
     route["path_prefix"] = json!(if get(2).is_empty() { "/" } else { get(2) });
     build::apply_action(&mut route, fields, pos.is_none())?;
+    build::refuse_unused(&showed, fields)?;
     build::apply_route_policies(&mut route, fields)?;
     route["tenant"] = json!(get(4));
     route["listeners"] = csv(get(5));
@@ -1592,10 +1663,9 @@ fn doctor_confirm(base: i64, id: &str, subject: &str, answer: &Value) -> Result<
     let digest = answer["digest"].as_str().ok_or("Doctor gave no digest")?;
     let show = |v: &Value| match v {
         Value::Null => "(default)".to_owned(),
-        other => sanitize(&other.to_string()).chars().take(80).collect(),
+        other => sanitize_all(&spaced(other)),
     };
     let mut lines: Vec<String> = arr(&plan["edits"])
-        .take(50)
         .map(|e| {
             format!(
                 "~ {}: {} → {}",
@@ -1701,97 +1771,118 @@ fn read_pem(path: &std::path::Path) -> Result<zeroize::Zeroizing<String>, String
     Ok(out)
 }
 
-/// Fields of the domain wizard, in order.
-pub const DOMAIN_FIELDS: [&str; 8] = [
-    "Domain",
-    "Canonical name: www, apex or none",
-    "HTTPS: yes or no",
-    "Redirect status: 301, 302, 307 or 308",
-    "Upstream (an existing one)",
-    "… or a new target (host:port)",
-    "… or redirect every name to a URL (https://…; the upstream is then not used)",
-    "Keep the query string on that redirect: yes or no",
+/// The questions about a domain, by what each asks. The forms put first what
+/// every domain needs; a question left out counts as not answered.
+pub mod df {
+    pub const DOMAIN: &str = "Domain";
+    pub const TARGET: &str = "Where it runs: 10.0.0.5:8080, 3000 on this machine, or a folder";
+    pub const UPSTREAM: &str = "… or an upstream that is there already";
+    pub const HTTPS: &str = "HTTPS: yes or no";
+    pub const CANONICAL: &str = "Served at: auto (as typed, www. leads to it), www, apex or none";
+    pub const STATUS: &str = "Redirect status: 301, 302, 307 or 308";
+    pub const REDIRECT: &str =
+        "Or redirect to another website: new.example, or the URL of one page";
+    pub const KEEP: &str = "That redirect keeps: path (the same page there), query or none";
+}
+
+/// The answer to the question `label`.
+fn answer<'a>(fields: &'a [(&'static str, String)], label: &str) -> &'a str {
+    let field = fields.iter().find(|(l, _)| *l == label);
+    field.map_or("", |(_, v)| v.trim())
+}
+
+fn asked_domain<'a>(fields: &'a [(&'static str, String)]) -> Result<&'a str, String> {
+    match answer(fields, df::DOMAIN) {
+        "" => Err("give the domain, such as shop.example.com".into()),
+        domain => Ok(domain),
+    }
+}
+
+/// Fields the wizard has besides while automatic certificates are not set
+/// up: the first domain with HTTPS turns them on.
+pub const ACME_FIELDS: [&str; 2] = [
+    "Agree to Let's Encrypt's terms (letsencrypt.org/repository): yes or no",
+    "E-mail address for Let's Encrypt (may be empty)",
 ];
 
-/// The domain wizard asked to redirect the domain to a URL: the
-/// `POST /domains/plan` request that lays out its names, listeners and
-/// certificate (with an existing upstream, or a stand-in target when there
-/// is none, which [`build::domain_as_redirect`] takes away again), and the
-/// `redirect` action its route gets. `None`: no URL, a plain domain.
-pub fn domain_redirect(
-    fields: &[(&'static str, String)],
-    doc: &Value,
-) -> Result<Option<(Value, Value, bool)>, String> {
-    let get = |i: usize| fields.get(i).map_or("", |(_, v)| v.trim());
-    let to = get(6);
-    if to.is_empty() {
-        return Ok(None);
-    }
-    if !get(5).is_empty() {
-        return Err(
-            "a new target or a redirect URL, not both: Ctrl-U clears the one you do not want"
-                .into(),
-        );
-    }
-    ployrix_gateway_config::check_redirect_url(to)
-        .map_err(|why| format!("redirect to {}: {why}", sanitize(to)))?;
-    let keep = build::yes_no_answer(if get(7).is_empty() { "no" } else { get(7) })
-        .map_err(|_| format!("keep the query {:?}: yes or no", get(7)))?;
-    let existing = arr(&doc["upstreams"])
+/// The upstreams a new domain may lead to: all but the panel's own.
+fn site_upstreams(doc: &Value) -> impl Iterator<Item = &str> {
+    arr(&doc["upstreams"])
+        .filter(|u| u["tenant"] != "system")
         .filter_map(|u| u["id"].as_str())
-        .next()
-        .map(str::to_owned);
-    let stand_in = existing.is_none();
-    let mut plan_fields: Vec<(&'static str, String)> = fields.iter().take(6).cloned().collect();
-    plan_fields.resize(6, ("", String::new()));
-    plan_fields[4].1 = existing.unwrap_or_default();
-    // A target nothing will ever reach: the planned upstream is removed.
-    plan_fields[5].1 = if stand_in {
-        "127.0.0.1:9".into()
-    } else {
-        String::new()
-    };
-    let request = domain_request(&plan_fields)?;
-    let status = request["redirect_status"].as_u64().unwrap_or(302);
-    let mut action = json!({"type": "redirect", "to": to, "status": status});
-    if keep {
-        action["keep_query"] = json!(true);
-    }
-    Ok(Some((request, action, stand_in)))
 }
 
 /// The `POST /domains/plan` request from the wizard's fields; the engine
 /// and its checks are the API's (`admin::domains`).
 pub fn domain_request(fields: &[(&'static str, String)]) -> Result<Value, String> {
-    let get = |i: usize| fields.get(i).map_or("", |(_, v)| v.trim());
-    let canonical = match get(1).to_ascii_lowercase().as_str() {
-        "www" => "www",
-        "apex" | "" => "apex",
-        "none" => "none",
-        other => return Err(format!("canonical name {other:?}: www, apex or none")),
+    asked_domain(fields)?;
+    let url = answer(fields, df::REDIRECT);
+    if !url.is_empty() {
+        // (An upstream may be there from an earlier look at the choices.)
+        if !answer(fields, df::TARGET).is_empty() {
+            return Err(
+                "a new target or a redirect URL, not both: Ctrl-U clears the one you do not want"
+                    .into(),
+            );
+        }
+        let url = ployrix_gateway_admin::domains::website(url).map_err(|why| sanitize(&why))?;
+        let mut request = domain_leading_to(fields, ("redirect_to", &url))?;
+        match answer(fields, df::KEEP) {
+            // (Not one page's, which has a path of its own.)
+            "" | "path" => {}
+            keep @ ("query" | "none") => request["keep"] = json!(keep),
+            keep => return Err(format!("the redirect keeps {keep:?}: path, query or none")),
+        }
+        return Ok(request);
+    }
+    if !matches!(answer(fields, df::KEEP), "" | "path") {
+        return Err("what the redirect keeps needs the website it leads to".into());
+    }
+    let to = match (answer(fields, df::UPSTREAM), answer(fields, df::TARGET)) {
+        ("", "") => {
+            return Err("say where it runs, such as 10.0.0.5:8080 or 3000".into());
+        }
+        (u, "") => ("upstream", u),
+        ("", t) => ("target", t),
+        _ => {
+            return Err(
+                "give a new address or an upstream, not both: Ctrl-U clears a field".into(),
+            );
+        }
     };
-    let https = match get(2).to_ascii_lowercase().as_str() {
+    domain_leading_to(fields, to)
+}
+
+/// The request for a domain that leads to `(field of the request, value)`.
+fn domain_leading_to(
+    fields: &[(&'static str, String)],
+    (kind, place): (&str, &str),
+) -> Result<Value, String> {
+    let domain = asked_domain(fields)?;
+    let canonical = match answer(fields, df::CANONICAL).to_ascii_lowercase().as_str() {
+        "auto" | "" => "auto",
+        "www" => "www",
+        "apex" => "apex",
+        "none" => "none",
+        other => return Err(format!("name {other:?}: auto, www, apex or none")),
+    };
+    let https = match answer(fields, df::HTTPS).to_ascii_lowercase().as_str() {
         "yes" | "y" | "" => true,
         "no" | "n" => false,
         other => return Err(format!("HTTPS {other:?}: yes or no")),
     };
-    let status: u16 = match get(3) {
+    let status: u16 = match answer(fields, df::STATUS) {
         "" => 308,
         x => x
             .parse()
             .map_err(|_| format!("status {x:?}: 301, 302, 307 or 308"))?,
     };
-    let mut r = json!({"domain": get(0), "canonical": canonical, "https": https,
-                       "redirect_status": status});
-    match (get(4), get(5)) {
-        (u, "") if !u.is_empty() => r["upstream"] = json!(u),
-        ("", t) if !t.is_empty() => r["target"] = json!(t),
-        _ => {
-            return Err(
-                "give an upstream or a new target, not both: ←→ on Upstream reaches an empty one, or Ctrl-U clears it"
-                    .into(),
-            );
-        }
+    let mut r = json!({"domain": domain, "canonical": canonical, "https": https,
+                       "redirect_status": status, kind: place});
+    // Without a yes the server says whether it is needed: a certificate may
+    // be there already.
+    if https && let Some(acme) = build::acme_answer(fields)? {
+        r["acme"] = acme;
     }
     Ok(r)
 }
@@ -1857,26 +1948,20 @@ pub fn inspect_request(fields: &[(&'static str, String)]) -> Result<Value, Strin
 pub const SERVE_FIELDS: [&str; 1] = ["Route (its action becomes a static root at the release)"];
 
 /// The document with route `route` serving folder `root`, built as
-/// `site serve` builds it: the route's action becomes `static` at the
-/// release's root; everything else in the route is kept. The API
-/// validates the result before anything is offered.
-pub fn with_site_served(doc: &Value, route: &str, root: &str) -> Result<Value, String> {
+/// `site serve` builds it, and what to say of it. The API validates the result
+/// before anything is offered.
+pub fn with_site_served(
+    doc: &Value,
+    route: &str,
+    root: &str,
+) -> Result<(Value, Vec<String>), String> {
     if root.is_empty() {
         return Err("this release has no recorded folder; upload it again".into());
     }
     let mut want = doc.clone();
-    let Some(r) = want["routes"]
-        .as_array_mut()
-        .and_then(|l| l.iter_mut().find(|r| r["id"] == route))
-    else {
-        return Err(format!("no route {}", sanitize(route)));
-    };
-    if !r["action"].is_object() {
-        r["action"] = json!({});
-    }
-    r["action"]["type"] = json!("static");
-    r["action"]["root"] = json!(root);
-    Ok(want)
+    let along = ployrix_gateway_admin::sites::serve_release(&mut want, route, root)?;
+    let said = along.said(&want, route);
+    Ok((want, said))
 }
 
 /// The confirmation for a sync: the nodes that do not run the version.
@@ -2145,6 +2230,45 @@ pub fn commands() -> Vec<(String, Command)> {
     v
 }
 
+/// The screen `c` works on, and whether it is about the row selected there.
+fn place(c: &Command) -> Option<(Screen, bool)> {
+    Some(match c {
+        Command::NewRoute | Command::AddDomain => (Screen::Routes, false),
+        Command::SetUpApp
+        | Command::EditRoute
+        | Command::OrderRoute
+        | Command::DeleteRoute
+        | Command::BuildMiddleware => (Screen::Routes, true),
+        Command::NewUpstream => (Screen::Upstreams, false),
+        Command::EditUpstream | Command::DeleteUpstream | Command::Canary => {
+            (Screen::Upstreams, true)
+        }
+        Command::ImportCertificate => (Screen::Certificates, false),
+        Command::RenewCertificate => (Screen::Certificates, true),
+        Command::PurgeCache => (Screen::Cache, false),
+        Command::ApplySet | Command::DeleteSet => (Screen::Middleware, false),
+        Command::FixFinding => (Screen::Diagnostics, true),
+        Command::RollbackSelected => (Screen::History, true),
+        Command::SyncNodes | Command::InviteNode => (Screen::Nodes, false),
+        Command::RemoveNode => (Screen::Nodes, true),
+        Command::CreateSite | Command::UploadRelease => (Screen::Sites, false),
+        Command::ServeRelease | Command::DeleteRelease => (Screen::Sites, true),
+        Command::RouteContainer => (Screen::Containers, true),
+        Command::ContainerLabels => (Screen::Containers, false),
+        // These work anywhere, or go where they belong by themselves.
+        Command::Go(_)
+        | Command::Refresh
+        | Command::Undo
+        | Command::Inspect
+        | Command::EditSelected
+        | Command::EditWhole
+        | Command::ExportConfig
+        | Command::ImportConfig
+        | Command::Migrate
+        | Command::Quit => return None,
+    })
+}
+
 /// The key that runs `c` (on the screen it belongs to), for the palette.
 fn shortcut(c: &Command) -> String {
     let k = match c {
@@ -2341,6 +2465,15 @@ enum Job {
     },
     /// Validate `new` through the API and diff it against `old` (the
     /// document of version `base`), for the preview.
+    /// A release on a route, with what to say of it.
+    PreviewServe {
+        title: String,
+        base: Option<i64>,
+        old: Value,
+        new: Value,
+        note: String,
+        said: Vec<String>,
+    },
     PreviewChange {
         title: String,
         base: Option<i64>,
@@ -2355,16 +2488,6 @@ enum Job {
     },
     /// Ask the API's domain engine for the document with a domain added.
     PlanDomain(Value),
-    /// The domain wizard with a redirect URL: the plan's routes become one
-    /// `redirect` route (see [`build::domain_as_redirect`]), then the
-    /// result is validated like any edited document.
-    PlanDomainRedirect {
-        request: Value,
-        action: Value,
-        stand_in: bool,
-        base: Option<i64>,
-        old: Value,
-    },
     /// Ask the API's preset engine for a route set up for an application.
     PlanApp(Value),
     /// Read the PEM files and import them: the API answers a plan.
@@ -2492,12 +2615,58 @@ impl Drop for Viewer {
     }
 }
 
-/// An edit waiting for the draw loop to hand the terminal to `$EDITOR`.
+/// An edit waiting for the draw loop to hand the terminal to `$EDITOR`, or
+/// one that came back from it, with the text as it was left.
+#[derive(Clone)]
 pub struct EditRequest {
     scope: Scope,
     base: Option<i64>,
     document: Value,
     text: zeroize::Zeroizing<String>,
+    /// The version that changed the same part since the text was begun.
+    meanwhile: Option<i64>,
+}
+
+/// What a change was typed in. It is kept until the change is applied: a
+/// refusal, or Esc on the preview, leads back to it.
+#[derive(Debug, Clone)]
+enum Typed {
+    Form(Box<Form>),
+    Text(EditRequest),
+    Order(OrderEditor),
+}
+
+/// What a job was sent for.
+#[derive(Debug, Default)]
+struct Asked {
+    /// What was typed for it; most jobs have nothing.
+    typed: Option<Typed>,
+    /// What comes once its change is applied.
+    follow: Option<Follow>,
+    /// The site its change opens.
+    site: Option<Site>,
+}
+
+impl From<Option<Typed>> for Asked {
+    fn from(typed: Option<Typed>) -> Self {
+        Self {
+            typed,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<Typed> for Asked {
+    fn from(typed: Typed) -> Self {
+        Some(typed).into()
+    }
+}
+
+/// The part of `doc` that an edit opens, as text without its secrets.
+fn editable(doc: &Value, scope: &Scope) -> Result<String, String> {
+    let part = build::redacted(&build::scope_value(doc, scope)?);
+    let text = serde_json::to_string_pretty(&part).map_err(|e| e.to_string())?;
+    Ok(text + "\n")
 }
 
 enum Done {
@@ -2513,6 +2682,10 @@ enum Done {
         notes: Vec<String>,
     },
     Changed(Result<Value, String>),
+    /// The preview of a plan that opens a site, and that site.
+    Opens(Site, Box<Done>),
+    /// A preview, and what the running configuration is warned of already.
+    Warned(Vec<String>, Box<Done>),
     /// A finished action that changes no configuration.
     Said(Result<String, String>),
     /// A question to put to the operator (a Doctor fix preview).
@@ -2527,7 +2700,79 @@ enum Done {
     },
     /// Text to read in the viewer.
     Show(Result<Viewer, String>),
+    /// Why something was refused, to say again once what it was typed in can
+    /// come back.
+    Refused(String),
 }
+
+impl Done {
+    /// Whether the answer puts something in front of the screen: a
+    /// question, a text, an editor, or what it was `typed` in when it is a
+    /// refusal.
+    fn opens(&self, typed: bool) -> bool {
+        match self {
+            Self::Me(_) | Self::Fetched(..) | Self::Browse { .. } => false,
+            Self::Preview { changes, .. } => typed || changes.is_ok(),
+            Self::Opens(_, preview) | Self::Warned(_, preview) => preview.opens(typed),
+            Self::Ask(r) => typed || r.is_ok(),
+            Self::Show(r) => typed || r.is_ok(),
+            Self::Changed(r) => typed && r.is_err(),
+            Self::Said(r) => typed && r.is_err(),
+            Self::Refused(_) => typed,
+            // Written, or asked further, without a window.
+            Self::Config(Then::Export(_) | Then::UpstreamDelete(_), Ok(_)) => false,
+            Self::Config(_, r) => typed || r.is_ok(),
+        }
+    }
+}
+
+/// A site a plan opens: its address, and of the plan's answer what says when
+/// visitors may come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Site {
+    url: String,
+    names: Vec<String>,
+    plan: Value,
+}
+
+impl Site {
+    /// The site of a domain plan's answer; other plans open none.
+    fn of(plan: &Value) -> Option<Self> {
+        let mut kept = json!({"acme": {"certificates": plan["document"]["acme"]["certificates"]}});
+        for key in ["url", "names", "local_only", "warnings"] {
+            kept[key] = plan[key].clone();
+        }
+        Some(Self {
+            url: sanitize(plan["url"].as_str()?),
+            names: arr(&plan["names"]).map(s).collect(),
+            plan: kept,
+        })
+    }
+
+    /// What to say when nothing is waited for any more.
+    fn is_there(&self, now: &Readiness) -> String {
+        let doubts = in_the_way(&self.plan, now);
+        let line = served_line(&self.plan, now, &doubts);
+        // (As the preview said it: what was missing then may be there by now.)
+        let doubts = match doubts.join(" · ") {
+            none if none.is_empty() => none,
+            some => format!(" What may keep visitors away: {some}"),
+        };
+        sanitize(&format!("{line}{doubts}"))
+    }
+}
+
+/// A site that was added, until its certificate is there: a browser that
+/// comes earlier shows an error.
+struct Arriving {
+    site: Site,
+    /// When it was applied.
+    since: Instant,
+}
+
+/// How often the certificate of a new site is looked for, and how long.
+const LOOK_FOR_IT_EVERY: Duration = Duration::from_secs(2);
+const LOOK_FOR_IT_FOR: Duration = Duration::from_secs(120);
 
 /// What `y` does in an open confirmation.
 #[derive(Clone)]
@@ -2554,6 +2799,8 @@ enum Pending {
         site: String,
         path: std::path::PathBuf,
     },
+    /// Open the editor again with a text that was refused.
+    Edit(EditRequest),
 }
 
 /// A confirmation that is open.
@@ -2563,14 +2810,15 @@ pub struct Confirm {
     pub lines: Vec<String>,
     /// The differences a preview found, shown after `lines` in colour.
     pub changes: Vec<DiffLine>,
-    /// The first line shown, for a preview longer than the dialog.
+    /// The first row shown, for a preview longer than the dialog.
     pub scroll: usize,
     pending: Pending,
     base: Option<i64>,
 }
 
 /// One difference in a preview: `+` added, `-` removed, `~` changed, with
-/// the values (already redacted by the diff) shortened for one line.
+/// the values (already redacted by the diff). With a space it is a remark
+/// below them, its text in `path`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffLine {
     pub op: char,
@@ -2581,14 +2829,18 @@ pub struct DiffLine {
 
 impl DiffLine {
     fn from_change(c: &Change) -> Self {
-        let short = |v: &Option<Value>| {
-            v.as_ref().map_or_else(String::new, |v| {
-                let text = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                table::fit(&sanitize(&text), 48)
-            })
+        let shown = |v: &Option<Value>| {
+            let mut text = match v {
+                None => String::new(),
+                Some(Value::String(s)) => sanitize_all(s),
+                Some(other) => sanitize_all(&spaced(other)),
+            };
+            if let Some((end, _)) = text.char_indices().nth(MAX_VALUE) {
+                let more = text[end..].chars().count();
+                text.truncate(end);
+                text.push_str(&format!("… ({more} more characters are not shown)"));
+            }
+            text
         };
         Self {
             op: match c.op {
@@ -2597,13 +2849,41 @@ impl DiffLine {
                 _ => '~',
             },
             path: sanitize(&c.path),
-            old: short(&c.old),
-            new: short(&c.new),
+            old: shown(&c.old),
+            new: shown(&c.new),
+        }
+    }
+
+    /// The differences as a preview shows them, then how many of them it
+    /// has no room for.
+    fn of_changes(changes: &[Change]) -> Vec<Self> {
+        let mut room = MAX_PREVIEW;
+        let mut out = Vec::new();
+        for c in changes {
+            if room == 0 {
+                let more = changes.len() - out.len();
+                out.push(Self::remark(format!("{more} more changes are not shown")));
+                break;
+            }
+            let line = Self::from_change(c);
+            room = room.saturating_sub(line.path.len() + line.old.len() + line.new.len());
+            out.push(line);
+        }
+        out
+    }
+
+    fn remark(text: String) -> Self {
+        Self {
+            op: ' ',
+            path: text,
+            old: String::new(),
+            new: String::new(),
         }
     }
 
     fn line(&self) -> Line<'static> {
         let (sign, colour) = match self.op {
+            ' ' => return Line::styled(self.path.clone(), Style::new().fg(MUTED)),
             '+' => ("+ ", OK),
             '-' => ("- ", BAD),
             _ => ("~ ", WARN),
@@ -2622,6 +2902,13 @@ impl DiffLine {
                     Style::new().fg(BAD).add_modifier(Modifier::CROSSED_OUT),
                 ));
             }
+            // A secret: both sides are shown alike.
+            '~' if self.old == self.new => {
+                spans.push(Span::styled(
+                    "  another value (not shown)",
+                    Style::new().fg(OK),
+                ));
+            }
             '~' => {
                 spans.push(Span::styled(
                     format!("  {}", self.old),
@@ -2633,6 +2920,23 @@ impl DiffLine {
             _ => {}
         }
         Line::from(spans)
+    }
+}
+
+/// A value as JSON with a space between its parts, where a row may end: a
+/// name or an address stays in one piece.
+fn spaced(v: &Value) -> String {
+    match v {
+        Value::Array(a) => {
+            let parts: Vec<String> = a.iter().map(spaced).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Object(o) => {
+            let part = |(k, v): (&String, &Value)| format!("{}: {}", json!(k), spaced(v));
+            let parts: Vec<String> = o.iter().map(part).collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        other => other.to_string(),
     }
 }
 
@@ -2656,11 +2960,29 @@ pub struct Form {
     /// Why the last Enter was refused (a local check or the API's answer),
     /// shown inside the form, as the panel shows it under its fields.
     pub error: Option<String>,
+    /// Why the last text was not taken, shown in the error's place until
+    /// the next key.
+    too_long: Option<String>,
     /// The cursor in the field at `at`, a byte offset on a grapheme
     /// boundary. `None`: the field was just entered from the keyboard (or
     /// its choice changed) and its whole value is selected, so typing
     /// replaces it, as in any text field; the cursor shows at its end.
     pub cursor: Option<usize>,
+}
+
+/// A question of a form: its label, the answer it starts with and the
+/// choices there are.
+type Question = (&'static str, String, Vec<String>);
+
+fn ask(label: &'static str, value: &str, choices: &[&str]) -> Question {
+    let choices = choices.iter().map(|c| (*c).to_owned()).collect();
+    (label, value.to_owned(), choices)
+}
+
+/// What turning automatic certificates on asks for.
+fn terms_questions() -> Vec<Question> {
+    let [agree, email] = ACME_FIELDS;
+    vec![ask(agree, "no", &["no", "yes"]), ask(email, "", &[])]
 }
 
 impl Form {
@@ -2684,8 +3006,28 @@ impl Form {
             folders: Vec::new(),
             secret: None,
             error: None,
+            too_long: None,
             cursor: None,
         }
+    }
+
+    /// A form of questions, each with the choices `←→` goes through.
+    fn asking(
+        title: String,
+        questions: Vec<Question>,
+        kind: FormKind,
+        base: Option<i64>,
+        document: Value,
+    ) -> Self {
+        let mut choices = Vec::with_capacity(questions.len());
+        let fields = questions
+            .into_iter()
+            .map(|(label, value, c)| {
+                choices.push(c);
+                (label, value)
+            })
+            .collect();
+        Self::new(title, fields, kind, base, document).choices(choices)
     }
 
     fn choices(mut self, c: Vec<Vec<String>>) -> Self {
@@ -2703,11 +3045,21 @@ impl Form {
         self
     }
 
+    /// Adds questions after those that are there.
+    fn ask_more(&mut self, questions: Vec<Question>) {
+        self.choices.resize(self.fields.len(), Vec::new());
+        for (label, value, choices) in questions {
+            self.fields.push((label, value));
+            self.choices.push(choices);
+        }
+    }
+
     /// Moves the focus to field `i`, with the cursor at its end.
     pub fn focus(&mut self, i: usize) {
         if i < self.fields.len() {
             self.at = i;
             self.cursor = None;
+            self.too_long = None;
         }
     }
 
@@ -2773,29 +3125,50 @@ impl Form {
         self.sync();
     }
 
-    /// Text typed or pasted at the cursor, within the field's limit (100
-    /// characters for a secret, 1000 for the rest); it replaces a selected
-    /// value.
+    /// Text typed or pasted at the cursor; it replaces a selected value.
+    /// What the field has no room for is not taken at all and the form
+    /// says so: cut, `10.0.0.0/24` becomes the far wider `10.0.0.0/2`.
     pub fn type_text(&mut self, s: &str) {
-        let max = if self.masked() { 100 } else { 1000 };
+        let max = if self.masked() { MAX_SECRET } else { MAX_FIELD };
         let replace = self.all_selected();
+        let room = if replace {
+            max
+        } else {
+            max.saturating_sub(self.text().chars().count())
+        };
+        let mut new = s.chars().filter(|c| !c.is_control());
+        if new.clone().nth(room).is_some() {
+            self.too_long = Some(format!(
+                "too long, so nothing was added: this field takes at most {max} characters"
+            ));
+            return;
+        }
+        self.too_long = None;
+        if new.next().is_none() {
+            return;
+        }
         self.with_text(|t, at| {
             if replace {
                 t.clear();
                 *at = 0;
             }
-            input::insert(t, at, s, max)
+            input::insert(t, at, s);
         });
         self.sync();
     }
 
+    /// The text of the field in focus (the masked one's secret).
+    fn text(&self) -> &str {
+        if self.masked() {
+            self.secret.as_ref().map_or("", |(_, p)| p.0.as_str())
+        } else {
+            self.fields.get(self.at).map_or("", |f| f.1.as_str())
+        }
+    }
+
     /// The cursor in the field in focus, as a byte offset.
     pub fn cursor_at(&self) -> usize {
-        let len = if self.masked() {
-            self.secret.as_ref().map_or(0, |(_, p)| p.0.len())
-        } else {
-            self.fields.get(self.at).map_or(0, |f| f.1.len())
-        };
+        let len = self.text().len();
         self.cursor.map_or(len, |c| c.min(len))
     }
 
@@ -2888,6 +3261,9 @@ pub struct OrderEditor {
     pub route: String,
     pub rows: Vec<OrderRow>,
     pub at: usize,
+    /// The first row shown, once it was scrolled; until then, and after any
+    /// other key, the selected middleware is kept in view.
+    scroll: Option<usize>,
     base: Option<i64>,
     document: Value,
 }
@@ -3073,10 +3449,10 @@ impl std::fmt::Debug for Job {
             Self::PreviewRollback(..) => "Job::PreviewRollback",
             Self::PreviewUndo => "Job::PreviewUndo",
             Self::Rollback { .. } => "Job::Rollback",
+            Self::PreviewServe { .. } => "Job::PreviewServe",
             Self::PreviewChange { .. } => "Job::PreviewChange",
             Self::Apply { .. } => "Job::Apply",
             Self::PlanDomain(..) => "Job::PlanDomain",
-            Self::PlanDomainRedirect { .. } => "Job::PlanDomainRedirect",
             Self::PlanApp(..) => "Job::PlanApp",
             Self::PlanImport(..) => "Job::PlanImport",
             Self::Renew(..) => "Job::Renew",
@@ -3109,6 +3485,9 @@ impl std::fmt::Debug for Done {
             Self::Config(..) => "Done::Config",
             Self::Browse { .. } => "Done::Browse",
             Self::Show(..) => "Done::Show",
+            Self::Opens(..) => "Done::Opens",
+            Self::Warned(..) => "Done::Warned",
+            Self::Refused(_) => "Done::Refused",
         })
     }
 }
@@ -3122,6 +3501,7 @@ impl std::fmt::Debug for Pending {
             Self::SyncNodes => "Pending::SyncNodes",
             Self::Call { .. } => "Pending::Call",
             Self::Upload { .. } => "Pending::Upload",
+            Self::Edit(..) => "Pending::Edit",
         })
     }
 }
@@ -3246,10 +3626,6 @@ pub struct App {
     pub viewer: Option<Viewer>,
     /// Taken by the draw loop, which hands the terminal to `$EDITOR`.
     pub edit: Option<EditRequest>,
-    /// What follows the preview being prepared, once it is applied.
-    pending_follow: Option<Follow>,
-    /// What follows the apply in flight.
-    follow: Option<Follow>,
     jobs: mpsc::SyncSender<Job>,
     /// The credential's permissions, as the panel names them; `None`
     /// until known.
@@ -3265,9 +3641,25 @@ pub struct App {
     live_at: Option<Instant>,
     /// The panel's `event: error` (the gateway could not be read).
     live_problem: Option<String>,
-    /// The label builder's form while its answer is shown, so the operator
-    /// can change it and build again (as the panel keeps it open).
-    parked: Option<Form>,
+    /// For every job whose answer may open something: what it was sent for,
+    /// oldest first. The worker answers in the order it was asked, so an
+    /// answer finds its own form or text, and what comes after it.
+    asked: std::collections::VecDeque<Asked>,
+    /// Answers that open something, with what they were asked for, while
+    /// something else takes the keys: a letter typed there must not answer a
+    /// question that came up under it.
+    held: std::collections::VecDeque<(Done, Asked)>,
+    /// What is behind the confirmation or the labels in front: closing them
+    /// leads back to what was typed, and applying goes on with the rest.
+    parked: Asked,
+    /// When a letter that is no answer was last typed at a confirmation, or
+    /// the rest of its word.
+    stray: Option<Instant>,
+    /// The key that answered the last confirmation, and when it was last
+    /// pressed.
+    answered: Option<(KeyCode, Instant)>,
+    /// What was in front when the mouse was last pressed, and when that was.
+    clicked: Option<(Layer, Instant)>,
     /// Which button of the confirmation has the focus: Apply (`true`) or
     /// Cancel, the one it opens with.
     confirm_apply: bool,
@@ -3286,6 +3678,10 @@ pub struct App {
     /// The last answer of the panel: when it last answered, and the last
     /// failure since then (shown in the header).
     conn: (Option<Instant>, Option<String>),
+    /// Runs as soon as the screen in front has loaded, unless a key or a
+    /// click comes first.
+    waiting: Option<Command>,
+    arriving: Option<Arriving>,
 }
 
 fn idx(s: Screen) -> usize {
@@ -3326,8 +3722,6 @@ impl App {
             picker_generation: 0,
             viewer: None,
             edit: None,
-            pending_follow: None,
-            follow: None,
             jobs,
             perms: None,
             outstanding: 0,
@@ -3335,13 +3729,20 @@ impl App {
             live_mode: LiveMode::Off,
             live_at: None,
             live_problem: None,
-            parked: None,
+            asked: std::collections::VecDeque::new(),
+            held: std::collections::VecDeque::new(),
+            parked: Asked::default(),
+            stray: None,
+            answered: None,
+            clicked: None,
             confirm_apply: false,
             menu: None,
             paused: false,
             status_seen: (String::new(), None),
             nav_focus: false,
             conn: (None, None),
+            waiting: None,
+            arriving: None,
         }
     }
 
@@ -3450,11 +3851,32 @@ impl App {
     /// Queues a job; false when the (small, bounded) queue is full or the
     /// worker is gone.
     fn send(&mut self, j: Job) -> bool {
+        let reads = matches!(
+            j,
+            Job::Me | Job::Fetch(..) | Job::Inspect(..) | Job::Browse { .. }
+        );
         let ok = self.jobs.try_send(j).is_ok();
         if ok {
             self.outstanding += 1;
+            if !reads {
+                self.asked.push_back(Asked::default());
+            }
         } else {
             self.status = "busy; try again".into();
+        }
+        ok
+    }
+
+    /// Queues a job with what it is for: what was typed comes back when the
+    /// job is refused, or cannot be queued.
+    fn send_for(&mut self, what: impl Into<Asked>, j: Job) -> bool {
+        let what = what.into();
+        let ok = self.send(j);
+        if !ok {
+            let e = std::mem::take(&mut self.status);
+            self.refused(what.typed, e);
+        } else if let Some(last) = self.asked.back_mut() {
+            *last = what;
         }
         ok
     }
@@ -3468,25 +3890,94 @@ impl App {
         self.in_flight[i] = false;
     }
 
+    /// The change that adds a site was applied.
+    fn site_applied(&mut self, site: Site) {
+        let url = &site.url;
+        if url.starts_with("https:") {
+            self.status = format!("{} · {url} waits for its certificate…", self.status);
+            let since = Instant::now();
+            self.arriving = Some(Arriving { site, since });
+        } else {
+            let now = Readiness::Ready {
+                proven: false,
+                distrusted: Vec::new(),
+            };
+            self.status = format!("{} · {}", self.status, site.is_there(&now));
+        }
+    }
+
+    /// Asks for the certificates while a new site waits for its own.
+    fn look_for_it(&mut self, now: Instant) {
+        let Some(since) = self.arriving.as_ref().map(|a| a.since) else {
+            return;
+        };
+        if now.duration_since(since) >= LOOK_FOR_IT_FOR {
+            self.arriving = None;
+            self.status = "no certificate yet: the Certificates screen shows when it comes".into();
+            return;
+        }
+        let i = idx(Screen::Certificates);
+        let due = self.fetched[i].is_none_or(|t| now.duration_since(t) >= LOOK_FOR_IT_EVERY);
+        if due && !self.in_flight[i] {
+            self.in_flight[i] = self.send(Job::Fetch(Screen::Certificates, self.generation[i]));
+        }
+    }
+
+    /// Says when the certificate of a new site is there, or why it is not.
+    fn has_it_arrived(&mut self) {
+        let Some(a) = &self.arriving else { return };
+        let Data::Ready(v) = &self.data[idx(Screen::Certificates)] else {
+            return;
+        };
+        self.status = match readiness(&a.site.names, v, unix_now(), &a.site.plan) {
+            Readiness::Waiting(_) => return,
+            now @ Readiness::Ready { .. } => a.site.is_there(&now),
+            Readiness::Failing { names, why, file } => {
+                let (names, why) = (sanitize(&names.join(" and ")), sanitize(&why));
+                if file {
+                    format!(
+                        "there is a problem with the certificate for {names}: {why}. It comes from a file: renew or repair that, or import another certificate"
+                    )
+                } else {
+                    format!(
+                        "no certificate for {names} yet, the gateway tries again by itself: {why}"
+                    )
+                }
+            }
+        };
+        self.arriving = None;
+    }
+
     /// Asks for the screen in front when its data is older than its
     /// interval; other screens are not polled.
     fn tick(&mut self, now: Instant) {
+        // Here and not at the key that made room: the keys typed along with
+        // that one are handled by now, so none of them answers this.
+        if !self.in_front()
+            && let Some((d, asked)) = self.held.pop_front()
+        {
+            self.status.clear();
+            self.answer(d, asked);
+        }
         self.sync_live();
         self.watch(now);
-        // A message stays 8 s after it last changed (an error 20 s), then
-        // the footer shows the screen's keys again.
+        self.look_for_it(now);
+        // A message stays 8 s after it last changed (an error 20 s, a long
+        // one as long as it takes to read), then the footer shows the
+        // screen's keys again.
         if self.status != self.status_seen.0 {
             self.status_seen = (self.status.clone(), Some(now));
         } else if let Some(t) = self.status_seen.1 {
-            let keep = if self.form.is_some() || self.confirm.is_some() {
+            let keep = if self.arriving.is_some() {
+                LOOK_FOR_IT_FOR
+            } else if self.form.is_some() || self.confirm.is_some() {
                 Duration::from_secs(60)
-            } else if self.status.contains("fail")
-                || self.status.contains("HTTP 4")
-                || self.status.contains("HTTP 5")
-            {
-                Duration::from_secs(20)
             } else {
-                Duration::from_secs(8)
+                let error = self.status.contains("fail")
+                    || self.status.contains("HTTP 4")
+                    || self.status.contains("HTTP 5");
+                let read = self.status.chars().count() as u64 / 10;
+                Duration::from_secs(read.max(if error { 20 } else { 8 }))
             };
             if !self.status.is_empty() && now.duration_since(t) >= keep {
                 self.status.clear();
@@ -3667,6 +4158,20 @@ impl App {
 
     fn done(&mut self, d: Done) {
         self.outstanding = self.outstanding.saturating_sub(1);
+        let asked = match d {
+            Done::Me(_) | Done::Fetched(..) | Done::Browse { .. } => Asked::default(),
+            _ => self.asked.pop_front().unwrap_or_default(),
+        };
+        if self.in_front() && d.opens(asked.typed.is_some()) {
+            self.status = "the panel's answer is here: it opens when this is closed".into();
+            self.held.push_back((d, asked));
+        } else {
+            self.answer(d, asked);
+        }
+    }
+
+    /// Acts on the answer to what was `asked`.
+    fn answer(&mut self, d: Done, asked: Asked) {
         match d {
             // Unknown (an older panel, an error): every command is shown
             // and the API answers for it.
@@ -3731,6 +4236,29 @@ impl App {
                     (Err(e), _) => self.data[i] = Data::Failed(e),
                 }
                 self.selected = self.selected.min(self.visible_len().saturating_sub(1));
+                if s == Screen::Certificates {
+                    self.has_it_arrived();
+                }
+                if s == self.screen
+                    && let Some(c) = self.waiting.take()
+                {
+                    self.status.clear();
+                    if matches!(self.data[i], Data::Ready(_)) {
+                        self.run(c);
+                    }
+                }
+            }
+            Done::Opens(site, preview) => {
+                let site = Some(site);
+                self.answer(*preview, Asked { site, ..asked });
+            }
+            Done::Warned(before, preview) => {
+                self.answer(*preview, asked);
+                if let Some(c) = &mut self.confirm {
+                    let head = ["", "Warnings that were there before:"].map(String::from);
+                    let lines = head.into_iter().chain(before);
+                    c.changes.extend(lines.map(DiffLine::remark));
+                }
             }
             Done::Preview {
                 title,
@@ -3741,21 +4269,25 @@ impl App {
             } => match changes {
                 Ok(c) => {
                     let mut lines: Vec<String> = notes;
-                    if !lines.is_empty() {
-                        lines.push(String::new());
+                    if let Some(Typed::Text(t)) = &asked.typed
+                        && let Some(v) = t.meanwhile
+                    {
+                        lines.push(format!(
+                            "Version {v} changed {} while you edited it: what your text sets back is in this list.",
+                            t.scope.describe()
+                        ));
                     }
-                    let changes: Vec<DiffLine> =
-                        c.iter().take(500).map(DiffLine::from_change).collect();
                     if c.is_empty() {
+                        if !lines.is_empty() {
+                            lines.push(String::new());
+                        }
                         lines.push("no differences from the running configuration".into());
                     }
-                    // The preview covers its form: kept aside again, so Esc
-                    // returns to it and an applied change closes it.
-                    if self.parked.is_none() {
-                        self.parked = self.form.take();
-                    }
+                    // Esc returns to what was typed; an applied change
+                    // closes it.
+                    self.parked = asked;
                     self.confirm = Some(Confirm {
-                        changes,
+                        changes: DiffLine::of_changes(&c),
                         scroll: 0,
                         title: format!("{title} ({} changes)", c.len()),
                         lines,
@@ -3763,68 +4295,61 @@ impl App {
                         base,
                     });
                 }
-                Err(e) => {
-                    self.pending_follow = None;
-                    self.unpark(&e);
-                    self.status = e;
-                }
+                Err(e) => self.refused(asked.typed, e),
             },
+            Done::Refused(e) => self.refused(asked.typed, e),
             Done::Said(r) => {
-                match &r {
-                    Ok(_) => {
-                        if self.viewer.is_none() {
-                            self.parked = None;
-                        }
-                    }
-                    Err(e) => {
-                        self.unpark(e);
-                    }
+                match r {
+                    Ok(said) => self.status = said,
+                    Err(e) => self.refused(asked.typed, e),
                 }
-                self.status = r.unwrap_or_else(|e| e);
                 for sc in Screen::ALL {
                     self.invalidate(sc);
                 }
             }
             Done::Ask(r) => match r {
-                Ok(c) => self.confirm = Some(c),
-                Err(e) => {
-                    self.unpark(&e);
-                    self.status = e;
+                Ok(c) => {
+                    self.parked = asked;
+                    self.confirm = Some(c);
                 }
+                Err(e) => self.refused(asked.typed, e),
             },
             Done::Changed(r) => {
                 let ok = r.is_ok();
-                match &r {
-                    Ok(_) => self.parked = None,
+                match r {
+                    Ok(v) => {
+                        self.status = format!("applied; running version {}", s(&v["version"]));
+                    }
                     Err(e) => {
                         // A 409 names the newer version: the form keeps what
                         // was typed; refresh and apply it again. The panel's
                         // and the gateway's own answers already say so.
                         let says_what_to_do = e.contains("reload") || e.contains("again");
-                        let e = if e.contains("409") && !says_what_to_do {
+                        let why = if e.contains("409") && !says_what_to_do {
                             format!(
                                 "{e} · another client changed the configuration: Esc, r to refresh, and apply again"
                             )
                         } else {
                             e.clone()
                         };
-                        self.unpark(&e);
+                        self.refused(asked.typed, why);
+                        self.status = e;
                     }
                 }
-                self.status = match r {
-                    Ok(v) => format!("applied; running version {}", s(&v["version"])),
-                    Err(e) => e,
-                };
+                if let Some(site) = asked.site.filter(|_| ok) {
+                    self.site_applied(site);
+                }
                 for sc in Screen::ALL {
                     self.invalidate(sc);
                 }
-                match self.follow.take() {
-                    Some(Follow::App(route)) if ok => {
+                // Whoever went on to something else meanwhile stays there.
+                match asked.follow.filter(|_| ok && !self.in_front()) {
+                    Some(Follow::App(route)) => {
                         self.status
                             .push_str(" · set the new route up for an application, or Esc to skip");
                         self.open_app_form_for(route);
                     }
-                    Some(Follow::Order(route)) if ok => {
+                    Some(Follow::Order(route)) => {
                         if self.send(Job::Config(Then::Order(route))) {
                             self.status.push_str(" · opening the middleware order…");
                         }
@@ -3833,8 +4358,8 @@ impl App {
                 }
             }
             Done::Config(then, r) => match r {
-                Ok((base, doc)) => self.with_config(then, base, doc),
-                Err(e) => self.status = e,
+                Ok((base, doc)) => self.with_config(then, base, doc, asked.typed),
+                Err(e) => self.refused(asked.typed, e),
             },
             Done::Browse {
                 generation,
@@ -3853,30 +4378,29 @@ impl App {
                 };
                 self.picker_action(action);
             }
-            Done::Show(r) => match (r, self.parked.take()) {
-                (Ok(v), parked) => {
+            Done::Show(r) => match r {
+                Ok(v) => {
                     self.status.clear();
                     self.viewer = Some(v);
-                    // Closing the labels returns to their form; any other
-                    // form shown an answer is done.
-                    self.parked = parked.filter(|f| f.kind == FormKind::Labels);
+                    // Closing the labels returns to their form, to change
+                    // it and build again; any other form shown an answer is
+                    // done.
+                    self.parked = asked
+                        .typed
+                        .filter(|t| matches!(t, Typed::Form(f) if f.kind == FormKind::Labels))
+                        .into();
                 }
-                // The API refused the label request: shown in the form,
-                // which stays as it was typed.
-                (Err(e), Some(mut f)) => {
-                    f.error = Some(e.clone());
-                    self.status = e;
-                    self.form = Some(f);
-                }
-                (Err(e), None) => self.status = e,
+                Err(e) => self.refused(asked.typed, e),
             },
         }
     }
 
-    /// Opens what a fetched configuration was asked for.
-    fn with_config(&mut self, then: Then, base: Option<i64>, doc: Value) {
+    /// Opens what a fetched configuration was asked for; `typed`: the form
+    /// that names the file of an export or an import, or a text that goes
+    /// on.
+    fn with_config(&mut self, then: Then, base: Option<i64>, doc: Value, typed: Option<Typed>) {
         if !doc.is_object() {
-            self.status = "no configuration is applied yet".into();
+            self.refused(typed, "no configuration is applied yet".into());
             return;
         }
         match then {
@@ -3960,37 +4484,53 @@ impl App {
                     },
                     other => other,
                 };
-                match build::scope_value(&doc, &scope).and_then(|v| {
-                    serde_json::to_string_pretty(&build::redacted(&v)).map_err(|e| e.to_string())
-                }) {
-                    Ok(text) => {
+                match editable(&doc, &scope) {
+                    Ok(now) => {
+                        let (text, meanwhile) = match typed {
+                            // On top of what runs now, or a version that came
+                            // first would refuse it for good.
+                            Some(Typed::Text(t)) => {
+                                let same = build::scope_value(&t.document, &scope)
+                                    == build::scope_value(&doc, &scope);
+                                (t.text, if same { t.meanwhile } else { base })
+                            }
+                            _ => (zeroize::Zeroizing::new(now), None),
+                        };
                         self.status = format!("editing {} in $EDITOR…", scope.describe());
                         self.edit = Some(EditRequest {
                             scope,
                             base,
                             document: doc,
-                            text: zeroize::Zeroizing::new(text + "\n"),
+                            text,
+                            meanwhile,
                         });
                     }
                     Err(e) => self.status = e,
                 }
             }
             Then::Export(path) => {
-                let r = serde_json::to_vec_pretty(&build::redacted(&doc))
+                let out = build::redacted(&doc);
+                let r = serde_json::to_vec_pretty(&out)
                     .map_err(|e| e.to_string())
                     .and_then(|mut b| {
                         b.push(b'\n');
                         build::write_new_private(&path, &b)
                     });
-                self.status = match r {
-                    Ok(()) => format!(
-                        "exported version {} to {} (mode 600; basic-auth hashes and request header values written as {})",
-                        base.map_or("-".into(), |b| b.to_string()),
-                        sanitize(&path.display().to_string()),
-                        build::REDACTED
-                    ),
-                    Err(e) => e,
-                };
+                match r {
+                    Ok(()) => {
+                        self.status = format!(
+                            "exported version {} to {} (mode 600){}",
+                            base.map_or("-".into(), |b| b.to_string()),
+                            sanitize(&path.display().to_string()),
+                            if out == doc {
+                                ""
+                            } else {
+                                "; left out: basic-auth hashes, API key hashes, request header values and the keys of list addresses. Only an import on this server puts them back"
+                            }
+                        );
+                    }
+                    Err(e) => self.refused(typed, e),
+                }
             }
             Then::Import(path) => {
                 let r = build::read_regular(&path, build::MAX_CONFIG_FILE)
@@ -4014,11 +4554,11 @@ impl App {
                             new,
                             note: format!("terminal: import {name}"),
                         };
-                        if self.send(job) {
+                        if self.send_for(typed, job) {
                             self.status = "checking the imported configuration…".into();
                         }
                     }
-                    Err(e) => self.status = e,
+                    Err(e) => self.refused(typed, e),
                 }
             }
             Then::Order(route) => match order_rows(&doc, &route) {
@@ -4030,6 +4570,7 @@ impl App {
                         route,
                         rows,
                         at: 0,
+                        scroll: None,
                         base,
                         document: doc,
                     });
@@ -4042,14 +4583,20 @@ impl App {
     /// The text back from `$EDITOR` (or why there is none): parsed, its
     /// redacted values restored, validated and previewed.
     pub fn edited(&mut self, req: EditRequest, r: Result<zeroize::Zeroizing<String>, String>) {
+        let unchanged = |text: &str| {
+            editable(&req.document, &req.scope).is_ok_and(|was| was.trim() == text.trim())
+        };
         let text = match r {
             Ok(t) => t,
+            // The text it was opened with is still there: one's own, when
+            // this was not the first time.
             Err(e) => {
-                self.status = e;
+                let own = !unchanged(&req.text);
+                self.refused(own.then_some(Typed::Text(req)), e);
                 return;
             }
         };
-        if text.trim() == req.text.trim() {
+        if unchanged(&text) {
             self.status = format!("{} unchanged; nothing to apply", req.scope.describe());
             return;
         }
@@ -4069,19 +4616,54 @@ impl App {
                 let job = Job::PreviewChange {
                     title: format!("Apply the edit of {what}?"),
                     base: req.base,
-                    old: req.document,
+                    old: req.document.clone(),
                     new,
                     note: format!("terminal: edited {what}"),
                 };
-                if self.send(job) {
+                let typed = Typed::Text(EditRequest { text, ..req });
+                if self.send_for(typed, job) {
                     self.status = "checking the edit…".into();
                 }
             }
-            Err(e) => self.status = e,
+            Err(e) => self.refused(Some(Typed::Text(EditRequest { text, ..req })), e),
         }
     }
 
+    /// Asks whether to go on with a text that was not applied, so that a
+    /// wrong comma does not cost all of it.
+    fn edit_again(&mut self, edit: EditRequest, why: &str) {
+        self.confirm_apply = true;
+        self.confirm = Some(Confirm {
+            title: format!("Edit {} again?", edit.scope.describe()),
+            lines: vec![
+                why.to_owned(),
+                String::new(),
+                "The editor opens with your text, not with the running one.".into(),
+            ],
+            changes: Vec::new(),
+            scroll: 0,
+            base: edit.base,
+            pending: Pending::Edit(edit),
+        });
+    }
+
     fn run(&mut self, c: Command) -> bool {
+        // Chosen on another screen, a command goes to its own first.
+        if let Some((home, on_a_row)) = place(&c)
+            && home != self.screen
+            && !(c == Command::BuildMiddleware && self.screen == Screen::Middleware)
+        {
+            self.go(home);
+            if on_a_row {
+                self.status = format!("select one here, then press {}", shortcut(&c));
+                return false;
+            }
+            if !matches!(self.data[idx(home)], Data::Ready(_)) {
+                self.status = "loading…".into();
+                self.waiting = Some(c);
+                return false;
+            }
+        }
         match c {
             Command::Go(s) => self.go(s),
             Command::Refresh => self.invalidate(self.screen),
@@ -4225,30 +4807,31 @@ impl App {
             self.status = "no container selected".into();
             return;
         };
-        let choices = build::container_route_choices(&c);
-        let port = choices[4].first().cloned().unwrap_or_else(|| "80".into());
-        let network = choices[5].first().cloned().unwrap_or_default();
-        self.form = Some(
-            Form::new(
-                format!("Route a domain to {}", s(&c["name"])),
-                build::CONTAINER_ROUTE_FIELDS
-                    .iter()
-                    .copied()
-                    .zip([
-                        String::new(),
-                        "www".into(),
-                        "yes".into(),
-                        "308".into(),
-                        port,
-                        network,
-                    ])
-                    .collect(),
-                FormKind::ContainerRoute(c),
-                None,
-                Value::Null,
-            )
-            .choices(choices),
-        );
+        let (ports, networks) = build::container_places(&c);
+        let port = ports.first().cloned().unwrap_or_else(|| "80".into());
+        let network = networks.first().cloned().unwrap_or_default();
+        let mut questions = vec![
+            ask(df::DOMAIN, "", &[]),
+            (build::CONTAINER_PORT, port, ports),
+            (build::CONTAINER_NETWORK, network, networks),
+        ];
+        questions.extend(self.domain_questions());
+        self.form = Some(Form::asking(
+            format!("Route a domain to {}", s(&c["name"])),
+            questions,
+            FormKind::ContainerRoute(c),
+            None,
+            Value::Null,
+        ));
+    }
+
+    /// What is asked about every domain after where it leads.
+    fn domain_questions(&self) -> Vec<Question> {
+        let mut questions = vec![ask(df::HTTPS, "yes", &["yes", "no"])];
+        questions.extend(self.acme_questions());
+        questions.push(ask(df::CANONICAL, "auto", &build::CANONICAL));
+        questions.push(ask(df::STATUS, "308", &["308", "301", "302", "307"]));
+        questions
     }
 
     /// The label builder for the selected container, or for a service
@@ -4384,22 +4967,44 @@ impl App {
     }
 
     fn open_migrate_form(&mut self) {
-        self.form = Some(
-            Form::new(
-                "Migrate from another proxy".into(),
-                build::MIGRATE_FIELDS
-                    .iter()
-                    .copied()
-                    .zip(["nginx", "", ""].map(String::from))
-                    .collect(),
-                FormKind::Migrate,
-                None,
-                Value::Null,
-            )
-            .choices(vec![
-                ["nginx", "traefik", "caddy"].map(String::from).to_vec(),
-            ]),
-        );
+        let [source, file, tenant] = build::MIGRATE_FIELDS;
+        let mut questions = vec![
+            ask(source, "nginx", &["nginx", "traefik", "caddy"]),
+            ask(file, "", &[]),
+            ask(tenant, "", &[]),
+        ];
+        questions.extend(self.acme_questions());
+        self.form = Some(Form::asking(
+            "Migrate from another proxy".into(),
+            questions,
+            FormKind::Migrate,
+            None,
+            Value::Null,
+        ));
+    }
+
+    /// The questions about automatic certificates, unless the running
+    /// configuration has them. The latest reading of it says so, not one
+    /// from before the last change; without one they are asked.
+    fn acme_questions(&self) -> Vec<Question> {
+        let running = Screen::ALL
+            .iter()
+            .map(|s| idx(*s))
+            .filter(|i| self.fetched[*i].is_some())
+            .filter_map(|i| {
+                let Data::Ready(v) = &self.data[i] else {
+                    return None;
+                };
+                [&v["document"], &v["config"]["document"]]
+                    .into_iter()
+                    .find(|d| d.is_object())
+                    .map(|d| (self.good_at[i], d))
+            })
+            .max_by_key(|(at, _)| *at);
+        if running.is_some_and(|(_, d)| d["acme"].is_object()) {
+            return Vec::new();
+        }
+        terms_questions()
     }
 
     fn open_site_create(&mut self) {
@@ -4677,6 +5282,7 @@ impl App {
                 folders: Vec::new(),
                 secret: None,
                 error: None,
+                too_long: None,
                 cursor: None,
             }
             .choices(route_choices(doc))
@@ -4739,51 +5345,27 @@ impl App {
             self.status = "the configuration is not loaded yet".into();
             return;
         };
-        let upstream = arr(&doc["upstreams"])
-            .next()
-            .and_then(|u| u["id"].as_str())
-            .unwrap_or("")
-            .to_owned();
-        let values = [
-            String::new(),
-            "www".into(),
-            "yes".into(),
-            "308".into(),
-            upstream,
-            String::new(),
-            String::new(),
-            "no".into(),
-        ];
+        let mut questions = vec![ask(df::DOMAIN, "", &[]), ask(df::TARGET, "", &[])];
+        // Empty first: most new domains have a new target.
+        let there: Vec<String> = std::iter::once("")
+            .chain(site_upstreams(doc))
+            .map(str::to_owned)
+            .collect();
+        if there.len() > 1 {
+            questions.push((df::UPSTREAM, String::new(), there));
+        }
+        questions.extend(self.domain_questions());
+        questions.push(ask(df::REDIRECT, "", &[]));
+        questions.push(ask(df::KEEP, "path", &["path", "query", "none"]));
         self.form = Some(
-            Form {
-                title: "Add a domain".into(),
-                fields: DOMAIN_FIELDS.iter().copied().zip(values).collect(),
-                at: 0,
-                original: None,
-                kind: FormKind::Domain,
+            Form::asking(
+                "Add a domain".into(),
+                questions,
+                FormKind::Domain,
                 base,
-                document: doc.clone(),
-                choices: Vec::new(),
-                folders: Vec::new(),
-                secret: None,
-                error: None,
-                cursor: None,
-            }
-            .choices(vec![
-                Vec::new(),
-                ["www", "apex", "none"].map(String::from).to_vec(),
-                ["yes", "no"].map(String::from).to_vec(),
-                ["308", "301", "302", "307"].map(String::from).to_vec(),
-                // Empty last: no existing upstream, for a new target.
-                arr(&doc["upstreams"])
-                    .filter_map(|u| u["id"].as_str())
-                    .map(str::to_owned)
-                    .chain([String::new()])
-                    .collect(),
-                Vec::new(),
-                Vec::new(),
-                ["no", "yes"].map(String::from).to_vec(),
-            ]),
+                doc.clone(),
+            )
+            .folder(1),
         );
     }
 
@@ -4827,6 +5409,7 @@ impl App {
             folders: Vec::new(),
             secret: None,
             error: None,
+            too_long: None,
             cursor: None,
         });
     }
@@ -4852,6 +5435,7 @@ impl App {
             folders: Vec::new(),
             secret: None,
             error: None,
+            too_long: None,
             cursor: None,
         });
     }
@@ -4891,6 +5475,7 @@ impl App {
                 folders: Vec::new(),
                 secret: None,
                 error: None,
+                too_long: None,
                 cursor: None,
             }
         } else {
@@ -4906,6 +5491,7 @@ impl App {
                 folders: Vec::new(),
                 secret: None,
                 error: None,
+                too_long: None,
                 cursor: None,
             }
         });
@@ -5036,6 +5622,7 @@ impl App {
             folders: Vec::new(),
             secret: None,
             error: None,
+            too_long: None,
             cursor: None,
         });
     }
@@ -5063,6 +5650,7 @@ impl App {
             folders: Vec::new(),
             secret: None,
             error: None,
+            too_long: None,
             cursor: None,
         });
     }
@@ -5147,7 +5735,7 @@ impl App {
         let Some(before) = self.form.clone() else {
             return;
         };
-        let status = self.status.clone();
+        let (status, asked) = (self.status.clone(), self.asked.len());
         self.submit_form_inner();
         match &mut self.form {
             Some(f) if f.kind == before.kind && f.title == before.title => {
@@ -5157,30 +5745,53 @@ impl App {
             }
             // Another form followed (a chained step): nothing to keep.
             Some(_) => {}
-            None if before.kind == FormKind::Inspect => {}
+            // Kept with the job it became, or behind its confirmation; one
+            // that changes nothing is done.
             None => {
-                if self.parked.is_none() {
-                    let mut kept = before;
-                    kept.error = None;
-                    self.parked = Some(kept);
+                let mut kept = before;
+                kept.error = None;
+                let kept = Typed::Form(Box::new(kept));
+                if self.asked.len() > asked {
+                    if let Some(last) = self.asked.back_mut() {
+                        last.typed = Some(kept);
+                    }
+                } else if self.confirm.is_some() {
+                    self.parked = kept.into();
                 }
             }
         }
     }
 
-    /// Brings back the form kept by [`App::submit_form`] with `e` in it.
-    fn unpark(&mut self, e: &str) -> bool {
-        match self.parked.take() {
-            Some(mut f) if self.form.is_none() => {
-                f.error = Some(e.to_owned());
-                self.form = Some(f);
-                true
-            }
-            other => {
-                self.parked = other;
-                false
-            }
+    /// Says why something was refused, and brings back what was typed: a
+    /// form with the reason in it, the way to a text, or the order. What was
+    /// opened meanwhile stays in front, and it comes back after that.
+    fn refused(&mut self, typed: Option<Typed>, e: String) {
+        if typed.is_some() && self.in_front() {
+            self.status = format!("{e} · what you typed comes back when this is closed");
+            self.held.push_back((Done::Refused(e), typed.into()));
+            return;
         }
+        match typed {
+            Some(Typed::Form(mut f)) => {
+                f.error = Some(e.clone());
+                // What stands in the way is one question further down; not
+                // asked yet when the certificates were on as the form opened.
+                if e.contains("agree to Let's Encrypt's terms") {
+                    let asked = |f: &Form| f.fields.iter().position(|(l, _)| *l == ACME_FIELDS[0]);
+                    if asked(&f).is_none() {
+                        f.ask_more(terms_questions());
+                    }
+                    if let Some(i) = asked(&f) {
+                        f.focus(i);
+                    }
+                }
+                self.form = Some(*f);
+            }
+            Some(Typed::Text(edit)) => self.edit_again(edit, &e),
+            Some(Typed::Order(o)) => self.order = Some(o),
+            None => {}
+        }
+        self.status = e;
     }
 
     fn submit_form_inner(&mut self) {
@@ -5215,7 +5826,7 @@ impl App {
                 with_site_served(&f.document, &route, root)
             };
             match built {
-                Ok(new) if new == f.document => {
+                Ok((new, _)) if new == f.document => {
                     self.status = format!(
                         "route {} already serves {} {}",
                         sanitize(&route),
@@ -5223,8 +5834,9 @@ impl App {
                         sanitize(release)
                     );
                 }
-                Ok(new) => {
-                    let job = Job::PreviewChange {
+                Ok((new, said)) => {
+                    let job = Job::PreviewServe {
+                        said,
                         title: format!(
                             "Serve {} {} on route {}?",
                             sanitize(site),
@@ -5307,29 +5919,6 @@ impl App {
             return;
         }
         if f.kind == FormKind::Domain {
-            match domain_redirect(&f.fields, &f.document) {
-                Ok(Some((request, action, stand_in))) => {
-                    let job = Job::PlanDomainRedirect {
-                        request,
-                        action,
-                        stand_in,
-                        base: f.base,
-                        old: f.document.clone(),
-                    };
-                    if self.send(job) {
-                        self.status = "planning the redirect…".into();
-                    } else {
-                        self.form = Some(f);
-                    }
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    self.status = e;
-                    self.form = Some(f);
-                    return;
-                }
-            }
             match domain_request(&f.fields) {
                 Ok(r) => {
                     if self.send(Job::PlanDomain(r)) {
@@ -5377,10 +5966,11 @@ impl App {
     /// Submits the forms of the newer workflows; false for the others. On
     /// a local error (or a full queue) the form stays open with its values.
     fn submit_new_kinds(&mut self, f: &Form) -> bool {
+        let mut follow = None;
         let r: Result<Option<Job>, String> = match &f.kind {
             FormKind::ContainerRoute(c) => build::container_domain_request(c, &f.fields).map(|r| {
                 let domain = r["domain"].as_str().unwrap_or_default().to_owned();
-                self.pending_follow = Some(Follow::AppForDomain(domain));
+                follow = Some(Follow::AppForDomain(domain));
                 Some(Job::PlanDomain(r))
             }),
             FormKind::Labels => build::labels_request(&f.fields).map(|r| Some(Job::Labels(r))),
@@ -5419,7 +6009,7 @@ impl App {
                 match pick {
                     Ok((kind, true)) => {
                         build::without_middleware(&f.document, route, kind).map(|new| {
-                            self.pending_follow = Some(Follow::Order(route.clone()));
+                            follow = Some(Follow::Order(route.clone()));
                             Some(Job::PreviewChange {
                                 title: format!(
                                     "Remove {} from route {}?",
@@ -5439,7 +6029,7 @@ impl App {
                     Ok((MwKind::Compress, false)) => {
                         build::with_middleware(&f.document, route, MwKind::Compress, &[], None).map(
                             |new| {
-                                self.pending_follow = Some(Follow::Order(route.clone()));
+                                follow = Some(Follow::Order(route.clone()));
                                 Some(Job::PreviewChange {
                                     title: format!("Compress route {}?", sanitize(route)),
                                     base: f.base,
@@ -5485,7 +6075,7 @@ impl App {
                 } else if f.fields[0].1.trim().is_empty() {
                     Err("give the username".into())
                 } else {
-                    self.pending_follow = Some(Follow::Order(route.clone()));
+                    follow = Some(Follow::Order(route.clone()));
                     Ok(Some(Job::BasicAuth {
                         route: route.clone(),
                         fields: f.fields.clone(),
@@ -5500,7 +6090,7 @@ impl App {
                     if new == f.document {
                         return None;
                     }
-                    self.pending_follow = Some(Follow::Order(route.clone()));
+                    follow = Some(Follow::Order(route.clone()));
                     Some(Job::PreviewChange {
                         title: format!("Set {} on route {}?", kind.name(), sanitize(route)),
                         base: f.base,
@@ -5571,18 +6161,12 @@ impl App {
         };
         match r {
             Ok(Some(job)) => {
-                let labels = matches!(job, Job::Labels(_));
                 if self.send(job) {
-                    self.status = "asking the API…".into();
-                    if labels {
-                        // Back on screen with the API's refusal, or after
-                        // the labels are read.
-                        let mut parked = f.clone();
-                        parked.error = None;
-                        self.parked = Some(parked);
+                    if let Some(last) = self.asked.back_mut() {
+                        last.follow = follow;
                     }
+                    self.status = "asking the API…".into();
                 } else {
-                    self.pending_follow = None;
                     self.form = Some(f.clone());
                 }
             }
@@ -5592,7 +6176,6 @@ impl App {
                 }
             }
             Err(e) => {
-                self.pending_follow = None;
                 let mut f = f.clone();
                 f.error = Some(e.clone());
                 self.status = e;
@@ -5606,6 +6189,7 @@ impl App {
     fn form_key(&mut self, k: KeyEvent) {
         use input::Edit;
         let Some(f) = &mut self.form else { return };
+        f.too_long = None;
         let n = f.fields.len().max(1);
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
@@ -5640,7 +6224,6 @@ impl App {
         match k.code {
             KeyCode::Esc => {
                 self.form = None;
-                self.parked = None;
                 self.status = "cancelled".into();
             }
             KeyCode::Enter => self.submit_form(),
@@ -5676,6 +6259,7 @@ impl App {
                     route: id,
                     rows,
                     at: 0,
+                    scroll: None,
                     base,
                     document: doc.clone(),
                 });
@@ -5684,8 +6268,20 @@ impl App {
         }
     }
 
-    fn order_key(&mut self, k: KeyEvent) {
+    /// Moves what the order editor shows, which may be longer than its
+    /// window: the arrows select a middleware there.
+    fn scroll_order(&mut self, code: KeyCode) {
         let Some(o) = &mut self.order else { return };
+        let h = self.hits.get_mut();
+        o.scroll = scrolled(code, o.scroll.unwrap_or(h.order_first), h.text_max);
+    }
+
+    fn order_key(&mut self, k: KeyEvent) {
+        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+            return self.scroll_order(k.code);
+        }
+        let Some(o) = &mut self.order else { return };
+        o.scroll = None;
         let n = o.rows.len();
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
@@ -5715,8 +6311,8 @@ impl App {
                             new,
                             note: format!("terminal: middleware order of route {id}"),
                         };
-                        self.order = None;
-                        if self.send(job) {
+                        let typed = self.order.take().map(Typed::Order);
+                        if self.send_for(typed, job) {
                             self.status = "checking the change…".into();
                         }
                     }
@@ -5763,6 +6359,11 @@ impl App {
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
             return true;
         }
+        // Nothing is typed, chosen or applied that nobody sees.
+        if self.hits.borrow().too_small {
+            return k.code == KeyCode::Char('q');
+        }
+        self.waiting = None;
         if self.help {
             // The scroll keys move a list taller than the terminal; any
             // other key closes the overlay and does nothing else.
@@ -5779,41 +6380,49 @@ impl App {
             }
             return false;
         }
+        // Pressed twice, or held down, an answer is one: it is not meant for
+        // a question that came up after it, nor is its letter for a form
+        // that a refusal brought back.
+        if let Some((code, at)) = self.answered.take()
+            && code == k.code
+            && at.elapsed() < WORD
+            && (self.confirm.is_some() || (self.form.is_some() && matches!(code, KeyCode::Char(_))))
+        {
+            // (Esc is pressed until something happens: for that moment only.)
+            let esc = code == KeyCode::Esc;
+            self.answered = Some((code, if esc { at } else { Instant::now() }));
+            return false;
+        }
+        let text_max = self.hits.borrow().text_max;
         if let Some(c) = &mut self.confirm {
             // Arrows scroll a long preview; they do not cancel it.
-            let last = (c.lines.len() + c.changes.len()).saturating_sub(1);
+            if let Some(to) = scrolled(k.code, c.scroll, text_max) {
+                c.scroll = to;
+                return false;
+            }
+            let typing = self.stray.is_some_and(|t| t.elapsed() < WORD);
             match k.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    c.scroll = (c.scroll + 1).min(last);
-                    return false;
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    c.scroll = c.scroll.saturating_sub(1);
-                    return false;
-                }
-                KeyCode::PageDown => {
-                    c.scroll = (c.scroll + PAGE).min(last);
-                    return false;
-                }
-                KeyCode::PageUp => {
-                    c.scroll = c.scroll.saturating_sub(PAGE);
-                    return false;
-                }
-                KeyCode::Home => {
-                    c.scroll = 0;
-                    return false;
-                }
-                KeyCode::End => {
-                    c.scroll = last;
-                    return false;
-                }
                 // The buttons: Cancel has the focus when the dialog opens.
                 KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                     self.confirm_apply = !self.confirm_apply;
+                    if typing {
+                        self.stray = Some(Instant::now());
+                    }
                     return false;
                 }
-                KeyCode::Char('y' | 'Y' | 'n' | 'N' | 'q') | KeyCode::Esc | KeyCode::Enter => {}
+                // A word typed for something else as the dialog came up
+                // answers nothing, whatever its letters are, nor does the
+                // Enter behind it.
+                KeyCode::Char(_) | KeyCode::Enter if typing => {
+                    self.stray = Some(Instant::now());
+                    return false;
+                }
+                KeyCode::Char('y' | 'Y' | 'n' | 'N') | KeyCode::Esc | KeyCode::Enter => {}
                 // Anything else is not an answer: the dialog stays.
+                KeyCode::Char(_) => {
+                    self.stray = Some(Instant::now());
+                    return false;
+                }
                 _ => return false,
             }
         }
@@ -5821,6 +6430,9 @@ impl App {
             let apply = matches!(k.code, KeyCode::Char('y' | 'Y'))
                 || (k.code == KeyCode::Enter && self.confirm_apply);
             self.confirm_apply = false;
+            self.stray = None;
+            self.answered = Some((k.code, Instant::now()));
+            let mut asked = std::mem::take(&mut self.parked);
             if apply {
                 let job = match c.pending {
                     Pending::Rollback { version } => {
@@ -5832,12 +6444,9 @@ impl App {
                     }
                     Pending::Apply { document, note } => {
                         self.status = "applying…".into();
-                        self.follow = match self.pending_follow.take() {
-                            Some(Follow::AppForDomain(d)) => {
-                                build::forward_route_for(&document, &d).map(Follow::App)
-                            }
-                            other => other,
-                        };
+                        if let Some(Follow::AppForDomain(d)) = &asked.follow {
+                            asked.follow = build::forward_route_for(&document, d).map(Follow::App);
+                        }
                         Job::Apply {
                             document,
                             base: c.base,
@@ -5871,51 +6480,45 @@ impl App {
                         self.status = "uploading…".into();
                         Job::Upload { site, path }
                     }
+                    Pending::Edit(edit) => {
+                        let job = Job::Config(Then::Editor(edit.scope.clone()));
+                        if self.send_for(Typed::Text(edit), job) {
+                            self.status = "reading the configuration…".into();
+                        }
+                        return false;
+                    }
                 };
-                self.send(job);
+                self.send_for(asked, job);
             } else {
-                self.pending_follow = None;
-                // Esc on a preview opened from a form goes back to that
+                // Cancel on a preview opened from a form goes back to that
                 // form, as it was typed, to change it (Esc there closes
-                // it); n drops the change.
-                let back = if k.code == KeyCode::Esc {
-                    self.parked.take()
-                } else {
-                    None
-                };
-                self.parked = None;
-                if let Some(f) = back {
-                    self.form = Some(f);
-                    self.status = "not applied; back to the form (Esc closes it)".into();
-                } else {
-                    self.status = "cancelled".into();
+                // it), and so it does to a text or an order; n drops the
+                // change.
+                let drops = matches!(k.code, KeyCode::Char(_));
+                match asked.typed.filter(|_| !drops) {
+                    Some(Typed::Form(f)) => {
+                        self.form = Some(*f);
+                        self.status = "not applied; back to the form (Esc closes it)".into();
+                    }
+                    Some(typed) => self.refused(Some(typed), "not applied".into()),
+                    None => self.status = "cancelled".into(),
                 }
             }
             return false;
         }
         if let Some(v) = &mut self.viewer {
-            match k.code {
-                KeyCode::Up | KeyCode::Char('k') => v.scroll = v.scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    v.scroll = (v.scroll + 1).min(v.lines.len().saturating_sub(1));
-                }
-                KeyCode::PageUp => v.scroll = v.scroll.saturating_sub(10),
-                KeyCode::PageDown => {
-                    v.scroll = (v.scroll + 10).min(v.lines.len().saturating_sub(1));
-                }
-                KeyCode::Home => v.scroll = 0,
-                // Any other key closes it; its lines are wiped on drop.
-                // The label builder's form comes back, to change and build
-                // again; Esc there closes it.
-                _ => {
-                    self.viewer = None;
-                    if let Some(f) = self.parked.take() {
-                        self.form = Some(f);
-                        self.status =
-                            "labels closed; change the form and Enter builds again, Esc closes"
-                                .into();
-                    }
-                }
+            if let Some(to) = scrolled(k.code, v.scroll, text_max) {
+                v.scroll = to;
+                return false;
+            }
+            // Any other key closes it; its lines are wiped on drop. The
+            // label builder's form comes back, to change and build again;
+            // Esc there closes it.
+            self.viewer = None;
+            if let Some(Typed::Form(f)) = std::mem::take(&mut self.parked).typed {
+                self.form = Some(*f);
+                self.status =
+                    "labels closed; change the form and Enter builds again, Esc closes".into();
             }
             return false;
         }
@@ -5981,7 +6584,7 @@ impl App {
                 KeyCode::Char(ch)
                     if !k.modifiers.contains(KeyModifiers::CONTROL)
                         && !ch.is_control()
-                        && q.chars().count() < 100 =>
+                        && q.chars().count() < MAX_SEARCH =>
                 {
                     q.push(ch);
                     *sel = 0;
@@ -6014,7 +6617,9 @@ impl App {
                 KeyCode::Backspace => {
                     self.filter.pop();
                 }
-                KeyCode::Char(ch) if self.filter.chars().count() < 100 => self.filter.push(ch),
+                KeyCode::Char(ch) if self.filter.chars().count() < MAX_SEARCH => {
+                    self.filter.push(ch);
+                }
                 _ => {}
             }
             self.selected = 0;
@@ -6129,6 +6734,9 @@ impl App {
             KeyCode::Char('Z') => self.undo(),
             KeyCode::Char('n') if self.screen == Screen::Routes => self.open_route_form(false),
             KeyCode::Char('a') if self.screen == Screen::Routes => self.open_domain_form(),
+            KeyCode::Char('a') if self.screen == Screen::Overview => {
+                return self.run(Command::AddDomain);
+            }
             KeyCode::Char('p') if self.screen == Screen::Routes => self.open_app_form(),
             KeyCode::Char('e') if self.screen == Screen::Routes => self.open_route_form(true),
             KeyCode::Char('o') if self.screen == Screen::Routes => self.open_order(),
@@ -6193,20 +6801,26 @@ impl App {
     /// characters are added there, and everywhere else it is dropped, so
     /// what a paste holds never acts as the keys of a screen (`d`, `y`,
     /// `q`). Line breaks and other control characters are left out, so a
-    /// paste neither confirms nor moves on; at most [`MAX_PASTE`]
-    /// characters are taken, and each field keeps its own limit.
+    /// paste neither confirms nor moves on. A field takes all of it or, over
+    /// its limit, nothing (see [`Form::type_text`]).
     pub fn paste(&mut self, text: &str) {
         // In the order `key` looks: what lies over a text input gets the
         // keys, and none of those takes text.
         let above_form =
             self.help || self.confirm.is_some() || self.viewer.is_some() || self.picker.is_some();
         let typing = !above_form
+            && !self.hits.borrow().too_small
             && (self.form.is_some()
                 || (self.order.is_none() && (self.palette.is_some() || self.filtering)));
         if !typing {
             return;
         }
-        for ch in text.chars().filter(|c| !c.is_control()).take(MAX_PASTE) {
+        if let Some(f) = &mut self.form {
+            self.waiting = None;
+            f.type_text(text);
+            return;
+        }
+        for ch in text.chars().filter(|c| !c.is_control()).take(MAX_SEARCH) {
             self.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
     }
@@ -6233,7 +6847,7 @@ impl App {
             .zip(cells.iter())
             .map(|(h, c)| {
                 let h = if h.is_empty() { "STATE" } else { h };
-                format!(" {h:<w$}  {}", sanitize(c))
+                format!(" {h:<w$}  {}", sanitize_all(c))
             })
             .collect();
         self.viewer = Some(Viewer {
@@ -6284,6 +6898,12 @@ impl App {
         }
     }
 
+    /// Whether something in front of the screen takes the keys: a dialog,
+    /// the filter, or `$EDITOR`, which opens before the next frame.
+    fn in_front(&self) -> bool {
+        self.layer() != Layer::Screen || self.filtering || self.edit.is_some()
+    }
+
     /// The mouse in a dialog: only the dialog in front gets it; a click
     /// outside it does nothing.
     fn dialog_mouse(&mut self, layer: Layer, m: MouseEvent) -> bool {
@@ -6309,6 +6929,11 @@ impl App {
                         self.key(KeyEvent::new(code, KeyModifiers::NONE));
                     }
                 }
+                Layer::Order => {
+                    for _ in 0..WHEEL {
+                        self.scroll_order(code);
+                    }
+                }
                 // One field, entry or row per notch.
                 _ => {
                     self.key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -6328,6 +6953,8 @@ impl App {
         }
         match hit {
             Some((_, Click::Key(code))) => {
+                // A button that was clicked is meant, whatever was typed.
+                self.stray = None;
                 return self.key(KeyEvent::new(code, KeyModifiers::NONE));
             }
             Some((_, Click::Cycle { field, by })) => {
@@ -6340,8 +6967,9 @@ impl App {
                 if let Some(f) = &mut self.form {
                     // A click on the value of a choice field in focus picks
                     // the next choice.
+                    let on_value = m.row + 1 == r.bottom();
                     if f.at == field
-                        && m.row == r.y + 1
+                        && on_value
                         && f.choices.get(field).is_some_and(|c| !c.is_empty())
                     {
                         f.cycle(1);
@@ -6351,7 +6979,7 @@ impl App {
                         f.focus(field);
                     }
                     // A click on the value line puts the cursor there.
-                    if m.row == r.y + 1 && m.column >= x {
+                    if on_value && m.column >= x {
                         let masked = f.masked();
                         let text = if masked {
                             f.secret
@@ -6418,7 +7046,23 @@ impl App {
     /// actions. The wheel moves the selection. In a dialog the mouse goes
     /// to the dialog alone ([`App::dialog_mouse`]).
     pub fn mouse_event(&mut self, m: MouseEvent) -> bool {
+        if self.hits.borrow().too_small {
+            return false;
+        }
+        if !matches!(m.kind, MouseEventKind::Moved) {
+            self.waiting = None;
+        }
         let layer = self.layer();
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            // The second half of a double click belongs to what was in front
+            // at its first half, not to a question that came up under the
+            // pointer.
+            let other = |(l, at): (Layer, Instant)| l != layer && at.elapsed() < WORD;
+            if layer == Layer::Confirm && self.clicked.is_some_and(other) {
+                return false;
+            }
+            self.clicked = Some((layer, Instant::now()));
+        }
         if layer != Layer::Screen {
             return self.dialog_mouse(layer, m);
         }
@@ -6502,11 +7146,47 @@ impl App {
         false
     }
 
+    /// The rows below the screen: what was said last, else the screen's keys.
+    /// A long message takes several, as long as the screen keeps its room.
+    fn footer(&self, area: Rect) -> Vec<Line<'static>> {
+        let width = usize::from(area.width).saturating_sub(1);
+        let help = if self.filtering {
+            let then = if self.held.is_empty() {
+                ""
+            } else {
+                " · then the answer opens"
+            };
+            format!(
+                "/ {}▏  Enter keeps · Esc clears{then}",
+                sanitize(&self.filter)
+            )
+        } else if !self.status.is_empty() {
+            sanitize(&self.status)
+        } else {
+            keys::footer(self.screen, width.saturating_sub(1))
+        };
+        let st = if self.status.contains("fail")
+            || self.status.contains("HTTP 4")
+            || self.status.contains("HTTP 5")
+            || self.status.contains("refused")
+        {
+            Style::new().fg(BAD)
+        } else {
+            Style::new().fg(MUTED)
+        };
+        // (A form that was refused says why itself.)
+        let told = self.form.as_ref().is_some_and(|f| f.error.is_some());
+        let most = if told { 1 } else { area.height / 3 };
+        let rows = wrap::rows(&Line::styled(format!(" {help}"), st), width, 1);
+        wrap::upto(rows, usize::from(most), width)
+    }
+
     pub fn draw(&self, f: &mut Frame) {
         let area = f.area();
         *self.hits.borrow_mut() = Hits::default();
         brand::paint(f, area);
         if area.width < MIN_COLS || area.height < MIN_ROWS {
+            self.hits.borrow_mut().too_small = true;
             f.render_widget(
                 Paragraph::new(vec![
                     Line::styled(
@@ -6526,10 +7206,11 @@ impl App {
             return;
         }
         let nav = Nav::for_width(area.width);
+        let said = self.footer(area);
         let [head, body, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(1),
+            Constraint::Length(u16::try_from(said.len()).unwrap_or(1)),
         ])
         .areas(area);
         self.draw_header(f, head);
@@ -6577,32 +7258,13 @@ impl App {
         if let Some(d) = details {
             self.draw_details(f, d);
         }
-        let help = if self.filtering {
-            format!("/ {}▏  Enter keeps · Esc clears", sanitize(&self.filter))
-        } else if !self.status.is_empty() {
-            sanitize(&self.status)
-        } else {
-            keys::footer(self.screen, usize::from(foot.width).saturating_sub(2))
-        };
-        let st = if self.status.contains("fail")
-            || self.status.contains("HTTP 4")
-            || self.status.contains("HTTP 5")
-            || self.status.contains("refused")
-        {
-            Style::new().fg(BAD)
-        } else {
-            Style::new().fg(MUTED)
-        };
-        f.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled(format!(" {help}"), st)])),
-            foot,
-        );
+        f.render_widget(Paragraph::new(said), foot);
         // Dialogs sit between the header and the status line, which stay
         // readable; the viewer alone takes the whole screen (to copy).
         let screen = area;
         let area = Rect {
             y: area.y + 1,
-            height: area.height.saturating_sub(2),
+            height: area.height.saturating_sub(1 + foot.height),
             ..area
         };
         if let Some((q, sel)) = &self.palette {
@@ -6631,10 +7293,11 @@ impl App {
             draw_picker(f, area, p, &mut self.hits.borrow_mut());
         }
         if let Some(v) = &self.viewer {
-            draw_viewer(f, screen, v);
+            let max = draw_viewer(f, screen, v);
             let mut h = self.hits.borrow_mut();
             h.modal = Some(screen);
             h.clicks.clear();
+            h.text_max = Some(max);
         }
         if let Some(o) = &self.order {
             draw_order(f, area, o, &mut self.hits.borrow_mut());
@@ -6997,15 +7660,19 @@ impl App {
                 let area = if notes.is_empty() {
                     area
                 } else {
+                    // Whole where that leaves the table half of the room.
+                    let width = usize::from(area.width);
+                    let broken = notes.iter().map(|n| {
+                        let line = Line::styled(format!(" {n}"), Style::new().fg(MUTED));
+                        wrap::rows(&line, width, 3)
+                    });
+                    let half = usize::from(area.height / 2);
+                    let lines = wrap::share(broken.collect(), half, width);
                     let [top, rest] = Layout::vertical([
-                        Constraint::Length(notes.len() as u16),
+                        Constraint::Length(lines.len() as u16),
                         Constraint::Min(1),
                     ])
                     .areas(area);
-                    let lines: Vec<Line> = notes
-                        .iter()
-                        .map(|n| Line::styled(format!(" {n}"), Style::new().fg(MUTED)))
-                        .collect();
                     f.render_widget(Paragraph::new(lines), top);
                     rest
                 };
@@ -7266,6 +7933,17 @@ impl App {
         }
         if !v["routes"].is_null() {
             lines.push(row("Routes", s(&v["routes"]), Style::new()));
+        }
+        if v["routes"] == 0 {
+            lines.insert(
+                0,
+                Line::from(vec![
+                    Span::raw(" No sites yet. Press "),
+                    Span::styled("a", Style::new().fg(brand::BUSY).bold()),
+                    Span::raw(" to add a domain: its name, where it runs, HTTPS."),
+                ]),
+            );
+            lines.insert(1, Line::raw(""));
         }
         if let Some(text) = certificate_summary(v) {
             lines.push(row("Certificates", text, Style::new()));
@@ -7549,50 +8227,74 @@ fn buttons(hits: &mut Hits, area: Rect, labels: &[(&str, KeyCode, bool)]) -> Lin
     Line::from(spans)
 }
 
+/// What stands beside a field's label: the signs of a choice, and the key
+/// that browses for a folder. The key alone where the label needs the room.
+fn form_hint(form: &Form, k: usize, label: &str, cols: usize) -> String {
+    let choice = form.choices.get(k).is_some_and(|c| !c.is_empty());
+    let mut hint = if choice { "  ◂▸" } else { "" }.to_owned();
+    if form.folders.contains(&k) {
+        hint.push_str("  Ctrl-O");
+        if input::width(label) + input::width(&hint) + 7 <= cols {
+            hint.push_str(" browse");
+        }
+    }
+    hint
+}
+
 fn draw_form(f: &mut Frame, area: Rect, form: &Form, hits: &mut Hits) {
     let width = area.width.min(78);
     let inner_w = usize::from(width.saturating_sub(2));
-    // The error, cut into lines that fit the form (fields are not wrapped:
-    // each takes exactly two lines).
-    let error: Vec<String> = form.error.as_deref().map_or_else(Vec::new, |e| {
-        let chars: Vec<char> = sanitize(e).chars().collect();
-        chars
-            .chunks(inner_w.saturating_sub(4).max(10))
-            .take(4)
-            .map(|c| c.iter().collect())
-            .collect()
+    // A label and what stands beside it take one row. One that is too long
+    // for that is cut, but in front it goes on below: it says what the
+    // field takes.
+    let labels: Vec<(Vec<Line>, String)> = form
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(k, (label, _))| {
+            let hint = form_hint(form, k, label, inner_w.saturating_sub(1));
+            let cols = inner_w.saturating_sub(1 + input::width(&hint));
+            let rows = wrap::rows(&Line::raw(*label), cols, 2);
+            let most = if k == form.at { rows.len() } else { 1 };
+            (wrap::upto(rows, most, cols), hint)
+        })
+        .collect();
+    let below = labels.get(form.at).map_or(0, |(rows, _)| rows.len() - 1);
+    // The error as rows of the form, with as many as leave the field in
+    // front its place.
+    let most = usize::from(area.height).saturating_sub(6 + below).max(1);
+    let error = form.too_long.as_ref().or(form.error.as_ref());
+    let error = error.map_or_else(Vec::new, |e| {
+        let line = Line::styled(sanitize(e), Style::new().fg(BAD));
+        let cols = inner_w.saturating_sub(3).max(10);
+        wrap::upto(wrap::rows(&line, cols, 0), most, cols)
     });
     let error_lines = error.len();
     let want = (form.fields.len() as u16)
         .saturating_mul(2)
         .saturating_add(4)
-        .saturating_add(error_lines as u16);
+        .saturating_add((below + error_lines) as u16);
     let r = centered(area, width, want);
     brand::paint(f, r);
     hits.modal = Some(r);
     hits.clicks.clear();
     let inner = r.inner(ratatui::layout::Margin::new(1, 1));
-    // Two lines per field; only the fields around the cursor when the
-    // form is taller than the screen.
-    let room = usize::from(inner.height.saturating_sub(2 + error_lines as u16)) / 2;
+    // Two rows per field; only the fields around the cursor when the form
+    // is taller than the screen.
+    let room = usize::from(inner.height).saturating_sub(2 + below + error_lines) / 2;
     let first = window(form.at, form.fields.len(), room.max(1));
     let cols = inner.width.saturating_sub(4);
     let mut lines = Vec::new();
     let mut cursor = None;
-    for (k, (label, value)) in form.fields.iter().enumerate().skip(first).take(room.max(1)) {
+    let shown = form.fields.iter().zip(labels).enumerate();
+    for (k, ((_, value), (label, hint))) in shown.skip(first).take(room.max(1)) {
         let here = k == form.at;
-        let mut hint = String::new();
-        if form.choices.get(k).is_some_and(|c| !c.is_empty()) {
-            hint.push_str("  ◂▸");
-        }
-        if form.folders.contains(&k) {
-            hint.push_str("  Ctrl-O browse");
-        }
         let y = inner.y + u16::try_from(lines.len()).unwrap_or(u16::MAX);
         if form.choices.get(k).is_some_and(|c| !c.is_empty()) {
             // ◂ and ▸ after the label, three cells each so they are easy
             // to hit; registered before the field so they win.
-            let hx = inner.x + 1 + u16::try_from(input::width(label)).unwrap_or(0) + 1;
+            let label_w = label.first().map_or(0, Line::width);
+            let hx = inner.x + 1 + u16::try_from(label_w).unwrap_or(0) + 1;
             hits.clicks
                 .push((Rect::new(hx, y, 2, 1), Click::Cycle { field: k, by: -1 }));
             hits.clicks
@@ -7605,16 +8307,19 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, hits: &mut Hits) {
         } else {
             Style::new().fg(MUTED)
         };
-        let mark = if here { "›" } else { " " };
-        lines.push(Line::from(vec![
-            Span::styled(mark, Style::new().fg(brand::BRAND_INK)),
-            Span::styled(label.to_string(), label_style),
-            Span::styled(hint, Style::new().fg(brand::FAINT)),
-        ]));
+        for (n, row) in label.into_iter().enumerate() {
+            let mark = if here && n == 0 { "›" } else { " " };
+            let mut spans = vec![Span::styled(mark, Style::new().fg(brand::BRAND_INK))];
+            spans.extend(row.spans.into_iter().map(|s| s.style(label_style)));
+            if n == 0 {
+                spans.push(Span::styled(hint.clone(), Style::new().fg(brand::FAINT)));
+            }
+            lines.push(Line::from(spans));
+        }
         let secret = matches!(&form.secret, Some((i, _)) if *i == k);
         let text: String = match &form.secret {
             Some((i, p)) if *i == k => p.0.as_str().to_owned(),
-            _ => sanitize(value),
+            _ => sanitize_all(value),
         };
         let at = if here { form.cursor_at() } else { text.len() };
         // A sanitized value may be shorter than the stored one; the cursor
@@ -7646,10 +8351,12 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, hits: &mut Hits) {
         ]));
         let x = inner.x + 2;
         let field = Click::Field { field: k, x, cols };
-        hits.clicks
-            .push((Rect::new(inner.x, y, inner.width, 2), field));
+        let bottom = inner.y + u16::try_from(lines.len()).unwrap_or(u16::MAX);
+        let area = Rect::new(inner.x, y, inner.width, bottom.saturating_sub(y));
+        hits.clicks.push((area, field));
         if here {
-            cursor = Some((x + u16::try_from(v.cursor).unwrap_or(0), y + 1));
+            let at = x + u16::try_from(v.cursor).unwrap_or(0);
+            cursor = Some((at, bottom.saturating_sub(1)));
         }
     }
     let more = if form.fields.len() > room.max(1) {
@@ -7657,9 +8364,10 @@ fn draw_form(f: &mut Frame, area: Rect, form: &Form, hits: &mut Hits) {
     } else {
         String::new()
     };
-    for (k, e) in error.iter().enumerate() {
-        let mark = if k == 0 { "!" } else { " " };
-        lines.push(Line::styled(format!(" {mark} {e}"), Style::new().fg(BAD)));
+    for (k, mut e) in error.into_iter().enumerate() {
+        let mark = if k == 0 { " ! " } else { "   " };
+        e.spans.insert(0, Span::styled(mark, Style::new().fg(BAD)));
+        lines.push(e);
     }
     lines.push(Line::styled(
         format!(" Tab/↑↓ field · ←→ choose · Space yes/no{more}"),
@@ -7702,7 +8410,9 @@ fn draw_picker(f: &mut Frame, area: Rect, p: &picker::Picker, hits: &mut Hits) {
     brand::paint(f, r);
     hits.modal = Some(r);
     hits.clicks.clear();
+    let width = usize::from(r.width.saturating_sub(2));
     let (title, rows) = p.lines();
+    let title = wrap::end(&title, width.saturating_sub(17));
     let visible = usize::from(r.height.saturating_sub(4));
     let first = window(p.at, rows.len(), visible.max(1));
     for k in 0..rows.len().saturating_sub(first).min(visible.max(1)) {
@@ -7724,14 +8434,22 @@ fn draw_picker(f: &mut Frame, area: Rect, p: &picker::Picker, hits: &mut Hits) {
             } else {
                 Style::new()
             };
-            Line::styled(text, st)
+            let line = Line::styled(text, st);
+            if line.width() > width {
+                wrap::cut(line, width)
+            } else {
+                line
+            }
         })
         .collect();
-    if lines.is_empty() {
+    if let Some(why) = p.problem() {
+        let why = Line::styled(format!(" {why}"), Style::new().fg(BAD));
+        lines = wrap::upto(wrap::rows(&why, width, 1), visible.max(1), width);
+    } else if lines.is_empty() {
         lines.push(Line::styled(" (no folder here)", Style::new().fg(MUTED)));
     }
     lines.push(Line::styled(
-        " ↑↓ select · Enter/click twice open · Backspace up · c choose · Esc close",
+        " ↑↓ select · Enter or a second click opens it",
         Style::new().fg(MUTED),
     ));
     let by = r.y + 1 + u16::try_from(lines.len()).unwrap_or(0);
@@ -7760,8 +8478,9 @@ fn draw_picker(f: &mut Frame, area: Rect, p: &picker::Picker, hits: &mut Hits) {
 }
 
 /// The viewer: no side borders, so lines can be selected and copied as
-/// they are.
-fn draw_viewer(f: &mut Frame, area: Rect, v: &Viewer) {
+/// they are; one longer than the window goes on in the next row. Returns
+/// how far it can scroll at this size.
+fn draw_viewer(f: &mut Frame, area: Rect, v: &Viewer) -> usize {
     brand::paint(f, area);
     let [head, body, foot] = Layout::vertical([
         Constraint::Length(1),
@@ -7776,100 +8495,153 @@ fn draw_viewer(f: &mut Frame, area: Rect, v: &Viewer) {
         )),
         head,
     );
-    let lines: Vec<Line> = v
+    let rows: Vec<Line> = v
         .lines
         .iter()
-        .skip(v.scroll)
-        .take(usize::from(body.height))
-        .map(|l| Line::raw(l.as_str()))
+        .flat_map(|l| {
+            let line = Line::raw(l.clone());
+            wrap::rows(&line, usize::from(body.width), wrap::hang(l))
+        })
         .collect();
-    f.render_widget(Paragraph::new(lines), body);
+    let (total, room) = (rows.len(), usize::from(body.height));
+    let max = total.saturating_sub(room);
+    let first = v.scroll.min(max);
+    let shown: Vec<Line> = rows.into_iter().skip(first).take(room).collect();
+    f.render_widget(Paragraph::new(shown), body);
+    // (What a narrow window cuts off is the least of it.)
+    let foot_text = if max > 0 {
+        format!(
+            " {}, ↑↓ PgUp PgDn scroll · Esc closes · the mouse selects to copy",
+            rows_shown(first, room, total)
+        )
+    } else {
+        " Esc closes · the mouse selects to copy".to_owned()
+    };
     f.render_widget(
-        Paragraph::new(Line::styled(
-            " ↑↓ PgUp PgDn scroll · select with the mouse to copy · any other key closes",
-            Style::new().fg(MUTED),
-        )),
+        Paragraph::new(Line::styled(foot_text, Style::new().fg(MUTED))),
         foot,
     );
+    max
+}
+
+/// Which rows of a longer text are in view: "3-24 of 60".
+fn rows_shown(first: usize, room: usize, total: usize) -> String {
+    format!("{}-{} of {total}", first + 1, (first + room).min(total))
 }
 
 fn draw_order(f: &mut Frame, area: Rect, o: &OrderEditor, hits: &mut Hits) {
-    let preview = order_preview(&o.document, &o.route, &o.rows);
-    let height = (o.rows.len() + preview.len()) as u16 + 9;
-    let r = centered(area, 78, height);
-    brand::paint(f, r);
-    hits.modal = Some(r);
-    hits.clicks.clear();
-    for k in 0..o.rows.len() {
-        let y = r.y + 2 + u16::try_from(k).unwrap_or(0);
-        if y < r.bottom().saturating_sub(1) {
-            hits.clicks.push((
-                Rect::new(r.x + 1, y, r.width.saturating_sub(2), 1),
-                Click::Item(k),
-            ));
-        }
-    }
-    let mut lines = vec![Line::styled(
-        " Access checks run first and can be moved; the rest keep the gateway's order.",
-        Style::new().fg(MUTED),
-    )];
+    let width = area.width.min(78);
+    let inner_w = usize::from(width.saturating_sub(2));
+    let muted = Style::new().fg(MUTED);
+    // Every row with the middleware it stands for, so a click meets the one
+    // that is drawn under it.
+    let mut rows: Vec<(Line, Option<usize>)> = Vec::new();
+    let text = |rows: &mut Vec<(Line<'static>, Option<usize>)>, line: Line<'static>| {
+        let words: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let broken = wrap::rows(&line, inner_w, wrap::hang(&words));
+        rows.extend(broken.into_iter().map(|l| (l, None)));
+    };
+    text(
+        &mut rows,
+        Line::styled(
+            " Access checks can be moved; the rest keep their order.",
+            muted,
+        ),
+    );
+    let mut at = 0;
     for (k, row) in o.rows.iter().enumerate() {
         let st = if k == o.at {
+            at = rows.len();
             brand::selected()
         } else if row.on {
             Style::new()
         } else {
-            Style::new().fg(MUTED)
+            muted
         };
         let mark = if row.on { "[x]" } else { "[ ]" };
         let kind = if row.access { "access" } else { "fixed " };
-        lines.push(Line::styled(
-            format!(" {mark} {kind}  {}", row.kind.name()),
-            st,
-        ));
+        let line = Line::styled(format!(" {mark} {kind}  {}", row.kind.name()), st);
+        rows.push((line, Some(k)));
     }
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(" Runs in this order", Style::new().fg(MUTED)));
-    for l in preview {
-        let st = if l.starts_with('!') {
-            Style::new().fg(BAD)
-        } else {
-            Style::new()
-        };
-        lines.push(Line::styled(format!(" {}", sanitize(&l)), st));
+    rows.push((Line::raw(""), None));
+    // What is wrong with the order stands right below it: on a usual
+    // terminal it is in view while a middleware moves.
+    let (wrong, steps): (Vec<_>, Vec<_>) = order_preview(&o.document, &o.route, &o.rows)
+        .into_iter()
+        .partition(|l| l.starts_with('!'));
+    for l in wrong {
+        let line = Line::styled(format!(" {}", sanitize(&l)), Style::new().fg(BAD));
+        text(&mut rows, line);
     }
-    lines.push(Line::styled(
-        " ↑↓ select · Shift+↑↓ or K/J move · Space or click twice on/off",
-        Style::new().fg(MUTED),
-    ));
-    let by = r.y + 1 + u16::try_from(lines.len()).unwrap_or(0);
-    lines.push(buttons(
+    if !steps.is_empty() {
+        text(&mut rows, Line::styled(" Runs in this order", muted));
+    }
+    for l in steps {
+        text(&mut rows, Line::raw(format!(" {}", sanitize(&l))));
+    }
+    let height = u16::try_from(rows.len() + 4).unwrap_or(u16::MAX);
+    let r = centered(area, width, height);
+    brand::paint(f, r);
+    hits.modal = Some(r);
+    hits.clicks.clear();
+    let inner = r.inner(ratatui::layout::Margin::new(1, 1));
+    let [top, keys, bottom] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    // Less room than rows: the selected one stays in view until the rest is
+    // scrolled to.
+    let (total, room) = (rows.len(), usize::from(top.height));
+    let max = total.saturating_sub(room);
+    let first = o
+        .scroll
+        .map_or_else(|| window(at, total, room), |s| s.min(max));
+    hits.text_max = Some(max);
+    hits.order_first = first;
+    let shown: Vec<Line> = (top.y..)
+        .zip(rows.into_iter().skip(first).take(room))
+        .map(|(y, (line, item))| {
+            if let Some(k) = item {
+                hits.clicks
+                    .push((Rect::new(top.x, y, top.width, 1), Click::Item(k)));
+            }
+            line
+        })
+        .collect();
+    f.render_widget(
+        Block::bordered()
+            .title(format!(" Middleware order: {} ", sanitize(&o.route)))
+            .border_style(brand::focus()),
+        r,
+    );
+    f.render_widget(Paragraph::new(shown), top);
+    let all = " ↑↓ select · Shift+↑↓ or K/J move · Space or click twice on/off";
+    let hint = if max > 0 {
+        let shown = rows_shown(first, room, total);
+        format!(" {shown}, PgUp PgDn scroll · K/J move · Space on/off")
+    } else if input::width(all) <= usize::from(keys.width) {
+        all.to_owned()
+    } else {
+        " ↑↓ select · K/J move · Space or click twice on/off".to_owned()
+    };
+    f.render_widget(Paragraph::new(Line::styled(hint, muted)), keys);
+    let line = buttons(
         hits,
-        Rect::new(
-            r.x + 1,
-            by.min(r.bottom().saturating_sub(2)),
-            r.width.saturating_sub(2),
-            1,
-        ),
+        bottom,
         &[
             ("Preview  Enter", KeyCode::Enter, true),
             ("Cancel  Esc", KeyCode::Esc, false),
         ],
-    ));
-    f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::bordered()
-                .title(format!(" Middleware order: {} ", sanitize(&o.route)))
-                .border_style(brand::focus()),
-        ),
-        r,
     );
+    f.render_widget(Paragraph::new(line), bottom);
 }
 
 /// What an empty screen means and what to do about it.
 fn empty_hint(screen: Screen) -> &'static str {
     match screen {
-        Screen::Routes => "No routes yet. n creates one; a routes a domain to an address.",
+        Screen::Routes => "No sites yet. a adds a domain; n creates a route by hand.",
         Screen::Upstreams => "No upstreams yet. n creates one: targets, balancing, health checks.",
         Screen::Certificates => {
             "No certificates. i imports a PEM pair; ACME certificates appear here once a route serves HTTPS with automatic TLS."
@@ -7949,13 +8721,13 @@ fn draw_help(f: &mut Frame, area: Rect, screen: Screen, scroll: usize) -> usize 
     let row = |(k, _, what): &keys::Key| {
         Line::from(vec![
             Span::styled(
-                format!(" {k:<14}"),
+                format!(" {k:<16}"),
                 Style::new().add_modifier(Modifier::BOLD),
             ),
             Span::raw(what.to_string()),
         ])
     };
-    let mut lines = Vec::new();
+    let mut lines: Vec<Line> = Vec::new();
     if !mine.is_empty() {
         lines.push(Line::styled(
             format!(" {}", screen.title()),
@@ -7978,6 +8750,18 @@ fn draw_help(f: &mut Frame, area: Rect, screen: Screen, scroll: usize) -> usize 
         " Ctrl-W Ctrl-U Ctrl-K cut · Ctrl-O folder · Enter preview · Esc cancel",
         Style::new().fg(MUTED),
     ));
+    // What a key does goes on below itself.
+    let width = usize::from(centered(area, 72, 1).width.saturating_sub(2));
+    let text = |l: &Line| {
+        l.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    };
+    let lines: Vec<Line> = lines
+        .iter()
+        .flat_map(|l| wrap::rows(l, width, wrap::hang(&text(l))))
+        .collect();
     let total = lines.len();
     let h = u16::try_from(total + 2).unwrap_or(u16::MAX);
     let r = centered(area, 72, h);
@@ -7987,13 +8771,13 @@ fn draw_help(f: &mut Frame, area: Rect, screen: Screen, scroll: usize) -> usize 
     let first = scroll.min(max);
     let title = if max > 0 {
         format!(
-            " Keys {}-{} of {} · ↑↓ PgUp PgDn wheel scroll · other keys close ",
+            " Keys {}-{} of {} · ↑↓ PgUp PgDn scroll · Esc closes ",
             first + 1,
             (first + room).min(total),
             total
         )
     } else {
-        " Keys · any key or click closes ".to_owned()
+        " Keys · Esc or a click closes ".to_owned()
     };
     f.render_widget(
         Paragraph::new(lines)
@@ -8005,20 +8789,40 @@ fn draw_help(f: &mut Frame, area: Rect, screen: Screen, scroll: usize) -> usize 
 }
 
 fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm, apply: bool, hits: &mut Hits) {
-    // As tall as the preview needs, up to the screen.
-    let body = c.lines.len() + c.changes.len();
-    let h = u16::try_from(body + 5)
-        .unwrap_or(u16::MAX)
-        .clamp(9, area.height.saturating_sub(2).max(9));
-    let r = centered(area, 100, h);
-    brand::paint(f, r);
-    hits.modal = Some(r);
-    hits.clicks.clear();
-    let mut lines: Vec<Line> = c.lines.iter().map(|l| Line::raw(sanitize(l))).collect();
+    let width = area.width.min(100);
+    let cols = usize::from(width.saturating_sub(2));
+    // A question too long for the border is repeated below it.
+    let mut title = Line::raw(format!(" {} ", c.title));
+    let mut lines = Vec::new();
+    if title.width() > cols {
+        title = wrap::cut(title, cols);
+        lines.push(Line::raw(c.title.clone()));
+        lines.push(Line::raw(""));
+    }
+    lines.extend(c.lines.iter().map(|l| {
+        let st = if l.starts_with("! ") {
+            Style::new().fg(WARN)
+        } else {
+            Style::new()
+        };
+        Line::styled(sanitize_all(l), st)
+    }));
     if !c.lines.is_empty() && !c.changes.is_empty() {
         lines.push(Line::raw(""));
     }
     lines.extend(c.changes.iter().map(DiffLine::line));
+    // As rows of this window: what is applied can be read here, or the
+    // preview says how much of it is left out.
+    let rows: Vec<Line> = lines.iter().flat_map(|l| wrap::rows(l, cols, 2)).collect();
+    let total = rows.len();
+    // As tall as the preview needs, up to the screen.
+    let h = u16::try_from(total + 4)
+        .unwrap_or(u16::MAX)
+        .clamp(9, area.height.saturating_sub(2).max(9));
+    let r = centered(area, width, h);
+    brand::paint(f, r);
+    hits.modal = Some(r);
+    hits.clicks.clear();
     let inner = r.inner(ratatui::layout::Margin::new(1, 1));
     let [top, note, bottom] = Layout::vertical([
         Constraint::Min(1),
@@ -8027,38 +8831,52 @@ fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm, apply: bool, hits: &mut 
     ])
     .areas(inner);
     let room = usize::from(top.height);
-    let more = lines.len() > room;
-    let scroll = c.scroll.min(lines.len().saturating_sub(room));
-    let foot = if more {
-        format!(
-            " ↑↓ PgUp PgDn wheel scroll ({}-{} of {}) · y applies · Esc or n cancels · Tab switches",
-            scroll + 1,
-            (scroll + room).min(lines.len()),
-            lines.len()
-        )
+    let max = total.saturating_sub(room);
+    hits.text_max = Some(max);
+    let first = c.scroll.min(max);
+    let edits = matches!(c.pending, Pending::Edit(_));
+    let foot = if max > 0 {
+        let answers = if edits {
+            "y edits · Esc or n drops it"
+        } else {
+            "y applies · Esc cancels"
+        };
+        let shown = rows_shown(first, room, total);
+        let foot = |keys: &str| format!(" {shown}, {keys} scroll · {answers}");
+        // In a narrow window the answers are what has to stay.
+        Some(foot("↑↓ PgUp PgDn"))
+            .filter(|long| input::width(long) <= usize::from(note.width))
+            .unwrap_or_else(|| foot("↑↓"))
+    } else if edits {
+        " y edits · Esc or n drops it · Tab and Enter choose".to_owned()
     } else {
-        " y applies · Esc or n cancels · Tab switches, Enter presses".to_owned()
+        " y applies · Esc or n cancels · Tab and Enter choose".to_owned()
     };
-    let shown: Vec<Line> = lines.into_iter().skip(scroll).take(room).collect();
+    let shown: Vec<Line> = rows.into_iter().skip(first).take(room).collect();
     f.render_widget(
         Block::bordered()
-            .title(format!(" {} ", c.title))
+            .title(title)
             .border_style(Style::new().fg(WARN)),
         r,
     );
-    f.render_widget(Paragraph::new(shown).wrap(Wrap { trim: false }), top);
+    f.render_widget(Paragraph::new(shown), top);
     f.render_widget(Paragraph::new(foot).style(Style::new().fg(MUTED)), note);
     // The focused button is the filled one; a mark keeps it apparent
     // without colour.
-    let (a, x) = if apply {
-        ("▸ Apply  y", "  Cancel  Esc")
-    } else {
-        ("  Apply  y", "▸ Cancel  Esc")
-    };
+    let mark = |on: bool| if on { "▸" } else { " " };
+    let yes = format!(
+        "{} {}  y",
+        mark(apply),
+        if edits { "Edit" } else { "Apply" }
+    );
+    let no = format!("{} Cancel  Esc", mark(!apply));
     let line = buttons(
         hits,
         bottom,
-        &[(a, KeyCode::Char('y'), apply), (x, KeyCode::Esc, !apply)],
+        &[
+            (&yes, KeyCode::Char('y'), apply),
+            (&no, KeyCode::Esc, !apply),
+        ],
     );
     f.render_widget(Paragraph::new(line), bottom);
 }
@@ -8184,6 +9002,20 @@ async fn work(c: &Client, j: Job) -> Done {
             .await
             .map_err(message),
         ),
+        Job::PreviewServe {
+            title,
+            base,
+            old,
+            new,
+            note,
+            said,
+        } => {
+            let mut done = validated_preview(c, title, base, &old, new, note).await;
+            if let Done::Preview { notes, .. } = &mut done {
+                notes.splice(0..0, said);
+            }
+            done
+        }
         Job::PreviewChange {
             title,
             base,
@@ -8193,61 +9025,18 @@ async fn work(c: &Client, j: Job) -> Done {
         } => validated_preview(c, title, base, &old, new, note).await,
         Job::PlanDomain(r) => {
             let domain = r["domain"].as_str().unwrap_or("").to_owned();
-            let title = format!("Add domain {}?", sanitize(&domain));
-            let note = format!("terminal: domain {domain}");
-            plan_preview(c, "/api/v1/domains/plan", &r, title, note).await
-        }
-        Job::PlanDomainRedirect {
-            request,
-            action,
-            stand_in,
-            base,
-            old,
-        } => {
-            let domain = request["domain"].as_str().unwrap_or("").to_owned();
-            let title = format!("Redirect domain {}?", sanitize(&domain));
-            let note = format!("terminal: domain {domain} redirects");
-            let failed = |why: String| Done::Preview {
-                title: title.clone(),
-                pending: Pending::Apply {
-                    document: Value::Null,
-                    note: note.clone(),
-                },
-                base: None,
-                changes: Err(why),
-                notes: Vec::new(),
+            let (title, note) = if r["redirect_to"].is_string() {
+                (
+                    format!("Redirect domain {}?", sanitize(&domain)),
+                    format!("terminal: domain {domain} redirects"),
+                )
+            } else {
+                (
+                    format!("Add domain {}?", sanitize(&domain)),
+                    format!("terminal: domain {domain}"),
+                )
             };
-            match c
-                .ok(Method::POST, "/api/v1/domains/plan", Some(&request))
-                .await
-            {
-                Err(e) => failed(message(e)),
-                // Planned against another version than the form shows:
-                // the diff would mislead.
-                Ok(p) if p["version"].as_i64() != base => failed(
-                    "the configuration changed since the wizard opened; close it and open it again"
-                        .into(),
-                ),
-                Ok(p) => match build::domain_as_redirect(
-                    &p["document"],
-                    &request,
-                    action,
-                    stand_in,
-                    &arr(&p["notes"])
-                        .filter_map(Value::as_str)
-                        .map(sanitize)
-                        .collect::<Vec<_>>(),
-                ) {
-                    Err(e) => failed(e),
-                    Ok((new, notes)) => {
-                        let mut done = validated_preview(c, title, base, &old, new, note).await;
-                        if let Done::Preview { notes: n, .. } = &mut done {
-                            *n = notes;
-                        }
-                        done
-                    }
-                },
-            }
+            plan_preview(c, "/api/v1/domains/plan", &r, title, note).await
         }
         Job::PlanApp(r) => {
             let route = r["route"].as_str().unwrap_or("").to_owned();
@@ -8445,6 +9234,9 @@ async fn work(c: &Client, j: Job) -> Done {
                     if let Some(t) = &m.tenant {
                         body["tenant"] = json!(t);
                     }
+                    if let Some(acme) = &m.acme {
+                        body["acme"] = acme.clone();
+                    }
                     let name = m
                         .file
                         .file_name()
@@ -8513,6 +9305,37 @@ async fn work(c: &Client, j: Job) -> Done {
     }
 }
 
+/// What the panel warns of in a valid document `new`, as lines: first what
+/// is new in it, then what it warns of in `old` too. Each names its route:
+/// nobody sees a route's number, and a route added before it changes that.
+fn warnings(answer: &Value, old: &Value, new: &Value) -> (Vec<String>, Vec<String>) {
+    let line = |doc: &Value, path: &str, message: &str| {
+        let named = path.split_once('[').and_then(|(list, rest)| {
+            let i: usize = rest.split_once(']')?.0.parse().ok()?;
+            let what = match list {
+                "routes" => "route",
+                "tcp_routes" => "TCP route",
+                "udp_routes" => "UDP route",
+                "upstreams" => "upstream",
+                _ => return None,
+            };
+            Some(format!("{what} {}", doc[list][i]["id"].as_str()?))
+        });
+        let at = named.unwrap_or_else(|| path.to_owned());
+        format!("! {}: {}", sanitize(&at), sanitize_all(message))
+    };
+    // (One that this build cannot read, from a newer panel, has none here.)
+    let before: std::collections::HashSet<String> = serde_json::from_value(old.clone())
+        .map(|d: GatewayConfig| d.warnings())
+        .unwrap_or_default()
+        .iter()
+        .map(|w| line(old, &w.path, &w.message))
+        .collect();
+    arr(&answer["warnings"])
+        .filter_map(|w| Some(line(new, w["path"].as_str()?, w["message"].as_str()?)))
+        .partition(|w| !before.contains(w))
+}
+
 /// Validates `new` through the API (the same check the panel uses) and
 /// diffs it against `old`; nothing is applied until `y` in the preview.
 async fn validated_preview(
@@ -8523,11 +9346,15 @@ async fn validated_preview(
     new: Value,
     note: String,
 ) -> Done {
+    let (mut notes, mut before) = (Vec::new(), Vec::new());
     let changes = match c
         .ok(Method::POST, "/api/v1/config/validate", Some(&new))
         .await
     {
-        Ok(v) if v["valid"].as_bool() == Some(true) => Ok(diff(old, &new)),
+        Ok(v) if v["valid"].as_bool() == Some(true) => {
+            (notes, before) = warnings(&v, old, &new);
+            Ok(diff(old, &new))
+        }
         Ok(v) => Err(format!(
             "not valid: {}",
             sanitize(
@@ -8538,7 +9365,7 @@ async fn validated_preview(
         )),
         Err(e) => Err(message(e)),
     };
-    Done::Preview {
+    let preview = Done::Preview {
         title,
         pending: Pending::Apply {
             document: new,
@@ -8546,7 +9373,18 @@ async fn validated_preview(
         },
         base,
         changes,
-        notes: Vec::new(),
+        notes,
+    };
+    if before.is_empty() {
+        return preview;
+    }
+    Done::Warned(before, Box::new(preview))
+}
+
+fn opening(site: Option<Site>, preview: Done) -> Done {
+    match site {
+        Some(site) => Done::Opens(site, Box::new(preview)),
+        None => preview,
     }
 }
 
@@ -8566,8 +9404,8 @@ async fn plan_preview(c: &Client, path: &str, body: &Value, title: String, note:
                                     Some("removed") => "removed",
                                     _ => "changed",
                                 },
-                                old: None,
-                                new: None,
+                                old: x.get("old").cloned(),
+                                new: x.get("new").cloned(),
                             })
                             .collect())
                     } else {
@@ -8576,7 +9414,7 @@ async fn plan_preview(c: &Client, path: &str, body: &Value, title: String, note:
                             sanitize(p["error"].as_str().unwrap_or("the result is not valid"))
                         ))
                     };
-                    Done::Preview {
+                    let preview = Done::Preview {
                         title,
                         pending: Pending::Apply {
                             document: p["document"].clone(),
@@ -8584,12 +9422,21 @@ async fn plan_preview(c: &Client, path: &str, body: &Value, title: String, note:
                         },
                         base: p["version"].as_i64(),
                         changes,
-                        notes: arr(&p["notes"])
-                            .filter_map(Value::as_str)
-                            .map(sanitize)
+                        notes: (p["refused"].as_str())
+                            .map(|why| {
+                                sanitize_all(&format!("this account may not apply it: {why}"))
+                            })
+                            .into_iter()
+                            .chain(
+                                arr(&p["notes"])
+                                    .chain(arr(&p["warnings"]))
+                                    .filter_map(Value::as_str)
+                                    .map(sanitize_all),
+                            )
                             .chain(build::report_lines(&p["report"]))
                             .collect(),
-                    }
+                    };
+                    opening(Site::of(&p), preview)
                 }
                 Err(e) => Done::Preview {
                     title,
@@ -8633,7 +9480,7 @@ pub fn main(args: &[String]) -> u8 {
                 }
             },
             other => {
-                eprintln!("unknown option {other}\n\n{USAGE}");
+                eprintln!("{}\n\n{USAGE}", unknown_option(other));
                 return 2;
             }
         };
@@ -8989,12 +9836,86 @@ mod tests {
         assert_eq!(f.at, 0);
         assert_eq!(f.fields[0].1, "example.com/admin");
         assert!(jobs.try_recv().is_err(), "the form was not sent");
-        // A field keeps its own limit, and one paste is bounded.
-        a.paste(&"x".repeat(MAX_PASTE * 2));
+        // Nothing in it that could be typed: a selected value stays.
+        let f = a.form.as_mut().expect("form");
+        f.focus(0);
+        a.paste("\r\n\t");
+        let f = a.form.as_ref().expect("form");
+        assert_eq!(f.fields[0].1, "example.com/admin");
+        assert!(f.all_selected());
+    }
+
+    #[test]
+    fn a_list_as_long_as_the_configuration_takes_is_sent_whole() {
+        // 256 ranges and 256 names, none of them short.
+        let ranges: Vec<String> = (0..256)
+            .map(|i| format!("2001:db8:1234:5678:9abc:def0:{i:x}:0/112"))
+            .collect();
+        let hosts: Vec<String> = (0..256)
+            .map(|i| format!("s{i}.{}.example", ["a-long-label"; 5].join(".")))
+            .collect();
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        a.key(key(KeyCode::Char('m')));
+        set_field(&mut a, 0, "ip_allowlist");
+        a.key(key(KeyCode::Enter));
+        a.paste(&ranges.join(", "));
+        // The end of it is in view, where the cursor is.
+        let text = screen_text(&a, 80, 24);
+        assert!(text.contains(&ranges[255]), "{text}");
+        a.key(key(KeyCode::Enter));
+        let Ok(Job::PreviewChange { new, .. }) = rx.try_recv() else {
+            panic!("a preview: {}", a.status)
+        };
         assert_eq!(
-            a.form.as_ref().expect("form").fields[0].1.chars().count(),
-            1000
+            new["routes"][0]["middlewares"]["ip_allowlist"],
+            json!(ranges)
         );
+        a.key(key(KeyCode::Char('n')));
+        set_field(&mut a, 0, "new");
+        a.key(key(KeyCode::Tab));
+        a.paste(&hosts.join(", "));
+        a.key(key(KeyCode::Enter));
+        let Ok(Job::PreviewChange { new, .. }) = rx.try_recv() else {
+            panic!("a preview: {}", a.status)
+        };
+        assert_eq!(new["routes"][1]["hosts"], json!(hosts));
+    }
+
+    #[test]
+    fn a_text_that_does_not_fit_is_refused_and_never_cut() {
+        let (mut a, _rx) = routes_loaded();
+        a.key(key(KeyCode::Char('e')));
+        a.key(key(KeyCode::Tab));
+        let hosts = |a: &App| a.form.as_ref().expect("the form").fields[1].1.clone();
+        let says = |a: &App| in_the_window(a, 80, 40).contains("takes at most 65536 characters");
+        // Neither cut nor put in place of what is there.
+        a.paste(&"x".repeat(100_000));
+        assert_eq!(hosts(&a), "a.example");
+        assert!(a.form.as_ref().expect("the form").all_selected());
+        assert!(says(&a), "{}", screen_text(&a, 80, 40));
+        // What fits is taken, and the note goes.
+        a.paste("b.example");
+        assert_eq!(hosts(&a), "b.example");
+        assert!(!says(&a), "{}", screen_text(&a, 80, 40));
+        // A field that is full says so to a key too, until the next one.
+        set_field(&mut a, 1, &"x".repeat(65_536));
+        a.key(key(KeyCode::End));
+        a.key(key(KeyCode::Char('y')));
+        assert_eq!(hosts(&a).len(), 65_536);
+        assert!(says(&a), "{}", screen_text(&a, 80, 40));
+        a.key(key(KeyCode::Backspace));
+        assert_eq!(hosts(&a).len(), 65_535);
+        assert!(!says(&a), "{}", screen_text(&a, 80, 40));
+        // A password cut short would be another one.
+        let f = a.form.as_mut().expect("the form");
+        f.secret = Some((1, Secret::default()));
+        a.paste(&"s3cret".repeat(20));
+        let text = in_the_window(&a, 80, 40);
+        assert!(text.contains("takes at most 100 characters"), "{text}");
+        assert!(!text.contains("s3cret"), "{text}");
+        let f = a.form.as_ref().expect("the form");
+        assert!(f.secret.as_ref().is_some_and(|(_, p)| p.0.is_empty()));
     }
 
     #[test]
@@ -9378,6 +10299,45 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_order_is_kept_until_it_is_applied() {
+        let (mut a, rx) = app();
+        a.key(key(KeyCode::Char('2')));
+        let doc = order_document();
+        fetched(
+            &mut a,
+            Screen::Routes,
+            json!({"version": 3, "document": doc}),
+        );
+        a.key(key(KeyCode::Char('o')));
+        a.key(KeyCode::Char('J').into());
+        let rows = |a: &App| a.order.as_ref().map(|o| o.rows.clone());
+        let moved = rows(&a);
+        assert_ne!(moved, order_rows(&doc, "site").ok());
+        // Esc on its preview, a refusal and a full queue lead back to it.
+        a.key(key(KeyCode::Enter));
+        a.done(preview_of("Change?", Ok(Vec::new())));
+        assert!(a.order.is_none());
+        a.key(key(KeyCode::Esc));
+        assert_eq!(rows(&a), moved);
+        a.key(key(KeyCode::Enter));
+        a.done(preview_of("Change?", Err("not valid: no".into())));
+        assert_eq!(rows(&a), moved);
+        let shown = screen_text(&a, 80, 24);
+        assert!(shown.contains("not valid: no"), "{shown}");
+        while a.send(Job::Me) {}
+        a.key(key(KeyCode::Enter));
+        assert_eq!(rows(&a), moved);
+        assert!(a.status.contains("busy"), "{}", a.status);
+        // n drops it.
+        drain(&rx);
+        a.asked.clear();
+        a.key(key(KeyCode::Enter));
+        a.done(preview_of("Change?", Ok(Vec::new())));
+        a.key(key(KeyCode::Char('n')));
+        assert!(a.order.is_none() && a.confirm.is_none());
+    }
+
+    #[test]
     fn enter_edits_the_selected_route_like_e() {
         let (mut a, _rx) = app();
         a.key(key(KeyCode::Char('2')));
@@ -9619,6 +10579,7 @@ mod tests {
         assert_eq!(a.confirm.as_ref().map(|c| c.scroll), Some(1));
         a.key(key(KeyCode::Char('x')));
         assert!(a.confirm.is_some(), "x is not an answer");
+        later(&mut a);
         a.key(key(KeyCode::Char('n')));
         assert!(a.confirm.is_none());
     }
@@ -9800,6 +10761,9 @@ mod tests {
         });
         assert!(a.confirm.is_none());
         assert!(a.status.contains("not valid"));
+        // Sent again from the form, which came back.
+        a.key(key(KeyCode::Enter));
+        assert!(matches!(rx.try_recv(), Ok(Job::PreviewChange { .. })));
         a.done(Done::Preview {
             title: "Change route site?".into(),
             pending: Pending::Apply {
@@ -10091,10 +11055,14 @@ mod tests {
             (base, id.as_str(), subject.as_str()),
             (7, "CFG-002", "shop")
         );
+        let hosts: Vec<String> = (0..9).map(|i| format!("s{i}.shop.example")).collect();
         let answer = json!({"digest": "d1", "plan": {"valid": true, "edits": [
             {"finding": "CFG-002", "pointer": "/routes/0/middlewares/compress",
-             "before": null, "after": true}]}});
+             "before": null, "after": true},
+            {"finding": "CFG-002", "pointer": "/routes/0/hosts", "before": [], "after": hosts}]}});
         a.done(Done::Ask(doctor_confirm(7, &id, &subject, &answer)));
+        let text = in_the_window(&a, 80, 24);
+        assert!(text.contains("\"s8.shop.example\"]"), "{text}");
         let c = a.confirm.as_ref().expect("preview");
         assert!(
             c.lines[0].contains("/routes/0/middlewares/compress: (default) → true"),
@@ -10145,18 +11113,28 @@ mod tests {
             Ok(json!({"version": 3, "document": sample_document()})),
         ));
         a.key(key(KeyCode::Char('a')));
-        let f = a.form.as_ref().expect("wizard");
-        assert_eq!(f.fields[4].1, "app", "first upstream offered");
+        assert!(a.form.is_some(), "wizard");
         for ch in "example.com".chars() {
             a.key(key(KeyCode::Char(ch)));
         }
+        // An existing upstream is a choice, none is taken for granted.
+        a.key(key(KeyCode::Enter));
+        assert!(a.status.contains("where it runs"), "{}", a.status);
+        // Asked right after the domain: a new address, or one of those.
+        for _ in 0..2 {
+            a.key(key(KeyCode::Tab));
+        }
+        a.key(key(KeyCode::Right));
+        let fields = &a.form.as_ref().expect("wizard").fields;
+        assert_eq!(fields[1].0, df::TARGET);
+        assert_eq!(fields[2], (df::UPSTREAM, "app".into()));
         a.key(key(KeyCode::Enter));
         let Ok(Job::PlanDomain(r)) = rx.try_recv() else {
             panic!("a plan job")
         };
         assert_eq!(
             r,
-            json!({"domain": "example.com", "canonical": "www", "https": true,
+            json!({"domain": "example.com", "canonical": "auto", "https": true,
                    "redirect_status": 308, "upstream": "app"})
         );
         a.done(Done::Preview {
@@ -10172,19 +11150,20 @@ mod tests {
         let c = a.confirm.as_ref().expect("preview");
         assert!(c.lines[0].contains("www.example.com"));
         // Local refusals keep the form open.
-        let mut fields: Vec<(&'static str, String)> =
-            DOMAIN_FIELDS.iter().map(|l| (*l, String::new())).collect();
-        fields[0].1 = "example.com".into();
-        assert!(domain_request(&fields).unwrap_err().contains("upstream"));
-        fields[4].1 = "app".into();
-        fields[5].1 = "10.0.0.1:80".into();
-        assert!(domain_request(&fields).is_err(), "both");
-        fields[5].1.clear();
-        fields[1].1 = "maybe".into();
-        assert!(domain_request(&fields).is_err());
-        fields[1].1 = "none".into();
-        fields[2].1 = "no".into();
-        assert_eq!(domain_request(&fields).unwrap()["https"], false);
+        let refused = |fields: &[(&'static str, &str)], why: &str| {
+            let fields: Vec<_> = fields.iter().map(|(l, v)| (*l, (*v).to_owned())).collect();
+            let said = domain_request(&fields).expect_err(why);
+            assert!(said.contains(why), "{said}");
+        };
+        let (domain, app) = ((df::DOMAIN, "example.com"), (df::UPSTREAM, "app"));
+        refused(&[(df::TARGET, "3000")], "give the domain");
+        refused(&[domain], "where it runs");
+        refused(&[domain, app, (df::TARGET, "10.0.0.1:80")], "not both");
+        refused(&[domain, app, (df::CANONICAL, "maybe")], "maybe");
+        refused(&[domain, app, (df::HTTPS, "maybe")], "yes or no");
+        let plain = [domain, app, (df::CANONICAL, "none"), (df::HTTPS, "no")];
+        let plain: Vec<_> = plain.iter().map(|(l, v)| (*l, (*v).to_owned())).collect();
+        assert_eq!(domain_request(&plain).unwrap()["https"], false);
     }
 
     #[test]
@@ -10514,10 +11493,12 @@ mod tests {
                 {"name": "local-2", "outcome": "failed", "error": "refused", "attempts": 2}]})),
             "sync: edge-1 in_sync, local-2 failed (refused)"
         );
-        // The palette offers it; elsewhere it says where it works.
+        // The palette offers it, and it asks here from any screen, too.
         a.go(Screen::Routes);
+        a.confirm = None;
         a.run(Command::SyncNodes);
-        assert!(a.status.contains("Nodes screen"));
+        assert_eq!(a.screen, Screen::Nodes);
+        assert!(a.confirm.is_some());
         assert!(commands().iter().any(|(_, c)| *c == Command::SyncNodes));
     }
 
@@ -10581,7 +11562,7 @@ mod tests {
                 .any(|n| n.starts_with("config: not allowed"))
         );
         let off = json!({"sites": {"enabled": false, "sites": []}, "config": {}});
-        assert!(summary(Screen::Sites, &off)[0].contains("--sites-dir"));
+        assert!(summary(Screen::Sites, &off)[0].contains("site-uploads --on"));
         for (w, h) in [(40, 10), (80, 24), (200, 60)] {
             screen_text(&a, w, h);
         }
@@ -10601,7 +11582,7 @@ mod tests {
         assert_eq!(f.fields[0].1, "docs");
         a.key(key(KeyCode::Enter));
         assert!(a.form.is_none());
-        let Ok(Job::PreviewChange {
+        let Ok(Job::PreviewServe {
             base,
             old,
             new,
@@ -10675,6 +11656,45 @@ mod tests {
         a.key(key(KeyCode::Char('s')));
         assert!(a.form.is_none() && a.status.contains("select a release"));
         assert!(with_site_served(&json!({"routes": []}), "x", "").is_err());
+    }
+
+    #[test]
+    fn a_release_is_served_on_a_route_that_did_something_else_before() {
+        let doc = |action: Value| json!({"routes": [{"id": "site", "action": action}]});
+        let served = |action: Value| -> Value {
+            let (new, _) = with_site_served(&doc(action), "site", "/srv/r2").unwrap();
+            let action = new["routes"][0]["action"].clone();
+            // As the gateway reads it: a setting it does not know is refused.
+            serde_json::from_value::<ployrix_gateway_config::RouteAction>(action.clone())
+                .unwrap_or_else(|e| panic!("{action}: {e}"));
+            action
+        };
+        let fresh = json!({"type": "static", "root": "/srv/r2"});
+        assert_eq!(
+            served(json!({"type": "forward", "upstream": "app"})),
+            fresh,
+            "a static site has no upstream"
+        );
+        assert_eq!(
+            served(json!({"type": "redirect_https", "status": 308})),
+            fresh
+        );
+        assert_eq!(
+            served(json!({"type": "static", "root": "/srv/r1", "fallback": "/index.html"})),
+            json!({"type": "static", "root": "/srv/r2", "fallback": "/index.html"}),
+            "the settings of a site stay"
+        );
+        // The other name of the site goes along, and what is lost is said.
+        let doc = json!({"routes": [
+            {"id": "site", "hosts": ["a.example"], "retry": {"attempts": 2},
+             "action": {"type": "forward", "upstream": "app"}},
+            {"id": "alias", "hosts": ["www.a.example"],
+             "middlewares": {"redirect": {"to": "https://a.example"}},
+             "action": {"type": "static", "root": "/srv/r1"}}]});
+        let (new, said) = with_site_served(&doc, "site", "/srv/r2").unwrap();
+        assert_eq!(new["routes"][1]["action"]["root"], "/srv/r2");
+        assert!(said[0].ends_with("can have it: retry"), "{said:?}");
+        assert!(said[1].starts_with("route alias"), "{said:?}");
     }
 
     #[test]
@@ -10871,8 +11891,8 @@ mod tests {
         );
         a.key(key(KeyCode::Char('a')));
         let f = a.form.as_ref().expect("the container form");
-        assert_eq!(f.fields[4].1, "8080", "its exposed port");
-        assert_eq!(f.fields[5].1, "shop_default", "its network");
+        assert_eq!(f.fields[1], (build::CONTAINER_PORT, "8080".into()));
+        assert_eq!(f.fields[2].1, "shop_default", "its network");
         type_text(&mut a, "shop.example");
         a.key(key(KeyCode::Enter));
         let Ok(Job::PlanDomain(r)) = rx.try_recv() else {
@@ -10903,7 +11923,10 @@ mod tests {
         assert_eq!(f.kind, FormKind::App("shop-example".into()));
         // A failed apply offers nothing.
         a.form = None;
-        a.follow = Some(Follow::App("x".into()));
+        a.asked.push_back(Asked {
+            follow: Some(Follow::App("x".into())),
+            ..Asked::default()
+        });
         a.done(Done::Changed(Err("conflict".into())));
         assert!(a.form.is_none());
     }
@@ -11210,47 +12233,224 @@ mod tests {
         );
     }
 
+    /// Where the domain form asks about HTTPS, with an upstream to choose.
+    const HTTPS_FIELD: usize = 3;
+
+    /// Answers the question `label`.
+    fn fill(f: &mut Form, label: &str, value: &str) {
+        let field = f.fields.iter_mut().find(|(l, _)| *l == label);
+        field.expect("the question").1 = value.into();
+    }
+
+    /// Whoever turns automatic certificates on is asked for their issuer's
+    /// terms, once.
+    #[test]
+    fn the_first_domain_asks_for_the_terms_of_its_certificate() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        let plan = |a: &mut App, agree: Option<&str>| {
+            a.key(key(KeyCode::Char('a')));
+            let f = a.form.as_mut().expect("the domain wizard");
+            fill(f, df::DOMAIN, "shop.example");
+            fill(f, df::TARGET, "3000");
+            if let Some(agree) = agree {
+                fill(f, ACME_FIELDS[0], agree);
+                fill(f, ACME_FIELDS[1], "ops@shop.example");
+            }
+            a.key(key(KeyCode::Enter));
+            match rx.try_recv() {
+                Ok(Job::PlanDomain(r)) => r,
+                _ => panic!("a domain plan: {}", a.status),
+            }
+        };
+        let r = plan(&mut a, Some("yes"));
+        assert_eq!(
+            r["acme"],
+            json!({"agree_to_terms": true, "email": "ops@shop.example"})
+        );
+        // Never without a yes; the server says whether one is needed.
+        assert!(plan(&mut a, Some("no")).get("acme").is_none());
+
+        let mut document = secret_document();
+        document["acme"] = json!({"certificates": []});
+        let v = json!({"version": 8, "document": document});
+        fetched(&mut a, Screen::Routes, v);
+        drain(&rx);
+        a.key(key(KeyCode::Char('a')));
+        let f = a.form.as_ref().expect("the domain wizard");
+        assert!(f.fields.iter().all(|(l, _)| !ACME_FIELDS.contains(l)));
+        a.key(key(KeyCode::Esc));
+        assert!(plan(&mut a, None).get("acme").is_none());
+    }
+
+    /// Whether the open form asks for the terms.
+    fn asks_for_the_terms(a: &App) -> bool {
+        let f = a.form.as_ref().expect("a form");
+        f.fields.iter().any(|(l, _)| *l == ACME_FIELDS[0])
+    }
+
+    #[test]
+    fn the_terms_are_asked_by_what_runs_now() {
+        let with = json!({"version": 6, "document": {"version": 1, "acme": {}}});
+        let without = json!({"version": 7, "document": secret_document()});
+        // Topology was read before a rollback took the automatic
+        // certificates away.
+        let (mut a, _rx) = app();
+        fetched(&mut a, Screen::Topology, json!({"config": with.clone()}));
+        a.go(Screen::Routes);
+        a.done(Done::Changed(Ok(json!({"version": 7}))));
+        fetched(&mut a, Screen::Routes, without.clone());
+        a.run(Command::AddDomain);
+        assert!(asks_for_the_terms(&a));
+        a.key(key(KeyCode::Esc));
+        // Another client took them away: the later reading counts.
+        fetched(&mut a, Screen::Topology, json!({"config": with.clone()}));
+        fetched(&mut a, Screen::Routes, without);
+        a.run(Command::AddDomain);
+        assert!(asks_for_the_terms(&a));
+        a.key(key(KeyCode::Esc));
+        // A form that is not opened from a configuration: asked when
+        // nothing was read since the last change, not when they are on.
+        fetched(&mut a, Screen::Routes, with);
+        a.run(Command::Migrate);
+        assert!(!asks_for_the_terms(&a));
+        a.key(key(KeyCode::Esc));
+        a.done(Done::Changed(Ok(json!({"version": 8}))));
+        a.run(Command::Migrate);
+        assert!(asks_for_the_terms(&a));
+    }
+
+    #[test]
+    fn terms_that_were_not_asked_for_are_asked_after_the_refusal() {
+        let (mut a, rx) = routes_loaded();
+        let mut document = secret_document();
+        document["acme"] = json!({"certificates": []});
+        let v = json!({"version": 8, "document": document});
+        fetched(&mut a, Screen::Routes, v);
+        send_domain(&mut a, "shop.example");
+        // They were turned off in the web panel meanwhile.
+        let e = "shop.example needs one: agree to Let's Encrypt's terms of service to get one";
+        a.done(preview_of("t", Err(e.into())));
+        let f = a.form.as_mut().expect("the form is back");
+        assert_eq!(f.fields[f.at].0, ACME_FIELDS[0]);
+        assert_eq!(f.choices[f.at], ["no", "yes"]);
+        fill(f, ACME_FIELDS[0], "yes");
+        fill(f, ACME_FIELDS[1], "ops@shop.example");
+        drain(&rx);
+        a.key(key(KeyCode::Enter));
+        let Ok(Job::PlanDomain(r)) = rx.try_recv() else {
+            panic!("a domain plan: {}", a.status)
+        };
+        assert_eq!(r["domain"], "shop.example");
+        assert_eq!(
+            r["acme"],
+            json!({"agree_to_terms": true, "email": "ops@shop.example"})
+        );
+    }
+
+    #[test]
+    fn the_domain_wizard_browses_for_a_folder() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        a.key(key(KeyCode::Char('a')));
+        a.key(key(KeyCode::Tab));
+        let f = a.form.as_ref().expect("the domain wizard");
+        assert_eq!(f.fields[f.at].0, df::TARGET);
+        a.key(ctrl('o'));
+        assert!(a.picker.is_some(), "{}", a.status);
+        a.picker_action(picker::Action::Choose("/srv/www".into()));
+        fill(a.form.as_mut().expect("the form"), df::DOMAIN, "a.example");
+        drain(&rx);
+        a.key(key(KeyCode::Enter));
+        let Ok(Job::PlanDomain(r)) = rx.try_recv() else {
+            panic!("a domain plan: {}", a.status)
+        };
+        assert_eq!(r["target"], "/srv/www");
+    }
+
     #[test]
     fn the_domain_wizard_sends_a_redirect_through_the_domain_engine() {
         let (mut a, rx) = routes_loaded();
         drain(&rx);
         a.key(key(KeyCode::Char('a')));
         let f = a.form.as_mut().expect("the domain wizard");
-        assert_eq!(f.fields.len(), DOMAIN_FIELDS.len());
-        f.fields[0].1 = "old.example".into();
-        f.fields[6].1 = "https://new.example/".into();
+        // First what every domain needs. (Certificates are off yet.)
+        let first: Vec<_> = f.fields.iter().map(|(l, _)| *l).take(6).collect();
+        let [agree, email] = ACME_FIELDS;
+        assert_eq!(
+            first,
+            [
+                df::DOMAIN,
+                df::TARGET,
+                df::UPSTREAM,
+                df::HTTPS,
+                agree,
+                email
+            ]
+        );
+        assert_eq!(f.choices[4], ["no", "yes"]);
+        fill(f, df::DOMAIN, "old.example");
+        fill(f, df::REDIRECT, "new.example/");
         a.key(key(KeyCode::Enter));
-        let Ok(Job::PlanDomainRedirect {
-            request,
-            action,
-            stand_in,
-            base,
-            ..
-        }) = rx.try_recv()
-        else {
+        let Ok(Job::PlanDomain(request)) = rx.try_recv() else {
             panic!("a redirect plan: {}", a.status)
         };
         assert_eq!(request["domain"], "old.example");
-        assert!(request["upstream"].is_string() || request["target"].is_string());
-        assert!(
-            request.get("redirect").is_none(),
-            "the engine's request has only its own keys"
-        );
-        assert_eq!(
-            action,
-            json!({"type": "redirect", "to": "https://new.example/", "status": 308})
-        );
-        assert_eq!(base, Some(7));
-        let _ = stand_in;
+        assert_eq!(request["redirect_to"], "https://new.example/");
+        for not in ["upstream", "target", "keep"] {
+            assert!(request.get(not).is_none(), "{request}");
+        }
+        assert_eq!(request["redirect_status"], 308);
+        a.key(key(KeyCode::Char('a')));
+        let f = a.form.as_mut().expect("the domain wizard");
+        fill(f, df::DOMAIN, "old.example");
+        fill(f, df::REDIRECT, "new.example");
+        fill(f, df::KEEP, "none");
+        a.key(key(KeyCode::Enter));
+        let Ok(Job::PlanDomain(request)) = rx.try_recv() else {
+            panic!("a redirect plan: {}", a.status)
+        };
+        assert_eq!(request["keep"], "none");
         // A target and a URL: refused, the form stays.
         a.key(key(KeyCode::Char('a')));
         let f = a.form.as_mut().expect("the domain wizard");
-        f.fields[0].1 = "old.example".into();
-        f.fields[5].1 = "10.0.0.1:80".into();
-        f.fields[6].1 = "https://new.example/".into();
+        fill(f, df::DOMAIN, "old.example");
+        fill(f, df::TARGET, "10.0.0.1:80");
+        fill(f, df::REDIRECT, "https://new.example/");
         a.key(key(KeyCode::Enter));
         assert!(a.status.contains("not both"), "{}", a.status);
         assert!(a.form.is_some());
+    }
+
+    #[test]
+    fn an_unclear_answer_about_the_terms_is_refused() {
+        let mut f = vec![
+            (df::DOMAIN, "shop.example".to_owned()),
+            (df::TARGET, "3000".to_owned()),
+            (df::HTTPS, "yes".to_owned()),
+            (ACME_FIELDS[0], "agree".to_owned()),
+        ];
+        let e = domain_request(&f).unwrap_err();
+        assert!(e.contains("terms") && e.contains("yes or no"), "{e}");
+        f[3].1 = "no".into();
+        assert!(domain_request(&f).unwrap().get("acme").is_none());
+        // Nothing is asked of a domain without HTTPS.
+        f[2].1 = "no".into();
+        f[3].1 = "agree".into();
+        assert!(domain_request(&f).is_ok());
+    }
+
+    #[test]
+    fn what_a_redirect_keeps_is_not_dropped_without_a_redirect() {
+        let mut f = vec![
+            (df::DOMAIN, "shop.example".to_owned()),
+            (df::TARGET, "3000".to_owned()),
+            (df::KEEP, "path".to_owned()),
+        ];
+        assert!(domain_request(&f).is_ok(), "as the form starts");
+        f[2].1 = "none".into();
+        let e = domain_request(&f).unwrap_err();
+        assert!(e.contains("website"), "{e}");
     }
 
     #[test]
@@ -11445,7 +12645,8 @@ mod tests {
         };
         assert_eq!(route, "site");
         assert_eq!(password.0.as_str(), "short-but-now-long");
-        assert_eq!(a.pending_follow, Some(Follow::Order("site".into())));
+        let asked = a.asked.back().expect("the preview");
+        assert_eq!(asked.follow, Some(Follow::Order("site".into())));
     }
 
     #[test]
@@ -11529,6 +12730,7 @@ mod tests {
             base,
             document,
             text,
+            ..
         } = req;
         a.edited(
             EditRequest {
@@ -11536,6 +12738,7 @@ mod tests {
                 base,
                 document: document.clone(),
                 text: text.clone(),
+                meanwhile: None,
             },
             Ok(same),
         );
@@ -11547,6 +12750,7 @@ mod tests {
                 base,
                 document: document.clone(),
                 text: text.clone(),
+                meanwhile: None,
             },
             Ok(zeroize::Zeroizing::new(changed)),
         );
@@ -11565,6 +12769,7 @@ mod tests {
                 base,
                 document,
                 text,
+                meanwhile: None,
             },
             Ok(zeroize::Zeroizing::new("{ not json".into())),
         );
@@ -11575,10 +12780,182 @@ mod tests {
                 base: None,
                 document: json!({}),
                 text: zeroize::Zeroizing::new(String::new()),
+                meanwhile: None,
             },
             Err("the editor ended with exit status: 1; nothing was changed".into()),
         );
         assert!(a.status.contains("nothing was changed"));
+    }
+
+    /// The route `site` open in the editor.
+    fn in_the_editor() -> (App, mpsc::Receiver<Job>, EditRequest) {
+        let (mut a, rx) = routes_loaded();
+        let then = Then::Editor(Scope::Route("site".into()));
+        a.done(Done::Config(then, Ok((Some(7), secret_document()))));
+        drain(&rx);
+        let edit = a.edit.take().expect("an edit for the draw loop");
+        (a, rx, edit)
+    }
+
+    #[test]
+    fn a_text_with_a_mistake_can_be_edited_again() {
+        let (mut a, rx, edit) = in_the_editor();
+        let running = edit.text.clone();
+        let typo = running.replace("\"a.example\"", "\"b.example\",,");
+        a.edited(edit, Ok(zeroize::Zeroizing::new(typo.clone())));
+        let text = screen_text(&a, 80, 24);
+        assert!(
+            text.contains("not JSON") && text.contains("Edit route site again?"),
+            "{text}"
+        );
+        assert!(rx.try_recv().is_err(), "nothing is sent");
+        // Enter goes back to the text as it was left.
+        let edit = editor_again(&mut a, &rx, 7, secret_document());
+        assert_eq!(*edit.text, typo);
+        // Put back as it runs: nothing to apply.
+        a.edited(edit, Ok(running));
+        assert!(
+            a.status.contains("unchanged") && a.confirm.is_none(),
+            "{}",
+            a.status
+        );
+        // Or it is let go.
+        let (mut a, _rx, edit) = in_the_editor();
+        a.edited(edit, Ok(zeroize::Zeroizing::new("{ not json".into())));
+        a.key(key(KeyCode::Esc));
+        assert!(a.edit.is_none() && a.confirm.is_none());
+    }
+
+    #[test]
+    fn a_text_the_panel_refuses_can_be_edited_again() {
+        let (mut a, rx, edit) = in_the_editor();
+        let text = edit.text.replace("\"hosts\"", "\"hots\"");
+        a.edited(edit, Ok(zeroize::Zeroizing::new(text.clone())));
+        // The answer waits for what was opened meanwhile.
+        a.key(key(KeyCode::Char('?')));
+        previewed(&mut a, &rx, Err("not valid: unknown field `hots`".into()));
+        assert!(a.confirm.is_none());
+        a.key(key(KeyCode::Esc));
+        a.tick(Instant::now());
+        let shown = screen_text(&a, 60, 20);
+        assert!(shown.contains("unknown field `hots`"), "{shown}");
+        assert!(
+            shown.contains("Edit  y") && !shown.contains("Apply"),
+            "{shown}"
+        );
+        assert!(shown.contains("Tab and Enter choose"), "{shown}");
+        let edit = editor_again(&mut a, &rx, 7, secret_document());
+        assert_eq!(*edit.text, text);
+        // One it takes is previewed as before.
+        let text = text.replace("hots", "hosts").replace("a.ex", "b.ex");
+        a.edited(edit, Ok(zeroize::Zeroizing::new(text)));
+        previewed(&mut a, &rx, Ok(Vec::new()));
+        let asked = a.confirm.as_ref().expect("the preview");
+        assert!(matches!(asked.pending, Pending::Apply { .. }) && !a.confirm_apply);
+    }
+
+    /// The panel's answer to the text that was just sent.
+    fn previewed(a: &mut App, rx: &mpsc::Receiver<Job>, changes: Result<Vec<Change>, String>) {
+        let Ok(Job::PreviewChange { .. }) = rx.try_recv() else {
+            panic!("a preview")
+        };
+        a.done(preview_of("Apply?", changes));
+    }
+
+    /// Says yes to editing again, with version `base` running now.
+    fn editor_again(
+        a: &mut App,
+        rx: &mpsc::Receiver<Job>,
+        base: i64,
+        running: Value,
+    ) -> EditRequest {
+        let shown = screen_text(a, 80, 24);
+        assert!(shown.contains("Edit route site again?"), "{shown}");
+        drain(rx);
+        later(a);
+        a.key(key(KeyCode::Enter));
+        let Ok(Job::Config(then)) = rx.try_recv() else {
+            panic!("the configuration first")
+        };
+        a.done(Done::Config(then, Ok((Some(base), running))));
+        a.edit.take().expect("the editor again")
+    }
+
+    #[test]
+    fn esc_on_the_preview_of_a_text_leads_back_to_it() {
+        let (mut a, rx, edit) = in_the_editor();
+        let text = edit.text.replace("a.example", "b.example");
+        a.edited(edit, Ok(zeroize::Zeroizing::new(text.clone())));
+        previewed(&mut a, &rx, Ok(Vec::new()));
+        a.key(key(KeyCode::Esc));
+        let edit = editor_again(&mut a, &rx, 7, secret_document());
+        assert_eq!(*edit.text, text);
+        // n drops the text.
+        a.edited(edit, Ok(zeroize::Zeroizing::new(text)));
+        previewed(&mut a, &rx, Ok(Vec::new()));
+        a.key(key(KeyCode::Char('n')));
+        assert!(a.confirm.is_none() && a.edit.is_none());
+    }
+
+    #[test]
+    fn a_text_goes_on_top_of_a_version_that_came_first() {
+        let (mut a, rx, edit) = in_the_editor();
+        let text = edit.text.replace("a.example", "b.example");
+        let send = |a: &mut App, edit| {
+            a.edited(edit, Ok(zeroize::Zeroizing::new(text.clone())));
+            previewed(a, &rx, Ok(Vec::new()));
+            let shown = screen_text(a, 60, 20);
+            a.key(key(KeyCode::Char('y')));
+            a.done(Done::Changed(Err("HTTP 409: another version runs".into())));
+            shown
+        };
+        send(&mut a, edit);
+        // Another part changed: nothing of it is set back.
+        let mut running = secret_document();
+        running["upstreams"][0]["targets"][0]["address"] = json!("10.0.0.9:80");
+        let edit = editor_again(&mut a, &rx, 8, running.clone());
+        assert_eq!((edit.base, &edit.document), (Some(8), &running));
+        assert_eq!(*edit.text, text);
+        let shown = send(&mut a, edit);
+        assert!(!shown.contains("changed route site"), "{shown}");
+        // The same part changed: the preview says so.
+        running["routes"][0]["path_prefix"] = json!("/shop");
+        let edit = editor_again(&mut a, &rx, 9, running);
+        let shown = send(&mut a, edit);
+        assert!(shown.contains("Version 9 changed route site"), "{shown}");
+    }
+
+    #[test]
+    fn a_text_is_kept_when_the_editor_fails_the_next_time() {
+        let failed = "the editor ended with exit status 1; nothing was changed";
+        let (mut a, rx, edit) = in_the_editor();
+        let typo = edit.text.replace("\"a.example\"", "\"b.example\",,");
+        a.edited(edit, Ok(zeroize::Zeroizing::new(typo.clone())));
+        let edit = editor_again(&mut a, &rx, 7, secret_document());
+        a.edited(edit, Err(failed.into()));
+        let shown = in_the_window(&a, 80, 24);
+        assert!(shown.contains(failed), "{shown}");
+        let edit = editor_again(&mut a, &rx, 7, secret_document());
+        assert_eq!(*edit.text, typo);
+        // The first time there is nothing of one's own in it.
+        let (mut a, _rx, edit) = in_the_editor();
+        a.edited(edit, Err(failed.into()));
+        assert!(a.confirm.is_none());
+        assert_eq!(a.status, failed);
+    }
+
+    #[test]
+    fn a_text_that_could_not_be_sent_can_be_edited_again() {
+        let (mut a, rx, edit) = in_the_editor();
+        while a.send(Job::Me) {}
+        let text = edit.text.replace("a.example", "b.example");
+        a.edited(edit, Ok(zeroize::Zeroizing::new(text.clone())));
+        assert!(a.status.contains("busy"), "{}", a.status);
+        // Nor is it lost when the queue is still full.
+        a.key(key(KeyCode::Enter));
+        assert!(a.status.contains("busy"), "{}", a.status);
+        let edit = editor_again(&mut a, &rx, 7, secret_document());
+        assert_eq!(*edit.text, text);
     }
 
     #[test]
@@ -11596,6 +12973,8 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("SECRETHASH") && text.contains(build::REDACTED));
         assert!(a.status.contains("exported version 7"), "{}", a.status);
+        assert!(a.status.contains("basic-auth hashes"), "{}", a.status);
+        assert!(a.status.contains("keys of list addresses"), "{}", a.status);
         // A second export never overwrites.
         a.done(Done::Config(
             Then::Export(file.clone()),
@@ -11626,6 +13005,24 @@ mod tests {
             new["routes"][0]["middlewares"]["basic_auth"][0]["hash"],
             "$2b$12$SECRETHASH"
         );
+        // Nothing is said to be missing where nothing is.
+        a.done(Done::Config(
+            Then::Export(dir.join("plain.json")),
+            Ok((
+                Some(8),
+                json!({"version": 1, "listeners": [{"name": "web"}]}),
+            )),
+        ));
+        assert!(a.status.contains("exported version 8"), "{}", a.status);
+        assert!(!a.status.contains("left out"), "{}", a.status);
+        // The hashes of API keys are among what is.
+        let keys =
+            json!({"consumers": [{"id": "shop", "api_keys": [{"id": "k1", "hash": "abc"}]}]});
+        a.done(Done::Config(
+            Then::Export(dir.join("keys.json")),
+            Ok((Some(9), json!({"version": 1, "api_gateway": keys}))),
+        ));
+        assert!(a.status.contains("API key hashes"), "{}", a.status);
         std::fs::remove_dir_all(&dir).unwrap();
         a.run(Command::ExportConfig);
         type_text(&mut a, "relative.json");
@@ -11897,10 +13294,10 @@ mod tests {
         a.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert_eq!(a.form.as_ref().unwrap().fields[0].1, "om");
         // Choice fields: ←→ choose, Space flips yes/no.
-        a.key(key(KeyCode::Tab));
-        a.key(key(KeyCode::Tab));
+        a.form.as_mut().unwrap().focus(HTTPS_FIELD);
         a.key(key(KeyCode::Char(' ')));
-        assert_eq!(a.form.as_ref().unwrap().fields[2].1, "no");
+        let https = &a.form.as_ref().unwrap().fields[HTTPS_FIELD];
+        assert_eq!(*https, (df::HTTPS, "no".into()));
         // q and digits are text in a field, never a quit or a screen.
         a.key(key(KeyCode::Tab));
         assert!(!a.key(key(KeyCode::Char('q'))));
@@ -11912,6 +13309,7 @@ mod tests {
         let (mut a, rx) = routes_app();
         a.key(key(KeyCode::Char('a')));
         type_text(&mut a, "shop.example");
+        fill(a.form.as_mut().expect("the form"), df::TARGET, "3000");
         a.key(key(KeyCode::Enter));
         assert!(a.form.is_none());
         assert!(matches!(rx.try_recv(), Ok(Job::PlanDomain(_))));
@@ -11975,12 +13373,514 @@ mod tests {
         // And a success closes it for good.
         a.key(key(KeyCode::Enter));
         a.done(Done::Changed(Ok(json!({"version": 9}))));
-        assert!(a.form.is_none() && a.parked.is_none());
+        assert!(a.form.is_none() && a.parked.typed.is_none());
         a.key(key(KeyCode::Char('n')));
         assert!(
             a.form.is_some(),
             "n opens the new-route form, no stale form"
         );
+    }
+
+    /// Lets the moment pass in which a key is not taken as an answer.
+    fn later(a: &mut App) {
+        a.stray = a.stray.and_then(|t| t.checked_sub(WORD));
+        a.answered = a
+            .answered
+            .and_then(|(code, t)| Some((code, t.checked_sub(WORD)?)));
+        a.clicked = a
+            .clicked
+            .and_then(|(layer, t)| Some((layer, t.checked_sub(WORD)?)));
+    }
+
+    /// The preview of a change, or why there is none.
+    fn preview_of(title: &str, changes: Result<Vec<Change>, String>) -> Done {
+        Done::Preview {
+            title: title.into(),
+            pending: Pending::Apply {
+                document: json!({"named": title}),
+                note: "n".into(),
+            },
+            base: Some(7),
+            changes,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Sends the domain wizard with `domain` in it.
+    fn send_domain(a: &mut App, domain: &str) {
+        a.key(key(KeyCode::Char('a')));
+        let f = a.form.as_mut().expect("the domain wizard");
+        fill(f, df::DOMAIN, domain);
+        fill(f, df::TARGET, "3000");
+        a.key(key(KeyCode::Enter));
+        assert!(a.form.is_none(), "{}", a.status);
+    }
+
+    /// Exports the running configuration to a file in `dir`.
+    fn exported(a: &mut App, dir: &std::path::Path) {
+        a.run(Command::ExportConfig);
+        let file = dir.join("export.json");
+        set_field(a, 0, &file.to_string_lossy());
+        a.key(key(KeyCode::Enter));
+        a.done(Done::Config(
+            Then::Export(file),
+            Ok((Some(7), json!({"version": 1}))),
+        ));
+        assert!(a.status.contains("exported"), "{}", a.status);
+    }
+
+    #[test]
+    fn a_refused_domain_comes_back_and_not_an_earlier_form() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        let dir = temp_dir();
+        exported(&mut a, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        send_domain(&mut a, "shop.example");
+        a.done(preview_of("t", Err("refused".into())));
+        let f = a.form.as_ref().expect("the form comes back");
+        assert_eq!(f.title, "Add a domain");
+        assert_eq!(f.fields[0].1, "shop.example");
+    }
+
+    #[test]
+    fn nothing_leads_back_to_the_form_of_an_export_that_worked() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        let dir = temp_dir();
+        exported(&mut a, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A row read and closed.
+        a.show_row();
+        a.key(key(KeyCode::Esc));
+        assert!(a.form.is_none(), "{}", a.status);
+        // A rollback looked at and left.
+        a.run(Command::Undo);
+        a.done(rollback_preview());
+        a.key(key(KeyCode::Esc));
+        assert!(a.form.is_none(), "{}", a.status);
+    }
+
+    #[test]
+    fn a_file_form_comes_back_when_its_file_was_refused() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        let dir = temp_dir();
+        let file = dir.join("there.json");
+        std::fs::write(&file, "{").unwrap();
+        let running = || Ok((Some(7), json!({"version": 1})));
+        for (command, then) in [
+            (Command::ExportConfig, Then::Export(file.clone())),
+            (Command::ImportConfig, Then::Import(file.clone())),
+        ] {
+            // The file is there already, or holds no configuration; and
+            // the running one cannot be read.
+            for answer in [running(), Err("unreachable".to_owned())] {
+                a.run(command.clone());
+                set_field(&mut a, 0, &file.to_string_lossy());
+                a.key(key(KeyCode::Enter));
+                a.done(Done::Config(then.clone(), answer));
+                let f = a.form.take().expect("the form comes back");
+                assert_eq!(f.fields[0].1, file.to_string_lossy());
+                assert_eq!(f.error, Some(a.status.clone()));
+            }
+        }
+        // Read, and refused by the panel.
+        std::fs::write(&file, r#"{"version": 1, "routes": []}"#).unwrap();
+        a.run(Command::ImportConfig);
+        set_field(&mut a, 0, &file.to_string_lossy());
+        a.key(key(KeyCode::Enter));
+        a.done(Done::Config(Then::Import(file.clone()), running()));
+        assert!(a.form.is_none(), "{}", a.status);
+        a.done(preview_of("Import?", Err("not valid".into())));
+        let f = a.form.take().expect("the form comes back");
+        assert_eq!(f.fields[0].1, file.to_string_lossy());
+        // Nothing to import: done with it.
+        std::fs::write(&file, r#"{"version": 1}"#).unwrap();
+        a.run(Command::ImportConfig);
+        set_field(&mut a, 0, &file.to_string_lossy());
+        a.key(key(KeyCode::Enter));
+        a.done(Done::Config(Then::Import(file), running()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        a.show_row();
+        a.key(key(KeyCode::Esc));
+        assert!(a.form.is_none(), "{}", a.status);
+    }
+
+    #[test]
+    fn a_refused_export_comes_back_after_what_is_in_front() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        let dir = temp_dir();
+        let file = dir.join("there.json");
+        std::fs::write(&file, "{").unwrap();
+        a.run(Command::ExportConfig);
+        set_field(&mut a, 0, &file.to_string_lossy());
+        a.key(key(KeyCode::Enter));
+        a.key(key(KeyCode::Char('a')));
+        type_text(&mut a, "shop.example");
+        a.done(Done::Config(
+            Then::Export(file.clone()),
+            Ok((Some(7), json!({"version": 1}))),
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // It says so at once, and leaves the other form alone.
+        assert!(a.status.contains("exists"), "{}", a.status);
+        a.tick(Instant::now());
+        let f = a.form.as_ref().expect("the form in front");
+        assert_eq!(f.fields[0].1, "shop.example");
+        a.key(key(KeyCode::Esc));
+        a.tick(Instant::now());
+        let f = a.form.as_ref().expect("the form of the export");
+        assert_eq!(f.fields[0].1, file.to_string_lossy());
+        assert!(f.error.as_ref().is_some_and(|e| e.contains("exists")));
+    }
+
+    #[test]
+    fn what_follows_a_change_waits_for_that_change() {
+        let address = |scheme: &str| {
+            let url = format!("{scheme}://shop.example/");
+            site_plan(&json!({"url": url, "names": ["shop.example"]}))
+        };
+        // A rollback is answered while the plan of a domain waits for its
+        // own answer.
+        for scheme in ["http", "https"] {
+            let (mut a, _rx) = routes_loaded();
+            a.run(Command::Undo);
+            send_domain(&mut a, "shop.example");
+            a.done(rollback_preview());
+            a.done(address(scheme));
+            a.key(key(KeyCode::Char('y')));
+            a.tick(Instant::now());
+            later(&mut a);
+            a.key(key(KeyCode::Char('y')));
+            a.done(Done::Changed(Ok(json!({"version": 4}))));
+            assert_eq!(a.status, "applied; running version 4");
+            a.done(Done::Changed(Err("HTTP 409: reload".into())));
+            assert!(a.arriving.is_none());
+            assert!(!a.status.contains("shop.example"), "{}", a.status);
+            let f = a.form.as_ref().expect("the wizard comes back");
+            assert_eq!(f.fields[0].1, "shop.example");
+        }
+        // The other way round it is said, once its own change is there.
+        let (mut a, _rx) = routes_loaded();
+        send_domain(&mut a, "shop.example");
+        a.run(Command::Undo);
+        a.done(address("http"));
+        a.key(key(KeyCode::Char('y')));
+        a.done(rollback_preview());
+        a.done(Done::Changed(Ok(json!({"version": 4}))));
+        assert!(a.status.contains("The gateway serves"), "{}", a.status);
+        // The step after a middleware waits for that middleware.
+        let (mut a, rx) = routes_loaded();
+        a.run(Command::Undo);
+        a.key(key(KeyCode::Char('m')));
+        set_field(&mut a, 0, "compress");
+        a.key(key(KeyCode::Enter));
+        a.done(rollback_preview());
+        a.done(preview_of("Compress?", Ok(Vec::new())));
+        a.key(key(KeyCode::Char('y')));
+        a.tick(Instant::now());
+        later(&mut a);
+        a.key(key(KeyCode::Char('y')));
+        drain(&rx);
+        let order_opens = || {
+            let order = |j| matches!(j, Job::Config(Then::Order(_)));
+            rx.try_iter().any(order)
+        };
+        a.done(Done::Changed(Ok(json!({"version": 4}))));
+        assert!(!order_opens(), "{}", a.status);
+        a.done(Done::Changed(Ok(json!({"version": 5}))));
+        assert!(order_opens(), "{}", a.status);
+    }
+
+    #[test]
+    fn every_answer_finds_the_form_it_was_asked_from() {
+        let (mut a, _rx) = routes_loaded();
+        send_domain(&mut a, "one.example");
+        a.run(Command::Undo);
+        send_domain(&mut a, "two.example");
+        let typed = |a: &App| a.form.as_ref().map(|f| f.fields[0].1.clone());
+        // A screen that is read meanwhile takes no form.
+        let doc = json!({"version": 7, "document": secret_document()});
+        fetched(&mut a, Screen::Routes, doc);
+        a.done(preview_of("one", Err("refused".into())));
+        assert_eq!(typed(&a).as_deref(), Some("one.example"));
+        a.key(key(KeyCode::Esc));
+        // The undo was asked from no form.
+        a.done(rollback_preview());
+        a.key(key(KeyCode::Esc));
+        assert_eq!(typed(&a), None);
+        later(&mut a);
+        a.done(preview_of("two", Ok(Vec::new())));
+        a.key(key(KeyCode::Esc));
+        assert_eq!(typed(&a).as_deref(), Some("two.example"));
+        // Left for good, it does not come back with another change.
+        a.key(key(KeyCode::Esc));
+        a.run(Command::Undo);
+        a.done(rollback_preview());
+        a.key(key(KeyCode::Char('y')));
+        a.done(Done::Changed(Err("refused".into())));
+        assert_eq!(typed(&a), None);
+        // Confirmed, but there is no room for the job.
+        send_domain(&mut a, "three.example");
+        a.done(preview_of("three", Ok(Vec::new())));
+        while a.send(Job::Me) {}
+        a.key(key(KeyCode::Char('y')));
+        assert_eq!(typed(&a).as_deref(), Some("three.example"));
+        assert_eq!(a.status, "busy; try again");
+    }
+
+    #[test]
+    fn a_preview_that_arrives_while_typing_is_not_applied_by_a_letter() {
+        let (mut a, rx) = routes_loaded();
+        let applied = |rx: &mpsc::Receiver<Job>| {
+            rx.try_iter().find_map(|j| match j {
+                Job::Apply { document, .. } => Some(document["named"].clone()),
+                _ => None,
+            })
+        };
+        send_domain(&mut a, "shop.example");
+        a.key(key(KeyCode::Char('/')));
+        type_text(&mut a, "m");
+        a.done(preview_of("shop", Ok(Vec::new())));
+        type_text(&mut a, "y-app");
+        assert_eq!(applied(&rx), None, "typed for the filter: {}", a.status);
+        assert_eq!(a.filter, "my-app");
+        assert!(screen_text(&a, 80, 24).contains("then the answer opens"));
+        // It opens when the filter is left, and answers as always.
+        a.key(key(KeyCode::Enter));
+        a.tick(Instant::now());
+        assert!(a.confirm.is_some());
+        a.key(key(KeyCode::Char('y')));
+        assert_eq!(applied(&rx), Some(json!("shop")));
+        a.done(Done::Changed(Ok(json!({"version": 8}))));
+
+        // The same in a form, which it neither covers nor replaces.
+        send_domain(&mut a, "shop.example");
+        a.key(key(KeyCode::Char('a')));
+        type_text(&mut a, "m");
+        a.done(preview_of("shop", Ok(Vec::new())));
+        type_text(&mut a, "y.example");
+        assert_eq!(applied(&rx), None);
+        assert_eq!(a.form.as_ref().expect("open").fields[0].1, "my.example");
+        a.tick(Instant::now());
+        assert!(a.confirm.is_none(), "the form is still open");
+        assert!(screen_text(&a, 80, 24).contains("the panel's answer is here"));
+        a.key(key(KeyCode::Esc));
+        a.tick(Instant::now());
+        assert!(a.confirm.is_some());
+    }
+
+    #[test]
+    fn one_answer_is_for_one_question() {
+        let applied = |rx: &mpsc::Receiver<Job>| {
+            rx.try_iter()
+                .filter_map(|j| match j {
+                    Job::Apply { document, .. } => Some(document["named"].clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let two = || {
+            let (mut a, rx) = routes_loaded();
+            a.run(Command::Undo);
+            a.run(Command::Undo);
+            a.done(preview_of("one", Ok(Vec::new())));
+            (a, rx)
+        };
+        // Pressed twice, or held down; the second question is there already
+        // or comes right after the answer.
+        let codes = [
+            KeyCode::Char('y'),
+            KeyCode::Char('n'),
+            KeyCode::Enter,
+            KeyCode::Esc,
+        ];
+        for (code, waits) in codes.into_iter().flat_map(|c| [(c, true), (c, false)]) {
+            let (mut a, rx) = two();
+            let mut second = Some(preview_of("two", Ok(Vec::new())));
+            if waits {
+                a.done(second.take().expect("once"));
+            }
+            a.key(key(code));
+            if let Some(second) = second {
+                a.done(second);
+            }
+            for _ in 0..40 {
+                a.tick(Instant::now());
+                a.key(key(code));
+            }
+            let yes = code == KeyCode::Char('y');
+            assert_eq!(applied(&rx), if yes { vec!["one"] } else { vec![] });
+            let asked = a.confirm.as_ref().expect("the second one");
+            assert!(asked.title.starts_with("two"), "{}", asked.title);
+            // A moment later it is an answer again.
+            later(&mut a);
+            a.key(key(code));
+            assert!(a.confirm.is_none());
+            assert_eq!(applied(&rx), if yes { vec!["two"] } else { vec![] });
+        }
+        // A double click.
+        let (mut a, rx) = two();
+        a.done(preview_of("two", Ok(Vec::new())));
+        for _ in 0..2 {
+            let (x, y) = find(&draw_at(&a, 80, 24), "Apply  y").expect("an Apply button");
+            click(&mut a, x + 1, y);
+            a.tick(Instant::now());
+        }
+        assert_eq!(applied(&rx), ["one"]);
+        assert!(a.confirm.is_some(), "{}", a.status);
+        later(&mut a);
+        let (x, y) = find(&draw_at(&a, 80, 24), "Apply  y").expect("an Apply button");
+        click(&mut a, x + 1, y);
+        assert_eq!(applied(&rx), ["two"]);
+        // Nor is the second y typed into the form that a refusal brings
+        // back meanwhile.
+        let (mut a, _rx) = routes_loaded();
+        send_domain(&mut a, "shop.example");
+        a.done(preview_of("t", Ok(Vec::new())));
+        a.key(key(KeyCode::Char('y')));
+        a.done(Done::Changed(Err("HTTP 409: reload".into())));
+        a.key(key(KeyCode::Char('y')));
+        let f = a.form.as_ref().expect("the form is back");
+        let typed = |label| f.fields.iter().find(|x| x.0 == label).map(|x| x.1.as_str());
+        assert_eq!(typed(df::DOMAIN), Some("shop.example"));
+        assert_eq!(typed(df::TARGET), Some("3000"));
+        type_text(&mut a, "app.example");
+        assert_eq!(a.form.as_ref().expect("open").fields[0].1, "app.example");
+    }
+
+    #[test]
+    fn a_double_click_answers_no_question_that_came_up_under_it() {
+        let applied = |rx: &mpsc::Receiver<Job>| {
+            let apply = |j| matches!(j, Job::Apply { .. });
+            rx.try_iter().any(apply)
+        };
+        // The preview's buttons come up where the form had its own.
+        let (mut a, rx) = routes_loaded();
+        a.key(key(KeyCode::Char('m')));
+        set_field(&mut a, 0, "compress");
+        let (x, y) = find(&draw_at(&a, 80, 24), "Preview  Enter").expect("the button");
+        click(&mut a, x + 4, y);
+        assert!(a.form.is_none(), "{}", a.status);
+        a.done(preview_of("Compress?", Ok(Vec::new())));
+        let (at, row) = find(&draw_at(&a, 80, 24), "Apply  y").expect("an Apply button");
+        assert_eq!(row, y);
+        assert!((at..at + 8).contains(&(x + 4)));
+        click(&mut a, x + 4, y);
+        assert!(!applied(&rx) && a.confirm.is_some(), "{}", a.status);
+        later(&mut a);
+        click(&mut a, x + 4, y);
+        assert!(applied(&rx) && a.confirm.is_none(), "{}", a.status);
+    }
+
+    #[test]
+    fn a_second_preview_waits_for_the_answer_to_the_first() {
+        let (mut a, rx) = routes_loaded();
+        send_domain(&mut a, "one.example");
+        send_domain(&mut a, "two.example");
+        drain(&rx);
+        a.done(preview_of("one", Ok(Vec::new())));
+        a.done(preview_of("two", Ok(Vec::new())));
+        // Read and answered: the first, not the one that came meanwhile.
+        a.key(key(KeyCode::Char('y')));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Job::Apply { document, .. }) if document["named"] == "one"
+        ));
+        a.tick(Instant::now());
+        let c = a.confirm.as_ref().expect("the second one");
+        assert!(c.title.starts_with("two"), "{}", c.title);
+        a.key(key(KeyCode::Esc));
+        assert_eq!(
+            a.form.as_ref().expect("its form").fields[0].1,
+            "two.example"
+        );
+    }
+
+    #[test]
+    fn enter_on_cancel_keeps_what_was_typed_as_esc_does() {
+        // A form.
+        let (mut a, _rx) = routes_loaded();
+        send_domain(&mut a, "shop.example");
+        a.done(preview_of("t", Ok(Vec::new())));
+        assert!(screen_text(&a, 80, 24).contains("▸ Cancel"));
+        a.key(key(KeyCode::Enter));
+        let f = a.form.as_ref().expect("back to the form");
+        assert_eq!(f.fields[0].1, "shop.example");
+        // A text.
+        let (mut a, rx, edit) = in_the_editor();
+        let text = edit.text.replace("a.example", "b.example");
+        a.edited(edit, Ok(zeroize::Zeroizing::new(text.clone())));
+        previewed(&mut a, &rx, Ok(Vec::new()));
+        a.key(key(KeyCode::Enter));
+        let edit = editor_again(&mut a, &rx, 7, secret_document());
+        assert_eq!(*edit.text, text);
+        // An order.
+        let (mut a, _rx) = app();
+        a.go(Screen::Routes);
+        let doc = json!({"version": 3, "document": order_document()});
+        fetched(&mut a, Screen::Routes, doc);
+        a.key(key(KeyCode::Char('o')));
+        a.key(key(KeyCode::Char('J')));
+        let moved = a.order.as_ref().expect("the order").rows.clone();
+        a.key(key(KeyCode::Enter));
+        a.done(preview_of("t", Ok(Vec::new())));
+        assert!(a.order.is_none());
+        a.key(key(KeyCode::Enter));
+        assert_eq!(a.order.as_ref().expect("back to the order").rows, moved);
+    }
+
+    #[test]
+    fn a_word_begun_as_the_preview_opens_is_no_answer() {
+        let (mut a, rx) = routes_loaded();
+        drain(&rx);
+        for word in [
+            "/my-app", "/company", "/yy", ":type", "/n", ":new", "/shop", "quit",
+        ] {
+            send_domain(&mut a, "shop.example");
+            a.done(preview_of("t", Ok(Vec::new())));
+            drain(&rx);
+            type_text(&mut a, word);
+            a.key(key(KeyCode::Enter));
+            assert!(rx.try_recv().is_err(), "{word}: {}", a.status);
+            assert!(a.confirm.is_some(), "{word}: {}", a.status);
+            // Nor is what it was typed in lost.
+            a.key(key(KeyCode::Esc));
+            assert!(a.confirm.is_none());
+            let f = a.form.take().unwrap_or_else(|| panic!("{word}: the form"));
+            assert_eq!(f.fields[0].1, "shop.example");
+        }
+        // The same for a text that may be edited again.
+        for word in ["/n", "/company", "quit"] {
+            let (mut a, _rx, edit) = in_the_editor();
+            a.edited(edit, Ok(zeroize::Zeroizing::new("{ not json".into())));
+            type_text(&mut a, word);
+            a.key(key(KeyCode::Enter));
+            assert!(a.confirm.is_some(), "{word}: {}", a.status);
+        }
+        // Pressed for itself it is one: alone, a moment after a slip, or as
+        // a button.
+        let applies = |a: &mut App, press: &dyn Fn(&mut App)| {
+            a.done(preview_of("t", Ok(Vec::new())));
+            press(a);
+            assert!(matches!(rx.try_recv(), Ok(Job::Apply { .. })));
+            a.done(Done::Changed(Ok(json!({"version": 8}))));
+        };
+        applies(&mut a, &|a| {
+            a.key(key(KeyCode::Char('y')));
+        });
+        applies(&mut a, &|a| {
+            a.key(key(KeyCode::Char('t')));
+            a.stray = a.stray.and_then(|t| t.checked_sub(WORD));
+            a.key(key(KeyCode::Char('y')));
+        });
+        applies(&mut a, &|a| {
+            a.key(key(KeyCode::Char('t')));
+            let (x, y) = find(&draw_at(a, 120, 40), "Apply  y").expect("an Apply button");
+            click(a, x + 1, y);
+        });
     }
 
     #[test]
@@ -11999,6 +13899,7 @@ mod tests {
         // Enter presses the focused button: Cancel when it opens.
         a.key(key(KeyCode::Char('d')));
         assert!(a.confirm.is_some(), "d is not an answer");
+        later(&mut a);
         a.key(key(KeyCode::Tab));
         a.key(key(KeyCode::Enter));
         assert!(
@@ -12033,7 +13934,7 @@ mod tests {
         let b = draw_at(&a, 120, 40);
         let (x, y) = find(&b, "HTTPS: yes or no").expect("the HTTPS field");
         click(&mut a, x, y + 1);
-        assert_eq!(a.form.as_ref().unwrap().at, 2);
+        assert_eq!(a.form.as_ref().unwrap().at, HTTPS_FIELD);
         // A click inside the first field's text puts the cursor there.
         let (x, y) = find(&b, "example.com").expect("the domain value");
         click(&mut a, x + 7, y);
@@ -12085,6 +13986,282 @@ mod tests {
         assert_eq!(a.screen, Screen::History);
         assert!(fuzzy("zzz", "Go to History").is_none());
         assert!(palette_matches("qqqq", None).is_empty());
+    }
+
+    /// Chosen in the palette, a command does not say where else to go: it
+    /// goes there, and opens once the screen has what it needs.
+    #[test]
+    fn a_command_goes_to_its_own_screen() {
+        let choose = |a: &mut App, what: &str| {
+            a.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+            type_text(a, what);
+            a.key(key(KeyCode::Enter));
+        };
+        let empty = || json!({"document": {"version": 1}, "version": 1});
+        let opened = |a: &App| a.form.as_ref().map(|f| f.title.clone());
+        let (mut a, _rx) = app();
+        choose(&mut a, "add a domain");
+        assert_eq!((a.screen, opened(&a)), (Screen::Routes, None));
+        // (Another screen's data is not what it waits for.)
+        fetched(&mut a, Screen::Overview, json!({}));
+        assert_eq!(opened(&a), None);
+        fetched(&mut a, Screen::Routes, empty());
+        assert_eq!(opened(&a).as_deref(), Some("Add a domain"));
+        a.key(key(KeyCode::Esc));
+        // Loaded already: at once, also with the key of an empty overview.
+        a.go(Screen::Overview);
+        a.key(key(KeyCode::Char('a')));
+        assert_eq!(opened(&a).as_deref(), Some("Add a domain"));
+
+        // Whoever goes on meanwhile is not interrupted by a form.
+        let (mut a, _rx) = app();
+        choose(&mut a, "add a domain");
+        a.key(key(KeyCode::Down));
+        fetched(&mut a, Screen::Routes, empty());
+        assert_eq!(opened(&a), None);
+
+        // One for a row says so there.
+        choose(&mut a, "delete the selected upstream");
+        assert_eq!((a.screen, opened(&a)), (Screen::Upstreams, None));
+        assert_eq!(a.status, "select one here, then press d");
+
+        // Every one that has a screen gets there from another.
+        for (name, c) in commands() {
+            let Some((home, _)) = place(&c) else { continue };
+            let (mut a, _rx) = app();
+            assert!(!a.run(c.clone()), "{name}");
+            assert_eq!(a.screen, home, "{name}");
+            assert!(!shortcut(&c).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_empty_gateway_says_what_to_do() {
+        let (mut a, _rx) = app();
+        fetched(&mut a, Screen::Overview, json!({"routes": 0}));
+        let text = screen_text(&a, 80, 24);
+        assert!(text.contains("No sites yet. Press a to add"), "{text}");
+        fetched(&mut a, Screen::Overview, json!({"routes": 1}));
+        assert!(!screen_text(&a, 80, 24).contains("No sites yet"));
+    }
+
+    /// The preview that leads to a site, by what a domain plan answers.
+    fn site_plan(answer: &Value) -> Done {
+        opening(Site::of(answer), preview_of("Add?", Ok(Vec::new())))
+    }
+
+    /// The last rows of a screen as running text, as it reads there.
+    fn running(text: &str) -> String {
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn what_a_site_lacks_is_said_instead_of_that_it_can_be_visited() {
+        const NO_DNS: &str = "shop.example has no address in DNS yet: add an A record";
+        let plan = |url: &str, warnings: Value, local_only: bool| {
+            site_plan(&json!({"url": url, "names": ["shop.example"],
+                              "warnings": warnings, "local_only": local_only}))
+        };
+        let applied = |a: &mut App, plan: Done| {
+            a.done(plan);
+            a.key(key(KeyCode::Char('y')));
+            a.done(Done::Changed(Ok(json!({"version": 2}))));
+        };
+        // Without HTTPS nothing is waited for.
+        let (mut a, _rx) = app();
+        applied(
+            &mut a,
+            plan("http://shop.example:8080/", json!([NO_DNS]), false),
+        );
+        assert!(
+            a.status.contains("The gateway serves shop.example now.") && a.status.contains(NO_DNS),
+            "{}",
+            a.status
+        );
+        assert!(!a.status.contains("can be visited"), "{}", a.status);
+        // With a certificate that was there before.
+        let there = json!([{"name": "all", "hosts": ["shop.example"], "source": "file",
+            "certificate": {"names": ["shop.example"], "not_after_unix": 4_000_000_000_u64}}]);
+        for (warnings, local_only, said) in [
+            (json!([NO_DNS]), false, NO_DNS),
+            (json!([]), true, "this machine's own address only"),
+        ] {
+            let (mut a, _rx) = app();
+            applied(&mut a, plan("https://shop.example/", warnings, local_only));
+            fetched(&mut a, Screen::Certificates, there.clone());
+            assert!(a.arriving.is_none());
+            assert!(
+                a.status
+                    .contains("The gateway serves shop.example now, with a certificate.")
+                    && a.status.contains(said),
+                "{}",
+                a.status
+            );
+            assert!(!a.status.contains("can be visited"), "{}", a.status);
+        }
+    }
+
+    #[test]
+    fn a_site_whose_change_was_not_sent_is_not_waited_for() {
+        let (mut a, _rx) = app();
+        a.done(site_plan(
+            &json!({"url": "http://shop.example/", "names": ["shop.example"]}),
+        ));
+        // The panel has more to do than it can take.
+        while a.send(Job::Me) {}
+        a.key(key(KeyCode::Char('y')));
+        assert_eq!(a.status, "busy; try again");
+        a.done(Done::Changed(Ok(json!({"version": 2}))));
+        assert_eq!(a.status, "applied; running version 2");
+    }
+
+    #[test]
+    fn a_long_message_is_shown_whole_below_the_screen() {
+        let (mut a, _rx) = routes_app();
+        a.status = format!("the panel said: {}that-is-all", "because ".repeat(24));
+        for (w, h) in [(120, 40), (80, 24), (60, 20)] {
+            let text = screen_text(&a, w, h);
+            assert!(running(&text).contains(&a.status), "{w}x{h}: {text}");
+        }
+        // One longer than that leaves the screen its room, and a sign says
+        // that more was cut.
+        a.status = "because ".repeat(200);
+        let text = screen_text(&a, 60, 20);
+        assert!(text.trim_end().ends_with('…'), "{text}");
+        assert!(text.matches("because").count() < 60, "{text}");
+        // A dialog stays above it.
+        a.status = format!("the panel said: {}that-is-all", "because ".repeat(24));
+        a.help = true;
+        let text = screen_text(&a, 80, 24);
+        assert!(running(&text).contains(&a.status), "{text}");
+        assert!(text.contains('╰') || text.contains('└'), "{text}");
+    }
+
+    #[test]
+    fn a_long_message_stays_until_it_can_be_read() {
+        let (mut a, _rx) = app();
+        let start = Instant::now();
+        a.status = "a word ".repeat(40);
+        a.tick(start);
+        a.tick(start + Duration::from_secs(20));
+        assert!(!a.status.is_empty());
+        a.tick(start + Duration::from_secs(40));
+        assert!(a.status.is_empty());
+    }
+
+    #[test]
+    fn a_new_site_says_when_it_can_be_visited() {
+        let plan = |url: &str| {
+            site_plan(
+                &json!({"url": url, "names": ["shop.example", "www.shop.example"],
+                              "warnings": [], "local_only": false}),
+            )
+        };
+        let applied = |a: &mut App| a.done(Done::Changed(Ok(json!({"version": 2}))));
+        let asks = |rx: &mpsc::Receiver<Job>| {
+            let certs = |j| matches!(j, Job::Fetch(Screen::Certificates, _));
+            rx.try_iter().any(certs)
+        };
+        let certificate = |state: Value, names: Value| {
+            let mut c = json!({"name": "shop", "source": "acme", "acme_state": state,
+                               "last_error": "NXDOMAIN", "certificate": null,
+                               "hosts": ["shop.example", "www.shop.example"]});
+            if names.is_array() {
+                c["certificate"] = json!({"names": names, "not_after_unix": 4_000_000_000_u64});
+            }
+            json!([c])
+        };
+
+        let (mut a, rx) = app();
+        a.done(plan("https://shop.example/"));
+        a.tick(Instant::now());
+        assert!(!asks(&rx), "nothing before it is applied");
+        a.key(key(KeyCode::Char('y')));
+        applied(&mut a);
+        assert!(
+            a.status
+                .ends_with("https://shop.example/ waits for its certificate…")
+        );
+        a.tick(Instant::now());
+        assert!(asks(&rx));
+        // One name of two is not enough.
+        fetched(
+            &mut a,
+            Screen::Certificates,
+            certificate(json!("pending"), Value::Null),
+        );
+        let one = certificate(json!("valid"), json!(["shop.example"]));
+        fetched(&mut a, Screen::Certificates, one);
+        assert!(a.arriving.is_some());
+        let both = certificate(json!("valid"), json!(["shop.example", "www.shop.example"]));
+        fetched(&mut a, Screen::Certificates, both);
+        assert_eq!(
+            a.status,
+            "shop.example and www.shop.example have a certificate and can be visited."
+        );
+        a.tick(Instant::now() + LOOK_FOR_IT_EVERY);
+        assert!(!asks(&rx), "nothing to wait for any more");
+
+        // Why there is none.
+        let (mut a, _rx) = app();
+        a.done(plan("https://shop.example/"));
+        a.key(key(KeyCode::Char('y')));
+        applied(&mut a);
+        let refused = certificate(json!("failing"), Value::Null);
+        fetched(&mut a, Screen::Certificates, refused);
+        assert!(a.status.ends_with("NXDOMAIN"), "{}", a.status);
+
+        // Not for ever.
+        let (mut a, rx) = app();
+        a.done(plan("https://shop.example/"));
+        a.key(key(KeyCode::Char('y')));
+        applied(&mut a);
+        a.tick(Instant::now() + LOOK_FOR_IT_FOR);
+        assert!(a.arriving.is_none() && !asks(&rx));
+
+        // Without HTTPS at once; not at all when it was not applied.
+        let (mut a, _rx) = app();
+        a.done(plan("http://shop.example/"));
+        a.key(key(KeyCode::Char('y')));
+        applied(&mut a);
+        // (Nobody looked whether visitors come here.)
+        assert!(
+            a.status
+                .ends_with("The gateway serves shop.example and www.shop.example now.")
+        );
+        a.done(plan("https://shop.example/"));
+        a.key(key(KeyCode::Char('n')));
+        applied(&mut a);
+        assert_eq!(a.status, "applied; running version 2");
+        a.done(plan("https://shop.example/"));
+        a.key(key(KeyCode::Char('y')));
+        a.done(Done::Changed(Err("refused".into())));
+        assert!(a.arriving.is_none() && a.status == "refused");
+    }
+
+    #[test]
+    fn a_missing_agreement_leads_to_its_question() {
+        let (mut a, _rx) = app();
+        a.go(Screen::Routes);
+        let doc = json!({"document": {"version": 1}, "version": 1});
+        fetched(&mut a, Screen::Routes, doc);
+        a.key(key(KeyCode::Char('a')));
+        let f = a.form.as_mut().expect("the domain wizard");
+        fill(f, df::DOMAIN, "shop.example");
+        fill(f, df::TARGET, "3000");
+        a.key(key(KeyCode::Enter));
+        a.done(Done::Preview {
+            title: "Add?".into(),
+            pending: Pending::Apply {
+                document: json!({}),
+                note: String::new(),
+            },
+            base: Some(1),
+            changes: Err("shop.example needs one: agree to Let's Encrypt's terms".into()),
+            notes: Vec::new(),
+        });
+        let f = a.form.as_ref().expect("the form is back");
+        assert_eq!(f.fields[f.at].0, ACME_FIELDS[0]);
     }
 
     #[test]
@@ -12192,7 +14369,7 @@ mod tests {
         a.key(key(KeyCode::Char('?')));
         assert_eq!(a.help_scroll, 0, "opens at the top");
         let tall = screen_text(&a, 120, 60);
-        assert!(tall.contains("any key or click closes"), "{tall}");
+        assert!(tall.contains("Esc or a click closes"), "{tall}");
         assert_eq!(a.hits.borrow().help_max, 0);
     }
 
@@ -12306,14 +14483,15 @@ mod tests {
             (100, 30),
             (120, 40),
             (160, 50),
-            (200, 60),
             (1, 1),
             (0, 0),
+            (200, 60),
         ] {
             let _ = screen_text(&a, w, h);
         }
         a.key(key(KeyCode::Esc));
         a.key(key(KeyCode::Char('.')));
+        assert!(a.menu.is_some());
         for (w, h) in [(40, 10), (80, 24), (200, 60)] {
             let _ = screen_text(&a, w, h);
         }
@@ -12328,5 +14506,777 @@ mod tests {
         assert!(screen_text(&a, 120, 40).contains("stale"));
         // Wide terminals show the selected row's details.
         assert!(screen_text(&a, 170, 40).contains("Details"));
+    }
+
+    #[test]
+    fn a_window_too_small_to_show_anything_takes_only_the_keys_that_quit() {
+        for (w, h) in [(39, 12), (30, 14), (80, 9)] {
+            // A preview is not applied, and not lost, unseen.
+            let (mut a, rx) = app();
+            drain(&rx);
+            a.done(long_preview());
+            assert!(screen_text(&a, w, h).contains("or q quits"), "{w}x{h}");
+            for code in [
+                KeyCode::Char('y'),
+                KeyCode::Tab,
+                KeyCode::Enter,
+                KeyCode::Char('n'),
+                KeyCode::Esc,
+            ] {
+                assert!(!a.key(key(code)), "{w}x{h}: {code:?}");
+            }
+            assert!(a.confirm.is_some(), "{w}x{h}: {}", a.status);
+            assert!(rx.try_recv().is_err(), "{w}x{h}");
+            assert!(a.key(key(KeyCode::Char('q'))), "{w}x{h}: q quits");
+            assert!(a.key(ctrl('c')), "{w}x{h}: Ctrl-C quits");
+            screen_text(&a, 80, 24);
+            a.key(key(KeyCode::Char('y')));
+            assert!(matches!(rx.try_recv(), Ok(Job::Apply { .. })), "{w}x{h}");
+            // Nor does a form take what is typed, pasted or clicked.
+            let (mut a, _rx) = routes_app();
+            a.key(key(KeyCode::Char('a')));
+            type_text(&mut a, "shop.example");
+            screen_text(&a, w, h);
+            type_text(&mut a, "xy");
+            a.paste("more");
+            click(&mut a, 2, 2);
+            a.key(key(KeyCode::Esc));
+            let f = a.form.as_ref().expect("the form");
+            assert_eq!(f.fields[0].1, "shop.example", "{w}x{h}");
+        }
+    }
+
+    // ---- text that is longer than its window ----
+
+    /// A preview as a new domain without an address in DNS gives it.
+    fn long_preview() -> Done {
+        let note = |name: &str| {
+            format!(
+                "{name} has no address in DNS yet: add an A (or AAAA) record with this server's public address. Until then neither visitors nor the certificate's issuer find it"
+            )
+        };
+        let changes = (0..6)
+            .map(|i| Change {
+                path: format!("/routes[id=r{i}]"),
+                op: "added",
+                old: None,
+                new: None,
+            })
+            .collect();
+        Done::Preview {
+            title: "Add shop.example?".into(),
+            pending: Pending::Apply {
+                document: Value::Null,
+                note: "n".into(),
+            },
+            base: Some(7),
+            changes: Ok(changes),
+            notes: vec![note("shop.example"), note("www.shop.example")],
+        }
+    }
+
+    /// A panel that answers every request with what `answer` makes of its
+    /// path and body.
+    async fn panel(answer: fn(&str, &Value) -> Value) -> Client {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut got = Vec::new();
+                let (path, body) = loop {
+                    let mut chunk = [0; 4096];
+                    let n = c.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "a whole request");
+                    got.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&got);
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(body) = serde_json::from_str::<Value>(body) {
+                        let path = head.split(' ').nth(1).unwrap();
+                        break (path.to_owned(), body);
+                    }
+                };
+                let body = answer(&path, &body).to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                c.write_all((head + &body).as_bytes()).await.unwrap();
+            }
+        });
+        Client::new(&Target {
+            url,
+            token: zeroize::Zeroizing::new("a-token-of-a-test".into()),
+            ca_file: None,
+        })
+        .unwrap()
+    }
+
+    /// `/config/validate`, with the configuration's own warnings.
+    fn validates(path: &str, document: &Value) -> Value {
+        assert_eq!(path, "/api/v1/config/validate");
+        let read = GatewayConfig::from_json(document.to_string().as_bytes());
+        let warnings: Vec<Value> = read
+            .expect("a valid document")
+            .warnings()
+            .iter()
+            .map(|w| json!({"path": w.path, "message": w.message}))
+            .collect();
+        json!({"valid": true, "warnings": warnings})
+    }
+
+    /// Every row the window in front shows while `down` scrolls it from its
+    /// first to its last, as running text.
+    fn every_row(a: &mut App, w: u16, h: u16, down: KeyCode) -> String {
+        let inside = |a: &App| {
+            let inside = |row: &str| {
+                let (_, rest) = row.split_once('│')?;
+                Some(rest.rsplit_once('│')?.0.trim_end().to_owned())
+            };
+            let text = screen_text(a, w, h);
+            let mut rows: Vec<String> = text.lines().filter_map(inside).collect();
+            // (Below them are the keys and the buttons.)
+            rows.truncate(rows.len() - 2);
+            rows
+        };
+        let mut before = inside(a);
+        let mut all = before.clone();
+        loop {
+            a.key(key(down));
+            let now = inside(a);
+            let same = |by: &usize| before[*by..] == now[..now.len() - by];
+            let by = (0..now.len()).find(same).expect("no row is skipped");
+            if by == 0 {
+                return running(&all.join(" "));
+            }
+            all.extend_from_slice(&now[now.len() - by..]);
+            before = now;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preview_says_what_the_panel_warns_of() {
+        let doc = json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "127.0.0.1:80", "protocol": "http"}],
+            "upstreams": [{"id": "app", "tenant": "t", "targets": [{"address": "127.0.0.1:81"}]}],
+            "routes": [
+                {"id": "older", "tenant": "t", "listeners": ["web"], "hosts": ["b.example"],
+                 "middlewares": {"compress": true, "redirect": {"to": "https://c.example"}},
+                 "action": {"type": "forward", "upstream": "app"}},
+                {"id": "site", "tenant": "t", "listeners": ["web"], "hosts": ["a.example"],
+                 "middlewares": {"ip_allowlist": ["10.0.0.0/8"], "compress": true,
+                                 "rate_limit": {"average": 5, "burst": 5, "period_seconds": 1}},
+                 "action": {"type": "forward", "upstream": "app"}}]
+        });
+        let client = panel(validates).await;
+        let never =
+            "! route site: redirect answers every request, so compress never runs on this route";
+        let (mut a, rx) = app();
+        a.go(Screen::Routes);
+        fetched(
+            &mut a,
+            Screen::Routes,
+            json!({"version": 7, "document": doc}),
+        );
+        a.key(key(KeyCode::Down));
+        a.key(key(KeyCode::Char('m')));
+        set_field(&mut a, 0, "redirect");
+        a.key(key(KeyCode::Enter));
+        set_field(&mut a, 0, "https://b.example");
+        drain(&rx);
+        a.key(key(KeyCode::Enter));
+        let job = rx.try_recv().expect("the preview");
+        let Job::PreviewChange { new, .. } = &job else {
+            panic!("{job:?}")
+        };
+        let new = new.clone();
+        a.done(work(&client, job).await);
+        for (w, h) in [(120, 40), (80, 24), (60, 20)] {
+            a.key(key(KeyCode::Home));
+            let text = every_row(&mut a, w, h, KeyCode::Down);
+            let (at, change) = (text.find(never), text.find("/middlewares/redirect"));
+            assert!(at.is_some() && at < change, "{w}x{h}: {text}");
+            // What was there before is no news: it comes last.
+            let before = text.find("Warnings that were there before:");
+            assert!(before.is_some() && change < before, "{w}x{h}: {text}");
+            let older = "! route older: redirect answers every request";
+            assert!(text.find(older) > before, "{w}x{h}: {text}");
+        }
+        // The redirect moved before the checks.
+        a.key(key(KeyCode::Char('y')));
+        let doc = json!({"version": 8, "document": new});
+        fetched(&mut a, Screen::Routes, doc);
+        a.key(key(KeyCode::Char('o')));
+        for _ in 0..2 {
+            a.key(key(KeyCode::Down));
+        }
+        for _ in 0..2 {
+            a.key(key(KeyCode::Char('K')));
+        }
+        drain(&rx);
+        a.key(key(KeyCode::Enter));
+        a.asked.pop_front();
+        a.done(work(&client, rx.try_recv().expect("the preview")).await);
+        let text = every_row(&mut a, 80, 24, KeyCode::Down);
+        let never_run = "! route site: redirect runs before ip_allowlist, rate_limit: every client gets the redirect, those checks never run here";
+        let before = text.find("Warnings that were there before:");
+        assert!(before.is_some(), "{text}");
+        assert!(text.find(never_run) < before, "{text}");
+        assert!(text.find(never) > before, "{text}");
+    }
+
+    fn change(path: &str, op: &'static str, old: Option<Value>, new: Option<Value>) -> Change {
+        Change {
+            path: path.into(),
+            op,
+            old,
+            new,
+        }
+    }
+
+    #[test]
+    fn a_preview_shows_every_value_to_its_end() {
+        let hosts: Vec<String> = (0..60).map(|i| format!("s{i}.shop.example")).collect();
+        let route = json!({"action": {"type": "forward", "upstream": "app"}, "hosts": hosts,
+                           "id": "new", "listeners": ["web", "secure"]});
+        let policy: String = (0..40).map(|i| format!("https://p{i}.example ")).collect();
+        let hidden = || Some(json!("(redacted)"));
+        for (w, h) in [(120, 40), (80, 24), (60, 20)] {
+            let (mut a, _rx) = app();
+            a.done(preview_of(
+                "t",
+                Ok(vec![
+                    change("/routes[id=new]", "added", None, Some(route.clone())),
+                    change(
+                        "/policy",
+                        "changed",
+                        Some(json!(format!("{policy}'self'"))),
+                        Some(json!(format!("{policy}'none'"))),
+                    ),
+                    change("/hash", "changed", hidden(), hidden()),
+                ]),
+            ));
+            let text = every_row(&mut a, w, h, KeyCode::Down);
+            // (No name is broken in two.)
+            for name in hosts.iter().map(String::as_str).chain([
+                "\"upstream\": \"app\"",
+                "[\"web\", \"secure\"]",
+                "'self' → ",
+                "'none'",
+                "/hash another value (not shown)",
+            ]) {
+                assert!(text.contains(name), "{w}x{h}: {name}: {text}");
+            }
+            assert_eq!(text.matches("another value").count(), 1, "{w}x{h}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_value_with_room_between_its_parts_is_the_same_value() {
+        let v = json!({"a": [1, null, {"b,c: d": "x, y: \"z\""}], "e": {}, "f": [], "g": true});
+        let text = spaced(&v);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), v);
+        assert!(text.starts_with("{\"a\": [1, null, {"), "{text}");
+    }
+
+    #[test]
+    fn a_preview_leaves_no_change_out_without_a_word() {
+        let many = |n: usize, value: &str| {
+            let of = |i| {
+                change(
+                    &format!("/routes[id=r{i}]"),
+                    "added",
+                    None,
+                    Some(json!(value)),
+                )
+            };
+            preview_of("Import?", Ok((0..n).map(of).collect()))
+        };
+        let at_the_end = |d: Done| {
+            let (mut a, _rx) = app();
+            a.done(d);
+            screen_text(&a, 80, 24);
+            a.key(key(KeyCode::End));
+            in_the_window(&a, 80, 24)
+        };
+        let text = at_the_end(many(620, "x"));
+        assert!(text.contains("+ /routes[id=r619] x"), "{text}");
+        assert!(text.contains("of 620,"), "{text}");
+        // More than anybody reads: it says how many are missing.
+        let text = at_the_end(many(5000, &"x".repeat(100)));
+        let (shown, _) = text
+            .rsplit_once(" more changes are not shown")
+            .expect(&text);
+        let (before, missing) = shown.rsplit_once(' ').expect(&text);
+        let missing: usize = missing.parse().expect(&text);
+        assert!((1..5000).contains(&missing), "{text}");
+        let last = format!("/routes[id=r{}]", 4999 - missing);
+        assert!(before.contains(&last), "{last}: {text}");
+        // The same for one value.
+        let text = at_the_end(many(1, &"x".repeat(50_000)));
+        assert!(text.contains(" more characters are not shown)"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_plan_shows_the_values_it_changes() {
+        let client = panel(|_, _| {
+            json!({"version": 7, "valid": true, "document": {}, "notes": [], "changes": [
+                {"path": "/routes[id=shop]", "op": "added", "new": {"hosts": ["shop.example"]}},
+                {"path": "/routes[id=old]", "op": "removed", "old": {"hosts": ["old.example"]}},
+                {"path": "/upstreams[id=a]/weight", "op": "changed", "old": 1, "new": 25}]})
+        })
+        .await;
+        let (mut a, _rx) = app();
+        a.send(Job::Me);
+        let plan = Job::Plan {
+            path: "/api/v1/rollouts/plan".into(),
+            body: json!({}),
+            title: "Canary?".into(),
+            note: "n".into(),
+        };
+        a.done(work(&client, plan).await);
+        let text = in_the_window(&a, 80, 24);
+        assert!(
+            text.contains("+ /routes[id=shop] {\"hosts\": [\"shop.example\"]}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- /routes[id=old] {\"hosts\": [\"old.example\"]}"),
+            "{text}"
+        );
+        assert!(text.contains("~ /upstreams[id=a]/weight 1 → 25"), "{text}");
+    }
+
+    #[test]
+    fn a_preview_with_long_notes_shows_its_last_change_too() {
+        let (mut a, _rx) = app();
+        a.done(long_preview());
+        a.key(key(KeyCode::End));
+        let text = screen_text(&a, 80, 24);
+        assert!(text.contains("/routes[id=r5]"), "{text}");
+    }
+
+    #[test]
+    fn a_preview_is_as_tall_as_its_rows_and_scrolls_to_the_last() {
+        // Where the window has room, all of it is there at once.
+        let (mut a, _rx) = app();
+        a.done(long_preview());
+        let text = screen_text(&a, 120, 40);
+        assert!(text.contains("/routes[id=r5]"), "{text}");
+        assert!(!text.contains("scroll"), "{text}");
+        // Where it has not, the last row says so and the arrows get there.
+        for (w, h) in [(80, 14), (60, 20), (60, 14)] {
+            let (mut a, _rx) = app();
+            a.done(long_preview());
+            let text = screen_text(&a, w, h);
+            assert!(!text.contains("/routes[id=r5]"), "{w}x{h}:\n{text}");
+            assert!(text.contains("PgDn scroll"), "{w}x{h}:\n{text}");
+            for _ in 0..40 {
+                a.key(key(KeyCode::Down));
+                screen_text(&a, w, h);
+            }
+            let text = screen_text(&a, w, h);
+            assert!(text.contains("/routes[id=r5]"), "{w}x{h}:\n{text}");
+            // From the end one key goes one row back.
+            let end = a.confirm.as_ref().expect("open").scroll;
+            a.key(key(KeyCode::Up));
+            assert_eq!(a.confirm.as_ref().expect("open").scroll, end - 1);
+        }
+    }
+
+    #[test]
+    fn enter_shows_the_whole_row_on_a_small_terminal() {
+        let why = "authorization for shop.example failed: 403 urn:ietf:params:acme:error:unauthorized: 203.0.113.7: Invalid response from http://shop.example/.well-known/acme-challenge/abc: 404";
+        for (w, h) in [(80, 24), (60, 20)] {
+            let (mut a, _rx) = app();
+            a.go(Screen::Certificates);
+            fetched(
+                &mut a,
+                Screen::Certificates,
+                json!([{"name": "domain-shop-example", "source": "acme", "acme_state": "failing",
+                        "hosts": ["shop.example"], "last_error": why}]),
+            );
+            a.key(key(KeyCode::Enter));
+            let text: String = screen_text(&a, w, h).split_whitespace().collect();
+            assert!(text.contains("acme-challenge/abc:404"), "{w}x{h}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_text_of_any_length_is_cleaned_and_stays_whole() {
+        for n in [0, 1, 999, 1000, 1001, 4500] {
+            let text = "a\u{1b}é\u{202e}".repeat(n);
+            assert_eq!(sanitize_all(&text), "a é ".repeat(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn enter_shows_a_row_with_hundreds_of_names_to_its_end() {
+        let hosts: Vec<String> = (0..300).map(|i| format!("s{i}.shop.example")).collect();
+        let (mut a, _rx) = app();
+        a.go(Screen::Certificates);
+        fetched(
+            &mut a,
+            Screen::Certificates,
+            json!([{"name": "many", "source": "files", "hosts": hosts}]),
+        );
+        a.key(key(KeyCode::Enter));
+        a.key(key(KeyCode::End));
+        let text = screen_text(&a, 80, 24);
+        assert!(text.contains("s299.shop.example"), "{text}");
+    }
+
+    #[test]
+    fn the_viewer_scrolls_by_rows_and_says_that_there_is_more() {
+        let (mut a, _rx) = app();
+        a.done(Done::Show(Ok(Viewer {
+            title: "Labels".into(),
+            lines: vec!["word ".repeat(400) + "last"],
+            scroll: 0,
+        })));
+        let text = screen_text(&a, 80, 24);
+        assert!(!text.contains("last"), "{text}");
+        assert!(text.contains("1-22 of 26"), "{text}");
+        a.key(key(KeyCode::End));
+        let text = screen_text(&a, 80, 24);
+        assert!(text.contains("last"), "{text}");
+        assert!(text.contains("5-26 of 26"), "{text}");
+        a.key(key(KeyCode::Up));
+        assert!(screen_text(&a, 80, 24).contains("4-25 of 26"));
+        // Everything fits: nothing to scroll.
+        let text = screen_text(&a, 120, 40);
+        assert!(text.contains("last") && !text.contains(" of "), "{text}");
+    }
+
+    #[test]
+    fn a_window_names_a_key_that_closes_it() {
+        use KeyCode::{Char, Down, End, Esc, Home, PageDown, PageUp, Up};
+        // The keys that scroll do nothing where all of it is in view, so
+        // not every key closes it.
+        let scroll = [Up, Down, PageUp, PageDown, Home, End, Char('j'), Char('k')];
+        let (mut a, _rx) = app();
+        a.done(Done::Show(Ok(Viewer {
+            title: "Labels".into(),
+            lines: vec!["one".into()],
+            scroll: 0,
+        })));
+        for code in scroll {
+            let text = screen_text(&a, 80, 24);
+            assert!(text.contains("Esc closes"), "{text}");
+            assert!(!text.contains("any key"), "{text}");
+            a.key(key(code));
+            assert!(a.viewer.is_some(), "{code:?}");
+        }
+        a.key(key(Esc));
+        assert!(a.viewer.is_none());
+        a.key(key(Char('?')));
+        for code in scroll {
+            let text = screen_text(&a, 120, 60);
+            assert!(text.contains("Esc or a click closes"), "{text}");
+            assert!(!text.contains("any key"), "{text}");
+            a.key(key(code));
+            assert!(a.help, "{code:?}");
+        }
+        a.key(key(Esc));
+        assert!(!a.help);
+    }
+
+    #[test]
+    fn a_question_about_a_text_says_what_n_does_to_it() {
+        for (why, more) in [("not JSON", 0), ("a reason with many lines", 60)] {
+            for (w, h) in [(120, 40), (80, 24), (60, 20)] {
+                let (mut a, _rx, edit) = in_the_editor();
+                a.edit_again(edit, why);
+                let asked = a.confirm.as_mut().expect("the question");
+                asked.lines.extend(vec!["a line".to_owned(); more]);
+                let text = in_the_window(&a, w, h);
+                assert!(
+                    text.contains("y edits · Esc or n drops it"),
+                    "{w}x{h}: {text}"
+                );
+                assert_eq!(text.contains("scroll"), more > 0, "{w}x{h}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_order_editor_shows_its_warnings_and_every_step() {
+        let mut document = order_document();
+        let hash = format!("$2y$05${}", "a".repeat(53));
+        let more = json!({"basic_auth": [{"username": "ops", "hash": hash}],
+                          "request_headers": {"X-A": "a"}, "response_headers": {"X-B": "b"}});
+        let route = document["routes"][0]["middlewares"].as_object_mut();
+        route.unwrap().extend(more.as_object().unwrap().clone());
+        for (w, h) in [(120, 40), (80, 24), (60, 20)] {
+            let (mut a, _rx) = app();
+            a.go(Screen::Routes);
+            fetched(
+                &mut a,
+                Screen::Routes,
+                json!({"version": 7, "document": document}),
+            );
+            a.key(key(KeyCode::Char('o')));
+            // The redirect moves to the top.
+            let o = a.order.as_ref().expect("open");
+            let redirect = |r: &OrderRow| r.kind.name() == "redirect";
+            for _ in 0..o.rows.iter().position(redirect).unwrap() {
+                a.key(key(KeyCode::Down));
+            }
+            for _ in 0..7 {
+                a.key(key(KeyCode::Char('K')));
+            }
+            let o = a.order.as_ref().expect("open").clone();
+            assert!(redirect(&o.rows[0]) && o.rows.len() == 7, "{:?}", o.rows);
+            let lines = order_preview(&document, "site", &o.rows);
+            let warnings = || lines.iter().filter(|l| l.starts_with('!'));
+            assert_eq!(warnings().count(), 2, "{lines:?}");
+            // Whichever row is selected, the warnings are in view with it.
+            let drawn = |r: &OrderRow| {
+                let kind = if r.access { "access" } else { "fixed" };
+                format!("[x] {kind} {}", r.kind.name())
+            };
+            for row in &o.rows {
+                let text = in_the_window(&a, w, h);
+                assert!(text.contains(&drawn(row)), "{w}x{h}: {text}");
+                for l in warnings() {
+                    assert!(text.contains(l), "{w}x{h}: {l}: {text}");
+                }
+                a.key(key(KeyCode::Down));
+            }
+            // The rest is a key away, and the window says that it is there.
+            let text = in_the_window(&a, w, h);
+            assert_eq!(text.contains("PgDn scroll"), h < 40, "{w}x{h}: {text}");
+            a.key(key(KeyCode::PageUp));
+            let text = every_row(&mut a, w, h, KeyCode::PageDown);
+            for l in &lines {
+                assert!(text.contains(&running(l)), "{w}x{h}: {l}: {text}");
+            }
+            // An arrow goes back to the rows.
+            a.key(key(KeyCode::Up));
+            assert_eq!(a.order.as_ref().expect("open").at, 5);
+            let text = in_the_window(&a, w, h);
+            assert!(text.contains(&drawn(&o.rows[5])), "{w}x{h}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_order_editor_and_selects_nothing() {
+        let (mut a, _rx) = app();
+        let document = order_document();
+        a.order = Some(OrderEditor {
+            route: "site".into(),
+            rows: order_rows(&document, "site").unwrap(),
+            at: 0,
+            scroll: None,
+            base: Some(3),
+            document,
+        });
+        let before = in_the_window(&a, 60, 14);
+        a.mouse_event(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 30,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(a.order.as_ref().expect("open").at, 0);
+        assert_ne!(in_the_window(&a, 60, 14), before);
+    }
+
+    #[test]
+    fn a_click_in_the_order_editor_takes_the_row_under_the_pointer() {
+        for (w, h) in [(120, 40), (80, 24), (60, 24)] {
+            let (mut a, _rx) = app();
+            let document = order_document();
+            a.order = Some(OrderEditor {
+                route: "site".into(),
+                rows: order_rows(&document, "site").unwrap(),
+                at: 0,
+                scroll: None,
+                base: Some(3),
+                document,
+            });
+            let shown = [
+                "] access  ip_allowlist",
+                "] access  rate_limit",
+                "] access  redirect",
+                "] fixed   compress",
+            ];
+            for (k, row) in shown.into_iter().enumerate() {
+                let (x, y) = find(&draw_at(&a, w, h), row).expect(row);
+                click(&mut a, x, y);
+                assert_eq!(a.order.as_ref().expect("open").at, k, "{w}x{h} {row}");
+            }
+            let (x, y) = find(&draw_at(&a, w, h), "Cancel  Esc").expect("the button");
+            click(&mut a, x + 1, y);
+            assert!(a.order.is_none(), "{w}x{h}: Cancel closes");
+        }
+    }
+
+    #[test]
+    fn the_command_that_turns_static_sites_on_is_shown_whole() {
+        let (mut a, _rx) = app();
+        a.go(Screen::Sites);
+        fetched(
+            &mut a,
+            Screen::Sites,
+            json!({"sites": {"enabled": false}, "config": {"version": 1, "document": {}}}),
+        );
+        for (w, h) in [(80, 24), (60, 20)] {
+            let text = screen_text(&a, w, h);
+            // (Without the sidebar, which stands beside each row.)
+            let joined: String = text.split_whitespace().collect();
+            assert!(joined.contains("site-uploads"), "{text}");
+            assert!(joined.contains("--on"), "{text}");
+        }
+    }
+
+    #[test]
+    fn long_notes_leave_the_table_its_room() {
+        let (mut a, _rx) = app();
+        a.go(Screen::Security);
+        let check = |i: usize| {
+            json!({"level": "warning", "id": format!("check-{i}"), "title": "Something to look at",
+                   "detail": "a sentence that says what is wrong and what to do about it. ".repeat(4)})
+        };
+        let checks: Vec<Value> = (0..5).map(check).collect();
+        fetched(
+            &mut a,
+            Screen::Security,
+            json!({"posture": {"checks": checks}, "waf": null,
+                   "audit": [{"id": 1, "actor": "owner@example.com", "action": "auth.login",
+                              "target": "", "detail": {}, "ip": "", "at": 1}]}),
+        );
+        for (w, h) in [(80, 24), (60, 20)] {
+            let text = screen_text(&a, w, h);
+            for i in 0..5 {
+                assert!(text.contains(&format!("check-{i}")), "{w}x{h}:\n{text}");
+            }
+            assert!(text.contains("auth.login"), "{w}x{h}:\n{text}");
+            assert!(text.contains('…'), "cut, and it says so {w}x{h}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_long_refusal_is_shown_whole_in_the_form() {
+        let (mut a, _rx) = routes_app();
+        a.key(key(KeyCode::Char('a')));
+        let why = format!("the plan was refused: {}that-is-all", "because ".repeat(50));
+        a.form.as_mut().expect("the wizard").error = Some(why);
+        let text = screen_text(&a, 80, 30);
+        assert!(text.contains("that-is-all"), "{text}");
+        // Less room: the field in front stays, and a sign says that more was
+        // cut.
+        let text = screen_text(&a, 60, 14);
+        assert!(text.contains(df::DOMAIN), "{text}");
+        assert!(text.contains('…') && text.contains("Cancel"), "{text}");
+    }
+
+    /// What stands inside the window in front, as running text.
+    fn in_the_window(a: &App, w: u16, h: u16) -> String {
+        let text = screen_text(a, w, h);
+        let inside = |row: &str| {
+            let (_, rest) = row.split_once('│')?;
+            Some(rest.rsplit_once('│')?.0.to_owned())
+        };
+        running(
+            &text
+                .lines()
+                .filter_map(inside)
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
+    #[test]
+    fn the_help_shows_every_key_whole() {
+        for (w, h) in [(80, 60), (60, 60), (44, 60)] {
+            let (mut a, _rx) = routes_app();
+            a.key(key(KeyCode::Char('?')));
+            let text = in_the_window(&a, w, h);
+            let all = keys::on(Screen::Routes).iter();
+            for (k, _, what) in all.chain(&keys::EVERYWHERE) {
+                assert!(text.contains(&format!("{k} {what}")), "{w}: {k}: {text}");
+            }
+            assert!(text.contains("typing replaces a selected value"), "{text}");
+            assert!(text.contains("Esc cancel"), "{w}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_long_question_is_shown_whole() {
+        let asked = "Purge https://a-long-name-of-a-shop.example.com/pictures and everything that is stored below it from the cache?";
+        for (w, h) in [(120, 40), (80, 24), (60, 20)] {
+            let (mut a, _rx) = routes_app();
+            a.done(preview_of(asked, Ok(Vec::new())));
+            let text = in_the_window(&a, w, h);
+            assert!(text.contains(asked), "{w}: {text}");
+            assert!(text.contains("Tab and Enter choose"), "{w}: {text}");
+            // With more than fits, the keys are still all there.
+            a.confirm.as_mut().expect("the question").lines = vec!["a line".into(); 60];
+            let text = in_the_window(&a, w, h);
+            assert!(
+                text.contains("scroll · y applies · Esc cancels"),
+                "{w}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_folder_picker_says_everything_at_every_width() {
+        let why = "no folder of the server is open to the panel: name them with --browse-root when it starts, one for each folder, and-that-is-all";
+        let deep = "/srv/customers/example.com/releases/2026-12-01/packages/web/public";
+        let listing = json!({"root": 0, "path": "a", "absolute": deep, "entries": [
+            {"name": "assets", "kind": "dir"},
+            {"name": "a-very-long-name-".repeat(6), "kind": "file", "size": 1}]});
+        for (w, h) in [(80, 24), (60, 20)] {
+            let (mut a, _rx) = routes_app();
+            a.key(key(KeyCode::Char('a')));
+            a.key(key(KeyCode::Tab));
+            a.key(ctrl('o'));
+            let mut answer = |roots: bool, answer: Result<Value, String>| {
+                a.done(Done::Browse {
+                    generation: a.picker_generation,
+                    roots,
+                    answer,
+                });
+                screen_text(&a, w, h)
+            };
+            let text = answer(false, Ok(listing.clone()));
+            assert!(text.contains("packages/web/public "), "{w}: {text}");
+            let name = text.lines().find(|l| l.contains("a-very-long-name-"));
+            assert!(name.is_some_and(|l| l.contains('…')), "{w}: {text}");
+            assert!(text.contains("opens it"), "{w}: {text}");
+            let text = answer(true, Err(why.into()));
+            assert!(text.contains("and-that-is-all"), "{w}: {text}");
+            assert!(text.contains("Close"), "{w}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_signs_of_a_choice_are_visible_at_every_width() {
+        for (w, h) in [(120, 40), (80, 30), (60, 30)] {
+            let (mut a, _rx) = routes_app();
+            a.key(key(KeyCode::Char('a')));
+            let choices = a.form.as_ref().expect("the wizard").choices.clone();
+            let fields = choices.len();
+            for k in (0..fields).filter(|k| !choices[*k].is_empty()) {
+                a.form.as_mut().expect("the wizard").focus(k);
+                let b = draw_at(&a, w, h);
+                let before = a.form.as_ref().expect("the wizard").fields[k].1.clone();
+                // The row of the field in front is the one with the mark.
+                let (x, y) = find(&b, "›").expect("the mark");
+                let label: String = (x..b.area.width)
+                    .map(|x| b[(x, y)].symbol().to_owned())
+                    .collect();
+                let at = label.chars().position(|c| c == '▸');
+                let at = at.unwrap_or_else(|| panic!("{w}: no sign beside {label}"));
+                click(&mut a, x + u16::try_from(at).unwrap(), y);
+                let after = &a.form.as_ref().expect("the wizard").fields[k].1;
+                assert_ne!(*after, before, "{w}: a click on the sign of {label}");
+            }
+        }
     }
 }

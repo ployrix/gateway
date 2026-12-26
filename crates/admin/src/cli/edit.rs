@@ -5,11 +5,8 @@
 //! version on the version it read (a change made in between is refused
 //! with exit 4, never overwritten).
 
-use super::{
-    Failure, Opts, current, diff, exit, plain, print_changes, read_doc, server_validate, set_name,
-    usage,
-};
-use crate::client::{Client, json_line, sanitize};
+use super::{Failure, Opts, current, exit, plain, print_changes, read_doc, set_name, usage};
+use crate::client::{Client, json_line, json_shown, sanitize};
 use http::Method;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -81,31 +78,32 @@ async fn edit(
     }
     let mut want = have.clone();
     change(&mut want)?;
-    let changes = diff(&have, &want);
-    if changes.is_empty() {
+    if have == want {
         if o.json {
-            println!(
-                "{}",
-                json_line(&json!({"ok": true, "changes": 0, "version": running}))
-            );
+            let mut v = json!({"ok": true, "changes": 0, "version": running});
+            if o.dry_run {
+                super::Open::default().put_into(&mut v);
+            }
+            println!("{}", json_line(&v));
         } else {
             println!("nothing to change");
         }
         return Ok(exit::OK);
     }
-    if let Some(e) = server_validate(c, &want).await? {
+    let found = super::compare(&have, &want);
+    super::refuse_masked(&found)?;
+    let (wrong, warnings) = super::checked(c, &want).await?;
+    if let Some(e) = wrong {
         return Err(Failure(exit::INVALID, format!("refused: {e}")));
     }
     if o.dry_run {
-        super::dry_apply(c, &want, running).await?;
-        print_changes(o, running, &changes);
-        if !o.json {
-            println!("dry run: nothing applied");
-        }
+        let open = super::dry_apply(c, &want, running).await?.with(warnings);
+        super::print_dry_run(o, running, &found, &open);
         return Ok(exit::OK);
     }
     if !o.json {
-        print_changes(o, running, &changes);
+        super::print_warnings(&warnings);
+        print_changes(o, running, &found);
     }
     let note = o.note.clone().unwrap_or(note);
     let r = c
@@ -118,12 +116,15 @@ async fn edit(
     if o.json {
         println!(
             "{}",
-            json!({"ok": true, "version": r["version"], "changes": changes})
+            json_line(
+                &json!({"ok": true, "version": r["version"], "changes": found.changes,
+                              "warnings": warnings})
+            )
         );
     } else {
         println!(
             "applied {} change(s) as version {}",
-            changes.len(),
+            found.changes.len(),
             plain(&r["version"])
         );
     }
@@ -136,14 +137,8 @@ pub(super) async fn show(c: &Client, kind: Kind, id: &str) -> Result<u8, Failure
     let i = position(&doc, kind, id).ok_or_else(|| missing(kind, id))?;
     let text = serde_json::to_string_pretty(&doc[kind.key()][i])
         .map_err(|e| Failure(exit::ERROR, e.to_string()))?;
-    println!("{}", sanitize_lines(&text));
+    println!("{}", json_shown(&text));
     Ok(exit::OK)
-}
-
-/// Keeps line breaks (pretty JSON) while removing every other control
-/// character the document could carry.
-fn sanitize_lines(s: &str) -> String {
-    s.split('\n').map(sanitize).collect::<Vec<_>>().join("\n")
 }
 
 /// `route put` / `upstream put`: creates the object, or replaces it, from
@@ -392,9 +387,5 @@ mod tests {
         assert_eq!(position(&doc, Kind::Route, "b"), Some(1));
         assert_eq!(position(&doc, Kind::Route, "c"), None);
         assert_eq!(position(&doc, Kind::Upstream, "a"), None);
-        assert_eq!(
-            sanitize_lines("{\n  \"a\u{1b}[31m\": 1\n}"),
-            "{\n  \"a [31m\": 1\n}"
-        );
     }
 }

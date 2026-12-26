@@ -13,7 +13,7 @@
   import { bytes, dateTime, daysUntil, relative } from '../lib/format';
   import { HEALTH_BADGE, HEALTH_STATES, targetHealth } from '../lib/health';
   import { Loader } from '../lib/loader.svelte';
-  import { attention, certificateNote, certificateTotal, targetCounts, type Attention } from '../lib/overview';
+  import { attention, beforeFirstSite, certificateNote, certificateTotal, targetCounts, type Attention } from '../lib/overview';
   import { router } from '../lib/router.svelte';
   import { session } from '../lib/session.svelte';
   import type { Discovery } from '../lib/containers';
@@ -48,6 +48,8 @@
   });
 
   const s = $derived(status.data);
+  // With discovery on the stored document is not the one that runs.
+  const firstSteps = $derived(s && beforeFirstSite(s, labelsOnly ? null : (config.data?.document ?? null)));
   // A new running revision: the history and the document follow it.
   let seenRevision: string | null | undefined;
   $effect(() => {
@@ -228,14 +230,14 @@
     <!-- Loaded on demand: the stream client and table code stay out of the first download. -->
     {#if s.routes > 0}{#await import('./traffic/LiveRoutes.svelte') then m}<m.default summary />{/await}{/if}
 
-    {#if s.routes === 0}
+    {#if firstSteps}
       <section class="card p-4" aria-labelledby="ov-start">
         <h2 id="ov-start" class="h2">Send your first requests through the gateway</h2>
-        <p class="mt-0.5 text-muted">No route is configured, so every request gets a 404. {labelsOnly ? 'Docker discovery is on, so routes come from container labels:' : 'Pick where the traffic should go:'}</p>
+        <p class="mt-0.5 text-muted">{firstSteps === 'nothing' ? 'No route is configured, so every request gets a 404.' : 'So far the gateway serves only this panel; every other name gets a 404.'} {labelsOnly ? 'Docker discovery is on, so routes come from container labels:' : 'Pick where the traffic should go:'}</p>
         <ul class="mt-3 grid gap-3 {labelsOnly ? '' : 'md:grid-cols-3'}">
           <li><a class="flex h-full flex-col gap-1 rounded-md border border-line p-3 hover:border-line-strong hover:bg-hover" href="#/containers"><span class="flex items-center gap-2 font-semibold"><Icon name="boxes" />A Docker container</span><span class="text-muted">Pick a running container and give it a host name.</span></a></li>
           {#if !labelsOnly}
-          <li><a class="flex h-full flex-col gap-1 rounded-md border border-line p-3 hover:border-line-strong hover:bg-hover" href="#/config/routes"><span class="flex items-center gap-2 font-semibold"><Icon name="route" />A domain to a server</span><span class="text-muted">Send a host name to an address such as 10.0.0.5:8080.</span></a></li>
+          <li><a class="flex h-full flex-col gap-1 rounded-md border border-line p-3 hover:border-line-strong hover:bg-hover" href="#/config/routes{canWrite ? '?add=domain' : ''}"><span class="flex items-center gap-2 font-semibold"><Icon name="route" />A domain to an application</span><span class="text-muted">Send example.com to an address such as 10.0.0.5:8080, with HTTPS.</span></a></li>
           <li><a class="flex h-full flex-col gap-1 rounded-md border border-line p-3 hover:border-line-strong hover:bg-hover" href="#/sites"><span class="flex items-center gap-2 font-semibold"><Icon name="globe" />A static site</span><span class="text-muted">Upload files and serve them from the gateway itself.</span></a></li>
           {/if}
         </ul>

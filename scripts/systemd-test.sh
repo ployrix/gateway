@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Runs deploy/systemd/ployrix-gateway.service under real systemd (Ubuntu
 # 24.04 in a privileged container, its own labelled image and container):
-# start, DynamicUser and capabilities, traffic, reload, a broken reload, a
-# restart with a broken file (last known good), drain on stop, and the
-# `systemd-analyze security` exposure score.
+# start, DynamicUser and capabilities, traffic, the log of requests beside the
+# journal, reload, a broken reload, a restart with a broken file (last known
+# good), drain on stop, and the `systemd-analyze security` exposure score.
 #   scripts/systemd-test.sh [linux binary]   (default dist/<arch>/ployrix-gateway)
 set -Eeuo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -70,6 +70,13 @@ capeff="$(c sh -c "grep CapEff /proc/$pid/status" | awk '{print $2}')"
 c sh -c "test -d /var/lib/private/ployrix-gateway" || fail "no private state directory"
 echo "ok: DynamicUser ($user), CapEff=$capeff (NET_BIND_SERVICE only)"
 
+log=/var/log/ployrix-gateway/access.log
+for _ in $(seq 1 20); do c grep -qF '"RequestPath":"/"' "$log" 2>/dev/null && break; sleep 0.5; done
+c grep -qF '"RequestPath":"/"' "$log" || fail "no request in $log"
+[[ "$(c stat -c %a "$log")" == 600 ]] || fail "$log has mode $(c stat -c %a "$log"), want 600"
+if c journalctl -u ployrix-gateway --no-pager | grep -F >/dev/null '"target":"access"'; then fail "requests are in the journal too"; fi
+echo "ok: requests are in $log, not in the journal"
+
 doc two 8081 | ci sh -c 'cat > /etc/ployrix-gateway/gateway.json'
 c systemctl reload ployrix-gateway
 wait_for backend-b || fail "reload did not switch to backend-b"
@@ -87,7 +94,7 @@ echo "ok: broken file kept the running document; restart served the last known g
 c systemctl stop ployrix-gateway
 result="$(c systemctl show -p Result --value ployrix-gateway)"
 [[ "$result" == success ]] || fail "stop result $result"
-c journalctl -u ployrix-gateway --no-pager | grep -q draining || fail "no drain on stop"
+c journalctl -u ployrix-gateway --no-pager | grep draining >/dev/null || fail "no drain on stop"
 echo "ok: stop drained, result=$result"
 
 score="$(c systemd-analyze security ployrix-gateway --no-pager 2>/dev/null | tail -1)"

@@ -7,16 +7,22 @@
 //! nothing it names (included files, certificate files, password files) is
 //! read.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use ployrix_gateway_config::path_regex::PathRegex;
+use crate::domains::{Certified, Wide, numbered};
+use ployrix_gateway_config::path_regex::{PathRegex, quoted};
 use ployrix_gateway_config::ruled_header;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod again;
 pub mod caddy;
+mod conditions;
 pub mod nginx;
+mod spelling;
+pub mod streams;
 pub mod traefik;
 
 /// Largest configuration text accepted.
@@ -47,6 +53,10 @@ pub struct Request {
     /// upstream's (or route's) tenant.
     #[serde(default)]
     pub tenant: Option<String>,
+    /// Turns automatic certificates on where they are not yet, for the
+    /// sites with HTTPS.
+    #[serde(default)]
+    pub acme: Option<crate::domains::NewAcme>,
 }
 
 /// What a source describes, before it becomes gateway objects.
@@ -54,7 +64,12 @@ pub struct Request {
 pub struct Import {
     pub sites: Vec<Site>,
     pub groups: Vec<Group>,
+    pub streams: Vec<streams::Stream>,
+    /// Those that were left out.
+    pub stream_gaps: Vec<streams::Gap>,
     pub skipped: Vec<Skip>,
+    /// Hosts for which the source wants no redirect to HTTPS.
+    pub https_alone: HashSet<String>,
     /// Steps spent following chains and subroutes; see [`Import::spend`].
     work: usize,
     /// Group names in use, and the next suffix to try for each base name,
@@ -64,8 +79,9 @@ pub struct Import {
     /// The group of each service already converted, by its full name in
     /// the source.
     services: HashMap<String, String>,
-    /// Compiled expressions; see [`Import::compiled`].
-    expressions: HashMap<String, Result<Rc<PathRegex>, String>>,
+    /// Compiled expressions, for paths and for other values; see
+    /// [`Import::compiled`].
+    expressions: [HashMap<String, Result<Rc<PathRegex>, String>>; 2],
     /// Bytes their tables take.
     tables: usize,
     /// What [`Import::takes_folders`] found.
@@ -123,6 +139,8 @@ struct Listener {
     other_port: bool,
     /// Some addresses of the machine only.
     some_addresses: bool,
+    /// Every address, but of IPv6 only.
+    ipv6_only: bool,
 }
 
 /// Host names served together, with their paths.
@@ -132,6 +150,9 @@ pub struct Site {
     pub at: String,
     pub hosts: Vec<String>,
     pub tls: bool,
+    /// Only for requests with these headers, by which a proxy in front says
+    /// how they came to it; the others get what a site without them has.
+    pub forwarded: Option<conditions::Said>,
     pub locations: Vec<Location>,
 }
 
@@ -181,6 +202,15 @@ impl Location {
         self.prefix == "/" && !self.exact && self.regex.is_none() && self.methods.is_empty()
     }
 
+    /// It gives everybody what they ask for.
+    fn lets_in(&self) -> bool {
+        let away = matches!(
+            self.action,
+            Action::RedirectHttps(_) | Action::Redirect { .. }
+        );
+        !away && !self.restricts()
+    }
+
     /// It turns some visitors away, or all.
     fn restricts(&self) -> bool {
         matches!(self.action, Action::Respond(s) if s >= 400) || self.guarded()
@@ -210,6 +240,20 @@ pub struct Mw {
     /// Requests per client address.
     pub rate_limit: Option<RateLimit>,
     pub forward_auth: Option<ForwardAuth>,
+    /// Largest request body in bytes, when the source says so.
+    pub max_body: Option<u64>,
+}
+
+impl Mw {
+    /// A limit that comes on top of the one there may be: the smaller
+    /// holds. The sources write 0 for none, which here takes no body.
+    fn limit_body(&mut self, bytes: u64) {
+        let bytes = match bytes {
+            0 => ployrix_gateway_config::MAX_BODY_LIMIT,
+            n => n.min(ployrix_gateway_config::MAX_BODY_LIMIT),
+        };
+        self.max_body = Some(self.max_body.map_or(bytes, |had| had.min(bytes)));
+    }
 }
 
 /// An external sign-in service: the group it runs in, the path asked and
@@ -239,11 +283,10 @@ pub const MAX_RATE_PERIOD_SECONDS: u32 = 3_600;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// To a group; `rewrite` replaces the matched prefix (or, for an exact
-    /// path, the whole path).
+    /// To a group.
     Proxy {
         group: String,
-        rewrite: Option<String>,
+        rewrite: Option<Rewrite>,
     },
     RedirectHttps(u16),
     /// To another origin (`https://host`), path and query kept.
@@ -257,6 +300,27 @@ pub enum Action {
         index: Vec<String>,
         fallback: Option<String>,
     },
+}
+
+/// How the path changes on its way to the application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rewrite {
+    /// In place of the matched prefix (or, for an exact path, of the whole
+    /// path).
+    Matched(String),
+    /// In place of every path.
+    Whole(String),
+    /// In place of what an expression finds in it.
+    Found { regex: String, with: String },
+}
+
+impl std::fmt::Display for Rewrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Matched(w) | Self::Whole(w) => f.write_str(w),
+            Self::Found { regex, with } => write!(f, "{with} for {regex}"),
+        }
+    }
 }
 
 /// A part of the source that was not converted.
@@ -339,7 +403,7 @@ pub(super) fn put_header(
         {
             return Err("not a host name the gateway can ask the application for");
         }
-    } else if ployrix_gateway_config::RESERVED_HEADERS.contains(&of.as_str()) {
+    } else if !ployrix_gateway_config::may_set_header(&of, of_request) {
         return Err("the gateway writes this header itself");
     }
     if of.len() < name.len() && value.is_empty() {
@@ -468,10 +532,18 @@ impl Import {
 
     /// Compiles an expression, which counts by what that takes.
     fn compile(&mut self, pattern: &str) -> Result<PathRegex, String> {
+        self.compile_as(pattern, PathRegex::new)
+    }
+
+    fn compile_as(
+        &mut self,
+        pattern: &str,
+        make: fn(&str) -> Result<PathRegex, String>,
+    ) -> Result<PathRegex, String> {
         if self.exhausted() {
             return Err(too_much_work());
         }
-        let x = PathRegex::new(pattern);
+        let x = make(pattern);
         self.charge(x.as_ref().map_or(200, |x| {
             let size = x.size();
             size.steps / 50_000 + size.memory / 1024
@@ -481,16 +553,30 @@ impl Import {
 
     /// The same, kept for the next time it is asked for.
     fn compiled(&mut self, pattern: &str) -> Result<Rc<PathRegex>, String> {
-        if let Some(x) = self.expressions.get(pattern) {
+        self.compiled_as(pattern, 0, PathRegex::new)
+    }
+
+    /// [`Import::compiled`] for other values than paths.
+    fn value_regex(&mut self, pattern: &str) -> Result<Rc<PathRegex>, String> {
+        self.compiled_as(pattern, 1, PathRegex::for_value)
+    }
+
+    fn compiled_as(
+        &mut self,
+        pattern: &str,
+        kind: usize,
+        make: fn(&str) -> Result<PathRegex, String>,
+    ) -> Result<Rc<PathRegex>, String> {
+        if let Some(x) = self.expressions[kind].get(pattern) {
             return x.clone();
         }
-        let x = self.compile(pattern).map(Rc::new);
+        let x = self.compile_as(pattern, make).map(Rc::new);
         self.tables += x.as_ref().map_or(0, |x| x.memory());
         if self.tables > MAX_TABLES {
             self.tables = 0;
-            self.expressions.clear();
+            self.expressions = Default::default();
         }
-        self.expressions.insert(pattern.to_owned(), x.clone());
+        self.expressions[kind].insert(pattern.to_owned(), x.clone());
         x
     }
 
@@ -537,22 +623,27 @@ impl Import {
     pub fn skip(&mut self, at: impl Into<String>, what: impl Into<String>, reason: &str) {
         self.push_skip(at.into(), what.into(), reason, false);
     }
+    /// What needs no hand, and why.
+    pub fn harmless(&mut self, at: impl Into<String>, what: impl Into<String>, why: &str) {
+        self.push_skip(at.into(), what.into(), why, true);
+    }
     pub fn default_applies(&mut self, at: impl Into<String>, what: impl Into<String>) {
-        self.push_skip(
-            at.into(),
-            what.into(),
-            "the gateway's own setting applies",
-            true,
-        );
+        self.harmless(at, what, "the gateway's own setting applies");
     }
     fn push_skip(&mut self, at: String, what: String, reason: &str, harmless: bool) {
         if self.skipped.len() < MAX_ITEMS {
-            self.skipped.push(Skip {
-                at,
-                what: clip(&what),
-                reason: reason.to_owned(),
+            // Before they are cut: half a password is one too.
+            let shown = |s: &str| ployrix_gateway_config::hide_passwords(s).into_owned();
+            let said = Skip {
+                at: shown(&at),
+                what: clip(&shown(&what)),
+                reason: shown(reason),
                 harmless,
-            });
+            };
+            // The same lines are read once for each way to reach a site.
+            if !self.skipped.contains(&said) {
+                self.skipped.push(said);
+            }
         } else if self.skipped.len() == MAX_ITEMS {
             self.skipped.push(Skip {
                 at: "the rest".into(),
@@ -687,7 +778,7 @@ impl Import {
             }
         }
         let (mut whole, mut wild) = (HashSet::new(), HashSet::new());
-        for s in &kept {
+        for s in kept.iter().filter(|s| s.forwarded.is_none()) {
             let all = s.locations.iter().any(Location::is_whole);
             for h in &s.hosts {
                 let h = plain_host(h);
@@ -714,6 +805,7 @@ impl Import {
                     at: s.at.clone(),
                     hosts,
                     tls: s.tls,
+                    forwarded: None,
                     locations: vec![Location::whole(s.at.clone(), Action::Respond(404))],
                 });
             }
@@ -767,6 +859,12 @@ fn clip(s: &str) -> String {
     format!("{}…", &s[..end])
 }
 
+/// Why a site served by HTTPS stays out while nothing gives it a certificate.
+pub(crate) const NEEDS_A_CERTIFICATE: &str = "needs a certificate: agree to Let's Encrypt's terms of service for automatic ones, set up another authority or add your own, then import again";
+
+/// Why one stays out while the only port for HTTPS is the panel's.
+pub(crate) const NEEDS_PORT_80: &str = "needs a listener for HTTPS: the one there is on a port that is the panel's alone. Put plain HTTP on port 80, then import again, and one is added beside it";
+
 /// What [`plan`] built.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -794,7 +892,16 @@ pub fn plan(doc: &Value, r: &Request) -> Result<Plan, String> {
     if imp.exhausted() {
         return Err(too_much_work());
     }
-    build(doc, imp, r.tenant.as_deref())
+    if !doc.is_object() {
+        return Err("no configuration yet; apply one first".into());
+    }
+    let mut doc = doc.clone();
+    let brought = crate::domains::Brought::add(&mut doc, r.acme.as_ref())?;
+    let mut plan = build(&doc, imp, r.tenant.as_deref())?;
+    let orders = |doc: &Value| doc["acme"]["certificates"].as_array().map_or(0, Vec::len);
+    let ordered = orders(&plan.document) > orders(&doc);
+    brought.keep(&mut plan.document, ordered, &mut plan.notes);
+    Ok(plan)
 }
 
 /// Lowercase names; `*.example.com` allowed (one label), nothing else
@@ -886,25 +993,32 @@ fn listeners(doc: &Value, proto: &str) -> Vec<String> {
 struct Owner {
     route: String,
     methods: Vec<String>,
+    /// Where it asks for headers or parameters: how many headers, and how
+    /// many of them by their value.
+    asks: Option<(usize, usize)>,
 }
 
 impl Owner {
     /// Whether it answers every request with one of `methods` (empty: any).
     fn serves(&self, methods: &[String]) -> bool {
-        self.methods.is_empty()
-            || (!methods.is_empty() && methods.iter().all(|m| self.methods.contains(m)))
+        self.asks.is_none()
+            && (self.methods.is_empty()
+                || (!methods.is_empty() && methods.iter().all(|m| self.methods.contains(m))))
+    }
+
+    /// Whether one for the same path that asks for so many headers may take
+    /// its requests.
+    fn is_behind(&self, asks: (usize, usize)) -> bool {
+        self.methods.is_empty() && self.asks.is_some_and(|own| own <= asks)
     }
 }
 
-fn put(doc: &mut Value, key: &str, obj: Value) {
+fn add(doc: &mut Value, key: &str, obj: Value) {
     if !doc[key].is_array() {
         doc[key] = json!([]);
     }
     if let Some(list) = doc[key].as_array_mut() {
-        match list.iter().position(|x| x["id"] == obj["id"]) {
-            Some(i) => list[i] = obj,
-            None => list.push(obj),
-        }
+        list.push(obj);
     }
 }
 
@@ -959,18 +1073,6 @@ fn means_the_same(pattern: &str) -> Result<(), String> {
         return Err("it matches control characters".into());
     }
     Ok(())
-}
-
-/// `text` as an expression that matches it.
-fn quoted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Answers no document may hold (a redirect that names no target, or with a
@@ -1055,7 +1157,7 @@ fn as_expressions(imp: &mut Import) {
                 lost = true;
                 return false;
             };
-            if matches!(l.action, Action::Proxy { rewrite: Some(_), .. }) {
+            if of_the_prefix(&l.action) {
                 imp.skip(
                     l.at.clone(),
                     l.prefix.clone(),
@@ -1073,6 +1175,18 @@ fn as_expressions(imp: &mut Import) {
         }
     }
     imp.sites = sites;
+}
+
+/// Whether the action rewrites the path the location is for: it has no
+/// meaning at another one.
+fn of_the_prefix(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Proxy {
+            rewrite: Some(Rewrite::Matched(_)),
+            ..
+        }
+    )
 }
 
 /// A source that refuses `/admin` may refuse `/ADMIN` or `/administrator`
@@ -1095,15 +1209,7 @@ fn widen(imp: &mut Import, own: impl Fn(&str, bool) -> bool) {
                 _ => false,
             }
     };
-    let rewrites = |l: &Location| {
-        matches!(
-            l.action,
-            Action::Proxy {
-                rewrite: Some(_),
-                ..
-            }
-        )
-    };
+    let rewrites = |l: &Location| of_the_prefix(&l.action);
     // Whom each lets in, as a number; `None` when nobody gets anything.
     let mut numbers: HashMap<Guards<'_>, usize> = HashMap::new();
     let mut guards = Vec::with_capacity(imp.sites.len());
@@ -1315,10 +1421,238 @@ fn in_source_order(imp: &mut Import, own: impl Fn(&str, bool) -> bool) {
     }
 }
 
+/// Routes that need a header come before all others of their host, those
+/// that say more about it before those that say less. Beside the
+/// operator's own (`own`) they would come before those too: there each kind
+/// of request has a route at every path that one of them has, and the
+/// gateway looks at the routes of a path with headers first.
+fn headers_first(imp: &mut Import, own: impl Fn(&str, bool) -> bool) {
+    if imp.sites.iter().all(|s| s.forwarded.is_none()) {
+        return;
+    }
+    let mut sites = std::mem::take(&mut imp.sites);
+    // The kinds of requests to each host, as places in `sites`.
+    let mut kinds: BTreeMap<(&str, bool, &str), Vec<usize>> = BTreeMap::new();
+    for (i, s) in sites.iter().enumerate() {
+        for h in s.hosts.iter().filter(|h| own(&plain_host(h), s.tls)) {
+            kinds.entry((&s.at, s.tls, h)).or_default().push(i);
+        }
+    }
+    let mut alike: BTreeMap<Vec<usize>, Vec<String>> = BTreeMap::new();
+    for ((.., host), kinds) in kinds {
+        alike.entry(kinds).or_default().push(host.to_owned());
+    }
+    let mut beside = Vec::new();
+    for (kinds, hosts) in alike {
+        let kinds = || kinds.iter().map(|i| &sites[*i]);
+        let paths: BTreeSet<_> = kinds()
+            .flat_map(|s| &s.locations)
+            .map(|l| (l.prefix.as_str(), l.exact))
+            .collect();
+        // Those that say more come first, and get the lower ids: the
+        // gateway goes by these where nothing else tells two apart.
+        for s in kinds().filter(|s| s.forwarded.is_some()) {
+            if !imp.charge(1 + hosts.len() * paths.len() / 2) {
+                break;
+            }
+            let mut there: HashMap<_, Vec<_>> = HashMap::new();
+            for l in &s.locations {
+                let path = (l.prefix.as_str(), l.exact);
+                there.entry(path).or_default().push(l);
+            }
+            let locations: Vec<_> = (paths.iter())
+                .flat_map(|path| at_path(&there, *path))
+                .take_while(|l| imp.charge_route(&l.mw, &l.action))
+                .collect();
+            beside.push(Site {
+                at: s.at.clone(),
+                hosts: hosts.clone(),
+                tls: s.tls,
+                forwarded: s.forwarded.clone(),
+                locations,
+            });
+        }
+    }
+    let all = sites.iter().flat_map(|s| &s.locations);
+    let top = all.map(|l| l.priority).max();
+    let above = top.unwrap_or(0).saturating_add(1);
+    for s in &mut sites {
+        let Some(said) = &s.forwarded else { continue };
+        let above = above.saturating_mul(said.rank);
+        s.hosts.retain(|h| !own(&plain_host(h), s.tls));
+        for l in &mut s.locations {
+            l.priority = l.priority.saturating_add(above);
+        }
+    }
+    sites.retain(|s| !s.hosts.is_empty());
+    sites.append(&mut beside);
+    imp.sites = sites;
+}
+
+/// What the locations in `all` do at a path: those for it, or the nearest
+/// above as if they were made for it.
+fn at_path(
+    all: &HashMap<(&str, bool), Vec<&Location>>,
+    (path, exact): (&str, bool),
+) -> Vec<Location> {
+    let mut above = path;
+    let mut found = all.get(&(path, exact));
+    while found.is_none() {
+        found = all.get(&(above, false));
+        above = match above.rsplit_once('/') {
+            Some(("", "")) | None => break,
+            Some(("", _)) => "/",
+            Some((above, _)) => above,
+        };
+    }
+    let here = |l: &&Location| {
+        let mut l = (*l).clone();
+        if let Action::Proxy {
+            rewrite: Some(Rewrite::Matched(with)),
+            ..
+        } = &mut l.action
+            && path != l.prefix
+            && let Some(rest) = path.strip_prefix(l.prefix.trim_end_matches('/'))
+        {
+            *with = format!("{}{rest}", with.trim_end_matches('/'));
+        }
+        (l.prefix, l.exact) = (path.to_owned(), exact);
+        l
+    };
+    found.into_iter().flatten().map(here).collect()
+}
+
+/// A route of the source, before it is known which of its hosts get it.
+struct Made {
+    /// The id it has if that is free.
+    wish: String,
+    tls: bool,
+    /// Which site of the source it is of.
+    site: usize,
+    /// All of it but id, hosts and listeners.
+    route: Value,
+    /// The same as [`again::route`] has it.
+    does: Rc<str>,
+    /// Its hosts, each with the listeners it is free on.
+    on: Vec<(String, Vec<String>)>,
+    /// What it answers, and with what.
+    said: (String, String),
+    /// The rate limit it has in the source, and where.
+    bucket: Option<(String, String)>,
+    /// The upstreams it leads to.
+    used: Vec<String>,
+}
+
+impl Made {
+    /// The route in words, after how it keeps visitors out: those that do
+    /// first.
+    fn told(&self) -> (u8, String) {
+        const GUARDS: &[&str] = &[
+            "basic_auth",
+            "client_certificate",
+            "forward_auth",
+            "ip_allowlist",
+            "ip_denylist",
+        ];
+        let by = if self.tls { "HTTPS" } else { "plain HTTP" };
+        let (answers, with) = &self.said;
+        let has = |g: &str| !self.route["middlewares"][g].is_null();
+        let guards: Vec<&str> = GUARDS.iter().filter(|g| has(g)).copied().collect();
+        let (rank, guards) = match self.route["action"]["status"].as_u64() {
+            // (A redirect to an address has this for what it does not take.)
+            Some(400..) if !has("redirect") => (0, String::new()),
+            _ if !guards.is_empty() => (1, format!(" ({})", guards.join(", "))),
+            Some(300..) => (2, String::new()),
+            _ => (3, String::new()),
+        };
+        (rank, format!("{answers} by {by} -> {with}{guards}"))
+    }
+}
+
+/// The first of `names`, and how many of `all` they leave out.
+fn a_few(names: &[&str], all: usize) -> String {
+    const SHOWN: usize = 5;
+    let shown = names.len().min(SHOWN);
+    let more = match all - shown {
+        0 => String::new(),
+        n if shown == 0 => n.to_string(),
+        n => format!(" and {n} more"),
+    };
+    format!("{}{more}", names[..shown].join(", "))
+}
+
+/// Most names one certificate is asked for.
+const MOST_NAMES: usize = 100;
+
+fn order_one(
+    doc: &mut Value,
+    certified: &mut Certified,
+    hosts: &[String],
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let name = format!("{}{}", again::OURS, slug(&hosts[0]));
+    let name = certified.order(doc, &name, hosts, None)?;
+    notes.push(format!(
+        "certificate {name} (ACME) for {}",
+        hosts.join(", ")
+    ));
+    Ok(())
+}
+
+/// Has the gateway get certificates for the names of `sites` that have
+/// none.
+fn certify(
+    doc: &mut Value,
+    certified: &mut Certified,
+    mut sites: Vec<Vec<String>>,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    /// One for each name while there are no more than this, so that a name
+    /// that does not lead here yet holds up no other. Of more, or of more
+    /// under one domain than an authority gives in a week, each site has
+    /// one, as in the source.
+    const EACH: usize = 100;
+    const EACH_OF_DOMAIN: usize = 20;
+    // A wildcard's is one for the names below it too.
+    let wild: Vec<String> = (sites.iter().flatten())
+        .filter(|h| h.starts_with("*."))
+        .cloned()
+        .collect();
+    for h in wild {
+        if certified.covering(&h).is_none() {
+            order_one(doc, certified, &[h], notes)?;
+        }
+    }
+    let mut seen = HashSet::new();
+    for names in &mut sites {
+        names.retain(|h| certified.covering(h).is_none() && seen.insert(h.clone()));
+    }
+    let mut of_domain: HashMap<&str, usize> = HashMap::new();
+    for h in &seen {
+        let at = h.rmatch_indices('.').nth(1).map_or(0, |(at, _)| at + 1);
+        *of_domain.entry(&h[at..]).or_default() += 1;
+    }
+    if seen.len() <= EACH && of_domain.values().all(|n| *n <= EACH_OF_DOMAIN) {
+        // Those that sites are known by come first, their aliases last.
+        let most = sites.iter().map(Vec::len).max().unwrap_or(0);
+        for i in 0..most {
+            for name in sites.iter().filter_map(|names| names.get(i)) {
+                order_one(doc, certified, std::slice::from_ref(name), notes)?;
+            }
+        }
+    } else {
+        for names in sites.iter().flat_map(|names| names.chunks(MOST_NAMES)) {
+            order_one(doc, certified, names, notes)?;
+        }
+    }
+    Ok(())
+}
+
 /// Turns an import into gateway objects on top of `doc`. Ids start with
-/// `import-` and are derived from names, so importing the same source
-/// again replaces its own objects. Routes the operator made are never
-/// changed: a host and path they already serve is reported, not taken.
+/// `import-` and are derived from names. Nothing that is there is changed:
+/// a host and path that the operator's own routes serve is reported, not
+/// taken, and so is a host whose routes an earlier import made and that are
+/// not what the source says now (see [`again`]).
 pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan, String> {
     if !doc.is_object() {
         return Err("no configuration yet; apply one first".into());
@@ -1337,10 +1671,11 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             .chain(doc["routes"].as_array().into_iter().flatten())
             .filter_map(|x| x["tenant"].as_str())
             .find(|t| *t != "system")
-            .ok_or("no tenant: give one")?
+            .unwrap_or("default")
             .to_owned(),
     };
-    let acme = doc["acme"].is_object();
+    let mut certified = Certified::read(doc);
+    let of_the_panel = crate::domains::only_the_panels(doc).is_some();
     let mut out = doc.clone();
     let mut notes = Vec::new();
     let pairs = (imp.sites.iter())
@@ -1354,7 +1689,12 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
     // with the routes that use them.
     // Only upstreams a converted route uses are added (after the routes).
     let mut upstream_of = BTreeMap::new();
-    let mut pending: BTreeMap<String, (Value, String)> = BTreeMap::new();
+    let mut pending: BTreeMap<String, (Value, Option<String>)> = BTreeMap::new();
+    // Those that are there, as they are compared.
+    let there: HashMap<&str, Option<String>> = (doc["upstreams"].as_array().into_iter().flatten())
+        .filter_map(|u| u["id"].as_str().map(|id| (id, u)))
+        .map(|(id, u)| (id, id.starts_with(again::OURS).then(|| again::upstream(u))))
+        .collect();
     for g in std::mem::take(&mut imp.groups) {
         if g.targets.is_empty() {
             imp.skip(format!("backend {}", g.name), &g.name, "no usable servers");
@@ -1368,14 +1708,6 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             );
             continue;
         }
-        // Two names can give one slug; neither may take the other's place.
-        let base = format!("import-{}", slug(&g.name));
-        let mut id = base.clone();
-        let mut n = 2;
-        while pending.contains_key(&id) {
-            id = format!("{base}-{n}");
-            n += 1;
-        }
         let targets: Vec<Value> = g
             .targets
             .iter()
@@ -1387,7 +1719,7 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                 }
             })
             .collect();
-        let mut up = json!({"id": id, "tenant": tenant, "targets": targets});
+        let mut up = json!({"tenant": tenant, "targets": targets});
         if let Some(b) = g.balancing {
             up["balancing"] = json!(b);
         }
@@ -1403,14 +1735,19 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
         if let Some(t) = &g.tls {
             up["tls"] = json!(t);
         }
-        let note = format!(
-            "upstream {id}: {}",
-            g.targets
-                .iter()
-                .map(|t| t.0.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        // Two names can give one slug, and neither may take the other's
+        // place, nor that of one that is there. One that is there and the
+        // same is used.
+        let as_there = Some(again::upstream(&up));
+        let id = numbered(&format!("{}{}", again::OURS, slug(&g.name)))
+            .filter(|id| !pending.contains_key(id))
+            .find(|id| there.get(id.as_str()).is_none_or(|have| *have == as_there))
+            .unwrap_or_default();
+        up["id"] = json!(id);
+        let note = (!there.contains_key(id.as_str())).then(|| {
+            let targets: Vec<&str> = g.targets.iter().map(|t| t.0.as_str()).collect();
+            format!("upstream {id}: {}", targets.join(", "))
+        });
         pending.insert(id.clone(), (up, note));
         upstream_of.insert(g.name, id);
     }
@@ -1423,7 +1760,7 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
     let mut own: BTreeSet<(String, String)> = BTreeSet::new();
     for r in doc["routes"].as_array().into_iter().flatten() {
         let id = r["id"].as_str().unwrap_or_default();
-        if id.starts_with("import-") {
+        if id.starts_with(again::OURS) {
             continue;
         }
         let prefix = r["path_prefix"].as_str().unwrap_or("/").to_owned();
@@ -1440,12 +1777,14 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             on.iter()
                 .flat_map(|l| hosts.iter().map(|h| (l.clone(), h.clone()))),
         );
-        if ["headers", "query"]
-            .iter()
-            .any(|k| r[*k].as_array().is_some_and(|h| !h.is_empty()))
-            || r["path_regex"].is_string()
-            || r["priority"].as_i64().is_some_and(|p| p < 0)
-        {
+        let headers = r["headers"].as_array().map_or(&[][..], Vec::as_slice);
+        let query = r["query"].as_array().is_some_and(|q| !q.is_empty());
+        let asks = (query || !headers.is_empty()).then(|| {
+            let exact = headers.iter().filter(|h| h["value"].is_string());
+            (headers.len(), exact.count())
+        });
+        let priority = r["priority"].as_i64().unwrap_or(0);
+        if r["path_regex"].is_string() || priority < 0 || asks.is_some() && priority > 0 {
             continue;
         }
         for l in &on {
@@ -1456,6 +1795,7 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                     .push(Owner {
                         route: id.to_owned(),
                         methods: methods.clone(),
+                        asks,
                     });
             }
         }
@@ -1469,21 +1809,25 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
     as_expressions(&mut imp);
     widen(&mut imp, own);
     in_source_order(&mut imp, own);
+    headers_first(&mut imp, own);
+    if imp.exhausted() {
+        return Err(too_much_work());
+    }
 
-    let mut ids = BTreeSet::new();
-    let mut used = BTreeSet::new();
+    let mut made: Vec<Made> = Vec::new();
     // Hosts each (scheme, path, methods) already has from this import: the
     // gateway refuses two routes for the same request, and in the sources
     // the first match answers (Caddy's routes in order, NGINX's first
     // server of a name).
-    type Asked = (bool, String, bool, Option<String>, Vec<String>);
+    type Asked = (
+        (bool, Option<conditions::Said>),
+        String,
+        bool,
+        Option<String>,
+        Vec<String>,
+    );
     let mut claimed: BTreeMap<Asked, BTreeSet<String>> = BTreeMap::new();
-    // Routes per source rate-limit bucket.
-    let mut buckets: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    let mut certs: BTreeMap<String, (usize, Vec<String>, HashSet<String>)> = BTreeMap::new();
-    let mut numbers: HashMap<String, usize> = HashMap::new();
-    let mut routes = 0usize;
-    for site in std::mem::take(&mut imp.sites) {
+    for (number, site) in std::mem::take(&mut imp.sites).into_iter().enumerate() {
         let (mut hosts, mut seen) = (Vec::new(), HashSet::new());
         for h in &site.hosts {
             let h = plain_host(h);
@@ -1499,22 +1843,42 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                 );
             }
         }
+        if site.tls {
+            let missing = |h: &String| {
+                if https.is_empty() {
+                    Some("needs a listener for HTTPS: add one, then import again")
+                } else if of_the_panel {
+                    Some(NEEDS_PORT_80)
+                } else if certified.covering(h).is_some() || Certified::can_be_had(doc, h) {
+                    None
+                } else if doc["acme"].is_object() {
+                    Some(
+                        "a certificate for all names of a domain needs DNS validation: set up acme.dns_provider (or dns_hook) or add your own, then import again",
+                    )
+                } else {
+                    Some(NEEDS_A_CERTIFICATE)
+                }
+            };
+            let mut without: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            hosts.retain(|h| match missing(h) {
+                Some(why) => {
+                    without.entry(why).or_default().push(h.clone());
+                    false
+                }
+                None => true,
+            });
+            for (why, names) in without {
+                let what = format!("HTTPS for {}", names.join(", "));
+                imp.skip(site.at.clone(), what, why);
+            }
+        }
         if hosts.is_empty() {
             continue;
         }
-        let on = if site.tls {
-            if https.is_empty() || !acme {
-                imp.skip(
-                    site.at.clone(),
-                    format!("HTTPS for {}", hosts.join(", ")),
-                    "needs an HTTPS listener and certificates (ACME) set up first; then import again",
-                );
-                continue;
-            }
-            &https
-        } else {
-            &http
-        };
+        let on = if site.tls { &https } else { &http };
+        let with = (site.forwarded.as_ref()).map(|said| format!(" (with {said})"));
+        let with = with.unwrap_or_default();
+        let asks = site.forwarded.as_ref().map(conditions::Said::asks);
         for loc in &site.locations {
             let guard = loc
                 .mw
@@ -1546,11 +1910,18 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                         a = json!({"type": "respond", "status": 503});
                     }
                     match rewrite.as_ref().filter(|_| up.is_some()) {
-                        Some(w) if loc.exact => {
+                        Some(Rewrite::Matched(w)) if loc.exact => {
                             a["rewrite"] = json!({"type": "replace", "path": w})
                         }
-                        Some(w) if *w != loc.prefix => {
+                        Some(Rewrite::Matched(w)) if *w != loc.prefix => {
                             a["rewrite"] = json!({"type": "replace_prefix", "with": w});
+                        }
+                        Some(Rewrite::Whole(w)) => {
+                            a["rewrite"] = json!({"type": "replace", "path": w})
+                        }
+                        Some(Rewrite::Found { regex, with }) => {
+                            a["rewrite"] =
+                                json!({"type": "replace_regex", "regex": regex, "with": with});
                         }
                         _ => {}
                     }
@@ -1589,14 +1960,24 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                     taken
                         .get(&(l.clone(), h.clone(), loc.prefix.clone(), loc.exact))?
                         .iter()
-                        .find(|o| o.serves(&loc.methods))
+                        .find(|o| {
+                            let behind = asks.is_some_and(|asks| o.is_behind(asks));
+                            o.serves(&loc.methods) || behind && loc.lets_in()
+                        })
                 };
                 if let Some((l, o)) = on.iter().find_map(|l| Some((l, owner(l)?))) {
-                    let reason = format!(
-                        "already served by route {} (listener {l}); change that route by hand",
-                        o.route
-                    );
-                    imp.skip(loc.at.clone(), format!("{h} {}", loc.prefix), &reason);
+                    let reason = match o.asks {
+                        None => format!(
+                            "already served by route {} (listener {l}); change that route by hand",
+                            o.route
+                        ),
+                        Some(_) => format!(
+                            "it would take requests from route {} of your own, which asks for something else at this path: add it by hand, with a priority that fits them",
+                            o.route
+                        ),
+                    };
+                    let what = format!("{h} {}{with}", loc.prefix);
+                    imp.skip(loc.at.clone(), what, &reason);
                 }
                 let left: Vec<String> = on.iter().filter(|l| owner(l).is_none()).cloned().collect();
                 if !left.is_empty() {
@@ -1615,7 +1996,7 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             methods.sort();
             let seen = claimed
                 .entry((
-                    site.tls,
+                    (site.tls, site.forwarded.clone()),
                     loc.prefix.clone(),
                     loc.exact,
                     loc.regex.clone(),
@@ -1646,28 +2027,14 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                     format!("-{}", slug(&loc.prefix))
                 }
             );
-            let base = if site.tls {
-                base
-            } else {
-                format!("{base}-http")
+            let base = match (&site.forwarded, site.tls) {
+                (None, true) => base,
+                (None, false) => format!("{base}-http"),
+                (Some(_), true) => format!("{base}-forwarded"),
+                (Some(_), false) => format!("{base}-http-forwarded"),
             };
-            let mut fresh = || {
-                let n = numbers.entry(base.clone()).or_insert(1);
-                loop {
-                    let id = match *n {
-                        1 => base.clone(),
-                        n => format!("{base}-{n}"),
-                    };
-                    *n += 1;
-                    if ids.insert(id.clone()) {
-                        return id;
-                    }
-                }
-            };
-            let mut route = json!({
-                "id": fresh(), "tenant": tenant, "listeners": on, "hosts": loc_hosts,
-                "action": action,
-            });
+            let mut used = Vec::new();
+            let mut route = json!({"tenant": tenant, "action": action});
             if loc.prefix != "/" || loc.exact {
                 route["path_prefix"] = json!(loc.prefix);
             }
@@ -1682,6 +2049,18 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             }
             if !loc.methods.is_empty() {
                 route["methods"] = json!(loc.methods);
+            }
+            if let Some(said) = &site.forwarded {
+                let one = |h: &conditions::Header| {
+                    let (kind, asked) = match &h.has {
+                        conditions::Has::Text(text) if text.is_empty() => ("regex", "^$"),
+                        conditions::Has::Text(text) => ("value", text.as_str()),
+                        conditions::Has::Like(x) => ("regex", x.as_str()),
+                        conditions::Has::Other => ("regex", conditions::ANY),
+                    };
+                    json!({"name": h.name, kind: asked, "joined": true})
+                };
+                route["headers"] = said.headers.iter().map(one).collect();
             }
             let mut mw = serde_json::Map::new();
             if let Some(r) = mw_redirect {
@@ -1743,67 +2122,193 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
                 }
                 mw.insert("forward_auth".into(), fa);
                 if !matches!(loc.action, Action::RedirectHttps(_)) {
-                    used.insert(up.clone());
+                    used.push(up.clone());
                 }
             }
+            let mut bucket = None;
             if !mw.is_empty() && !matches!(loc.action, Action::RedirectHttps(_)) {
                 route["middlewares"] = Value::Object(mw);
-                if let Some(rl) = &loc.mw.rate_limit {
-                    buckets
-                        .entry(rl.bucket.clone())
-                        .or_insert_with(|| (loc.at.clone(), 0))
-                        .1 += 1;
-                }
+                bucket = (loc.mw.rate_limit.as_ref()).map(|rl| (rl.bucket.clone(), loc.at.clone()));
             }
-            let scheme = if site.tls { "https" } else { "http" };
-            notes.push(format!(
-                "{scheme}://{}{}{} → {}",
-                loc_hosts.join(" | "),
-                if loc.prefix == "/" { "/" } else { &loc.prefix },
-                if loc.exact { " (exact)" } else { "" },
-                describe(&loc.action, &upstream_of)
-            ));
-            if let Some(up) = route["action"]["upstream"].as_str() {
-                used.insert(up.to_owned());
+            if let Some(most) = loc.mw.max_body
+                && !matches!(loc.action, Action::RedirectHttps(_))
+            {
+                route["limits"] = json!({ "max_request_body_bytes": most });
             }
-            // One route per set of listeners; nearly always one.
-            let mut parts: BTreeMap<&[String], Vec<&String>> = BTreeMap::new();
-            for h in &loc_hosts {
-                parts
-                    .entry(free.get(h).map_or(&[], Vec::as_slice))
-                    .or_default()
-                    .push(h);
-            }
-            for (i, (on, hosts)) in parts.into_iter().enumerate() {
-                let mut part = route.clone();
-                part["listeners"] = json!(on);
-                part["hosts"] = json!(hosts);
-                if i > 0 {
-                    part["id"] = json!(fresh());
-                }
-                put(&mut out, "routes", part);
-                routes += 1;
+            let exact = if loc.exact { " (exact)" } else { "" };
+            let answers = format!("{}{exact}{with}", loc.prefix);
+            used.extend(route["action"]["upstream"].as_str().map(str::to_owned));
+            let on = (loc_hosts.into_iter())
+                .map(|h| {
+                    let on = free.remove(&h).unwrap_or_default();
+                    (h, on)
+                })
+                .collect();
+            made.push(Made {
+                wish: base,
+                tls: site.tls,
+                site: number,
+                does: again::route(&route),
+                route,
+                on,
+                said: (answers, describe(&loc.action, &upstream_of)),
+                bucket,
+                used,
+            });
+        }
+    }
+
+    // Who types a name comes by plain HTTP. One that is served by HTTPS
+    // alone leads there: in the source that is often done for all names at
+    // once, by a default server or a setting of the entry point.
+    let plain: HashSet<&str> = (made.iter().filter(|m| !m.tls))
+        .flat_map(|m| m.on.iter().map(|(h, _)| h.as_str()))
+        .collect();
+    let answers = |h: &str| {
+        let all = h.split_once('.').map(|(_, parent)| format!("*.{parent}"));
+        let mut names = [Some(h), all.as_deref(), Some("*")].into_iter().flatten();
+        names.any(|n| own(n, false) || plain.contains(n))
+    };
+    let mut led: HashSet<&str> = HashSet::new();
+    let mut to_https = Vec::new();
+    for m in made.iter().filter(|m| m.tls) {
+        let hosts: Vec<&str> = (m.on.iter().map(|(h, _)| h.as_str()))
+            .filter(|h| !imp.https_alone.contains(*h) && !answers(h) && led.insert(h))
+            .collect();
+        let Some(first) = hosts.first() else { continue };
+        let action = Action::RedirectHttps(308);
+        let route = json!({"tenant": tenant, "action": {"type": "redirect_https", "status": 308}});
+        to_https.push(Made {
+            wish: format!("{}{}-http", again::OURS, slug(first)),
+            tls: false,
+            site: m.site,
+            does: again::route(&route),
+            route,
+            on: (hosts.iter().map(|h| ((*h).to_owned(), http.clone()))).collect(),
+            said: ("/".into(), describe(&action, &upstream_of)),
+            bucket: None,
+            used: Vec::new(),
+        });
+    }
+    made.append(&mut to_https);
+
+    // What an earlier import left of a host stays as it is.
+    let mut does: BTreeMap<&str, again::Does<'_>> = BTreeMap::new();
+    for m in &made {
+        for (h, _) in &m.on {
+            does.entry(h).or_default()[usize::from(m.tls)].insert(&m.does);
+        }
+    }
+    let earlier = again::Earlier::read(doc, &https);
+    let fates: BTreeMap<String, again::Fate> = (does.into_iter())
+        .map(|(h, does)| (h.to_owned(), earlier.fate(h, &does)))
+        .collect();
+    // What the source has for the hosts that keep what they have, and they
+    // have not.
+    let mut lacking: HashMap<&str, BTreeSet<(u8, String)>> = HashMap::new();
+    for m in &made {
+        for (h, _) in &m.on {
+            if matches!(fates.get(h), Some(again::Fate::Keeps(_)))
+                && !earlier.has(h, m.tls, &m.does)
+            {
+                lacking.entry(h).or_default().insert(m.told());
             }
         }
-        if site.tls {
-            let number = certs.len();
-            let (_, all, has) = certs
-                .entry(format!("import-{}", slug(&hosts[0])))
-                .or_insert_with(|| (number, Vec::new(), HashSet::new()));
-            // The certificate of a wildcard holds the names under it.
-            let wild: HashSet<&str> = hosts.iter().filter_map(|h| h.strip_prefix("*.")).collect();
-            let needed = |h: &&String| {
-                h.split_once('.')
-                    .is_none_or(|(label, parent)| label == "*" || !wild.contains(parent))
+    }
+    let mut kept: BTreeMap<(String, Cow<'_, str>), Vec<&str>> = BTreeMap::new();
+    let mut unchanged: Vec<&str> = Vec::new();
+    for (h, fate) in &fates {
+        let (ids, why) = match fate {
+            again::Fate::Keeps(ids) => {
+                const TOLD: usize = 3;
+                let mut why = "an earlier import made these routes, and they or where they lead are not as the source has them now: they stay, and no others are added beside them. To take the source's, delete them and import again".to_owned();
+                if let Some(all) = lacking.get(h.as_str()) {
+                    let first: Vec<&str> = all.iter().take(TOLD).map(|(_, s)| &**s).collect();
+                    let more = match all.len().saturating_sub(TOLD) {
+                        0 => String::new(),
+                        n => format!("; and {n} more"),
+                    };
+                    why += &format!(". The source has: {}{more}", first.join("; "));
+                }
+                (ids, why.into())
+            }
+            again::Fate::Lacks(ids) => (
+                ids,
+                "an earlier import made these routes, and the host has none for plain HTTP. You may have deleted it, so it is not added. To have it, delete these routes and import again".into(),
+            ),
+            again::Fate::Adds([true, true]) => continue,
+            again::Fate::Adds(_) => {
+                unchanged.push(h);
+                continue;
+            }
+        };
+        kept.entry((ids.join(", "), why)).or_default().push(h);
+    }
+    for ((ids, why), hosts) in &kept {
+        imp.skip(format!("route(s) {ids}"), hosts.join(", "), why);
+    }
+
+    let mut ids: HashSet<String> = (doc["routes"].as_array().into_iter().flatten())
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut numbers: HashMap<String, u32> = HashMap::new();
+    // Routes per source rate-limit bucket.
+    let mut buckets: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    let mut certs: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut fresh: BTreeSet<String> = BTreeSet::new();
+    let mut routes = 0usize;
+    for m in made {
+        // One route per set of listeners; nearly always one.
+        let mut parts: BTreeMap<&[String], Vec<&String>> = BTreeMap::new();
+        let mut hosts = Vec::new();
+        for (h, on) in &m.on {
+            if let Some(again::Fate::Adds(added)) = fates.get(h)
+                && added[usize::from(m.tls)]
+            {
+                parts.entry(on).or_default().push(h);
+                hosts.push(h.as_str());
+            }
+        }
+        if hosts.is_empty() {
+            continue;
+        }
+        fresh.extend(hosts.iter().map(|h| (*h).to_owned()));
+        let scheme = if m.tls { "https" } else { "http" };
+        let (answers, with) = &m.said;
+        notes.push(format!(
+            "{scheme}://{}{answers} → {with}",
+            hosts.join(" | ")
+        ));
+        for (on, hosts) in parts {
+            let n = numbers.entry(m.wish.clone()).or_insert(1);
+            let id = loop {
+                let id = match *n {
+                    1 => m.wish.clone(),
+                    // Their order counts, and ids are compared as text.
+                    n if m.route["headers"].is_array() => format!("{}-{n:03}", m.wish),
+                    n => format!("{}-{n}", m.wish),
+                };
+                *n += 1;
+                if ids.insert(id.clone()) {
+                    break id;
+                }
             };
-            all.extend(
-                hosts
-                    .iter()
-                    .filter(needed)
-                    .filter(|h| has.insert((*h).clone()))
-                    .cloned(),
-            );
+            let mut part = m.route.clone();
+            part["id"] = json!(id);
+            part["listeners"] = json!(on);
+            part["hosts"] = json!(hosts);
+            add(&mut out, "routes", part);
+            routes += 1;
         }
+        if m.tls {
+            let site = certs.entry(m.site).or_default();
+            site.extend(hosts.into_iter().map(str::to_owned));
+        }
+        if let Some((bucket, at)) = m.bucket {
+            buckets.entry(bucket).or_insert((at, 0)).1 += 1;
+        }
+        used.extend(m.used);
     }
     for (bucket, (at, n)) in buckets {
         if n > 1 {
@@ -1814,32 +2319,45 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             );
         }
     }
-    let mut up_notes = Vec::new();
+    let by_group = upstream_of.iter().filter_map(|(group, id)| {
+        let (item, _) = pending.get(id)?;
+        Some((group.as_str(), (id.as_str(), item)))
+    });
+    let added = streams::add(&mut out, &mut imp, &tenant, &by_group.collect(), &certified);
+    routes += added.routes;
+    used.extend(added.used);
+    notes.extend(added.notes);
+    let mut new = Vec::new();
     for id in &used {
-        if let Some((up, note)) = pending.remove(id) {
-            put(&mut out, "upstreams", up);
-            up_notes.push(note);
+        if let Some((up, Some(note))) = pending.remove(id) {
+            add(&mut out, "upstreams", up);
+            new.push(note);
         }
     }
-    up_notes.append(&mut notes);
-    let mut notes = up_notes;
-    let mut certs: Vec<_> = certs.into_iter().collect();
-    certs.sort_by_key(|(_, (number, ..))| *number);
-    if !certs.is_empty() {
-        let list = out["acme"]
-            .as_object_mut()
-            .ok_or("the acme section is not an object")?
-            .entry("certificates")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .ok_or("acme.certificates is not a list")?;
-        for (name, (_, hosts, _)) in certs {
-            list.retain(|c| c["name"] != name.as_str());
+    let upstreams = new.len();
+    new.append(&mut notes);
+    let mut notes = new;
+    let certs = certs.into_values().chain(added.certificates).collect();
+    certify(&mut out, &mut certified, certs, &mut notes)?;
+    let there = unchanged.len() + added.there;
+    if there > 0 {
+        let names = a_few(&unchanged, there);
+        notes.push(format!("already there from an earlier import: {names}"));
+    }
+    // A host with routes of its own leaves the one for all of a domain.
+    let everywhere: Vec<String> = http.iter().chain(&https).cloned().collect();
+    for wide in Wide::all(doc, &everywhere) {
+        let left: Vec<&str> = (fresh.iter())
+            .filter(|h| wide.over(h).is_some())
+            .map(String::as_str)
+            .collect();
+        if !left.is_empty() {
             notes.push(format!(
-                "certificate {name} (ACME) for {}",
-                hosts.join(", ")
+                "not under the rules of route {} any more ({}): {}. Set them on the new routes too if they need them",
+                wide.id,
+                wide.rules,
+                a_few(&left, left.len())
             ));
-            list.push(json!({"name": name, "hosts": hosts}));
         }
     }
     let skipped: Vec<Value> = imp
@@ -1847,7 +2365,7 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
         .iter()
         .map(|s| json!({"at": s.at, "what": s.what, "reason": s.reason, "harmless": s.harmless}))
         .collect();
-    if routes == 0 {
+    if routes == 0 && there == 0 && kept.is_empty() && added.kept == 0 {
         let first = imp
             .skipped
             .iter()
@@ -1856,10 +2374,13 @@ pub fn build(doc: &Value, mut imp: Import, tenant: Option<&str>) -> Result<Plan,
             .unwrap_or_default();
         return Err(format!("nothing in it could be converted{first}"));
     }
+    for n in &mut notes {
+        *n = ployrix_gateway_config::hide_passwords(n).into_owned();
+    }
     Ok(Plan {
         document: out,
         notes,
-        report: json!({"routes": routes, "upstreams": used.len(), "not_converted": skipped}),
+        report: json!({"routes": routes, "upstreams": upstreams, "not_converted": skipped}),
     })
 }
 
@@ -1880,17 +2401,46 @@ fn describe(a: &Action, ups: &BTreeMap<String, String>) -> String {
     }
 }
 
+/// How long this thread has worked. Unlike the clock it says nothing about
+/// what else the computer does, so a busy one fails no test.
+#[cfg(test)]
+fn worked() -> std::time::Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::from_secs(t.tv_sec.unsigned_abs())
+        + std::time::Duration::from_nanos(t.tv_nsec.unsigned_abs())
+}
+
 /// The routes of an import into an empty gateway.
 #[cfg(test)]
 fn planned(source: Source, text: &str) -> Vec<Value> {
     let doc = json!({"version": 1, "listeners": [
         {"name": "web", "address": "0.0.0.0:80", "protocol": "http"}]});
+    planned_on(&doc, source, text)
+}
+
+/// The same into one with HTTPS, for visitors who come by `scheme`.
+#[cfg(test)]
+fn planned_for(scheme: &str, source: Source, text: &str) -> Vec<Value> {
+    let doc = json!({"version": 1, "listeners": [
+        {"name": "http", "address": "0.0.0.0:80", "protocol": "http"},
+        {"name": "https", "address": "0.0.0.0:443", "protocol": "https"}],
+        "acme": {"directory_url": "https://ca.test/directory", "agree_to_terms": true,
+                 "storage_dir": "/var/lib/x",
+                 "certificates": [{"name": "own", "hosts": ["own.test"]}]}});
+    let mut routes = planned_on(&doc, source, text);
+    routes.retain(|r| r["listeners"] == json!([scheme]));
+    routes
+}
+
+#[cfg(test)]
+fn planned_on(doc: &Value, source: Source, text: &str) -> Vec<Value> {
     let request = Request {
+        acme: None,
         source,
         text: text.to_owned(),
         tenant: Some("t".into()),
     };
-    let plan = plan(&doc, &request).expect("plan");
+    let plan = plan(doc, &request).expect("plan");
     let config: ployrix_gateway_config::GatewayConfig =
         serde_json::from_value(plan.document.clone()).expect("document");
     let problems = config.validate();
@@ -1899,30 +2449,56 @@ fn planned(source: Source, text: &str) -> Vec<Value> {
     routes.unwrap_or_default()
 }
 
-/// What an import does with a request: `open`, `ask` or the status. Routes
-/// are looked at in the gateway's order (`Router::finish`).
+/// What an import does with a request: `open`, `ask` or the status.
 #[cfg(test)]
 fn answer(source: Source, text: &str, host: &str, path: &str) -> String {
+    answer_to(&planned(source, text), host, path, &[])
+}
+
+/// The same for one that comes with the header lines `sent`. Routes are
+/// looked at in the gateway's order (`Router::finish`).
+#[cfg(test)]
+fn answer_to(routes: &[Value], host: &str, path: &str, sent: &[(&str, &str)]) -> String {
     let expression = |r: &Value| {
         let x = r["path_regex"].as_str()?;
         Some(ployrix_gateway_config::path_regex::PathRegex::new(x).expect(x))
     };
-    let mut routes = planned(source, text);
+    let has = |h: &Value| {
+        let own = sent.iter().filter(|(n, _)| h["name"] == *n);
+        let mut lines: Vec<String> = own.map(|(_, v)| (*v).to_owned()).collect();
+        if h["joined"] == true && !lines.is_empty() {
+            lines = vec![lines.join(", ")];
+        }
+        let like = h["regex"]
+            .as_str()
+            .map(|x| ployrix_gateway_config::path_regex::PathRegex::for_value(x).expect(x));
+        lines.iter().any(|v| match &like {
+            Some(x) => x.is_value(v.as_bytes()),
+            None => h["value"] == **v,
+        })
+    };
+    let mut routes: Vec<_> = routes.iter().collect();
     routes.sort_by_key(|r| {
         let x = expression(r);
         let prefix = r["path_prefix"].as_str().unwrap_or("/").len();
-        std::cmp::Reverse((
+        let headers = r["headers"].as_array().map_or(&[][..], Vec::as_slice);
+        let first = std::cmp::Reverse((
             r["priority"].as_i64().unwrap_or(0),
             r["path_exact"] == true,
-            prefix.max(x.as_ref().map_or(0, |x| x.fixed().len())),
+            prefix.max(x.as_ref().map_or(0, |x| x.closeness())),
             x.map_or(0, |x| x.pattern().len()),
-        ))
+            r["methods"].is_array(),
+            headers.len(),
+            headers.iter().filter(|h| h["value"].is_string()).count(),
+        ));
+        (first, r["id"].as_str().unwrap_or_default())
     });
     let serves = |r: &Value, host: &str| {
         let prefix = r["path_prefix"].as_str().unwrap_or("/");
         r["hosts"]
             .as_array()
             .is_some_and(|h| h.contains(&json!(host)))
+            && (r["headers"].as_array().into_iter().flatten()).all(has)
             && within((prefix, r["path_exact"] == true), (path, true))
             && expression(r).is_none_or(|x| x.is_match(path))
     };
@@ -1969,6 +2545,7 @@ mod tests {
             at: "line 1".into(),
             hosts: vec![host.into()],
             tls,
+            forwarded: None,
             locations: vec![Location {
                 at: "line 2".into(),
                 prefix: "/".into(),
@@ -1982,6 +2559,62 @@ mod tests {
                 mw: Mw::default(),
             }],
         }
+    }
+
+    #[test]
+    fn body_limits_come_along() {
+        let limits = |source: Source, text: &str| -> Vec<(String, Option<u64>)> {
+            planned(source, text)
+                .iter()
+                .map(|r| {
+                    let path = r["path_prefix"].as_str().unwrap_or("/").to_owned();
+                    let most = r["limits"]["max_request_body_bytes"].as_u64();
+                    (path, most)
+                })
+                .collect()
+        };
+        let has = |got: &[(String, Option<u64>)], path: &str, most: Option<u64>| {
+            assert!(got.contains(&(path.to_owned(), most)), "{path}: {got:?}");
+        };
+        // A location has the server's unless it says its own; 0 is no limit.
+        let got = limits(
+            Source::Nginx,
+            "server { listen 80; server_name a.test; client_max_body_size 8M;
+                   location / { proxy_pass http://127.0.0.1:1; }
+                   location /up { client_max_body_size 2g; proxy_pass http://127.0.0.1:1; }
+                   location /any { client_max_body_size 0; proxy_pass http://127.0.0.1:1; } }",
+        );
+        has(&got, "/", Some(8 << 20));
+        has(&got, "/up", Some(2 << 30));
+        has(&got, "/any", Some(1 << 40));
+        let none = "server { listen 80; server_name a.test; client_max_body_size 8x;
+                   location / { proxy_pass http://127.0.0.1:1; } }";
+        has(&limits(Source::Nginx, none), "/", None);
+
+        // Of two on one router the smaller holds, as both are asked there.
+        let doc = json!({"http": {
+                "routers": {"r": {"rule": "Host(`a.test`)", "entryPoints": ["web"], "service": "s",
+                                  "middlewares": ["big", "small", "none", "web"]}},
+                "services": {"s": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:1"}]}}},
+                "middlewares": {
+                    "big": {"buffering": {"maxRequestBodyBytes": 5000}},
+                    "small": {"buffering": {"maxRequestBodyBytes": "700", "memRequestBodyBytes": 10}},
+                    "none": {"buffering": {"maxRequestBodyBytes": 0}},
+                    "web": {"grpcWeb": {"allowOrigins": ["*"]}}}}});
+        has(&limits(Source::Traefik, &doc.to_string()), "/", Some(700));
+
+        // One for some paths only, and one around them.
+        let doc = json!({"apps": {"http": {"servers": {"s": {"listen": [":80"], "routes": [
+        {"match": [{"host": ["a.test"]}], "handle": [{"handler": "subroute", "routes": [
+            {"handle": [{"handler": "request_body", "max_size": 9000}]},
+            {"match": [{"path": ["/up/*"]}], "handle": [
+                {"handler": "request_body", "max_size": 100},
+                {"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:1"}]}]},
+            {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:1"}]}]}
+        ]}]}]}}}}});
+        let got = limits(Source::Caddy, &doc.to_string());
+        has(&got, "/up", Some(100));
+        has(&got, "/", Some(9000));
     }
 
     #[test]
@@ -2061,10 +2694,7 @@ mod tests {
         assert_eq!(p.report["routes"], 1);
         let report = p.report["not_converted"].to_string();
         assert!(report.contains("already served by route mine"), "{report}");
-        assert!(
-            report.contains("needs an HTTPS listener and certificates"),
-            "{report}"
-        );
+        assert!(report.contains("needs a listener for HTTPS"), "{report}");
         assert!(report.contains("not a host name"), "{report}");
         let bytes = serde_json::to_vec(&p.document).expect("json");
         ployrix_gateway_config::GatewayConfig::from_json(&bytes).expect("valid");
@@ -2186,6 +2816,1239 @@ mod tests {
             let got = answer(Source::Caddy, &doc, "a.test", path);
             assert_eq!(got, wanted, "{path}");
         }
+    }
+
+    /// What a source has for HTTPS only is not there without it.
+    #[test]
+    fn what_nginx_serves_by_https_only_is_not_served_plainly() {
+        let app = "location / { proxy_pass http://10.0.0.1:80; }";
+        let away = "return 301 https://$host$request_uri;";
+        let of = |text: &str, sent: &[(&str, &str)]| {
+            ["http", "https"]
+                .map(|s| answer_to(&planned_for(s, Source::Nginx, text), "s.test", "/x", sent))
+        };
+        for (lines, http, https) in [
+            ("listen 80; listen 443 ssl;", "open", "open"),
+            ("listen 443 ssl;", "away", "open"),
+            ("listen 443 quic reuseport; listen 443 ssl;", "away", "open"),
+            ("listen 443; ssl on;", "away", "open"),
+            ("listen 443 ssl; ssl off;", "away", "open"),
+            ("ssl on;", "away", "open"),
+            ("", "open", "none"),
+            ("listen 80; listen 443; ssl off;", "open", "none"),
+            // Another server makes it speak TLS.
+            (
+                "listen 443; } server { listen *:443 ssl; server_name t.test;",
+                "away",
+                "open",
+            ),
+            (
+                "listen 0.0.0.0:443; } server { listen 443; ssl on; server_name t.test;",
+                "away",
+                "open",
+            ),
+            (
+                "listen 80; listen 443 ssl; if ($scheme = http) { AWAY }",
+                "away",
+                "open",
+            ),
+            (
+                "listen 80; listen 443 ssl; if ($https = \"\") { AWAY }",
+                "away",
+                "open",
+            ),
+            (
+                "listen 80; listen 443 ssl; if ($server_port != 443) { AWAY }",
+                "away",
+                "open",
+            ),
+            (
+                "listen 80; listen 443 ssl; if ($ssl_protocol = \"\") { AWAY }",
+                "away",
+                "open",
+            ),
+            (
+                "listen 80; listen 443 ssl; if ($scheme != https) { return 403; }",
+                "403",
+                "open",
+            ),
+            (
+                "listen 80; listen 443 ssl; if ($unknown) { AWAY }",
+                "away",
+                "open",
+            ),
+            (
+                "listen 80; listen 443 ssl; ssl_reject_handshake on;",
+                "open",
+                "403",
+            ),
+        ] {
+            let text =
+                format!("server {{ server_name s.test; {app} {lines} }}").replace("AWAY", away);
+            assert_eq!(of(&text, &[]), [http, https], "{text}");
+        }
+        for (level, server, both) in [
+            ("ssl on;", "listen 443;", ["away", "open"]),
+            ("ssl on;", "listen 80; ssl off;", ["open", "none"]),
+            (
+                "ssl_reject_handshake on;",
+                "listen 443 ssl;",
+                ["away", "403"],
+            ),
+            (
+                "ssl_reject_handshake on;",
+                "listen 443 ssl; ssl_reject_handshake off;",
+                ["away", "open"],
+            ),
+        ] {
+            let text =
+                format!("http {{ {level} server {{ server_name s.test; {server} {app} }} }}");
+            assert_eq!(of(&text, &[]), both, "{text}");
+        }
+        // On the machine itself by HTTP, from everywhere by HTTPS.
+        let text =
+            format!("server {{ server_name s.test; listen 127.0.0.1:80; listen 443 ssl; {app} }}");
+        let lists = ["http", "https"].map(|s| {
+            let routes = planned_for(s, Source::Nginx, &text);
+            routes[0]["middlewares"]["ip_allowlist"].is_array()
+        });
+        assert_eq!(lists, [true, false]);
+        // As certbot writes it.
+        let text = format!(
+            "server {{ server_name s.test www.s.test; {app} listen 443 ssl; }}
+             server {{ if ($host = www.s.test) {{ {away} }} if ($host = s.test) {{ {away} }}
+               listen 80; server_name s.test www.s.test; return 404; }}"
+        );
+        assert_eq!(of(&text, &[]), ["away", "open"]);
+        // HTTPS ends at a proxy in front.
+        let https: &[_] = &[("x-forwarded-proto", "https")];
+        let http: &[_] = &[("x-forwarded-proto", "http")];
+        for (condition, direct, by_https, by_http) in [
+            ("!= https) { AWAY }", "away", "open", "away"),
+            ("= http) { AWAY }", "open", "open", "away"),
+            // Longer paths are no way around it.
+            (
+                "= https) { return 403; } location /x { APP }",
+                "open",
+                "403",
+                "open",
+            ),
+            (
+                "= \"\") { return 403; } location /x { APP }",
+                "403",
+                "open",
+                "open",
+            ),
+        ] {
+            let text = format!(
+                "server {{ server_name s.test; listen 80; if ($http_x_forwarded_proto {condition} {app} }}"
+            )
+            .replace("AWAY", away)
+            .replace("APP", "proxy_pass http://10.0.0.1:80;");
+            let got = [&[], https, http].map(|h| of(&text, h)[0].clone());
+            assert_eq!(got, [direct, by_https, by_http], "{text}");
+        }
+    }
+
+    /// What an NGINX server with `lines` and an application does with a
+    /// request that has the header lines `sent`: by HTTP, and by HTTPS.
+    fn by_each(top: &str, lines: &str, sent: &[(&str, &str)]) -> [String; 2] {
+        let lines = lines.replace("AWAY", "return 301 https://$host$request_uri;");
+        let text = format!(
+            "{top} server {{ server_name s.test; listen 80; listen 443 ssl; {lines}
+               location / {{ proxy_pass http://10.0.0.1:80; }} }}"
+        );
+        ["http", "https"]
+            .map(|s| answer_to(&planned_for(s, Source::Nginx, &text), "s.test", "/x", sent))
+    }
+
+    /// A proxy in front may speak HTTPS to NGINX whatever its visitors
+    /// speak: what it says of them counts there too.
+    #[test]
+    fn what_a_proxy_says_of_its_visitors_counts_by_https_too() {
+        let same = |of: [&'static str; 4]| [of, of];
+        for (condition, each) in [
+            ("= http) { AWAY }", same(["open", "open", "away", "open"])),
+            (
+                "= http) { return 403; }",
+                same(["open", "open", "403", "open"]),
+            ),
+            (
+                "!= https) { return 403; }",
+                same(["403", "open", "403", "403"]),
+            ),
+            // By HTTPS without a proxy it would never end.
+            (
+                "!= https) { AWAY }",
+                [
+                    ["away", "open", "away", "away"],
+                    ["open", "open", "away", "open"],
+                ],
+            ),
+        ] {
+            let lines = format!("if ($http_x_forwarded_proto {condition}");
+            let got = ["", "https", "http", "ws"].map(|v| {
+                let sent = [("x-forwarded-proto", v)];
+                by_each("", &lines, if v.is_empty() { &[] } else { &sent })
+            });
+            for (n, scheme) in ["http", "https"].iter().enumerate() {
+                let got = [0, 1, 2, 3].map(|v| got[v][n].as_str());
+                assert_eq!(got, each[n], "{lines} by {scheme}");
+            }
+        }
+        let port = "if ($http_x_forwarded_port = 80) { return 403; }";
+        for (sent, wanted) in [("80", "403"), ("443", "open"), ("8443", "open")] {
+            let got = by_each("", port, &[("x-forwarded-port", sent)]);
+            assert_eq!(got, [wanted, wanted], "{sent}");
+        }
+    }
+
+    /// The usual way to leave out the health checks of a load balancer: who
+    /// comes to it by HTTPS has nothing of it.
+    #[test]
+    fn an_exception_for_health_checks_closes_nothing() {
+        let lines = "set $go 0; if ($http_x_forwarded_proto != 'https') { set $go 1; }
+                     if ($request_uri = '/health') { set $go 0; }
+                     if ($http_user_agent ~* 'ELB-HealthChecker') { set $go 0; }
+                     if ($go = 1) { rewrite ^ https://$host$request_uri? permanent; }";
+        let proto = |v| [("x-forwarded-proto", v)];
+        assert_eq!(by_each("", lines, &proto("https")), ["open", "open"]);
+        assert_eq!(by_each("", lines, &proto("http"))[0], "away");
+        assert_eq!(by_each("", lines, &[])[0], "away");
+        // One that adds a letter to the variable instead.
+        let lines = "set $go ''; if ($scheme = http) { set $go H; }
+                     if ($request_uri = /test) { set $go \"${go}T\"; }
+                     if ($http_x_forwarded_proto = https) { set $go \"${go}S\"; }
+                     if ($go = H) { rewrite ^ https://$host$request_uri? permanent; }";
+        assert_eq!(by_each("", lines, &proto("https")), ["open", "open"]);
+        assert_eq!(by_each("", lines, &proto("http")), ["away", "open"]);
+        assert_eq!(by_each("", lines, &[]), ["away", "open"]);
+    }
+
+    /// Of a header the source asks about, every value has the answer it has
+    /// there, or is refused.
+    #[test]
+    fn other_words_of_a_proxy_are_not_served_what_the_source_refuses() {
+        let port = "x-forwarded-port";
+        let proto = "x-forwarded-proto";
+        let map = "map $http_x_forwarded_proto $go { default 0; https 1; '' 1; }";
+        for (top, lines, header, each) in [
+            (
+                "",
+                "if ($http_x_forwarded_port = 8443) { return 403; }",
+                port,
+                [("8443", "403"), ("443", "open"), ("8080", "open")],
+            ),
+            (
+                "",
+                "if ($http_x_forwarded_proto ~ ws) { return 403; }",
+                proto,
+                [("ws", "403"), ("wss", "403"), ("https", "open")],
+            ),
+            (
+                map,
+                "if ($go = 0) { return 403; }",
+                proto,
+                [("HTTP", "403"), ("ws", "403"), ("https", "open")],
+            ),
+            (
+                map,
+                "if ($go = 0) { AWAY }",
+                proto,
+                [("http", "away"), ("ws", "away"), ("https", "open")],
+            ),
+        ] {
+            assert_eq!(by_each(top, lines, &[]), ["open", "open"], "{lines}");
+            for (value, wanted) in each {
+                let [http, https] = by_each(top, lines, &[(header, value)]);
+                assert_eq!(http, wanted, "{lines}: {value}");
+                // Who has HTTPS already is sent there for plain HTTP only.
+                let wanted = if value == "ws" && wanted == "away" {
+                    "open"
+                } else {
+                    wanted
+                };
+                assert_eq!(https, wanted, "{lines}: {value} by HTTPS");
+            }
+        }
+    }
+
+    /// What a header says that is not known here cannot be followed: the
+    /// report names what is left out for it.
+    #[test]
+    fn a_header_that_is_not_known_is_named_where_a_redirect_is_left_out() {
+        let map = "map $http_x_edge_tls $plain { default 1; yes 0; }";
+        for (top, lines, named) in [
+            ("", "if ($http_fastly_ssl != 1) { AWAY }", true),
+            (map, "if ($plain) { AWAY }", true),
+            (
+                "",
+                "set $go 0; if ($http_fastly_ssl = '') { set $go 1; } if ($go = 1) { AWAY }",
+                true,
+            ),
+            (
+                "",
+                "set $go 0; if ($scheme = http) { set $go 1; } if ($request_uri ~ ^/x) { set $go 0; }
+                 if ($http_user_agent ~ x) { gzip on; } if ($go = 1) { AWAY }",
+                false,
+            ),
+        ] {
+            assert_eq!(by_each(top, lines, &[]), ["away", "open"], "{lines}");
+            let away = "return 301 https://$host$request_uri;";
+            let text = format!(
+                "{top} server {{ server_name s.test; listen 443 ssl; {}
+                   location / {{ proxy_pass http://10.0.0.1:80; }} }}",
+                lines.replace("AWAY", away)
+            );
+            let said = imported(&with_https(), &text).report["not_converted"].to_string();
+            assert_eq!(said.contains("let that proxy send them"), named, "{lines}: {said}");
+        }
+    }
+
+    /// Two headers of a proxy count together.
+    #[test]
+    fn headers_that_contradict_each_other_are_read_together() {
+        let lines = "if ($http_x_forwarded_proto != https) { return 403; }
+                     if ($http_x_forwarded_port = 80) { return 403; }";
+        let (proto, port) = ("x-forwarded-proto", "x-forwarded-port");
+        for (sent, wanted) in [
+            (vec![], "403"),
+            (vec![(proto, "https")], "open"),
+            (vec![(proto, "https"), (port, "443")], "open"),
+            (vec![(proto, "https"), (port, "8443")], "open"),
+            (vec![(proto, "https"), (port, "80")], "403"),
+            (vec![(proto, "http"), (port, "443")], "403"),
+            (vec![(port, "443")], "403"),
+        ] {
+            assert_eq!(by_each("", lines, &sent), [wanted, wanted], "{sent:?}");
+        }
+    }
+
+    /// NGINX reads several lines of a header as one value. A proxy that adds
+    /// its own to what the visitor sent does not make that one count.
+    #[test]
+    fn several_lines_of_a_header_are_one_value() {
+        let proto = |v| ("x-forwarded-proto", v);
+        let refused = "if ($http_x_forwarded_proto != https) { return 403; }";
+        let sent_away = "if ($http_x_forwarded_proto != https) { AWAY }";
+        let only_plain = "if ($http_x_forwarded_proto = http) { return 403; }";
+        for (lines, sent, wanted) in [
+            (refused, vec![proto("https")], "open"),
+            (refused, vec![proto("https"), proto("http")], "403"),
+            (refused, vec![proto("http"), proto("https")], "403"),
+            (sent_away, vec![proto("https")], "open"),
+            (sent_away, vec![proto("https"), proto("http")], "away"),
+            (only_plain, vec![proto("http")], "403"),
+            (only_plain, vec![proto("http"), proto("http")], "open"),
+        ] {
+            assert_eq!(by_each("", lines, &sent)[0], wanted, "{lines}: {sent:?}");
+        }
+    }
+
+    /// What a condition looks for by an expression is found or not in each
+    /// value, also in one that no condition spells out.
+    #[test]
+    fn expressions_are_looked_for_in_what_a_proxy_says() {
+        let proto = |v| ("x-forwarded-proto", v);
+        let (http, https) = (proto("http"), proto("https"));
+        let port = ("x-forwarded-port", "443");
+        let visitor = |v| [("cf-visitor", v)];
+        let plain = "if ($http_x_forwarded_proto ~ \"^http(,|$)\") { AWAY }";
+        let several = "if ($http_x_forwarded_proto ~ ^http,) { AWAY }";
+        let any_case = "if ($http_x_forwarded_proto ~* ^http$) { AWAY }";
+        let not_https = "if ($http_x_forwarded_proto !~ https) { AWAY }";
+        let refused = "if ($http_x_forwarded_proto !~ https) { return 403; }";
+        let scheme = "if ($http_cf_visitor ~ '\"scheme\":\"http\"') { AWAY }";
+        let two = "if ($http_x_forwarded_proto ~ ^http,) { AWAY }
+                   if ($http_x_forwarded_proto ~* ^ws) { return 403; }";
+        let none = "if ($http_x_forwarded_proto ~ ^$) { AWAY }
+                    if ($http_x_forwarded_port = 1) { return 403; }";
+        let handed_on = "set $p $http_x_forwarded_proto; if ($p ~ ^http,) { return 403; }";
+        for (lines, sent, wanted) in [
+            (plain, &[proto("http,https")][..], "away"),
+            (plain, &[http, https], "away"),
+            (plain, &[proto("https,http")], "open"),
+            (plain, &[https, http], "open"),
+            (several, &[proto("http,https")], "away"),
+            (several, &[http, https], "away"),
+            (several, &[http], "open"),
+            (any_case, &[proto("HTTP")], "away"),
+            (any_case, &[proto("HTTPS")], "open"),
+            (scheme, &visitor(r#"{"scheme":"http","x":1}"#), "away"),
+            (scheme, &visitor(r#"{"scheme":"https","x":1}"#), "open"),
+            // Whoever has HTTPS is not sent there again.
+            (not_https, &[proto("https,http")], "open"),
+            (not_https, &[proto("https,https")], "open"),
+            (not_https, &[https, https], "open"),
+            (not_https, &[http], "away"),
+            (refused, &[proto("https,http")], "open"),
+            (refused, &[http, https], "open"),
+            (refused, &[proto("ws")], "403"),
+            (refused, &[], "403"),
+            // Of two expressions the first may be found with the second.
+            (two, &[proto("http,ws")], "away"),
+            (two, &[proto("WSS")], "403"),
+            (two, &[proto("https,http")], "open"),
+            (none, &[proto("ws"), port], "open"),
+            (handed_on, &[proto("http,https")], "403"),
+            (handed_on, &[proto("https,http")], "open"),
+        ] {
+            let got = by_each("", lines, sent);
+            assert_eq!(got, [wanted, wanted], "{lines}: {sent:?}");
+        }
+        // Texts of a map are found in letters of either case, and before any
+        // expression.
+        let map = "map $http_x_forwarded_proto $go { default 0; ~^http 2; http 1; ~*^ws 1; }";
+        for (sent, wanted) in [
+            ("HTTP", "403"),
+            ("http", "403"),
+            ("Wss", "403"),
+            ("http,ws", "open"),
+            ("https", "open"),
+        ] {
+            let got = by_each(map, "if ($go = 1) { return 403; }", &[proto(sent)]);
+            assert_eq!(got, [wanted, wanted], "{sent}");
+        }
+    }
+
+    /// NGINX looks for no expression of a `map` in an empty text, but an
+    /// `if` does.
+    #[test]
+    fn a_map_finds_no_expression_in_nothing() {
+        let map = |line: &str| format!("map $http_x_forwarded_proto $ok {{ {line} default 0; }}");
+        let refused = "if ($ok = 0) { return 403; }";
+        let found = "if ($http_x_forwarded_proto !~ \"^(https)?$\") { return 403; }";
+        let bare = "if ($http_x_forwarded_proto !~ \"^(https)?$\") { return 403; }
+                    if ($http_x_forwarded_proto = '') { return 404; }";
+        for (top, lines, [none, empty, https, http]) in [
+            ("~^(https)?$ 1;", refused, ["403", "403", "open", "403"]),
+            ("~^$ 1;", refused, ["403", "403", "403", "403"]),
+            ("'' 1;", refused, ["open", "open", "403", "403"]),
+            ("", found, ["open", "open", "open", "403"]),
+            ("", bare, ["404", "404", "open", "403"]),
+        ] {
+            let top = map(top);
+            for (sent, wanted) in [
+                (None, none),
+                (Some(""), empty),
+                (Some("https"), https),
+                (Some("http"), http),
+            ] {
+                let sent: Vec<_> = sent.map(|v| ("x-forwarded-proto", v)).into_iter().collect();
+                let got = by_each(&top, lines, &sent);
+                assert_eq!(got, [wanted, wanted], "{top} {lines}: {sent:?}");
+            }
+        }
+    }
+
+    /// Of an expression that cannot be looked for, or of one behind others,
+    /// it is not known who is meant: the report says what is done instead,
+    /// also where that is what others get.
+    #[test]
+    fn what_is_not_known_of_a_header_is_named() {
+        let sent_there = "all of them are sent there but those of whom a proxy in front says that they came by HTTPS";
+        let closed = "conditions are not converted and this one may refuse clients";
+        for (lines, at, named, reason) in [
+            (
+                "if ($http_x_forwarded_proto !~ \"^https(?!x)\") { AWAY }",
+                "line 1",
+                "$http_x_forwarded_proto !~",
+                sent_there,
+            ),
+            (
+                "if ($http_x_forwarded_port !~ ^8?443$) { AWAY }
+                 if ($http_x_forwarded_port !~ 443) { AWAY }",
+                "line 2",
+                "$http_x_forwarded_port !~",
+                sent_there,
+            ),
+            (
+                "if ($http_x_forwarded_proto ~ a) { set $a 1; }
+                 if ($http_x_forwarded_proto ~ b) { return 403; }",
+                "line 2",
+                "$http_x_forwarded_proto ~",
+                closed,
+            ),
+        ] {
+            let text = format!(
+                "server {{ server_name s.test; listen 80; {}
+                   location / {{ proxy_pass http://10.0.0.1:80; }} }}",
+                lines.replace("AWAY", "return 301 https://$host$request_uri;")
+            );
+            let report = imported(&base(), &text).report["not_converted"].clone();
+            let says = |n: &Value| {
+                let has = |key: &str, text: &str| n[key].as_str().is_some_and(|t| t.contains(text));
+                has("at", at) && has("what", named) && has("reason", reason)
+            };
+            let all = report.as_array().expect("a list");
+            assert!(all.iter().any(says), "{lines}: {report}");
+        }
+        // One whose proxy says https would be sent there without end.
+        let unknown = "if ($http_x_forwarded_proto !~ \"^https(?!x)\") { AWAY }";
+        let of = |v| by_each("", unknown, &[("x-forwarded-proto", v)]);
+        assert_eq!(of("https"), ["open", "open"]);
+        assert_eq!(of("http"), ["away", "away"]);
+        assert_eq!(by_each("", unknown, &[]), ["away", "open"]);
+    }
+
+    /// Without the header of a proxy a variable may fall back to how the
+    /// visitor came to this server: whoever comes by HTTPS is served.
+    #[test]
+    fn a_variable_that_falls_back_to_the_scheme_closes_nothing() {
+        let map = "map $http_x_forwarded_proto $proto {
+                       default $http_x_forwarded_proto; '' $scheme; }";
+        for (top, lines) in [
+            (
+                "",
+                "set $proto $scheme;
+                 if ($http_x_forwarded_proto) { set $proto $http_x_forwarded_proto; }",
+            ),
+            (
+                "",
+                "set $proto $http_x_forwarded_proto; if ($proto = '') { set $proto $scheme; }",
+            ),
+            (map, ""),
+        ] {
+            for (does, plain) in [("return 403;", "403"), ("AWAY", "away")] {
+                let lines = format!("{lines} if ($proto != https) {{ {does} }}");
+                let of = |v| by_each(top, &lines, &[("x-forwarded-proto", v)]);
+                assert_eq!(by_each(top, &lines, &[]), [plain, "open"], "{lines}");
+                assert_eq!(of("https"), ["open", "open"], "{lines}");
+                assert_eq!(of("http"), [plain, plain], "{lines}");
+            }
+        }
+    }
+
+    /// The report says who is not sent to HTTPS where it is not known who
+    /// is meant.
+    #[test]
+    fn whom_a_proxy_says_to_have_https_is_not_sent_there() {
+        let unknown = "if ($http_fastly_ssl = '') { AWAY }";
+        let both = format!("{unknown} if ($http_x_forwarded_proto = http) {{ return 403; }}");
+        let proto = |v| [("x-forwarded-proto", v)];
+        for (lines, https, but) in [(unknown, "away", false), (&both, "open", true)] {
+            assert_eq!(by_each("", lines, &[])[0], "away", "{lines}");
+            assert_eq!(by_each("", lines, &proto("http"))[0], "away", "{lines}");
+            assert_eq!(by_each("", lines, &proto("https"))[0], https, "{lines}");
+            let text = format!(
+                "server {{ server_name s.test; listen 80; {}
+                   location / {{ proxy_pass http://10.0.0.1:80; }} }}",
+                lines.replace("AWAY", "return 301 https://$host$request_uri;")
+            );
+            let said = imported(&base(), &text).report["not_converted"].to_string();
+            assert!(said.contains("all of them are sent there"), "{said}");
+            let exception = "but those of whom a proxy in front says that they came by HTTPS";
+            assert_eq!(said.contains(exception), but, "{said}");
+        }
+    }
+
+    /// What a location sets is for its own requests, and for those that a
+    /// `rewrite` takes from there to another.
+    #[test]
+    fn what_a_location_sets_counts_where_its_requests_go() {
+        let answers = |lines: &str, path: &str| {
+            let lines = (lines.replace("APP", "proxy_pass http://10.0.0.1:80;"))
+                .replace("REFUSED", "if ($deny) { return 403; }");
+            let text = format!("server {{ listen 80; server_name s.test; {lines} }}");
+            answer(Source::Nginx, &text, "s.test", path)
+        };
+        for (lines, path, wanted) in [
+            // They stay, or are sent away: nobody else has it.
+            ("location /a { set $deny 0; APP }", "/a", "open"),
+            ("location /a { set $deny 1; REFUSED APP }", "/a", "403"),
+            (
+                "location /a { set $deny 1; rewrite ^ /b break; APP }",
+                "/a",
+                "open",
+            ),
+            (
+                "location /a { set $deny 1; rewrite ^ /b permanent; }",
+                "/a",
+                "503",
+            ),
+            (
+                "location /a { set $deny 1; try_files /none /b; }",
+                "/a",
+                "404",
+            ),
+            ("location ~ ^/(?<deny>a) { APP }", "/a", "open"),
+            // Its own expression sets it before its lines are run.
+            ("location ~ ^/(?<deny>a) { REFUSED APP }", "/a", "403"),
+        ] {
+            let lines = format!("set $deny 0; {lines} location / {{ REFUSED APP }}");
+            assert_eq!(answers(&lines, "/x"), "open", "{lines}");
+            assert_eq!(answers(&lines, path), wanted, "{lines}");
+        }
+        for handed_on in [
+            "location /a { set $deny 1; rewrite ^ /b last; APP }",
+            "location /a { set $deny 1; rewrite ^ /b; APP }",
+            "location /a { set $deny 1; if ($http_x_a) { rewrite ^ /b last; } APP }",
+            "location /a { location /a/ { set $deny 1; rewrite ^ /b last; } }",
+            "location ~ ^/(?<deny>a) { rewrite ^ /b last; }",
+        ] {
+            let lines = format!("set $deny 0; {handed_on} location / {{ REFUSED APP }}");
+            assert_eq!(answers(&lines, "/a/"), "403", "{lines}");
+        }
+    }
+
+    /// NGINX leaves a backslash where it stands, but before a quote mark and
+    /// before another one. With one lost, `\d{2}` in quotes is `dd`: whoever
+    /// asked for what it refuses was served.
+    #[test]
+    fn backslashes_stay_where_nginx_leaves_them() {
+        let each = |top: &str, lines: &str, host: &str, path: &str| {
+            let text = format!(
+                "{top} server {{ listen 80; server_name s.test shop1.test; {lines}
+                   location / {{ proxy_pass http://127.0.0.1:9000; }} }}"
+            );
+            answer(Source::Nginx, &text, host, path)
+        };
+        for (path, refused, open) in [
+            (r#""^/\d{2}/private""#, "/12/private", "/dd/private"),
+            (r"'^/u/\w+/secret'", "/u/bob/secret", "/u/-/secret"),
+            (r#""^/api/v\d{1,2}/x""#, "/api/v2/x", "/api/vd/x"),
+            (r#""^/\$meta""#, "/$meta", "/meta"),
+            (r#""\.(env|git)$""#, "/x.git", "/digit"),
+            // Without quotes it is the same.
+            (r"^/a\\.env", "/a.env", "/axenv"),
+            (r"^/my\ files/", "/my files/a", "/my"),
+            (r"^/a\{2\}/", "/a{2}/", "/aa/"),
+            ("^/a}b", "/a}b", "/a"),
+        ] {
+            let lines = format!("location ~ {path} {{ deny all; }}");
+            assert_eq!(each("", &lines, "s.test", refused), "403", "{lines}");
+            assert_eq!(each("", &lines, "s.test", open), "open", "{lines}");
+        }
+        let moved = r#"rewrite "^/(\d{2})/old$" /secret last; location /secret { deny all; }"#;
+        assert_eq!(each("", moved, "s.test", "/12/old"), "403");
+        assert_eq!(each("", moved, "s.test", "/dd/old"), "open");
+        let password = r#"location ~ "^/id-\d+$" { auth_basic x; proxy_pass http://127.0.0.1:9; }"#;
+        assert_eq!(each("", password, "s.test", "/id-12"), "403");
+        let closed = r#"map $host $closed { default 0; "~^shop\d+\." 1; }"#;
+        for (top, asks) in [("", r#"$host ~ "^shop\d+\.""#), (closed, "$closed")] {
+            let lines = format!("if ({asks}) {{ return 403; }}");
+            assert_eq!(each(top, &lines, "shop1.test", "/"), "403", "{lines}");
+            assert_eq!(each(top, &lines, "s.test", "/"), "open", "{lines}");
+        }
+    }
+
+    /// NGINX has no variables in the path of a location: a `$` is part of it
+    /// there, and the letters behind it count as they are.
+    #[test]
+    fn a_dollar_in_the_path_of_a_location_is_no_variable() {
+        let app = "proxy_pass http://127.0.0.1:9000;";
+        let text = format!(
+            "server {{ listen 80; server_name s.test; location / {{ {app} }}
+               location /$Recycle.Bin/ {{ deny all; }} location = /odata/$Batch {{ return 403; }}
+               location ^~ /admin/$Metadata {{ deny all; }} }}
+             server {{ listen 80; server_name o.test; location / {{ return 403; }}
+               location /$Export/ {{ {app} }} }}"
+        );
+        let routes = planned(Source::Nginx, &text);
+        for (host, path, wanted) in [
+            ("s.test", "/$Recycle.Bin/a", "403"),
+            ("s.test", "/$recycle.bin/a", "open"),
+            ("s.test", "/odata/$Batch", "403"),
+            ("s.test", "/odata/$batch", "open"),
+            ("s.test", "/admin/$Metadata/x", "403"),
+            ("s.test", "/admin/$metadata/x", "open"),
+            ("o.test", "/$Export/x", "open"),
+            ("o.test", "/$export/x", "403"),
+        ] {
+            assert_eq!(answer_to(&routes, host, path, &[]), wanted, "{path}");
+        }
+    }
+
+    /// `if ($deny)` counts whatever wrote the variable: with none of these
+    /// can the first `set` be believed.
+    #[test]
+    fn a_variable_that_something_else_writes_is_not_known() {
+        let wrong = |wanted: &str, all: &[(&str, &str)]| -> Vec<String> {
+            let text = |(top, lines): &(&str, &str)| {
+                let lines = (lines.replace("APP", "proxy_pass http://10.0.0.1:80;"))
+                    .replace("REFUSED", "if ($deny) { return 403; }");
+                format!("{top} server {{ listen 80; server_name s.test; {lines} }}")
+            };
+            (all.iter().map(text))
+                .filter(|t| answer(Source::Nginx, t, "s.test", "/x") != wanted)
+                .collect()
+        };
+        let refused = [
+            // Letter case does not count in names.
+            (
+                "",
+                "set $deny 0; if ($http_x_test) { set $Deny 1; } REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $DENY 0; set $deny 1; if ($Deny) { return 403; } location / { APP }",
+            ),
+            // The groups of an expression are variables.
+            ("", "set $deny 0; location ~ ^/(?<deny>x) { REFUSED APP }"),
+            ("", "set $deny 0; location ~ ^/(?P<Deny>x) { REFUSED APP }"),
+            (
+                "",
+                "set $deny 0; if ($uri ~ ^/(?<deny>x)) { gzip on; } REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; if ($uri !~ \"^/(?'deny'x)\") { gzip on; } REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; if ($host !~ ^(?<deny>s)) { gzip on; } REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; if ($host ~ ^(?<a>s)(?<deny>.*)) { gzip on; } REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; rewrite ^/(?<deny>x) /y; REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; if ($http_user_agent ~ a) { rewrite ^/(?<deny>x) /y; } REFUSED location / { APP }",
+            ),
+            (
+                "map $uri $is { default 0; ~^/(?<deny>x) 1; }",
+                "set $deny 0; if ($is) { gzip on; } REFUSED location / { APP }",
+            ),
+            // So are those that another location set before it handed on.
+            (
+                "",
+                "set $deny 0; location = /x { set $deny 1; rewrite ^ /app last; }
+                 location / { REFUSED APP }",
+            ),
+            (
+                "",
+                "set $deny 0; location / { REFUSED set $deny 1; rewrite ^ /x/y last; APP }",
+            ),
+            (
+                "map $scheme $deny { default 0; }",
+                "location /y { set $deny 1; rewrite ^ /x last; } location / { REFUSED APP }",
+            ),
+            // One that may not have been reached.
+            (
+                "",
+                "rewrite ^/x /y last; set $ok 1;
+                 location / { if ($ok != 1) { return 403; } APP }",
+            ),
+            (
+                "",
+                "set $deny 1; if ($http_x_test) { break; } set $deny 0;
+                 location / { REFUSED APP }",
+            ),
+            // And what others than `set` write.
+            (
+                "map $scheme $deny { default 0; } geo $deny { default 1; }",
+                "REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; location /in { auth_request_set $deny $upstream_http_x; APP }
+                 location / { REFUSED APP }",
+            ),
+            // A script may write any, when it is run.
+            (
+                "",
+                "set $deny 0; set_by_lua $x 'ngx.var.deny = 1'; REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; location = /x { set_by_lua $x 'ngx.var.deny = 1'; rewrite ^ /app last; }
+                 location / { REFUSED APP }",
+            ),
+            (
+                "js_set $is main.is;",
+                "set $deny 0; if ($is) { gzip on; } REFUSED location / { APP }",
+            ),
+            (
+                "map $uri $then { default $that; } map $is $that { default 0; } perl_set $is main::is;",
+                "set $deny 0; set $a $then; REFUSED location / { APP }",
+            ),
+        ];
+        assert_eq!(wrong("403", &refused), [""; 0]);
+        // What nobody else writes is known as before.
+        let open = [
+            (
+                "",
+                "set $Deny 0; if ($scheme = https) { set $deny 1; } REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; if ($uri ~ ^/(?<other>x)) { gzip on; } REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; if ($host ~ ^(?<deny>x)) { gzip on; } REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "set $deny 0; location / { if ($scheme = https) { set $deny 1; } REFUSED APP }",
+            ),
+            (
+                "",
+                "set $deny 0; location /y { REFUSED APP } location / { REFUSED APP }",
+            ),
+            (
+                "",
+                "set $deny 0; rewrite ^/old /new permanent; set $deny 0; REFUSED location / { APP }",
+            ),
+            (
+                "",
+                "location /y { set $deny 1; APP } location / { set $deny 0; REFUSED APP }",
+            ),
+            // Scripts that are run later, or for others.
+            (
+                "",
+                "set $deny 0; REFUSED location / { REFUSED APP } location /s { content_by_lua_file a.lua; }",
+            ),
+            (
+                "",
+                "set_by_lua $x 'return 1'; set $deny 0; REFUSED location / { APP }",
+            ),
+            (
+                "js_set $is main.is;",
+                "set $deny 0; if ($uri = /y) { gzip on; } REFUSED location / { proxy_set_header X-Is $is; APP }",
+            ),
+            (
+                "keyval $host $limited zone=a; split_clients $host $half { 50% 1; * 0; }",
+                "if ($host = x.test) { return 403; } location / { APP }",
+            ),
+        ];
+        assert_eq!(wrong("open", &open), [""; 0]);
+    }
+
+    /// A port is known where all visitors come by it.
+    #[test]
+    fn a_port_that_only_some_visitors_use_is_not_known() {
+        let app = "location / { proxy_pass http://10.0.0.1:80; }";
+        let away = "return 301 https://$host$request_uri;";
+        let mut wrong = Vec::new();
+        for (lines, http, https) in [
+            (
+                "listen 10.0.0.5:80; listen 8080; if ($server_port = 8080) { return 403; }",
+                "403",
+                "none",
+            ),
+            (
+                "listen 127.0.0.1:80; listen 8080; if ($server_port = 8080) { return 403; }",
+                "403",
+                "none",
+            ),
+            (
+                "listen [::]:80; listen 8080; if ($server_port != 80) { return 403; }",
+                "403",
+                "none",
+            ),
+            (
+                "listen 10.0.0.5:443 ssl; listen 8443 ssl; if ($server_port = 8443) { return 403; }",
+                "away",
+                "403",
+            ),
+            // Nobody is served plainly who may have been sent to HTTPS.
+            (
+                "listen 10.0.0.5:80; listen 8080; if ($server_port = 8080) { AWAY }",
+                "away",
+                "none",
+            ),
+            // Without such a condition, and where all may come by the usual
+            // one, nothing changes.
+            ("listen 10.0.0.5:80; listen 8080;", "open", "none"),
+            (
+                "listen 80; listen 8080; if ($server_port = 8080) { return 403; }",
+                "open",
+                "none",
+            ),
+            (
+                "listen 80; listen [::]:80; if ($server_port = 8080) { return 403; }",
+                "open",
+                "none",
+            ),
+            (
+                "listen 80; listen 443 ssl; if ($server_port = 80) { AWAY }",
+                "away",
+                "open",
+            ),
+        ] {
+            let text =
+                format!("server {{ server_name s.test; {lines} {app} }}").replace("AWAY", away);
+            let got = ["http", "https"]
+                .map(|s| answer_to(&planned_for(s, Source::Nginx, &text), "s.test", "/x", &[]));
+            if got != [http, https] {
+                wrong.push(format!("{lines} {got:?}"));
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// `[::]` alone is for IPv6: beside a server for IPv4, which most
+    /// visitors reach, it does not count.
+    #[test]
+    fn a_server_for_ipv6_only_is_not_the_one_for_everybody() {
+        let of = |first: &str, second: &str| {
+            let text = format!(
+                "server {{ server_name s.test; {first} location / {{ proxy_pass http://10.0.0.1:80; }} }}
+                 server {{ server_name s.test; {second} return 403; }}"
+            );
+            let https = if first.contains("ssl") {
+                "https"
+            } else {
+                "http"
+            };
+            answer_to(
+                &planned_for(https, Source::Nginx, &text),
+                "s.test",
+                "/x",
+                &[],
+            )
+        };
+        for (first, second, wanted) in [
+            ("listen [::]:80;", "listen 80;", "403"),
+            ("listen [::]:443 ssl;", "listen 443 ssl;", "403"),
+            ("listen [::];", "listen 80; listen [::]:80;", "403"),
+            ("listen 80; listen [::]:80;", "listen 80;", "open"),
+            ("listen [::]:80;", "listen 10.0.0.5:80;", "open"),
+        ] {
+            assert_eq!(of(first, second), wanted, "{first} before {second}");
+        }
+        // Unless this server or another says that it is for IPv4 too: then
+        // all may come by it.
+        let by_port = |here: &str, there: &str| {
+            let text = format!(
+                "server {{ server_name s.test; listen [::]:80{here}; listen 8080;
+                           if ($server_port != 80) {{ return 403; }}
+                           location / {{ proxy_pass http://10.0.0.1:80; }} }}
+                 server {{ server_name t.test; listen [::]:80{there}; return 204; }}"
+            );
+            answer(Source::Nginx, &text, "s.test", "/x")
+        };
+        let off = " ipv6only=off";
+        let got = [by_port("", ""), by_port(off, ""), by_port("", off)];
+        assert_eq!(got, ["403", "open", "open"]);
+        // Alone it has all visitors, as before.
+        let alone = "server { server_name s.test; listen [::]:80;
+            location / { proxy_pass http://10.0.0.1:80; } }";
+        assert_eq!(answer(Source::Nginx, alone, "s.test", "/x"), "open");
+    }
+
+    /// Beside routes of the operator's own a header counts as it does
+    /// without them, and theirs serve what they served.
+    #[test]
+    fn beside_your_own_routes_a_header_counts_as_without_them() {
+        let mut doc = with_https();
+        doc["upstreams"] =
+            json!([{"id": "own", "tenant": "t", "targets": [{"address": "127.0.0.1:9"}]}]);
+        doc["routes"] = json!([{"id": "status", "tenant": "t", "listeners": ["web", "tls"],
+            "hosts": ["s.test"], "path_prefix": "/status",
+            "action": {"type": "forward", "upstream": "own"}}]);
+        let (web, tls) = (["web"].as_slice(), ["web", "tls"].as_slice());
+        // What comes with the header, and what is answered.
+        let none: &[&str] = &[];
+        type Wanted<'a> = (&'a [&'a str], &'a [&'a str], &'a str);
+        let let_in = |x: &str| format!("if ($http_x_forwarded_proto {x}) {{ set $ok 1; }}");
+        let many = [
+            "= \"\"", "= https", "= http", "= a", "= b", "= c", "= d", "~ ^f", "~ ^g", "~ ^j",
+            "~ ^i",
+        ];
+        let many = format!(
+            "set $ok 0; {} if ($ok = 0) {{ return 403; }}",
+            many.map(let_in).join(" ")
+        );
+        let cases: [(&str, &str, &[Wanted<'_>]); 9] = [
+            (
+                "",
+                "if ($http_x_forwarded_proto = http) { return 403; }",
+                &[
+                    (tls, none, "open"),
+                    (tls, &["http"], "403"),
+                    (tls, &["https"], "open"),
+                    (tls, &["ws"], "open"),
+                ],
+            ),
+            (
+                "",
+                "if ($http_x_forwarded_proto != https) { return 403; }",
+                &[
+                    (tls, none, "403"),
+                    (tls, &["http"], "403"),
+                    (tls, &["https"], "open"),
+                    (tls, &["https", "http"], "403"),
+                ],
+            ),
+            (
+                "",
+                "if ($http_x_forwarded_proto = http) { AWAY }",
+                &[
+                    (tls, none, "open"),
+                    (tls, &["http"], "away"),
+                    (tls, &["https"], "open"),
+                ],
+            ),
+            (
+                "",
+                "if ($http_x_forwarded_proto != https) { AWAY }",
+                &[
+                    (web, none, "away"),
+                    (tls, &["http"], "away"),
+                    (tls, &["https"], "open"),
+                ],
+            ),
+            (
+                "",
+                "if ($http_x_forwarded_proto ~ ^http,) { AWAY }",
+                &[
+                    (tls, none, "open"),
+                    (tls, &["http"], "open"),
+                    (tls, &["http", "https"], "away"),
+                    (tls, &["http,https"], "away"),
+                ],
+            ),
+            // No value is another one than those an expression finds.
+            (
+                "",
+                "if ($http_x_forwarded_proto = \"\") { AWAY }
+                 if ($http_x_forwarded_proto ~ .) { return 403; }",
+                &[(web, none, "away"), (tls, &["http"], "403")],
+            ),
+            // Two headers say more than one of them.
+            (
+                "",
+                "set $a \"\"; if ($http_x_forwarded_proto = http) { set $a A; }
+                 if ($http_x_forwarded_ssl = off) { set $a \"${a}B\"; }
+                 if ($a = AB) { return 403; }",
+                &[(tls, none, "open"), (tls, &["http"], "open")],
+            ),
+            // One answer for some words, one for the others, and one for
+            // those with neither.
+            (
+                "map $http_x_forwarded_proto $go { default 0; \"\" 1; ~^https 1; }",
+                "if ($go = 0) { return 403; }",
+                &[
+                    (tls, none, "open"),
+                    (tls, &["http"], "403"),
+                    (tls, &["https,http"], "open"),
+                    (tls, &["ws"], "403"),
+                ],
+            ),
+            // More of them than one digit counts.
+            (
+                "",
+                &many,
+                &[
+                    (tls, none, "open"),
+                    (tls, &["a"], "open"),
+                    (tls, &["d"], "open"),
+                    (tls, &["x"], "403"),
+                    (tls, &["f1"], "open"),
+                    (tls, &["g1"], "open"),
+                    (tls, &["j1"], "open"),
+                    (tls, &["i1"], "open"),
+                ],
+            ),
+        ];
+        for (top, lines, wanted) in cases {
+            let lines = lines.replace("AWAY", "return 301 https://$host$request_uri;");
+            let text = format!(
+                "{top} server {{ server_name s.test free.test; listen 80; listen 443 ssl; {lines}
+                   location / {{ proxy_pass http://10.0.0.1:80; }}
+                   location = /one {{ proxy_pass http://10.0.0.1:80; }}
+                   location /adm/ {{ deny all; proxy_pass http://10.0.0.1:80; }} }}"
+            );
+            let p = imported(&doc, &text);
+            let of = |on: &str, host: &str, path: &str, sent: &[&str]| {
+                let mut routes = p.document["routes"].as_array().unwrap().clone();
+                routes.retain(|r| r["listeners"].as_array().unwrap().contains(&json!(on)));
+                let sent: Vec<_> = sent.iter().map(|v| ("x-forwarded-proto", *v)).collect();
+                answer_to(&routes, host, path, &sent)
+            };
+            for (listeners, sent, wanted) in wanted {
+                for on in *listeners {
+                    let case = format!("{lines} {on} {sent:?}");
+                    for path in ["/x", "/one"] {
+                        assert_eq!(of(on, "s.test", path, sent), *wanted, "{case} {path}");
+                        assert_eq!(of(on, "free.test", path, sent), *wanted, "{case} {path}");
+                    }
+                    assert_ne!(of(on, "s.test", "/adm/x", sent), "open", "{case}");
+                    assert_eq!(of(on, "s.test", "/status", sent), "open", "{case}");
+                }
+            }
+            let said = p.report["not_converted"].to_string();
+            assert!(!said.contains("routes of your own"), "{lines}: {said}");
+        }
+    }
+
+    /// A route of the operator's own keeps its path, whatever comes with a
+    /// request.
+    #[test]
+    fn what_your_own_route_serves_is_not_taken_by_a_header() {
+        let text = "server { server_name taken.test free.test; listen 80;
+            if ($http_x_forwarded_proto = http) { return 403; }
+            location / { proxy_pass http://10.0.0.1:80; }
+            location /app/ { proxy_pass http://10.0.0.1:80; } }";
+        let request = Request {
+            source: Source::Nginx,
+            text: text.into(),
+            tenant: None,
+            acme: None,
+        };
+        let plan = plan(&base(), &request).expect("plan");
+        let routes = plan.document["routes"].as_array().expect("routes");
+        let with: Vec<_> = (routes.iter())
+            .filter(|r| r["headers"].is_array())
+            .map(|r| {
+                let path = r["path_prefix"].as_str().unwrap_or("/");
+                (r["hosts"][0].as_str(), path, r["priority"].as_i64())
+            })
+            .collect();
+        let (free, taken) = (Some("free.test"), Some("taken.test"));
+        assert_eq!(with, [(free, "/", Some(1)), (taken, "/app", None)]);
+        let sent: [&[(&str, &str)]; 2] = [&[], &[("x-forwarded-proto", "http")]];
+        let of = |host: &str, path: &str| sent.map(|sent| answer_to(routes, host, path, sent));
+        assert_eq!(of("free.test", "/x"), ["open", "403"]);
+        assert_eq!(of("taken.test", "/app/x"), ["open", "403"]);
+        assert_eq!(of("taken.test", "/x"), ["open", "open"]);
+        let said = plan.report["not_converted"].to_string();
+        let what = "taken.test / (with x-forwarded-proto: http)";
+        assert!(said.contains(what), "{said}");
+        assert!(said.contains("already served by route mine"), "{said}");
+        assert!(said.contains("trusted_proxies"), "{said}");
+        assert!(
+            (plan.notes.iter()).any(|n| n.contains("(with x-forwarded-proto: http)")),
+            "{:?}",
+            plan.notes
+        );
+    }
+
+    /// A route of the operator's own that asks for something else at the same
+    /// path keeps its requests, but not those that the source refuses.
+    #[test]
+    fn a_header_takes_no_request_from_your_own_conditions() {
+        let answers = |own: Value, condition: &str| {
+            let mut doc = base();
+            let mut route = json!({"id": "trial", "tenant": "t", "listeners": ["web"],
+                "hosts": ["s.test"], "action": {"type": "respond", "status": 299}});
+            for (key, value) in own.as_object().unwrap() {
+                route[key] = value.clone();
+            }
+            doc["routes"] = json!([route]);
+            let text = format!(
+                "server {{ server_name s.test; listen 80; if ($http_x_forwarded_proto {condition}
+                   location / {{ proxy_pass http://10.0.0.1:80; }}
+                   location /app/ {{ proxy_pass http://10.0.0.1:80; }} }}"
+            );
+            let p = imported(&doc, &text);
+            let routes = p.document["routes"].as_array().unwrap().clone();
+            let sent = [("x-forwarded-proto", "https"), ("x-trial", "1")];
+            let of = |path: &str| {
+                let with = |sent: &[(&str, &str)]| answer_to(&routes, "s.test", path, sent);
+                [with(&sent), with(&sent[..1])]
+            };
+            let said = p.report["not_converted"].to_string();
+            (
+                of("/x"),
+                of("/app/x"),
+                said.contains("route trial of your own"),
+            )
+        };
+        let away = "!= https) { return 301 https://$host$request_uri; }";
+        let shut = "= https) { return 403; }";
+        let one = json!({"headers": [{"name": "x-trial", "value": "1"}]});
+        for own in [
+            one.clone(),
+            json!({"headers": [{"name": "x-trial", "regex": "1"}]}),
+        ] {
+            // The others are sent away until the route is there, as those
+            // without the header are.
+            let (here, below, named) = answers(own.clone(), away);
+            assert_eq!(here, ["299", "away"], "{own}");
+            assert_eq!(below, ["open", "open"], "{own}");
+            assert!(named, "{own}");
+            let (here, below, named) = answers(own.clone(), shut);
+            assert_eq!(here, ["403", "403"], "{own}");
+            assert_eq!(below, ["403", "403"], "{own}");
+            assert!(!named, "{own}");
+        }
+        // One that comes first by itself is in nobody's way.
+        for more in [
+            json!({"priority": 1}),
+            json!({"methods": ["GET"]}),
+            json!({"path_regex": "^/x"}),
+            json!({"headers": [{"name": "x-trial", "value": "1"},
+                {"name": "x-forwarded-proto", "value": "https"}]}),
+        ] {
+            let mut own = one.clone();
+            for (key, value) in more.as_object().unwrap() {
+                own[key] = value.clone();
+            }
+            let (here, _, named) = answers(own, away);
+            assert_eq!(here, ["299", "open"], "{more}");
+            assert!(!named, "{more}");
+        }
+    }
+
+    /// Where some requests get one answer for all paths and others have
+    /// several, each has what its nearest path says.
+    #[test]
+    fn beside_your_own_routes_each_kind_of_request_has_every_path() {
+        let said = |value: &str, rank: i32| conditions::Said {
+            headers: vec![conditions::Header::of("x-forwarded-proto", value)],
+            rank,
+        };
+        let mut imp = Import::default();
+        let at = imp.group_for(vec![("10.0.0.1:80".into(), 1)]);
+        let to = |path: &str, exact: bool, with: Option<&str>| Location {
+            prefix: path.into(),
+            exact,
+            ..Location::whole(
+                "line 2".into(),
+                Action::Proxy {
+                    group: at.clone(),
+                    rewrite: with.map(|w| Rewrite::Matched(w.into())),
+                },
+            )
+        };
+        let shut = |status: u16| Location::whole("line 3".into(), Action::Respond(status));
+        for (forwarded, locations) in [
+            (Some(said("a", 1)), vec![shut(403)]),
+            (
+                Some(said("b", 1)),
+                vec![to("/", false, Some("/v1")), to("/c", false, Some("/"))],
+            ),
+            (None, vec![to("/", false, None), to("/c/d", true, None)]),
+        ] {
+            imp.sites.push(Site {
+                at: "line 1".into(),
+                hosts: vec!["taken.test".into()],
+                tls: false,
+                forwarded,
+                locations,
+            });
+        }
+        let mut doc = base();
+        doc["routes"][0]["path_prefix"] = json!("/own");
+        let plan = build(&doc, imp, None).expect("plan");
+        let routes = plan.document["routes"].as_array().expect("routes");
+        let of = |path: &str, value: &str| {
+            let r = routes.iter().find(|r| {
+                r["path_prefix"].as_str().unwrap_or("/") == path
+                    && r["headers"][0]["value"] == value
+            });
+            let r = r.unwrap_or_else(|| panic!("{path} {value}: {routes:?}"));
+            (
+                r["action"]["status"].as_u64(),
+                r["action"]["rewrite"].clone(),
+            )
+        };
+        for path in ["/", "/c", "/c/d"] {
+            assert_eq!(of(path, "a").0, Some(403), "{path}");
+        }
+        let whole = |to: &str| json!({"type": "replace", "path": to});
+        let rest = |to: &str| json!({"type": "replace_prefix", "with": to});
+        assert_eq!(of("/", "b").1, rest("/v1"));
+        assert_eq!(of("/c", "b").1, rest("/"));
+        assert_eq!(of("/c/d", "b").1, whole("/d"));
     }
 
     #[test]
@@ -2537,7 +4400,7 @@ mod tests {
             (
                 "location / { if ($scheme = http) { rewrite ^ https://$host$request_uri? redirect; } APP }",
                 "/x",
-                "open",
+                "away",
             ),
         ] {
             assert_eq!(
@@ -2797,22 +4660,657 @@ mod tests {
         );
     }
 
+    /// The report ends up in the logs of a script and in a browser. It names
+    /// a header or a condition, and leaves out what is in it.
     #[test]
-    fn a_wildcards_certificate_holds_the_names_under_it() {
-        let doc = json!({"version": 1, "acme": {"directory_url": "https://ca.test/dir",
-                "contact": ["mailto:a@a.test"], "agree_to_terms": true, "storage_dir": "/var/lib/x"},
+    fn a_report_repeats_no_secret() {
+        let nginx = r#"server { listen 80; server_name a.test;
+            set $key "s3cret 1";
+            if ($http_x_key != "s3cret 2") { return 403; }
+            proxy_set_header Authorization "$scheme s3cret";
+            proxy_set_header Forwarded $proxy_add_x_forwarded_for;
+            add_header X-Key s3cret$scheme;
+            fastcgi_param DB_PASSWORD s3cret;
+            secure_link_secret s3cret;
+            some_ldap_password s3cret;
+            location /a { return 301 https://me:s3cret@new.test/; }
+            location /b { proxy_pass http://me:s3cret@app; }
+            location /c { proxy_pass https://me:s3cret@app; } }"#;
+        let rule = "Host(`a.test`) && Header (`X-Key`, `s3cret, \"it\"`) && Query(`t=s3cret`)";
+        let service = |url: &str| json!({"loadBalancer": {"servers": [{"url": url}]}});
+        let traefik = json!({"http": {
+            "routers": {
+                "a": {"rule": rule, "service": "a"},
+                "b": {"rule": "Host(`b.test`)", "service": "b"},
+                "c": {"rule": "Host(`c.test`)", "service": "c"}},
+            "services": {
+                "a": service("http://app"),
+                "b": service("http://me:s3cret@app:80"),
+                "c": service("me:s3cret@app:80")}}});
+        let caddy = json!({"apps": {"http": {"servers": {"s": {"listen": [":80"], "routes": [
+            {"match": [{"host": ["a.test"]}], "handle": [
+                {"handler": "reverse_proxy", "upstreams": [{"dial": "me:s3cret@app:80"}]}]},
+            {"match": [{"host": ["b.test"]}], "handle": [
+                {"handler": "static_response", "status_code": 302,
+                 "headers": {"Location": ["https://me:s3cret@new.test/x"]}}]}]}}}}});
+        for (source, text, named) in [
+            (
+                Source::Nginx,
+                nginx.to_owned(),
+                &[
+                    "set $key …",
+                    "if ($http_x_key != …)",
+                    "proxy_set_header Authorization …",
+                    // What is made of variables only holds none.
+                    "proxy_set_header Forwarded $proxy_add_x_forwarded_for",
+                    "add_header X-Key …",
+                    "fastcgi_param DB_PASSWORD …",
+                    "secure_link_secret …",
+                    "some_ldap_password …",
+                    "return 301 https://***@new.test/",
+                    "proxy_pass https://***@app",
+                ][..],
+            ),
+            (
+                Source::Traefik,
+                traefik.to_string(),
+                &[
+                    "Host(`a.test`) && Header (`X-Key`, …) && Query(`t=…`)",
+                    "***@app:80",
+                ],
+            ),
+            (
+                Source::Caddy,
+                caddy.to_string(),
+                &["redir https://***@new.test/x"],
+            ),
+        ] {
+            let request = Request {
+                acme: None,
+                source,
+                text,
+                tenant: Some("t".into()),
+            };
+            let p = plan(&base(), &request).expect("plan");
+            let left = p.report["not_converted"].as_array().expect("list");
+            let left: Vec<_> = left.iter().filter_map(|s| s["what"].as_str()).collect();
+            for name in named {
+                assert!(left.contains(name), "{name}: {left:#?}");
+            }
+            let said = format!("{} {:?}", p.report, p.notes).to_ascii_lowercase();
+            assert!(!said.contains("s3cret"), "{said}");
+        }
+        // Nor does the answer where nothing is left, nor a line that is cut
+        // within a password.
+        let mut imp = Import::default();
+        let long = format!("{} http://me:s3cret{}@app", "a".repeat(180), "0".repeat(50));
+        imp.skip("line 3", "proxy_pass http://me:s3cret@app", "not converted");
+        imp.skip("line 4", long, "not converted");
+        assert!(imp.skipped[1].what.ends_with(" http://***@app"));
+        let e = build(&base(), imp, None).expect_err("empty");
+        assert!(e.contains(": proxy_pass http://***@app"), "{e}");
+    }
+
+    /// A gateway with HTTPS and automatic certificates.
+    fn with_https() -> Value {
+        json!({"version": 1, "acme": {"directory_url": "https://ca.test/dir",
+                "agree_to_terms": true, "storage_dir": "/var/lib/x"},
             "listeners": [
                 {"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
-                {"name": "tls", "address": "0.0.0.0:443", "protocol": "https"}]});
+                {"name": "tls", "address": "0.0.0.0:443", "protocol": "https"}]})
+    }
+
+    /// `text` imported into `doc`, which it leaves valid.
+    fn imported(doc: &Value, text: &str) -> Plan {
         let request = Request {
             source: Source::Nginx,
-            text: "server { listen 443 ssl; server_name *.s.test a.s.test s.test a.b.s.test; return 204; }".into(),
-            tenant: Some("t".into()),
+            text: text.into(),
+            tenant: None,
+            acme: None,
         };
-        let plan = plan(&doc, &request).expect("plan");
-        assert_eq!(
-            plan.document["acme"]["certificates"][0]["hosts"],
-            json!(["*.s.test", "s.test", "a.b.s.test"])
+        let p = plan(doc, &request).expect("plan");
+        let bytes = serde_json::to_vec(&p.document).expect("json");
+        ployrix_gateway_config::GatewayConfig::from_json(&bytes).expect("valid");
+        p
+    }
+
+    /// What is as it was is not named, also where beta.1 wrote it another
+    /// way; and of what is not, the report says what the source has, with
+    /// what keeps visitors out first.
+    #[test]
+    fn a_second_import_says_what_an_earlier_one_has_not() {
+        let text = "server { server_name a.test; listen 80;
+              location / { proxy_pass http://10.0.0.1:80; }
+              location /static/ { root /srv; }
+              location /old/ { return 301 https://new.test$request_uri; }
+              location /office/ { allow 10.0.0.0/8; deny all; proxy_pass http://10.0.0.1:80; }
+              location /admin/ { deny all; } }
+            server { server_name b.test; listen 80;
+              location / { proxy_pass http://10.0.0.2:80; } }";
+        let mut doc = imported(&base(), text).document;
+        for u in doc["upstreams"].as_array_mut().expect("upstreams") {
+            u["passive_health"] = json!({});
+        }
+        let again = |doc: &Value| imported(doc, text).report["not_converted"].to_string();
+        assert!(
+            !again(&doc).contains("an earlier import"),
+            "{}",
+            again(&doc)
         );
+
+        let routes = doc["routes"].as_array_mut().expect("routes");
+        let is_first = |r: &Value| r["hosts"] == json!(["a.test"]) && r["path_prefix"].is_null();
+        let first = routes.iter().position(is_first).expect("a route for /");
+        let left = routes.remove(first);
+        routes.retain(|r| r["hosts"] != json!(["a.test"]));
+        routes.push(left);
+        let said = again(&doc);
+        let has = "The source has: /admin by plain HTTP -> answer 403; \
+                   /office by plain HTTP -> upstream import-10-0-0-1-80 (ip_allowlist); \
+                   /old by plain HTTP -> redirect to https://new.test";
+        assert!(said.contains(has), "{said}");
+        assert!(
+            said.contains("; and 1 more") && !said.contains("b.test"),
+            "{said}"
+        );
+    }
+
+    fn certificates(p: &Plan) -> Vec<(String, String)> {
+        let all = p.document["acme"]["certificates"].as_array();
+        (all.into_iter().flatten())
+            .map(|c| {
+                let hosts: Vec<&str> = (c["hosts"].as_array().unwrap().iter())
+                    .map(|h| h.as_str().unwrap())
+                    .collect();
+                (c["name"].as_str().unwrap().into(), hosts.join(" "))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_name_has_a_certificate_and_a_wildcard_holds_those_under_it() {
+        let text = "server { listen 443 ssl; server_name s.test *.s.test a.s.test a.b.s.test; return 204; }
+            server { listen 443 ssl; server_name t.test s.test www.t.test; return 204; }";
+        // Without DNS validation nobody gives one for a wildcard: it is left
+        // out, and the names have theirs. Those sites are known by come first.
+        let mut doc = with_https();
+        let p = imported(&doc, text);
+        let names = |p: &Plan| -> Vec<String> {
+            certificates(p)
+                .into_iter()
+                .map(|(_, hosts)| hosts)
+                .collect()
+        };
+        assert_eq!(
+            names(&p),
+            ["s.test", "t.test", "a.s.test", "www.t.test", "a.b.s.test"]
+        );
+        assert_eq!(certificates(&p)[0].0, "import-s-test");
+        let said = p.report["not_converted"].to_string();
+        assert!(said.contains("HTTPS for *.s.test"), "{said}");
+        assert!(said.contains("needs DNS validation"), "{said}");
+        assert!(!p.document["routes"].to_string().contains("*.s.test"));
+
+        doc["acme"]["dns_provider"] = json!({"provider": "cloudflare", "api_token_file": "/etc/t"});
+        let p = imported(&doc, text);
+        assert_eq!(
+            names(&p),
+            ["*.s.test", "s.test", "t.test", "a.b.s.test", "www.t.test"]
+        );
+        assert_eq!(p.document["acme"]["certificates"][0]["challenge"], "dns-01");
+        assert!(p.document["routes"].to_string().contains("*.s.test"));
+
+        // One's own certificate needs neither an authority nor an agreement.
+        doc.as_object_mut().unwrap().remove("acme");
+        doc["certificates"] = json!([{"name": "own", "hosts": ["*.s.test", "s.test"],
+                                      "cert_path": "/etc/c", "key_path": "/etc/k"}]);
+        let p = imported(&doc, text);
+        assert!(p.document.get("acme").is_none());
+        let hosts: BTreeSet<&str> = (p.document["routes"].as_array().unwrap().iter())
+            .flat_map(|r| r["hosts"].as_array().unwrap())
+            .map(|h| h.as_str().unwrap())
+            .collect();
+        assert_eq!(hosts, BTreeSet::from(["*.s.test", "a.s.test", "s.test"]));
+        let said = p.report["not_converted"].to_string();
+        assert!(said.contains("HTTPS for a.b.s.test"), "{said}");
+        assert!(said.contains("agree to Let's Encrypt's terms"), "{said}");
+    }
+
+    #[test]
+    fn many_names_share_certificates_as_in_the_source() {
+        let sites = |domains: usize, below: usize| -> String {
+            (0..domains)
+                .flat_map(|d| (0..below).map(move |n| (d, n)))
+                .map(|(d, n)| format!(
+                    "server {{ listen 443 ssl; server_name a{n}.d{d}.test b{n}.d{d}.test; return 204; }}"
+                ))
+                .collect()
+        };
+        let of = |text: &str| certificates(&imported(&with_https(), text));
+        // An authority gives 50 a week for one domain.
+        assert_eq!(of(&sites(1, 10)).len(), 20);
+        let shared = of(&sites(1, 11));
+        assert_eq!(shared.len(), 11);
+        assert_eq!(shared[0].1, "a0.d0.test b0.d0.test");
+        assert_eq!(of(&sites(10, 5)).len(), 100);
+        assert_eq!(of(&sites(17, 3)).len(), 51);
+        // None has more names than one may have.
+        let names: Vec<String> = (0..230).map(|n| format!("n{n}.test")).collect();
+        let one = of(&format!(
+            "server {{ listen 443 ssl; server_name {}; return 204; }}",
+            names.join(" ")
+        ));
+        let sizes: Vec<usize> = one.iter().map(|(_, h)| h.split(' ').count()).collect();
+        assert_eq!(sizes, [100, 100, 30]);
+    }
+
+    const TWO_SITES: &str = "
+        server { listen 443 ssl; server_name a.test www.a.test;
+                 location / { proxy_pass http://10.0.0.5:80; }
+                 location /admin/ { allow 10.0.0.0/8; deny all; proxy_pass http://10.0.0.5:80; } }
+        server { listen 80; server_name a.test www.a.test; return 301 https://$host$request_uri; }
+        server { listen 80; server_name b.test; location / { proxy_pass http://10.0.0.6:80; } }";
+
+    fn change<'a>(doc: &'a mut Value, section: &str, id: &str) -> &'a mut Value {
+        let all = doc[section].as_array_mut().unwrap();
+        (all.iter_mut().find(|x| x["id"] == id)).unwrap_or_else(|| panic!("{id}"))
+    }
+
+    #[test]
+    fn an_import_that_was_changed_since_stays_as_it_is() {
+        let first = imported(&with_https(), TWO_SITES).document;
+        // The same source again: nothing to do.
+        let p = imported(&first, TWO_SITES);
+        assert_eq!(p.document, first);
+        assert_eq!(
+            p.report,
+            json!({"routes": 0, "upstreams": 0, "not_converted": []})
+        );
+        assert_eq!(
+            p.notes,
+            ["already there from an earlier import: a.test, b.test, www.a.test"]
+        );
+
+        // Rules that were added by hand, and one that was taken away.
+        let mut changed = first.clone();
+        change(&mut changed, "routes", "import-a-test")["middlewares"] =
+            json!({"ip_allowlist": ["10.1.0.0/16"]});
+        let p = imported(&changed, TWO_SITES);
+        assert_eq!(p.document, changed);
+        let said = &p.report["not_converted"][0];
+        assert_eq!(said["what"], "a.test, www.a.test");
+        assert_eq!(
+            said["at"],
+            "route(s) import-a-test, import-a-test-admin, import-a-test-http"
+        );
+        assert!(said["reason"].as_str().unwrap().contains("they stay"));
+
+        // What the source has besides is not put beside them: for `/` closed
+        // by hand, `/shop` would be open. Other sites are added.
+        let more = TWO_SITES.replace(
+            "location /admin/",
+            "location /shop/ { proxy_pass http://10.0.0.5:80; } location /admin/",
+        ) + "server { listen 80; server_name c.test; location / { proxy_pass http://10.0.0.6:80; } }";
+        for before in [&first, &changed] {
+            let p = imported(before, &more);
+            let mut expected = before.clone();
+            let new = change(&mut p.document.clone(), "routes", "import-c-test-http").clone();
+            assert_eq!(new["hosts"], json!(["c.test"]));
+            assert_eq!(new["action"]["upstream"], "import-10-0-0-6-80");
+            expected["routes"].as_array_mut().unwrap().push(new);
+            assert_eq!(p.document, expected);
+            assert_eq!(p.report["routes"], 1);
+        }
+
+        // Nor by the other scheme: a site that has a password over HTTPS is
+        // not served without it by plain HTTP.
+        let plain = TWO_SITES.replace(
+            "return 301 https://$host$request_uri;",
+            "location / { proxy_pass http://10.0.0.5:80; }",
+        );
+        let mut by_hand = changed.clone();
+        (by_hand["routes"].as_array_mut().unwrap()).retain(|r| r["id"] != "import-a-test-http");
+        assert_eq!(imported(&by_hand, &plain).document, by_hand);
+        // What was deleted stays away, and what is there of the host is
+        // named.
+        let mut by_hand = first.clone();
+        (by_hand["routes"].as_array_mut().unwrap()).retain(|r| r["id"] != "import-a-test-http");
+        for text in [TWO_SITES, &plain] {
+            let p = imported(&by_hand, text);
+            assert_eq!(p.document, by_hand);
+            let said = &p.report["not_converted"][0];
+            assert_eq!(said["at"], "route(s) import-a-test, import-a-test-admin");
+            assert_eq!(said["what"], "a.test, www.a.test");
+            // These did not change: it is said what is missing.
+            let why = said["reason"].as_str().unwrap();
+            assert!(why.contains("none for plain HTTP"), "{why}");
+        }
+    }
+
+    /// A route for plain HTTP may be missing though nobody deleted it: one of
+    /// the operator's own was in its place. The document does not say which
+    /// it was, so the report says how to have it.
+    #[test]
+    fn a_missing_route_for_plain_http_is_named() {
+        let site = "location / { proxy_pass http://10.0.0.5:80; }";
+        let both = format!("server {{ listen 80; listen 443 ssl; server_name a.test; {site} }}");
+        let https = format!("server {{ listen 443 ssl; server_name a.test; {site} }}");
+        for (text, own, wanted) in [
+            (&both, "a.test", "forward"),
+            (&https, "*", "redirect_https"),
+        ] {
+            let mut before = with_https();
+            before["routes"] = json!([{"id": "mine", "tenant": "t", "listeners": ["web"],
+                "hosts": [own], "action": {"type": "respond", "status": 200}}]);
+            let without = |doc: &Value, begin: &str| {
+                let mut doc = doc.clone();
+                (doc["routes"].as_array_mut().unwrap())
+                    .retain(|r| !r["id"].as_str().unwrap().starts_with(begin));
+                doc
+            };
+            let after = without(&imported(&before, text).document, "mine");
+            let p = imported(&after, text);
+            assert_eq!(p.document, after);
+            let said = &p.report["not_converted"][0];
+            assert_eq!(said["at"], "route(s) import-a-test");
+            assert_eq!(said["what"], "a.test");
+            let why = said["reason"].as_str().unwrap();
+            assert!(why.contains("none for plain HTTP"), "{why}");
+            assert!(
+                why.contains("delete these routes and import again"),
+                "{why}"
+            );
+            let mut p = imported(&without(&after, "import-"), text);
+            let route = change(&mut p.document, "routes", "import-a-test-http");
+            assert_eq!(route["action"]["type"], wanted);
+        }
+    }
+
+    #[test]
+    fn an_upstream_of_an_earlier_import_is_not_changed() {
+        let first = imported(&with_https(), TWO_SITES).document;
+        let mut changed = first.clone();
+        change(&mut changed, "upstreams", "import-10-0-0-6-80")["health_check"] =
+            json!({"path": "/up"});
+        let more = format!(
+            "{TWO_SITES} server {{ listen 80; server_name c.test; location / {{ proxy_pass http://10.0.0.6:80; }} }}"
+        );
+        let p = imported(&changed, &more);
+        let route = change(&mut p.document.clone(), "routes", "import-c-test-http").clone();
+        // The new site gets what the source says; the other keeps its own.
+        assert_eq!(route["action"]["upstream"], "import-10-0-0-6-80-2");
+        assert_eq!(p.report["not_converted"][0]["what"], "b.test");
+        let old = (p.document["upstreams"].as_array().unwrap()).len();
+        assert_eq!(old, 3);
+        for id in ["import-10-0-0-5-80", "import-10-0-0-6-80"] {
+            assert_eq!(
+                change(&mut p.document.clone(), "upstreams", id),
+                change(&mut changed.clone(), "upstreams", id)
+            );
+        }
+        // Both are found again.
+        assert_eq!(imported(&p.document, &more).document, p.document);
+    }
+
+    #[test]
+    fn a_site_that_leaves_a_wildcards_rules_is_named() {
+        let mut d = with_https();
+        d["listeners"].as_array_mut().unwrap().pop();
+        d["upstreams"] = json!([{"id": "app", "tenant": "t",
+                                 "targets": [{"address": "10.0.0.9:80"}]}]);
+        d["routes"] = json!([{"id": "inside", "tenant": "t", "listeners": ["web"],
+            "hosts": ["*.corp.test"], "middlewares": {"ip_allowlist": ["10.0.0.0/8"]},
+            "action": {"type": "forward", "upstream": "app"}}]);
+        let site = |host: &str| {
+            format!(
+                "server {{ listen 80; server_name {host}; location / {{ proxy_pass http://10.0.0.5:80; }} }}"
+            )
+        };
+        let said = |p: &Plan| p.notes.last().unwrap().clone();
+        let p = imported(&d, &(site("wiki.corp.test") + &site("shop.test")));
+        assert_eq!(
+            said(&p),
+            "not under the rules of route inside any more (ip_allowlist): wiki.corp.test. Set them on the new routes too if they need them"
+        );
+        // Only when it leaves them.
+        let again = imported(&p.document, &site("wiki.corp.test"));
+        assert_eq!(
+            said(&again),
+            "already there from an earlier import: wiki.corp.test"
+        );
+        assert!(!said(&imported(&d, &site("shop.test"))).contains("rules"));
+
+        assert_eq!(a_few(&["a", "b"], 2), "a, b");
+        assert_eq!(a_few(&["a"], 3), "a and 2 more");
+        assert_eq!(
+            a_few(&["a", "b", "c", "d", "e", "f"], 6),
+            "a, b, c, d, e and 1 more"
+        );
+        assert_eq!(a_few(&[], 2), "2");
+    }
+
+    #[test]
+    fn two_imports_do_not_take_each_others_names() {
+        let site = |host: &str, port: u16| {
+            format!(
+                "server {{ listen 443 ssl; server_name {host}; location / {{ proxy_pass http://10.0.0.5:{port}; }} }}"
+            )
+        };
+        let one = imported(&with_https(), &site("a-b.test", 80)).document;
+        let two = imported(&one, &site("a.b.test", 81));
+        let ids: Vec<&str> = (two.document["routes"].as_array().unwrap().iter())
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "import-a-b-test",
+                "import-a-b-test-http",
+                "import-a-b-test-2",
+                "import-a-b-test-http-2"
+            ]
+        );
+        assert_eq!(
+            certificates(&two),
+            [
+                ("import-a-b-test", "a-b.test"),
+                ("import-a-b-test-2", "a.b.test")
+            ]
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        );
+        assert_eq!(two.document["routes"][0], one["routes"][0]);
+    }
+
+    /// Who types a name comes by plain HTTP.
+    #[test]
+    fn a_name_that_is_served_by_https_alone_leads_there() {
+        let tls = |names: &str| {
+            format!(
+                "server {{ listen 443 ssl; server_name {names}; location / {{ proxy_pass http://10.0.0.5:80; }}
+                 location /b/ {{ proxy_pass http://10.0.0.6:80; }} }}"
+            )
+        };
+        let by_http = |p: &Plan| -> Vec<(String, String, Value)> {
+            (p.document["routes"].as_array().unwrap().iter())
+                .filter(|r| r["listeners"] == json!(["web"]))
+                .map(|r| {
+                    let id = r["id"].as_str().unwrap().to_owned();
+                    let hosts: Vec<&str> = (r["hosts"].as_array().unwrap().iter())
+                        .map(|h| h.as_str().unwrap())
+                        .collect();
+                    (id, hosts.join(" "), r["action"].clone())
+                })
+                .collect()
+        };
+        let away = json!({"type": "redirect_https", "status": 308});
+        // For all names of a server at once, however many paths it has.
+        let p = imported(&with_https(), &tls("a.test b.test"));
+        let one = (
+            "import-a-test-http".into(),
+            "a.test b.test".into(),
+            away.clone(),
+        );
+        assert_eq!(by_http(&p), [one]);
+        assert!(
+            (p.notes.iter()).any(|n| n == "http://a.test | b.test/ → redirect to HTTPS (308)"),
+            "{:?}",
+            p.notes
+        );
+        // Again, it is there.
+        let again = imported(&p.document, &tls("a.test b.test"));
+        assert_eq!(again.document, p.document);
+
+        // Not where plain HTTP has something for the name, in the source or
+        // of one's own, also for all names of a domain or all there are.
+        let plain = |name: &str| {
+            format!("server {{ listen 80; server_name {name}; location /x/ {{ return 204; }} }}")
+        };
+        for name in ["a.s.test", "*.s.test"] {
+            let p = imported(
+                &with_https(),
+                &format!("{} {}", plain(name), tls("a.s.test")),
+            );
+            let of: Vec<Value> = by_http(&p).into_iter().map(|r| r.2).collect();
+            assert!(!of.is_empty() && !of.contains(&away), "{name}: {of:?}");
+        }
+        for name in ["a.s.test", "*.s.test", "*"] {
+            let mut doc = with_https();
+            doc["routes"] = json!([{"id": "mine", "tenant": "t", "listeners": ["web"], "hosts": [name],
+                                    "path_prefix": "/x", "action": {"type": "respond", "status": 204}}]);
+            let p = imported(&doc, &tls("a.s.test b.test"));
+            let ids: Vec<String> = by_http(&p).into_iter().map(|r| r.0).collect();
+            let left: &[&str] = if name == "*" {
+                &["mine"]
+            } else {
+                &["mine", "import-b-test-http"]
+            };
+            assert_eq!(ids, left, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_server_for_all_other_names_is_not_missed_where_the_gateway_does_the_same() {
+        let site = "server { listen 443 ssl; server_name a.test; return 204; }";
+        for (server, needs_a_hand) in [
+            // The usual one.
+            (
+                "listen 80 default_server; listen [::]:80 default_server; server_name _; return 301 https://$host$request_uri;",
+                false,
+            ),
+            (
+                "listen 80; location / { return 301 https://$host$request_uri; } location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }",
+                false,
+            ),
+            (
+                "listen 80 default_server; server_name \"\"; return 444;",
+                false,
+            ),
+            (
+                "listen 443 ssl default_server; server_name _; ssl_reject_handshake on;",
+                false,
+            ),
+            (
+                "listen 443 ssl default_server; server_name _; ssl_certificate /c; ssl_certificate_key /k; access_log off; return 404;",
+                false,
+            ),
+            (
+                "listen 80 default_server; server_name _; root /var/www/html;",
+                true,
+            ),
+            (
+                "listen 80 default_server; server_name _; return 301 https://a.test$request_uri;",
+                true,
+            ),
+            ("listen 80 default_server; server_name _; return 200;", true),
+            (
+                "listen 443 ssl default_server; server_name _; return 301 https://$host$request_uri;",
+                true,
+            ),
+            (
+                "listen 80; location / { return 301 https://$host$request_uri; } location /api/ { proxy_pass http://10.0.0.5:80; }",
+                true,
+            ),
+            ("listen 80; if ($http_x) { return 403; } return 444;", true),
+            ("listen 80; server_name b.test _; return 444;", true),
+        ] {
+            let p = imported(&with_https(), &format!("server {{ {server} }} {site}"));
+            let said = p.report["not_converted"].as_array().unwrap().clone();
+            let open = said
+                .iter()
+                .any(|s| s["harmless"] == false && s.to_string().contains("catch-all"));
+            assert_eq!(open, needs_a_hand, "{server}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_installation_gets_what_the_https_sites_need() {
+        let new = json!({"version": 1, "listeners": [
+            {"name": "web", "address": "0.0.0.0:80", "protocol": "http"}]});
+        let ask = |text: &str, agree: bool| {
+            let request = Request {
+                source: Source::Nginx,
+                text: text.into(),
+                tenant: None,
+                acme: Some(crate::domains::NewAcme {
+                    agree_to_terms: agree,
+                    ..Default::default()
+                }),
+            };
+            plan(&new, &request).expect("plan")
+        };
+        let valid = |p: &Plan| {
+            let bytes = serde_json::to_vec(&p.document).expect("json");
+            ployrix_gateway_config::GatewayConfig::from_json(&bytes).expect("valid");
+        };
+        let both = "server { listen 80; server_name a.test; return 301 https://$host$request_uri; }
+            server { listen 443 ssl; server_name a.test; location / { proxy_pass http://10.0.0.5:8080; } }";
+        let p = ask(both, true);
+        valid(&p);
+        assert_eq!(p.document["listeners"][1]["address"], "0.0.0.0:443");
+        assert_eq!(
+            p.document["acme"]["certificates"][0]["hosts"],
+            json!(["a.test"])
+        );
+        assert_eq!(p.document["upstreams"][0]["tenant"], "default");
+        assert_eq!(p.report["routes"], 2);
+        for said in ["a listener for HTTPS", "Let's Encrypt"] {
+            assert!(p.notes.iter().any(|n| n.contains(said)), "{:?}", p.notes);
+        }
+
+        // Nobody agreed: what needs no certificate is taken, and the rest
+        // is said. Neither the listener nor the section is left behind.
+        let p = ask(both, false);
+        valid(&p);
+        assert_eq!(p.document["listeners"], new["listeners"]);
+        assert!(p.document.get("acme").is_none());
+        let report = p.report["not_converted"].to_string();
+        assert!(
+            report.contains("agree to Let's Encrypt's terms"),
+            "{report}"
+        );
+        // Whoever agrees later imports the same again, and has the same.
+        let request = Request {
+            source: Source::Nginx,
+            text: both.into(),
+            tenant: None,
+            acme: Some(crate::domains::NewAcme {
+                agree_to_terms: true,
+                ..Default::default()
+            }),
+        };
+        let later = plan(&p.document, &request).expect("plan");
+        valid(&later);
+        assert_eq!(later.report["routes"], 1);
+        assert_eq!(later.document["acme"], ask(both, true).document["acme"]);
+
+        // Nothing with HTTPS in it: nothing is brought for it.
+        let p = ask(
+            "server { listen 80; server_name a.test; return 204; }",
+            true,
+        );
+        valid(&p);
+        assert_eq!(p.document["listeners"], new["listeners"]);
+        assert!(p.document.get("acme").is_none());
+        assert_eq!(p.notes.len(), 1, "{:?}", p.notes);
     }
 }

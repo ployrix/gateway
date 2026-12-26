@@ -77,6 +77,7 @@ export default defineConfig({
             { slug: 'install/docker' },
             { slug: 'install/from-source' },
             { slug: 'install/kubernetes' },
+            { slug: 'install/kubernetes-ingress' },
           ],
         },
         {

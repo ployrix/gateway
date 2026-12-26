@@ -26,3 +26,6 @@ Options:
 ## Consequences
 - Operators opt in per listener (`http3: {}`); TCP responses then advertise `Alt-Svc`. A UDP port must be open in front of the gateway.
 - Upgrades of h3 need the HTTP/3 suite (`cargo test --features http3 --test http3`) and a look at its changelog.
+
+## Revision (2026-12-24)
+The released programs and images now have `http3`: whoever wants HTTP/3 no longer needs a build of their own. It stays a feature of the source and an option per listener. A listener without `http3: {}` opens no UDP port, so nobody gets h3 0.0.x in front of a site by an update alone.

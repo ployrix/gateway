@@ -16,6 +16,12 @@ export function shares(targets: { address: string; weight?: number }[]): Share[]
 
 export const STEPS = [1, 5, 10, 25, 50] as const;
 
+/** What is said at the field for new targets (the server checks who may name which). */
+export function addHint(owner: boolean): string {
+  const what = 'Addresses to add as canary, separated by spaces or commas, e.g. 10.0.0.9:8080.';
+  return owner ? what : `${what} Only an owner can name a socket or an address on the gateway's own machine.`;
+}
+
 /** The rollout question, or what is wrong with the form. */
 export function rolloutRequest(upstream: string, chosen: string[], added: string, percent: number): RolloutRequest | string {
   const extra = added

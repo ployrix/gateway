@@ -3,7 +3,7 @@
 //! Elsewhere than Linux most facts are unknown and reported as such.
 
 use crate::finding::{Finding, Severity};
-use ployrix_gateway_config::{GatewayConfig, ListenerProtocol};
+use ployrix_gateway_config::GatewayConfig;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -306,16 +306,7 @@ impl HostFacts {
 /// Connections the document allows at once across its listeners.
 pub fn connection_budget(cfg: &GatewayConfig) -> u64 {
     let total = u64::from(cfg.limits.effective_max_connections());
-    let listeners = cfg
-        .listeners
-        .iter()
-        .filter(|l| {
-            matches!(
-                l.protocol,
-                ListenerProtocol::Http | ListenerProtocol::Https | ListenerProtocol::Tcp
-            )
-        })
-        .count() as u64;
+    let listeners = cfg.listeners.len() as u64;
     let per_listener = listeners * u64::from(cfg.limits.max_connections_per_listener);
     if total > 0 {
         total.min(per_listener.max(1))

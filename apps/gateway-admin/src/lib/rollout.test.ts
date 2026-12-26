@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { percentText, rolloutRequest, shares } from './rollout';
+import { addHint, percentText, rolloutRequest, shares } from './rollout';
 
 describe('canary rollout', () => {
   it('reads shares from weights', () => {
@@ -13,6 +13,11 @@ describe('canary rollout', () => {
     expect(rolloutRequest('app', [], '  ', 10)).toBe('Choose or add at least one canary target.');
     expect(rolloutRequest('app', ['a:1'], '', 101)).toBe('The share is a whole percent from 0 to 100.');
     expect(rolloutRequest('app', ['a:1'], '', 2.5)).toBe('The share is a whole percent from 0 to 100.');
+  });
+
+  it('says before the preview what only an owner can add', () => {
+    expect(addHint(false)).toMatch(/10\.0\.0\.9:8080\. Only an owner can name a socket or an address on the gateway's own machine\.$/);
+    expect(addHint(true)).toMatch(/10\.0\.0\.9:8080\.$/);
   });
 
   it('prints percents', () => {

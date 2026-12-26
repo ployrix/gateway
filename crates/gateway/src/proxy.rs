@@ -22,10 +22,43 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// What a listener's connections share, held by each of them as one thing:
+/// the parts are used by all workers, and counting a connection in each of
+/// them would send their memory back and forth between processors.
+#[derive(Debug)]
+pub struct ConnShared {
+    pub listener: Arc<str>,
+    /// Requests in flight per client (shared by all connections).
+    pub requests: Arc<crate::limits::ClientCounter>,
+    pub metrics: Arc<crate::metrics::Metrics>,
+}
+
+#[cfg(test)]
+impl ConnInfo {
+    pub(crate) fn for_tests() -> Self {
+        Self {
+            on: Arc::new(ConnShared {
+                listener: "web".into(),
+                requests: Arc::default(),
+                metrics: Arc::new(crate::metrics::Metrics::new()),
+            }),
+            peer: SocketAddr::from(([192, 0, 2, 7], 5555)),
+            tls: true,
+            sni: None,
+            client_cert: Default::default(),
+            trusted: None,
+            slot: None,
+            places: None,
+            peer_header: std::sync::OnceLock::new(),
+            timers: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
 /// What the proxy knows about the client connection.
 #[derive(Debug)]
 pub struct ConnInfo {
-    pub listener: Arc<str>,
+    pub on: Arc<ConnShared>,
     pub peer: SocketAddr,
     pub tls: bool,
     /// Lower-cased SNI of a TLS connection.
@@ -35,9 +68,6 @@ pub struct ConnInfo {
     /// The listener's trusted proxies, when the peer is one of them: its
     /// forwarding headers are believed.
     pub trusted: Option<Arc<crate::net::Networks>>,
-    /// Requests in flight per client (shared by all connections).
-    pub requests: Arc<crate::limits::ClientCounter>,
-    pub metrics: Arc<crate::metrics::Metrics>,
     /// The connection's per-client slot. Held as long as anything holds
     /// this `ConnInfo`, including an upgraded tunnel.
     pub slot: Option<crate::limits::Slot>,
@@ -92,7 +122,7 @@ impl ConnInfo {
     pub fn trusted_now(&self, snap: &Snapshot) -> Option<Arc<crate::net::Networks>> {
         self.trusted.as_ref()?;
         snap.listeners
-            .get(&self.listener)
+            .get(&self.on.listener)
             .and_then(|t| t.trusted.clone())
             .filter(|t| t.contains(self.peer.ip()))
     }
@@ -182,17 +212,6 @@ fn readable(v: &HeaderValue) -> Option<std::borrow::Cow<'_, str>> {
     (!kept.is_empty()).then(|| kept.join(", ").into())
 }
 
-struct OptTarget<'a>(Option<&'a EndpointAddr>);
-
-impl std::fmt::Display for OptTarget<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Some(t) => t.fmt(f),
-            None => f.write_str("-"),
-        }
-    }
-}
-
 pub async fn handle<B>(
     req: Request<B>,
     conn: Arc<ConnInfo>,
@@ -229,6 +248,7 @@ where
         req.headers_mut(),
     );
     let out = match conn
+        .on
         .requests
         .acquire(id.client, snap.limits.effective_max_requests_per_client())
     {
@@ -254,7 +274,7 @@ where
             out
         }
         Err(_) => {
-            conn.metrics.client_limited("requests");
+            conn.on.metrics.client_limited("requests");
             (
                 status_for(StatusCode::TOO_MANY_REQUESTS, "client_requests"),
                 None,
@@ -362,9 +382,11 @@ pub(crate) fn identify<B>(
 /// Keeps the per-client request slot until the response body is sent.
 pub(crate) fn hold_slot(resp: &mut Response<Body>, slot: Option<crate::limits::Slot>) {
     let Some(slot) = slot else { return };
-    if let crate::client::Body::InFlight(inf) = resp.body_mut() {
-        inf.hold_client_slot(slot);
-        return;
+    match resp.body_mut() {
+        crate::client::Body::InFlight(inf) => return inf.hold_client_slot(slot),
+        #[cfg(feature = "hosting")]
+        crate::client::Body::File(file) => return file.hold_client_slot(slot),
+        _ => {}
     }
     let inner = std::mem::replace(resp.body_mut(), empty());
     *resp.body_mut() = crate::client::Body::wrap(HoldBody { inner, _hold: slot });
@@ -382,7 +404,7 @@ pub(crate) fn conclude(
     started: Instant,
     #[cfg(feature = "otel")] span: Option<crate::otel::RequestSpan>,
 ) -> Response<Body> {
-    let (resp, route, upstream, target, metrics) = out;
+    let (resp, mut route, mut upstream, target, metrics) = out;
     let Identity {
         method,
         uri,
@@ -426,7 +448,7 @@ pub(crate) fn conclude(
             path,
             version,
             tls: conn.tls,
-            listener: &conn.listener,
+            listener: &conn.on.listener,
             status,
             why: crate::recent::why(&resp),
             route: route.as_ref(),
@@ -437,22 +459,47 @@ pub(crate) fn conclude(
             request_id: request_id.as_deref(),
         });
     }
-    tracing::info!(
-        target: "access",
-        listener = %conn.listener,
-        peer = %client,
-        method = %method,
-        path = %path,
-        status = status.as_u16(),
-        route = route.as_deref().unwrap_or("-"),
-        upstream = upstream.as_deref().unwrap_or("-"),
-        target_addr = %OptTarget(target.as_ref()),
-        request_id = request_id.as_deref().unwrap_or("-"),
-        duration_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
-    );
-    if let (Some(log), Some((start, host, path, version, request_size))) =
-        (&snap.access_log, logged)
-    {
+    let file = snap.access_log.as_ref().zip(logged);
+    let shown_id = request_id
+        .as_deref()
+        .map(crate::access_log::SmallStr::from_str_slice);
+    if let Some(log) = crate::process_log::requests() {
+        // What the file's record needs too is shared, the rest handed over.
+        let hand = |name: &mut Option<Arc<str>>| match file {
+            Some(_) => name.clone(),
+            None => name.take(),
+        };
+        log.push(crate::process_log::Entry::Request(
+            crate::process_log::Answered {
+                at: started + elapsed,
+                listener: conn.on.listener.clone(),
+                peer: client,
+                method: method.clone(),
+                path: crate::access_log::SmallStr::from_str_slice(path),
+                status: status.as_u16(),
+                route: hand(&mut route),
+                upstream: hand(&mut upstream),
+                target,
+                request_id,
+                elapsed,
+            },
+        ));
+    } else {
+        crate::process_log::Line {
+            listener: &conn.on.listener,
+            peer: client,
+            method: &method,
+            path,
+            status: status.as_u16(),
+            route: route.as_deref(),
+            upstream: upstream.as_deref(),
+            target: target.as_ref(),
+            request_id: request_id.as_deref(),
+            elapsed,
+        }
+        .event();
+    }
+    if let Some((log, (start, host, path, version, request_size))) = file {
         let record = crate::access_log::FastRecord {
             start,
             method,
@@ -471,7 +518,8 @@ pub(crate) fn conclude(
             ),
             router: route,
             service: upstream,
-            entrypoint: conn.listener.clone(),
+            entrypoint: conn.on.listener.clone(),
+            request_id: shown_id,
         };
         return resp.map(|b| log.wrap_fast(b, record, started));
     }
@@ -614,7 +662,7 @@ pub(crate) fn pre_route<'a, 'h, B>(
     conn: &ConnInfo,
     snap: &'a Snapshot,
 ) -> Result<(&'a crate::snapshot::ListenerTable, &'h str), Outcome<'a>> {
-    let Some(table) = snap.listeners.get(&conn.listener) else {
+    let Some(table) = snap.listeners.get(&conn.on.listener) else {
         return Err((no_route(), None, None, None, None));
     };
     let unmatched = Some(&table.unmatched);
@@ -751,7 +799,7 @@ pub(crate) fn route_entry<'a, B>(
     // and the admin API is another listener.
     if snap.pressure.as_ref().is_some_and(|p| p.shedding()) {
         return Err(crate::overload::refused(
-            &conn.metrics,
+            &conn.on.metrics,
             "memory",
             std::time::Duration::from_secs(1),
         ));
@@ -763,13 +811,16 @@ pub(crate) fn route_entry<'a, B>(
     }
     let shape = Shape {
         #[cfg(feature = "compression")]
-        coding: route
+        accepted: route
             .middlewares
             .as_ref()
             .filter(|m| m.compress)
-            .and_then(|_| crate::compress::negotiate(req.headers())),
+            .map(|_| crate::compress::negotiate(req.headers()))
+            .unwrap_or_default(),
         #[cfg(feature = "compression")]
         head: req.method() == http::Method::HEAD,
+        #[cfg(feature = "compression")]
+        client,
         #[cfg(feature = "compression")]
         defer: false,
         #[cfg(feature = "cache")]
@@ -813,7 +864,7 @@ pub(crate) fn route_gate_refused(
         crate::overload::Refused::Full => "route_in_flight",
         crate::overload::Refused::Timeout => "route_queue_timeout",
     };
-    crate::overload::refused(&conn.metrics, kind, gate.queue_timeout())
+    crate::overload::refused(&conn.on.metrics, kind, gate.queue_timeout())
 }
 
 /// The tenant's share: no queue, a full tenant is refused at once so its
@@ -827,7 +878,7 @@ pub(crate) fn tenant_place(
         Some(g) => match g.try_enter() {
             Some(p) => Ok(Some(p)),
             None => Err(crate::overload::refused(
-                &conn.metrics,
+                &conn.on.metrics,
                 "tenant_in_flight",
                 std::time::Duration::ZERO,
             )),
@@ -939,6 +990,11 @@ fn hold(mut out: Outcome<'_>, held: Held) -> Outcome<'_> {
                 inf.hold_permits(permit);
                 inner
             }
+            #[cfg(feature = "hosting")]
+            crate::client::Body::File(file) => {
+                file.hold_permits(permit);
+                inner
+            }
             _ => crate::client::Body::wrap(crate::overload::HeldBody {
                 inner,
                 _held: permit,
@@ -1034,13 +1090,17 @@ async fn act<'a>(
         }
         #[cfg(feature = "hosting")]
         Action::Static(site) => {
-            let mut resp = Box::pin(site.serve(&req)).await;
+            #[cfg(feature = "compression")]
+            let wants = shape.accepted;
+            #[cfg(not(feature = "compression"))]
+            let wants = crate::static_files::Wants;
+            let mut resp = site.serve((&req).into(), wants).await;
             if let Some(mw) = &route.middlewares {
                 mw.apply_response_headers(&mut resp);
             }
             #[cfg(feature = "compression")]
             if route.middlewares.as_ref().is_some_and(|m| m.compress) {
-                resp = crate::compress::apply(resp, shape.coding, shape.head);
+                resp = crate::compress::apply(resp, shape.accepted, shape.head, shape.client);
             }
             (resp, rid, None, None, Some(&route.metrics))
         }
@@ -1109,6 +1169,7 @@ async fn act<'a>(
                         origin,
                         slot,
                         snap,
+                        route.max_body,
                         route.middlewares.as_deref(),
                         host,
                         shape,
@@ -1123,9 +1184,9 @@ async fn act<'a>(
                         ident.as_deref(),
                         policy.soft_purge,
                         resp.headers_mut(),
-                        &conn.metrics,
+                        &conn.on.metrics,
                     );
-                    conn.metrics.cache_result("BYPASS");
+                    conn.on.metrics.cache_result("BYPASS");
                     cache.count(
                         &route.tenant,
                         &crate::cache::normalize_host(host),
@@ -1142,6 +1203,7 @@ async fn act<'a>(
                 origin,
                 slot,
                 snap,
+                route.max_body,
                 route.middlewares.as_deref(),
                 host,
                 shape,
@@ -1162,9 +1224,12 @@ async fn act<'a>(
 #[repr(align(8))]
 pub(crate) struct Shape {
     #[cfg(feature = "compression")]
-    pub(crate) coding: Option<crate::compress::Coding>,
+    pub(crate) accepted: crate::compress::Accepted,
     #[cfg(feature = "compression")]
     pub(crate) head: bool,
+    /// Who holds what is compressed.
+    #[cfg(feature = "compression")]
+    pub(crate) client: IpAddr,
     /// The caller compresses (the cache stores the identity body first).
     #[cfg(feature = "compression")]
     pub(crate) defer: bool,
@@ -1183,6 +1248,7 @@ pub(crate) async fn execute(
     origin: Origin,
     slot: &mut Option<crate::limits::Slot>,
     snap: &Snapshot,
+    max_body: Option<u64>,
     mw: Option<&CompiledMiddlewares>,
     host: &str,
     shape: Shape,
@@ -1197,8 +1263,16 @@ pub(crate) async fn execute(
                 conn,
                 origin,
                 host,
-                limits: body_limits(snap),
+                limits: body_limits(snap, max_body),
                 mw,
+                #[cfg(feature = "compression")]
+                wants: if shape.defer {
+                    crate::compress::Accepted::default()
+                } else {
+                    shape.accepted
+                },
+                #[cfg(not(feature = "compression"))]
+                wants: crate::static_files::Wants,
             };
             // Boxed: see `cached` in `on_route`.
             let resp = Box::pin(site.serve(req, ctx)).await;
@@ -1215,14 +1289,34 @@ pub(crate) async fn execute(
             behind: _,
         } => {
             let mut req = req;
+            let bodyless = {
+                use http_body::Body as _;
+                req.body().is_end_stream()
+            };
+            let serving = || {
+                serving_upstream(
+                    snap,
+                    upstream,
+                    resolved.as_ref(),
+                    fallback.as_ref(),
+                    bodyless,
+                )
+            };
+            // A browser's gRPC, for an upstream that speaks the real one.
+            // (The copy a mirror gets is the same call.)
+            let web = crate::grpc_web::asked(&req) && serving().is_some_and(|up| up.h2);
+            let web = if web {
+                crate::grpc_web::call(&mut req)
+            } else {
+                None
+            };
             if let Some(m) = mirror.as_deref() {
                 match mirror_copy(m, req, origin.ip, snap).await {
                     Ok(r) => req = r,
                     Err(resp) => return (resp, None, None),
                 }
             }
-            let Some(up) = serving_upstream(snap, upstream, resolved.as_ref(), fallback.as_ref())
-            else {
+            let Some(up) = serving() else {
                 return (status(StatusCode::BAD_GATEWAY), None, None);
             };
             let (resp, target) = forward(
@@ -1234,11 +1328,15 @@ pub(crate) async fn execute(
                 rewrite.as_ref(),
                 retry.as_deref(),
                 mw,
-                body_limits(snap),
+                body_limits(snap, max_body),
                 tunnel_idle(snap),
                 None,
             )
             .await;
+            let resp = match web {
+                None => resp,
+                Some(call) => call.answer(resp),
+            };
             forwarded(resp, target, up, mw, head, shape)
         }
         _ => (status(StatusCode::NOT_IMPLEMENTED), None, None),
@@ -1274,7 +1372,7 @@ fn route_finish(
         mw.apply_response_headers(&mut resp);
         #[cfg(feature = "compression")]
         if mw.compress && !shape.defer {
-            resp = crate::compress::apply(resp, shape.coding, shape.head);
+            resp = crate::compress::apply(resp, shape.accepted, shape.head, shape.client);
         }
     }
     let _ = shape;
@@ -1289,9 +1387,10 @@ pub(crate) fn serving_upstream<'a>(
     upstream: &Arc<str>,
     resolved: Option<&'a Arc<UpstreamRt>>,
     fallback: Option<&'a Arc<UpstreamRt>>,
+    bodyless: bool,
 ) -> Option<&'a Arc<UpstreamRt>> {
     let mut up = resolved.or_else(|| snap.upstreams.get(upstream))?;
-    if !up.balancer.any_available() {
+    if !up.balancer.any_available(&Tried::of(bodyless)) {
         if let Some(f) = fallback {
             up = f;
         } else if let Some(fb) = up.fallback.as_deref()
@@ -1496,7 +1595,7 @@ pub(crate) async fn cached(
     // Taken before the upstream request: a purge during it drops the fill.
     let generation = cache.generation(&route.tenant, &route.id);
     let req_headers = req.headers().clone();
-    let metrics = &conn.metrics;
+    let metrics = &conn.on.metrics;
     let warm = shape.warm;
     let record = |o: Outcome, label: &'static str| {
         // The gateway's own fetches are not visitors' requests.
@@ -1629,6 +1728,7 @@ pub(crate) async fn cached(
         origin,
         slot,
         snap,
+        route.max_body,
         route.middlewares.as_deref(),
         host,
         exec_shape,
@@ -1646,7 +1746,7 @@ pub(crate) async fn cached(
             ident,
             policy.soft_purge,
             resp.headers_mut(),
-            &conn.metrics,
+            &conn.on.metrics,
         );
     }
     if let Some(e) = &stale {
@@ -1717,7 +1817,7 @@ pub(crate) async fn cached(
     // stored copy (the fill's) stays identity.
     #[cfg(feature = "compression")]
     if identity && !own_error {
-        resp = crate::compress::apply(resp, shape.coding, shape.head);
+        resp = crate::compress::apply(resp, shape.accepted, shape.head, shape.client);
     }
     (resp, up, target)
 }
@@ -1737,7 +1837,15 @@ async fn serve(
 ) -> Response<Body> {
     #[cfg(feature = "compression")]
     let mut r = e
-        .respond_encoded(cache, key, req, head, label, policy.identity, shape.coding)
+        .respond_encoded(
+            cache,
+            key,
+            req,
+            head,
+            label,
+            policy.identity,
+            shape.accepted.kept,
+        )
         .await;
     #[cfg(not(feature = "compression"))]
     let mut r = {
@@ -1832,6 +1940,8 @@ pub(crate) fn refresh(r: Refresh) -> tokio::task::JoinHandle<bool> {
             r.origin,
             &mut None,
             &r.snap,
+            // It has no body.
+            None,
             r.mw.as_deref(),
             &r.host,
             shape,
@@ -1905,9 +2015,10 @@ pub(crate) fn refresh(r: Refresh) -> tokio::task::JoinHandle<bool> {
     })
 }
 
-pub(crate) fn body_limits(snap: &Snapshot) -> BodyLimits {
+/// `max` is the route's own largest body, if it has one.
+pub(crate) fn body_limits(snap: &Snapshot, max: Option<u64>) -> BodyLimits {
     BodyLimits {
-        max_bytes: snap.limits.max_request_body_bytes,
+        max_bytes: max.unwrap_or(snap.limits.max_request_body_bytes),
         idle: std::time::Duration::from_millis(snap.limits.request_body_idle_timeout_ms),
         min_rate: snap.limits.min_request_body_rate,
         total: std::time::Duration::from_millis(snap.limits.request_body_timeout_ms),
@@ -1931,6 +2042,20 @@ pub(crate) struct Resume {
     pub(crate) place: Option<crate::overload::Permit>,
     /// The target already picked; `None`: none was available.
     pub(crate) attempt: Option<Attempt>,
+    /// The attempt was made, and the request lost with a kept connection
+    /// (`crate::client::NoAnswer`): it goes to that target once more, on a
+    /// new one.
+    pub(crate) lost: Option<Lost>,
+}
+
+/// What is known of a request that was lost: its path and its headers are
+/// the upstream's by now ([`upstream_path`], [`upstream_request_headers`]),
+/// and no longer those a target is picked by.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Lost {
+    pub(crate) key: crate::balancer::HashKey,
+    /// When it was first sent: all its time limits run from there.
+    pub(crate) since: std::time::Instant,
 }
 
 /// The path and query the upstream is asked for.
@@ -1939,8 +2064,11 @@ pub(crate) fn upstream_path(
     rewrite: Option<&Rewrite>,
 ) -> Result<PathAndQuery, Response<Body>> {
     match rewrite {
-        Some(rw) => PathAndQuery::try_from(rw.apply(uri.path(), uri.query()))
-            .map_err(|_| status(StatusCode::BAD_REQUEST)),
+        Some(rw) => {
+            let path = rw.apply(uri.path(), uri.query());
+            let path = path.map_err(|e| status(e.status()))?;
+            PathAndQuery::try_from(path).map_err(|_| status(StatusCode::BAD_REQUEST))
+        }
         // Shares the request's bytes.
         None => Ok(uri
             .path_and_query()
@@ -2004,13 +2132,15 @@ pub(crate) fn deadlines(
 
 /// The upstream's response as the client's: without hop-by-hop headers,
 /// in the client connection's version, its body keeping the target busy
-/// and the upstream's place taken until it is sent.
+/// and the upstream's place taken until it is sent. `sent` is how far the
+/// request's body is, if it has one.
 pub(crate) fn accepted(
     resp: Response<crate::client::UpstreamBody>,
     version: Version,
     attempt: Attempt,
     up: &UpstreamRt,
     place: Option<crate::overload::Permit>,
+    sent: Option<Arc<BodyState>>,
 ) -> Response<Body> {
     let (mut p, b) = resp.into_parts();
     strip_hop_by_hop(&mut p.headers);
@@ -2018,7 +2148,7 @@ pub(crate) fn accepted(
     // upstream's (HTTP/1.0, say) is not passed on.
     p.version = version;
     // The target counts as busy until the body is sent.
-    let body = Body::InFlight(Box::new(InFlightBody::new(b, attempt, up, place)));
+    let body = Body::InFlight(Box::new(InFlightBody::new(b, attempt, up, place, sent)));
     Response::from_parts(p, body)
 }
 
@@ -2050,15 +2180,18 @@ pub(crate) fn attempt_broken(
 }
 
 /// An attempt whose response headers did not come in time (`kind`: the
-/// attempt's own timeout or the request's total budget): the target is
-/// blamed and the answer is 504.
+/// attempt's own timeout or the request's total budget): the answer is 504,
+/// and the target is to blame if it had its time (`fair`).
 pub(crate) fn attempt_timed_out(
     up: &UpstreamRt,
     attempt: &mut Attempt,
     kind: UpstreamError,
+    fair: bool,
 ) -> StatusCode {
-    attempt.report(false);
-    attempt.count(StatusCode::GATEWAY_TIMEOUT);
+    if fair {
+        attempt.report(false);
+        attempt.count(StatusCode::GATEWAY_TIMEOUT);
+    }
     up_error(up, kind);
     StatusCode::GATEWAY_TIMEOUT
 }
@@ -2109,16 +2242,23 @@ pub(crate) async fn forward(
         let https = forwarded_https(origin.trusted, &in_headers, conn.tls);
         (s, s.ask(&in_headers, https))
     });
-    let key = up.balancer.key(client, &in_headers, &parts.uri);
-    upstream_request_headers(
-        &mut in_headers,
-        parts.uri.authority(),
-        conn,
-        origin,
-        upgrade.as_ref(),
-        rewrite,
-        middlewares,
-    );
+    let lost = resume.as_ref().and_then(|r| r.lost);
+    let key = match lost {
+        Some(l) => l.key,
+        None => {
+            let key = up.balancer.key(client, &in_headers, &parts.uri);
+            upstream_request_headers(
+                &mut in_headers,
+                parts.uri.authority(),
+                conn,
+                origin,
+                upgrade.as_ref(),
+                rewrite,
+                middlewares,
+            );
+            key
+        }
+    };
     let mut headers = Some(in_headers);
     // A request without a body has nothing to guard: no size, idle or rate
     // limit can apply, and no timer or shared state is set up for it.
@@ -2132,8 +2272,9 @@ pub(crate) async fn forward(
 
     let mut body = Some(body);
     let mut tried: Option<EndpointAddr> = None;
-    let mut been = Tried::default();
-    let forward_start = std::time::Instant::now();
+    let mut been = Tried::of(bodyless);
+    let forward_start = lost.map_or_else(std::time::Instant::now, |l| l.since);
+    let mut lost = lost.is_some();
     // When the first target is asked: later, if the request queues.
     let mut first_start = forward_start;
     // The route's retry policy, for a request it may retry (bodyless, with
@@ -2172,7 +2313,7 @@ pub(crate) async fn forward(
                         crate::overload::Refused::Timeout => "upstream_queue_timeout",
                     };
                     return (
-                        crate::overload::refused(&conn.metrics, kind, g.queue_timeout()),
+                        crate::overload::refused(&conn.on.metrics, kind, g.queue_timeout()),
                         None,
                     );
                 }
@@ -2181,8 +2322,9 @@ pub(crate) async fn forward(
     };
     // Without a policy another target is tried only when no connection
     // could be made: nothing was sent, so the request, and its body, can
-    // go elsewhere whatever its method. A route's retry policy allows more
-    // reasons, within its budget.
+    // go elsewhere whatever its method. (Or it was lost with a kept
+    // connection: the client gives back only what may be repeated.) A
+    // route's retry policy allows more reasons, within its budget.
     for round in 0..rounds {
         if total.is_some_and(|t| std::time::Instant::now() >= t) {
             up_error(up, UpstreamError::TotalTimeout);
@@ -2221,8 +2363,10 @@ pub(crate) async fn forward(
             };
             return (answer, tried);
         };
-        if !bodyless {
-            attempt.sends_body();
+        if let Some(state) = &guarded
+            && let Some(trial) = attempt.trial_with_body()
+        {
+            state.on_trial(trial);
         }
         let addr = attempt.address.clone();
         if !attempt.has_authority() {
@@ -2277,7 +2421,9 @@ pub(crate) async fn forward(
         *out.headers_mut() = req_headers;
 
         let result = {
-            let response = std::pin::pin!(up.client.request_upstream_at(&addr, out, attempt_start));
+            let pool = &up.client;
+            let response =
+                std::pin::pin!(pool.request_upstream_at(&addr, out, attempt_start, &mut lost));
             await_response(
                 response,
                 conn,
@@ -2291,6 +2437,12 @@ pub(crate) async fn forward(
             .await
         };
         match result {
+            // The target answered before it had the whole body, and that is
+            // broken by now: the answer would be cut off.
+            Ok(Ok(_)) if !bodyless && sent.get().is_the_clients_fault() => {
+                let code = attempt_broken(up, &mut attempt, sent.get(), bodyless);
+                return (undelivered(code), Some(addr));
+            }
             Ok(Ok(resp)) => {
                 let body_sent = match (bodyless, sent.done_at()) {
                     (true, _) => Sent::NoBody,
@@ -2327,7 +2479,14 @@ pub(crate) async fn forward(
                     }
                     return (out, Some(addr));
                 }
-                let mut resp = accepted(resp, parts.version, attempt, up, place.take());
+                let mut resp = accepted(
+                    resp,
+                    parts.version,
+                    attempt,
+                    up,
+                    place.take(),
+                    guarded.clone(),
+                );
                 if let Some(c) = new_cookie {
                     resp.extensions_mut().insert(c);
                 }
@@ -2390,11 +2549,18 @@ pub(crate) async fn forward(
                 if !bodyless && sent.get() == BodyEnd::Sending {
                     return (undelivered(StatusCode::REQUEST_TIMEOUT), Some(addr));
                 }
-                let code = attempt_timed_out(up, &mut attempt, UpstreamError::TotalTimeout);
+                // Nor is it when a queue, other targets or the client's
+                // body took more than an eighth of the budget: a client may
+                // end its body whenever it likes, just too late for a
+                // target that answers well within the whole of it.
+                let budget = total.map_or(header_timeout, |t| t - forward_start);
+                let since = sent.done_at().unwrap_or(attempt_start);
+                let fair = since.elapsed() >= header_timeout.min(budget / 8 * 7);
+                let code = attempt_timed_out(up, &mut attempt, UpstreamError::TotalTimeout, fair);
                 return (undelivered(code), Some(addr));
             }
             Err(_) => {
-                let code = attempt_timed_out(up, &mut attempt, UpstreamError::Timeout);
+                let code = attempt_timed_out(up, &mut attempt, UpstreamError::Timeout, true);
                 if retry_now(crate::retry::Reason::Timeout) {
                     been.push(&attempt);
                     drop(attempt);
@@ -2579,7 +2745,9 @@ impl http_body::Body for HoldBody {
 /// waiting for it, and the target is blamed (passive health, upstream
 /// timeout metric). The clock only runs between the gateway asking for
 /// more and the target answering: a client that reads slowly stops the
-/// gateway from asking, so it can never make the target look stalled.
+/// gateway from asking, so it can never make the target look stalled. Nor
+/// is the target blamed for an answer that ends while the client had not
+/// sent all of its request: that breaks the connection too.
 #[derive(Debug)]
 pub struct InFlightBody {
     inner: crate::client::UpstreamBody,
@@ -2608,6 +2776,8 @@ struct StallWatch {
     failed: bool,
     metrics: Arc<crate::metrics::Metrics>,
     upstream: Arc<str>,
+    /// How far the request's body is, if it has one.
+    sent: Option<Arc<BodyState>>,
 }
 
 impl InFlightBody {
@@ -2616,13 +2786,16 @@ impl InFlightBody {
         mut attempt: Attempt,
         up: &UpstreamRt,
         place: Option<crate::overload::Permit>,
+        sent: Option<Arc<BodyState>>,
     ) -> Self {
         use http_body::Body as _;
         // Without the watch the headers are the outcome, as before; a
         // body that is already complete (HEAD, 204, 304, empty) is never
-        // polled, so its headers are the outcome too.
+        // polled, so its headers are the outcome too. They are for a trial,
+        // whose client may read for hours: a body that breaks off then is
+        // the first failure of a target that is back.
         let watch = up.response_body_idle.filter(|_| !inner.is_end_stream());
-        if watch.is_none() {
+        if watch.is_none() || attempt.is_trial() {
             attempt.report(true);
         }
         let stall = watch.map(|idle| {
@@ -2634,6 +2807,7 @@ impl InFlightBody {
                 failed: false,
                 metrics: up.metrics.clone(),
                 upstream: up.id.clone(),
+                sent,
             })
         });
         Self {
@@ -2665,10 +2839,13 @@ impl InFlightBody {
         self._client_slot = Some(slot);
     }
 
-    /// Reports the outcome once, when the watch defers it.
+    /// Reports the outcome once, when the watch defers it. There is none
+    /// when the answer broke off before the client had sent everything:
+    /// like [`attempt_broken`] before the answer.
     fn finish(&mut self, ok: bool) {
         if let Some(s) = self.stall.as_mut()
             && !s.reported
+            && (ok || s.sent.as_ref().is_none_or(|b| b.get() == BodyEnd::Done))
         {
             s.reported = true;
             self.attempt.report(ok);
@@ -3314,20 +3491,7 @@ mod tests {
     }
 
     fn conn() -> ConnInfo {
-        ConnInfo {
-            listener: "web".into(),
-            peer: "192.0.2.7:5555".parse().expect("addr"),
-            tls: true,
-            sni: None,
-            client_cert: Default::default(),
-            trusted: None,
-            slot: None,
-            places: None,
-            requests: Arc::default(),
-            metrics: Arc::new(crate::metrics::Metrics::new()),
-            peer_header: std::sync::OnceLock::new(),
-            timers: std::sync::Mutex::new(Vec::new()),
-        }
+        ConnInfo::for_tests()
     }
 
     #[cfg(feature = "cache")]

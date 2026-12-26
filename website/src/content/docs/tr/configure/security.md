@@ -186,7 +186,7 @@ Bütün alanlar: [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main
 
 ## Ziyaretçileri her yerde engelleme
 
-Üst düzey `blocklist`, istemcileri her route'ta, onlar için başka hiçbir şey yapılmadan reddeder. HTTP istemcileri `403` alır; TCP route'larında bağlantı kapatılır.
+Üst düzey `blocklist`, istemcileri her route'ta, onlar için başka hiçbir şey yapılmadan reddeder. HTTP istemcileri `403` alır; TCP route'larında bağlantı kapatılır, UDP route'larında datagram atılır.
 
 ```json
 "blocklist": {

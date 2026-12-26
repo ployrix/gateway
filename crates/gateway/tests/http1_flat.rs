@@ -415,6 +415,10 @@ async fn log_lines(path: &std::path::Path, count: usize) -> Vec<Value> {
         for timed in ["Duration", "StartUTC", "ClientPort", "ClientAddr"] {
             o.remove(timed);
         }
+        // Another one for each error page; that there is one is compared.
+        if let Some(id) = o.get_mut("request_id") {
+            *id = id.as_str().expect("an id").len().into();
+        }
     }
     lines
 }

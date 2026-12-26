@@ -15,6 +15,14 @@ curl -fsSL https://get.ployrix.com/gateway | sudo sh
 ```
 
 It downloads the latest release, verifies its signature and runs the installer. See [Install on a server](/guides/install-server/).
+
+With the panel or the terminal mode one more command puts your first site behind HTTPS (your own domain in place of `example.com`; the target can be a folder too):
+
+```bash
+sudo ployrix-gateway domain add example.com --target 127.0.0.1:8080 --agree-tos
+```
+
+`--agree-tos` accepts Let's Encrypt's terms of service. See [Put a site behind HTTPS](/guides/https-lets-encrypt/).
 :::
 
 ## 1. Get the image
@@ -150,5 +158,7 @@ docker rm -f gateway backend && docker network rm gw-test && docker volume rm ga
 - Install on a real server: [Install on a server](/guides/install-server/).
 
 :::tip[No configuration file at all]
-The program can also start a site from flags: `ployrix-gateway --proxy example.com=127.0.0.1:8080 --email ops@example.com`. It serves `https://example.com` with a Let's Encrypt certificate and redirects port 80 to HTTPS. Add `--print-config` to see the document these flags make, and use `--acme-staging` while you are only trying things.
+The program can also start a site from flags: `ployrix-gateway --proxy example.com=127.0.0.1:8080 --email ops@example.com`, with your own domain in place of `example.com`. It serves `https://example.com` with a Let's Encrypt certificate and redirects port 80 to HTTPS. A folder works in place of the application: `--proxy example.com=/srv/www`. Without a domain, try `--proxy :8080=127.0.0.1:3000` or `--proxy :8080=./public` and open `http://localhost:8080`. Add `--print-config` to see the document these flags make, and use `--acme-staging` while you are only trying things.
+
+On a server where the gateway is installed, the service has ports 80 and 443 already. With the panel or the terminal mode use the second command at the top of this page there.
 :::

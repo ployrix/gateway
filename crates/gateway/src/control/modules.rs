@@ -292,16 +292,9 @@ impl Gateway {
                 }
             }
             ModuleId::Observability => {
-                for flag in process_users {
-                    match *flag {
-                        "--otlp-endpoint" => {
-                            f.tasks += 1;
-                            f.clients += 1;
-                        }
-                        "--access-log-file" => f.storage.push("access log file".into()),
-                        _ => {}
-                    }
-                }
+                // The trace exporter.
+                f.tasks = process_users.len();
+                f.clients = process_users.len();
             }
             ModuleId::Admin => f.tasks = process_users.len(),
             ModuleId::ApiGateway => {

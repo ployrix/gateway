@@ -167,9 +167,13 @@
             <option value="">Keep the path</option>
             <option value="replace">Always this path</option>
             <option value="replace_prefix">Replace the route's path prefix</option>
+            <option value="replace_regex">Replace what an expression finds</option>
           </select>
         </Field>
-        {#if f.redirect_path_kind}
+        {#if f.redirect_path_kind === 'replace_regex'}
+          <Field id="mw-rd-regex" label="Expression" error={errors.redirect_regex} hint="Paths without it are not redirected."><input id="mw-rd-regex" class="input mono" bind:value={f.redirect_regex} placeholder="^/blog/([0-9]+)/" autocomplete="off" spellcheck="false" aria-invalid={!!errors.redirect_regex} /></Field>
+          <Field id="mw-rd-path" label="Replace with" error={errors.redirect_path} hint="$1 is the first part in brackets."><input id="mw-rd-path" class="input mono" bind:value={f.redirect_path} placeholder="/posts/$1/" autocomplete="off" aria-invalid={!!errors.redirect_path} /></Field>
+        {:else if f.redirect_path_kind}
           <Field id="mw-rd-path" label="New path" error={errors.redirect_path}><input id="mw-rd-path" class="input mono" bind:value={f.redirect_path} placeholder="/new" autocomplete="off" aria-invalid={!!errors.redirect_path} /></Field>
         {/if}
       </div>
@@ -285,7 +289,7 @@
   </Field>
 
   <div>
-    <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.compress} /> Compress text responses (Brotli or gzip)</label>
+    <label class="flex items-center gap-2 font-medium"><input type="checkbox" bind:checked={f.compress} /> Compress text responses (Zstandard, Brotli or gzip)</label>
     <p class="field-hint">Off by default: a page that reflects input next to a secret can leak the secret through its compressed size (BREACH).</p>
     {#if errors.compress}<p class="field-error" role="alert">{errors.compress}</p>{/if}
   </div>

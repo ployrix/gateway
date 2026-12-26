@@ -1730,6 +1730,11 @@ async fn sessions_are_confirmed_with_the_refresh_token_and_end_when_the_provider
     assert!(signed_in(&mut b, &session).await);
     assert_eq!(refreshes(), 0);
     tokio::time::sleep(past).await;
+    // Sessions go by whole seconds, and the new token is good for one: all of
+    // them within the same, or the last are due again.
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().expect("clock");
+    let rest = 1_005 - now.subsec_millis();
+    tokio::time::sleep(Duration::from_millis(rest.into())).await;
     let all = at_once(addr, &cert, &session, 8).await;
     assert!(all.iter().all(|s| *s == StatusCode::OK), "{all:?}");
     assert_eq!(refreshes(), 1);

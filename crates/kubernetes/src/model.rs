@@ -6,9 +6,10 @@
 //! field the translator does not know never changes what it builds.
 //! Fields that would change matching or forwarding and are not supported
 //! are read so the route can be refused instead of silently broadened.
+//! Ingress and IngressClass (`networking.k8s.io/v1`) are read the same way.
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -413,6 +414,88 @@ pub struct SubjectAltName {
     pub hostname: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressClassSpec {
+    pub controller: String,
+    /// Settings of a controller's own; read so that a class with some is
+    /// refused.
+    pub parameters: Option<serde_json::Value>,
+}
+
+/// An Ingress (`networking.k8s.io/v1`), with its annotations: most of what
+/// it asks for beyond hosts and paths is there.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ingress {
+    pub meta: Meta,
+    pub annotations: BTreeMap<String, String>,
+    pub spec: IngressSpec,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressSpec {
+    pub ingress_class_name: Option<String>,
+    /// For what no rule takes.
+    pub default_backend: Option<IngressBackend>,
+    pub tls: Vec<IngressTls>,
+    pub rules: Vec<IngressRule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressTls {
+    /// Empty: all hosts of the Ingress.
+    pub hosts: Vec<String>,
+    pub secret_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressRule {
+    /// None: requests for any host.
+    pub host: Option<String>,
+    pub http: Option<IngressPaths>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressPaths {
+    pub paths: Vec<IngressPath>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressPath {
+    pub path: Option<String>,
+    /// `Exact`, `Prefix` or `ImplementationSpecific`.
+    pub path_type: Option<String>,
+    pub backend: IngressBackend,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressBackend {
+    pub service: Option<IngressService>,
+    /// An object of another kind; read so that it is refused.
+    pub resource: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressService {
+    pub name: String,
+    pub port: IngressPort,
+}
+
+/// A port of a Service, by its number or its name.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IngressPort {
+    pub number: Option<u32>,
+    pub name: Option<String>,
+}
+
 /// A Service, reduced to what routing needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Service {
@@ -466,6 +549,8 @@ pub struct Cluster {
     /// `ca.crt` of the ConfigMaps those policies name, by (namespace, name):
     /// only ones the gateway can use.
     pub authorities: BTreeMap<(String, String), String>,
+    pub ingress_classes: Vec<Object<IngressClassSpec>>,
+    pub ingresses: Vec<Ingress>,
     pub services: Vec<Service>,
     pub endpoints: Vec<EndpointSlice>,
     /// TLS Secrets by (namespace, name).
@@ -473,6 +558,8 @@ pub struct Cluster {
     /// Namespace labels, for `allowedRoutes.namespaces.selector`.
     pub namespaces: BTreeMap<String, BTreeMap<String, String>>,
     pub serving: Serving,
+    /// The memory all objects read from the cluster take, in bytes.
+    pub size: usize,
 }
 
 /// What is served already, from the statuses this controller wrote: every
@@ -483,6 +570,9 @@ pub struct Serving {
     /// Listeners by Gateway and name, with what their status says they
     /// have.
     pub listeners: BTreeMap<((String, String), String), String>,
-    /// The host names of routes, by kind, namespace and name.
+    /// The host names of routes and Ingresses, by kind, namespace and name.
     pub routes: BTreeMap<(&'static str, String, String), Vec<String>>,
+    /// Namespaces with Ingresses beyond those in `routes` that may have had
+    /// hosts: there was no room to write all of them down.
+    pub unsure: BTreeSet<String>,
 }

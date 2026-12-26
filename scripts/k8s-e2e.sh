@@ -9,7 +9,7 @@
 #   scripts/k8s-e2e.sh            # controller in this process (cargo test)
 #   scripts/k8s-e2e.sh --in-cluster <image>
 #                                 # also deploy deploy/kubernetes/ployrix-gateway.yaml
-#                                 # with <image> (built with GATEWAY_FEATURES=kubernetes)
+#                                 # with <image> (built with GATEWAY_FEATURES=release,kubernetes)
 #   scripts/k8s-e2e.sh --in-cluster <image> --nodes 3
 #                                 # the same on a cluster of 3 K3s nodes: two gateway
 #                                 # replicas on different nodes, backends across
@@ -129,6 +129,90 @@ multi_node() {
   [[ "${total_fail}" -eq 0 ]] || { echo "requests failed while replicas were removed" >&2; exit 1; }
 }
 
+# A Gateway and the classes are deleted and made anew, as `kubectl replace
+# --force` does: no request fails, and who waits for the hosts gets none.
+made_anew() {
+  echo "== a Gateway and the classes made anew"
+  local svc ok fail host said i
+  kc create namespace waits >/dev/null
+  kc apply -f - >/dev/null <<'YAML'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: waits, namespace: waits }
+spec:
+  ingressClassName: ployrix
+  rules:
+    - { host: web.demo.test, http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: none, port: { number: 80 } } } }] } }
+    - { host: closed.demo.test, http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: none, port: { number: 80 } } } }] } }
+YAML
+  sleep 3
+  svc="$(kc -n ployrix-gateway get service ployrix-gateway -o jsonpath='{.spec.clusterIP}')"
+  # One host of a route, one of an Ingress.
+  docker exec "${run}-k3s" sh -c "ok=0; fail=0; end=\$((\$(date +%s) + 45)); while [ \$(date +%s) -lt \$end ]; do for h in web closed; do if wget -qO- -T 3 --header \"Host: \$h.demo.test\" http://${svc}/ >/dev/null 2>&1; then ok=\$((ok+1)); else fail=\$((fail+1)); fi; done; done; echo \$ok \$fail" >"${work}/anew" &
+  local loop=$!
+  sleep 3
+  kc -n demo get gateway public -o jsonpath='{.metadata.uid}' >"${work}/uid"
+  kc -n demo delete gateway public >/dev/null
+  kc delete ingressclass ployrix >/dev/null
+  sleep 4
+  kc apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: public, namespace: demo }
+spec:
+  gatewayClassName: ployrix
+  listeners:
+    - { name: http, port: 80, protocol: HTTP }
+---
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata: { name: ployrix }
+spec: { controller: ployrix.dev/gateway }
+YAML
+  sleep 8
+  kc delete gatewayclass ployrix >/dev/null
+  sleep 4
+  kc apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: ployrix }
+spec: { controllerName: ployrix.dev/gateway }
+YAML
+  wait "${loop}"
+  read -r ok fail <"${work}/anew"
+  echo "Gateway, GatewayClass and IngressClass deleted for 4 s each: ${ok} answered, ${fail} failed"
+  [[ "${ok}" -gt 0 && "${fail}" -eq 0 ]] || { echo "requests failed while they were made anew" >&2; exit 1; }
+  [[ "$(kc -n demo get gateway public -o jsonpath='{.metadata.uid}')" != "$(cat "${work}/uid")" ]] \
+    || { echo "the Gateway is still the old one" >&2; exit 1; }
+  # One that stays away is over after ten seconds.
+  kc -n demo delete gateway public >/dev/null
+  for i in $(seq 1 30); do
+    said="$(docker exec "${run}-k3s" wget -S -O /dev/null -T 3 --header 'Host: web.demo.test' "http://${svc}/" 2>&1 || true)"
+    grep -q 'HTTP/1.1 503' <<<"${said}" && break
+    sleep 1
+  done
+  [[ "${i}" -ge 6 && "${i}" -lt 30 ]] \
+    || { echo "the deleted Gateway was gone after ${i} s: ${said}" >&2; exit 1; }
+  echo "a Gateway that stays away: its host is free after ${i} s"
+  kc delete namespace waits >/dev/null
+  kc apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: { name: public, namespace: demo }
+spec:
+  gatewayClassName: ployrix
+  listeners:
+    - { name: http, port: 80, protocol: HTTP }
+YAML
+  for host in web closed; do
+    for i in $(seq 1 60); do
+      docker exec "${run}-k3s" wget -qO- -T 3 --header "Host: ${host}.demo.test" "http://${svc}/" 2>/dev/null | grep 'nginx pod=' >/dev/null && break
+      sleep 1
+    done
+    [[ "${i}" -lt 60 ]] || { echo "${host}.demo.test is not served again" >&2; exit 1; }
+  done
+}
+
 # A route without host names answers for no name of another namespace, on no
 # port, and neither for one whose route cannot be served for the moment.
 names_stay() {
@@ -172,6 +256,13 @@ HOSTS
   echo "in-cluster: names of other namespaces, served or waiting, stay out of a route for every host"
 }
 
+# For a failure: what the gateway wrote into the statuses, and its log.
+told() {
+  kc get gateways,httproutes -A -o jsonpath='{range .items[*]}{.kind} {.metadata.namespace}/{.metadata.name} {.metadata.creationTimestamp} {.status}{"\n"}{end}' >&2 || true
+  kc -n ployrix-gateway get pod -o wide >&2 || true
+  kc -n ployrix-gateway logs -l app.kubernetes.io/name=ployrix-gateway --prefix --tail=60 >&2 || true
+}
+
 # What is served stays when an older Gateway and route ask for it later, also
 # after every replica was replaced (they start without files).
 served_stays() {
@@ -202,6 +293,14 @@ YAML
     sleep 1
   done
   [[ "${programmed}" == "True" ]] || { echo "the newer Gateway is not served" >&2; exit 1; }
+  # The route may be seen after its Gateway, and has its name from then on.
+  local route='{.status.parents[0].conditions[?(@.type=="ployrix.dev/Serves")].status}'
+  for i in $(seq 1 60); do
+    got="$(kc -n late get httproute late -o jsonpath="${route}")"
+    [[ "${got}" == "True" ]] && break
+    sleep 1
+  done
+  [[ "${got}" == "True" ]] || { echo "the newer route is not served" >&2; told; exit 1; }
   kc -n demo patch gateway public --type=json \
     -p '[{"op":"add","path":"/spec/listeners/-","value":{"name":"grab","port":8090,"protocol":"TCP"}},{"op":"add","path":"/spec/listeners/-","value":{"name":"same","port":8090,"protocol":"HTTP","hostname":"late.demo.test"}}]' >/dev/null
   kc -n demo patch httproute web --type=json \
@@ -213,7 +312,7 @@ YAML
   while read -r ip; do
     got="$(docker exec "${run}-k3s" wget -S -O /dev/null -T 3 --header 'Host: late.demo.test' "http://${ip}:8090/" 2>&1 || true)"
     grep -qi 'location: http://moved.demo.test' <<<"${got}" \
-      || { echo "the older route or Gateway took what was served: ${got}" >&2; exit 1; }
+      || { echo "the older route or Gateway took what was served: ${got}" >&2; told; exit 1; }
   done < <(kc -n ployrix-gateway get pod -l "${sel}" --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}')
   # What is served is remembered in the statuses.
   local serves='.conditions[?(@.type=="ployrix.dev/Serves")]' said
@@ -221,11 +320,206 @@ YAML
   [[ "${said}" == "True HTTP on port 8090 for late.demo.test (ployrix.dev/gateway)" ]] \
     || { echo "the newer listener's status says: ${said}" >&2; exit 1; }
   said="$(kc -n late get httproute late -o jsonpath="{.status.parents[0]${serves}.status} {.status.parents[0]${serves}.message}")"
-  [[ "${said}" == "True late.demo.test" ]] \
+  # (On this port by the leave of its own Gateway.)
+  [[ "${said}" == "True late.demo.test:8090@late" ]] \
     || { echo "the newer route's status says: ${said}" >&2; exit 1; }
   echo "older route: $(kc -n demo get httproute web -o jsonpath="{.status.parents[0]${serves}.message}")"
   echo "older Gateway: $(kc -n demo get gateway public -o jsonpath='{range .status.listeners[*]}{.name}={.conditions[?(@.type=="Accepted")].reason} {end}')"
 }
+
+# deploy/kubernetes/ployrix-gateway.yaml with the image under test.
+manifest() {
+  sed "s#image: ghcr.io/ployrix/gateway:.*#image: ${image}#" "${here}/deploy/kubernetes/ployrix-gateway.yaml" \
+    | sed "s#replicas: 2#replicas: ${replicas}#"
+}
+
+# The gateway from the manifest on a cluster without the Gateway API.
+deploy() {
+  echo "== in-cluster (${image}), without the Gateway API"
+  docker save "${image}" "${backend_image}" >"${work}/images.tar"
+  for n in "${run}-k3s" ${agents[@]+"${agents[@]}"}; do
+    docker exec -i "${n}" ctr images import - <"${work}/images.tar" >/dev/null
+  done
+  local said
+  said="$(manifest | kc apply -f - 2>&1 >/dev/null || true)"
+  [[ "${said}" == *'no matches for kind "GatewayClass"'* && "$(grep -c . <<<"${said}")" -le 2 ]] \
+    || { echo "the manifest was not applied as expected: ${said}" >&2; exit 1; }
+  kc create namespace demo >/dev/null
+  # Each backend answers with its pod name, so a test can see which node served.
+  kc apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: web, namespace: demo }
+spec:
+  replicas: ${nodes}
+  selector: { matchLabels: { app: web } }
+  template:
+    metadata: { labels: { app: web } }
+    spec:
+      topologySpreadConstraints:
+        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: { matchLabels: { app: web } } }
+      containers:
+        - name: web
+          image: ${backend_image}
+          command: [sh, -c, 'echo "nginx pod=\$HOSTNAME" > /usr/share/nginx/html/index.html && exec nginx -g "daemon off;"']
+          ports: [{ containerPort: 80 }]
+YAML
+  kc -n demo expose deployment web --port=80 >/dev/null
+  kc -n ployrix-gateway rollout status deployment/ployrix-gateway --timeout=180s
+  kc -n demo rollout status deployment/web --timeout=180s
+}
+
+# Ingresses, asked for through the gateway's Service from here.
+ingresses() {
+  echo "== Ingress"
+  local sel=app.kubernetes.io/name=ployrix-gateway i got want address held
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=shop.demo.test" \
+    -keyout "${work}/shop.key" -out "${work}/shop.csr" 2>/dev/null
+  printf 'subjectAltName=DNS:shop.demo.test\nbasicConstraints=CA:FALSE\n' >"${work}/shop.ext"
+  openssl x509 -req -days 1 -in "${work}/shop.csr" -CA "${work}/ca.crt" -CAkey "${work}/ca.key" \
+    -CAcreateserial -extfile "${work}/shop.ext" -out "${work}/shop.crt" 2>/dev/null
+  kc create namespace old >/dev/null
+  # Made first, and wants a host of its own for now.
+  kc apply -f - >/dev/null <<'YAML'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: old, namespace: old }
+spec:
+  ingressClassName: ployrix
+  rules: [{ host: old.demo.test, http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: none, port: { number: 80 } } } }] } }]
+YAML
+  sleep 2
+  kc -n demo create secret tls shop --cert="${work}/shop.crt" --key="${work}/shop.key" >/dev/null
+  kc apply -f - >/dev/null <<'YAML'
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: demo
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+    nginx.ingress.kubernetes.io/proxy-body-size: 1k
+spec:
+  ingressClassName: ployrix
+  tls: [{ hosts: [shop.demo.test], secretName: shop }]
+  rules:
+    - host: shop.demo.test
+      http:
+        paths:
+          - { path: "/shop(/|$)(.*)", pathType: ImplementationSpecific, backend: { service: { name: web, port: { number: 80 } } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: closed
+  namespace: demo
+  annotations: { nginx.ingress.kubernetes.io/auth-url: "https://sign-in.demo.test/" }
+spec:
+  ingressClassName: ployrix
+  rules: [{ host: closed.demo.test, http: { paths: [{ path: /admin, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }] } }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: beside, namespace: demo }
+spec:
+  ingressClassName: ployrix
+  rules: [{ host: closed.demo.test, http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }] } }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: { name: theirs, namespace: demo }
+spec:
+  ingressClassName: another
+  rules: [{ host: theirs.demo.test, http: { paths: [{ path: /, pathType: Prefix, backend: { service: { name: web, port: { number: 80 } } } }] } }]
+YAML
+  served_ingresses() {
+    # Through every replica: name, path, options, what the answer has.
+    local pod
+    for pod in $(kc -n ployrix-gateway get pod -l "${sel}" --field-selector=status.phase=Running -o name); do
+      kc -n ployrix-gateway port-forward "${pod}" 0:80 0:443 >"${work}/forward" 2>&1 &
+      local forward=$! plain="" tls=""
+      for i in $(seq 1 50); do
+        plain="$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) -> 80$/\1/p' "${work}/forward")"
+        tls="$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) -> 443$/\1/p' "${work}/forward")"
+        [[ -n "${plain}" && -n "${tls}" ]] && break
+        sleep 0.2
+      done
+      ask() { # url, what is expected, curl options
+        local url="$1" want="$2"
+        shift 2
+        for i in $(seq 1 30); do
+          got="$(curl -sS -i -m 5 --cacert "${work}/ca.crt" \
+            --connect-to "::127.0.0.1:$([[ "${url}" == https:* ]] && echo "${tls}" || echo "${plain}")" "$@" "${url}" 2>&1 || true)"
+          grep -qi -- "${want}" <<<"${got}" && return
+          sleep 1
+        done
+        kill "${forward}" 2>/dev/null || true
+        echo "${pod}: ${url}: expected '${want}', got: ${got}" >&2
+        kc -n ployrix-gateway logs "${pod}" | tail -30 >&2
+        exit 1
+      }
+      ask https://shop.demo.test/shop/index.html 'nginx pod='
+      ask http://shop.demo.test/shop/x '^location: https://shop.demo.test/shop/x'
+      ask https://shop.demo.test/shop/ '^HTTP/[0-9.]* 413' --data-binary "$(printf '%2000s' x)"
+      ask https://shop.demo.test/other '^HTTP/[0-9.]* 404'
+      # What an Ingress that is not served was to protect goes to no other.
+      ask http://closed.demo.test/admin/x '^HTTP/1.1 503'
+      ask http://closed.demo.test/ '^HTTP/1.1 200'
+      ask http://theirs.demo.test/ '^HTTP/1.1 404'
+      ask http://old.demo.test/ '^HTTP/1.1 503'
+      kill "${forward}" 2>/dev/null || true
+      wait "${forward}" 2>/dev/null || true
+    done
+  }
+  served_ingresses
+
+  for i in $(seq 1 90); do
+    address="$(kc -n demo get ingress shop -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+    want="$(kc -n ployrix-gateway get service ployrix-gateway -o jsonpath='{.status.loadBalancer.ingress[*].ip}')"
+    [[ -n "${address}" && " ${want} " == *" ${address} "* ]] && break
+    sleep 1
+  done
+  [[ -n "${address}" && " ${want} " == *" ${address} "* ]] \
+    || { echo "the Ingress has the address '${address}', the Service '${want}'" >&2; exit 1; }
+  got="$(kc -n demo get ingress closed theirs -o jsonpath='{.items[*].status.loadBalancer.ingress}')"
+  [[ -z "${got}" ]] || { echo "an Ingress that is not served has an address: ${got}" >&2; exit 1; }
+  got="$(kc -n demo get events --field-selector involvedObject.kind=Ingress,involvedObject.name=closed -o jsonpath='{range .items[*]}{.type} {.reason} {.message}{"\n"}{end}')"
+  [[ "$(grep -c . <<<"${got}")" -eq 1 && "${got}" == "Warning NotServed "*auth-url* ]] \
+    || { echo "expected one Event about auth-url, got: ${got}" >&2; exit 1; }
+  echo "Ingress: HTTPS, redirect, rewrite and body limit on every replica; address ${address}; ${got}"
+
+  # The older one asks for the host that is served, and every replica starts
+  # anew: what is served stays.
+  kc -n old patch ingress old --type=json \
+    -p '[{"op":"replace","path":"/spec/rules/0/host","value":"shop.demo.test"}]' >/dev/null
+  sleep 5
+  kc -n ployrix-gateway delete pod -l "${sel}" --wait=true >/dev/null
+  kc -n ployrix-gateway rollout status deployment/ployrix-gateway --timeout=180s >/dev/null
+  kc -n old patch ingress old --type=json \
+    -p '[{"op":"add","path":"/spec/rules/-","value":{"host":"old.demo.test","http":{"paths":[{"path":"/","pathType":"Prefix","backend":{"service":{"name":"none","port":{"number":80}}}}]}}}]' >/dev/null
+  served_ingresses
+  held=""
+  local ns
+  for ns in demo old; do
+    held+="${ns}: $(kc -n ployrix-gateway get configmap ployrix-gateway-ingress \
+      -o jsonpath="{.binaryData.ployrix\\.dev-gateway\\.${ns}\\.gz}" | base64 -d | gzip -dc) "
+  done
+  [[ "${held}" == *'demo: '*'"shop"'*'shop.demo.test'*'old: '*'"old"'*'old.demo.test'* ]] \
+    || { echo "the hosts are not written down: ${held}" >&2; exit 1; }
+  got="$(kc -n old get events --field-selector involvedObject.kind=Ingress -o jsonpath='{range .items[*]}{.message}{"\n"}{end}')"
+  [[ "${got}" == *"another namespace"* ]] \
+    || { echo "the older Ingress is not told: ${got}" >&2; exit 1; }
+  # Two replicas say the same, once.
+  local rv1 rv2
+  rv1="$(kc -n demo get ingress shop -o jsonpath='{.metadata.resourceVersion}') $(kc -n ployrix-gateway get configmap ployrix-gateway-ingress -o jsonpath='{.metadata.resourceVersion}')"
+  sleep 15
+  rv2="$(kc -n demo get ingress shop -o jsonpath='{.metadata.resourceVersion}') $(kc -n ployrix-gateway get configmap ployrix-gateway-ingress -o jsonpath='{.metadata.resourceVersion}')"
+  [[ "${rv1}" == "${rv2}" ]] || { echo "status or ConfigMap keeps changing: ${rv1} -> ${rv2}" >&2; exit 1; }
+  echo "Ingress: an older one that changed took no host, also after every replica was replaced"
+}
+
+replicas=1
+[[ "${nodes}" -gt 1 ]] && replicas=2
 
 echo "== K3s (${run})"
 netargs=()
@@ -263,6 +557,14 @@ done
 [[ "$(kc get nodes --no-headers 2>/dev/null | grep -c ' Ready ')" -ge "${nodes}" ]] \
   || { kc get nodes >&2 || true; echo "only some of ${nodes} nodes became Ready" >&2; exit 1; }
 
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=pgw e2e authority" \
+  -keyout "${work}/ca.key" -out "${work}/ca.crt" 2>/dev/null
+
+if [[ -n "${image}" ]]; then
+  deploy
+  ingresses
+fi
+
 echo "== Gateway API CRDs (from the image's Traefik CRD chart)"
 for _ in $(seq 1 60); do
   docker exec "${run}-k3s" sh -c 'ls /var/lib/rancher/k3s/server/static/charts/traefik-crd-*.tgz' >/dev/null 2>&1 && break
@@ -280,8 +582,6 @@ docker run -d --name "${run}-backend" --label "${label}" "${backend_image}" sh -
 backend_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "${run}-backend")"
 
 echo "== TLS backend (certificate for tls.pgw.test)"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=pgw e2e authority" \
-  -keyout "${work}/ca.key" -out "${work}/ca.crt" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj "/CN=tls.pgw.test" \
   -keyout "${work}/tls.key" -out "${work}/tls.csr" 2>/dev/null
 printf 'subjectAltName=DNS:tls.pgw.test\nbasicConstraints=CA:FALSE\n' >"${work}/tls.ext"
@@ -328,35 +628,9 @@ echo "== experimental routes test"
 
 if [[ -n "${image}" ]]; then
   echo "== in-cluster (${image})"
-  docker save "${image}" "${backend_image}" >"${work}/images.tar"
-  for n in "${run}-k3s" ${agents[@]+"${agents[@]}"}; do
-    docker exec -i "${n}" ctr images import - <"${work}/images.tar" >/dev/null
-  done
-  replicas=1
-  [[ "${nodes}" -gt 1 ]] && replicas=2
-  sed "s#image: ployrix-gateway:dev#image: ${image}#" "${here}/deploy/kubernetes/ployrix-gateway.yaml" \
-    | sed "s#replicas: 2#replicas: ${replicas}#" | kc apply -f - >/dev/null
-  kc create namespace demo >/dev/null
-  # Each backend answers with its pod name, so a test can see which node served.
-  kc apply -f - >/dev/null <<YAML
-apiVersion: apps/v1
-kind: Deployment
-metadata: { name: web, namespace: demo }
-spec:
-  replicas: ${nodes}
-  selector: { matchLabels: { app: web } }
-  template:
-    metadata: { labels: { app: web } }
-    spec:
-      topologySpreadConstraints:
-        - { maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule, labelSelector: { matchLabels: { app: web } } }
-      containers:
-        - name: web
-          image: ${backend_image}
-          command: [sh, -c, 'echo "nginx pod=\$HOSTNAME" > /usr/share/nginx/html/index.html && exec nginx -g "daemon off;"']
-          ports: [{ containerPort: 80 }]
-YAML
-  kc -n demo expose deployment web --port=80 >/dev/null
+  # Now with the GatewayClass. New kinds are looked for every five minutes.
+  manifest | kc apply -f - >/dev/null
+  kc -n ployrix-gateway delete pod -l app.kubernetes.io/name=ployrix-gateway --wait=true >/dev/null
   kc apply -f - >/dev/null <<'YAML'
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -379,7 +653,7 @@ YAML
   pod_ip="$(kc -n ployrix-gateway get pod -l app.kubernetes.io/name=ployrix-gateway -o jsonpath='{.items[0].status.podIP}')"
   ok=""
   for _ in $(seq 1 60); do
-    if docker exec "${run}-k3s" wget -qO- --header 'Host: web.demo.test' "http://${pod_ip}/" 2>/dev/null | grep -q 'nginx'; then
+    if docker exec "${run}-k3s" wget -qO- --header 'Host: web.demo.test' "http://${pod_ip}/" 2>/dev/null | grep 'nginx' >/dev/null; then
       ok=1
       break
     fi
@@ -394,6 +668,7 @@ YAML
   if [[ "${nodes}" -gt 1 ]]; then
     multi_node
   fi
+  made_anew
   served_stays
   names_stay
 fi

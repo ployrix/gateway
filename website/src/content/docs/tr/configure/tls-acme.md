@@ -86,13 +86,15 @@ Bu ne yapar: 80. port ziyaretçileri HTTPS'e gönderir; otoritenin doğrulama is
 | `ca_bundle` | sistem kökleri | Otoritenin kendi HTTPS'i için güvenilecek köklerin PEM dosyası (özel bir otorite). | |
 | `certificates[].name` | yok, zorunlu | Sertifika için bir ad. | |
 | `certificates[].hosts` | yok, zorunlu | İçine konacak adlar. | Bu sunucuyu göstermeyen bir ad doğrulamada başarısız olur. |
-| `certificates[].challenge` | `http-01` | `http-01` ya da `dns-01`. | Joker bir ad için `http-01` reddedilir. |
+| `certificates[].challenge` | `http-01` | `http-01`, `tls-alpn-01` ya da `dns-01`. | Joker bir ad `dns-01` dışındakilerle reddedilir. |
 
 Başarısız bir sipariş mevcut sertifikanın hizmet vermesine dokunmaz, `GET /certificates` içinde `failing` bildirir ve 5 dakika sonra yeniden dener; sonra bekleme süresini 24 saate kadar ikiye katlar. Hemen yeniden denemek için yönetim API'sinde `POST /acme/renew/<name>` ya da panel veya terminal modunda `ployrix-gateway certificate renew <name>` kullanın.
 
 ### Risksiz deneyin: deneme (staging) otoritesi
 
-Let's Encrypt kaç sertifika verdiğini sınırlar. Yalnızca denerken `directory_url` olarak deneme dizinini kullanın: `https://acme-staging-v02.api.letsencrypt.org/directory`. Bu sertifikalara tarayıcılar güvenmez, ama tüm yol denenebilir. Hızlı mod bayraklarıyla `--acme-staging` kullanın. Çalışınca gerçek (production) adrese geri dönün.
+Let's Encrypt kaç sertifika verdiğini sınırlar. Yalnızca denerken `directory_url` olarak deneme dizinini kullanın: `https://acme-staging-v02.api.letsencrypt.org/directory`. Bu sertifikalara tarayıcılar güvenmez, ama tüm yol denenebilir. Hızlı mod bayraklarıyla `--acme-staging` kullanın, çalışınca da kaldırın.
+
+Sonrasında gerçek sertifikalar için `directory_url` değerini `https://acme-v02.api.letsencrypt.org/directory` yapıp belgeyi uygulayın. Gateway her sertifikayı hemen yeniden ister ve yenisi gelene kadar eskisini sunar. `--staging` ile verilen bir `domain add` komutundan sonra bunun yolu şudur: `ployrix-gateway config export --output gateway.json`, yalnızca bu değişiklik, sonra `ployrix-gateway config apply gateway.json`. Panelde aynı ayar **Certificates**, **Managed (ACME)**, **Edit settings** altındadır.
 
 ### Neler olduğunu görün
 
@@ -110,6 +112,20 @@ Cevap her sertifikayı kaynağıyla (dosya ya da ACME), durumuyla, kalan gün sa
 
 `acme.ca_bundle`, otoritenin kendi HTTPS uç noktası için güvenilecek köklerin PEM dosyasının mutlak yoludur. Hızlı mod: `--acme-ca <url>` ve `--acme-ca-bundle <pem>`.
 
+## 80. port olmadan: TLS-ALPN-01
+
+Bazı sağlayıcılar 80. portu engeller, bazı sunucularda da açılmaması gerekir. `"challenge": "tls-alpn-01"` ile otorite adı bunun yerine 443. porttaki bir TLS el sıkışmasında denetler:
+
+```json
+"certificates": [{"name": "site", "hosts": ["example.com"], "challenge": "tls-alpn-01"}]
+```
+
+İnternetten 443. portta erişilebilen bir `https` listener'ı (ya da `tcp` listener'ı) gerekir. `http` listener'ı gerekmez.
+
+- Gateway'in önündeki CDN ya da yük dengeleyici TLS'i olduğu gibi geçirmelidir. TLS'i kendisi sonlandıran biri denetimi gateway'in yerine cevaplar ve sipariş başarısız olur.
+- Joker adlarla çalışmaz: `dns-01` kullanın.
+- Aynı adlara birden çok gateway hizmet veriyorsa `http-01` ya da `dns-01` kullanın. Düğümler birbirine yalnızca HTTP-01 denetimlerini iletir; bu yüzden gateway `tls-alpn-01` ile `cluster.challenge_peers` ayarını birlikte kabul etmez.
+
 ## Joker adlar ve DNS-01
 
 Joker adlar `"challenge": "dns-01"` gerektirir. Gateway `_acme-challenge` TXT kayıtlarını bir DNS sağlayıcısının API'si üzerinden kendisi yayımlar:
@@ -126,7 +142,42 @@ Joker adlar `"challenge": "dns-01"` gerektirir. Gateway `_acme-challenge` TXT ka
 
 Bu ne yapar: `example.com` adını denetlediğinizi kanıtlamak için gateway Cloudflare'in API'si üzerinden bir TXT kaydı ekler, otoritenin onu okumasını bekler ve kaldırır. Belirteç dosyası kimlik bilgilerini tutar. Her çağrıda okunur ve asla günlüğe yazılmaz. Modunu `0600` yapın.
 
-Desteklenen `provider` değerleri: `cloudflare`, `digitalocean`, `hetzner`, `desec`, `gandi`, `vultr`, `linode`, `porkbun`, `hostinger` ve `route53`. Kimlik bilgileri sağlayıcıya göre değişir (bir API belirteci ya da `porkbun` ve `route53` için `ID:SECRET`). Her sağlayıcının izinlerini gösteren tablo [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#dnsprovider-acmedns_provider) dosyasındadır. Belirtece yalnızca bu bölgenin DNS kayıtlarını düzenleme hakkı verin.
+Desteklenen `provider` değerleri: `cloudflare`, `digitalocean`, `hetzner`, `desec`, `gandi`, `vultr`, `linode`, `porkbun`, `hostinger` ve `route53`; diğer hepsi için [`rfc2136` ve `acme_dns`](#başka-bir-dns-sağlayıcısı). Kimlik bilgileri sağlayıcıya göre değişir (bir API belirteci ya da `porkbun` ve `route53` için `ID:SECRET`). Her sağlayıcının izinlerini gösteren tablo [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#dnsprovider-acmedns_provider) dosyasındadır. Belirtece yalnızca bu bölgenin DNS kayıtlarını düzenleme hakkı verin.
+
+### Başka bir DNS sağlayıcısı
+
+**Ad sunucusunu siz çalıştırıyorsanız** (BIND, Knot, PowerDNS): gateway ona imzalı güncellemeler gönderir.
+
+```json
+"dns_provider": {"provider": "rfc2136", "server": "ns1.example.com", "api_token_file": "/etc/ployrix-gateway/acme.key"}
+```
+
+Anahtar dosyasını `tsig-keygen -a hmac-sha256 acme-key` yazar. BIND'de anahtara yalnızca doğrulama kayıtlarını değiştirme izni verin:
+
+```
+key "acme-key" { algorithm hmac-sha256; secret "…"; };
+zone "example.com" {
+  type primary;
+  file "example.com.zone";
+  update-policy { grant acme-key name _acme-challenge.example.com. TXT; };
+};
+```
+
+**Sağlayıcınızın API'si yoksa**: bir [acme-dns](https://github.com/joohoi/acme-dns) sunucusu çalıştırın ya da güvendiğiniz birini kullanın ve doğrulama adını bir kez oraya yönlendirin.
+
+1. Kaydolun ve yanıtı saklayın: `curl -X POST https://auth.example.org/register > /etc/ployrix-gateway/acme-dns.json`
+2. DNS sağlayıcınızda `_acme-challenge.example.com` adını o dosyadaki `fulldomain` değerine giden bir CNAME yapın.
+3. Sağlayıcıyı ayarlayın:
+
+```json
+"dns_provider": {"provider": "acme_dns", "api_url": "https://auth.example.org", "api_token_file": "/etc/ployrix-gateway/acme-dns.json"}
+```
+
+Birden çok alan adı için her birine ayrı kaydolun ve yanıtları tek bir nesnede toplayın: `{"example.com": {…}, "example.org": {…}}`.
+
+**Bütün doğrulamalar için tek bölge**: `_acme-challenge.example.com` bir CNAME ise gateway kaydı onun gösterdiği yere koyar; bu her sağlayıcıda böyledir. Belirtecin o zaman yalnızca o tek bölgede yetkisi olması yeter. Joker kayıt içermeyen bir bölge kullanın: joker kaydın yanında yeni bir kayıt, adlarınızdan birini jokerin dışına çıkarabilir; gateway oraya yazmayı reddeder.
+
+### Kanca
 
 Bir sağlayıcı yerine, kayıtları yayımlayan bir HTTP uç noktası olan `dns_hook` verebilirsiniz (`POST <endpoint>/present` ve `/cleanup`). `dns_hook` ile `dns_provider` arasından birini kullanın, ikisini birden değil.
 

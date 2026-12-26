@@ -7,6 +7,7 @@ use common::*;
 use http::StatusCode;
 use serde_json::json;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -827,6 +828,21 @@ fn quick(args: &[&str]) -> Command {
     c
 }
 
+/// `… | head` closes the pipe when it has its lines. That is no failure to
+/// speak of.
+#[test]
+fn output_that_nobody_reads_any_more_ends_quietly() {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let done = quick(&[])
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .expect("start");
+    assert_eq!(done.status.code(), Some(141), "{done:?}");
+    assert!(done.stderr.is_empty(), "{done:?}");
+}
+
 #[tokio::test]
 async fn one_flag_serves_a_site_without_a_configuration_file() {
     let a = upstream("a").await;
@@ -880,6 +896,117 @@ async fn one_flag_serves_a_site_without_a_configuration_file() {
     assert_eq!(mode & 0o077, 0, "state directory mode {mode:o}");
 }
 
+#[cfg(feature = "hosting")]
+#[tokio::test]
+async fn one_flag_serves_a_folder() {
+    let dir = TempDir::new("quick-folder");
+    let site = dir.path().join("site");
+    std::fs::create_dir(&site).expect("mkdir");
+    std::fs::write(site.join("index.html"), "<h1>hello</h1>").expect("write");
+    std::fs::write(site.join("app.js"), "let a = 1;\n".repeat(500)).expect("write");
+    std::fs::write(site.join(".env"), "PASSWORD=x").expect("write");
+    let web = free_port();
+    let admin = free_port();
+    // From the folder the program is started in, as people write it.
+    let child = quick(&[
+        "--proxy",
+        &format!(":{}=./site", web.port()),
+        "--bind",
+        "127.0.0.1",
+        "--admin",
+        &admin.to_string(),
+        "--state-dir",
+        "state",
+    ])
+    .current_dir(dir.path())
+    .stdout(Stdio::null())
+    .stderr(Stdio::inherit())
+    .spawn()
+    .expect("start the gateway binary");
+    let _p = Proc(child);
+    let client = HttpClient::new(web);
+    assert!(
+        eventually(Duration::from_secs(10), || std::net::TcpStream::connect(
+            web
+        )
+        .is_ok())
+        .await,
+        "the site never listened"
+    );
+    let (code, body, _) = client.get("any.name", "/").await;
+    assert_eq!((code, &*body), (StatusCode::OK, "<h1>hello</h1>"));
+    let (code, _, headers) = client
+        .send(
+            "any.name",
+            http::Method::GET,
+            "/app.js",
+            bytes::Bytes::new(),
+            &[("accept-encoding", "gzip")],
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(headers["content-encoding"], "gzip");
+    for path in ["/.env", "/missing", "/%2e%2e/state/last-known-good.json"] {
+        let (code, body, _) = client.get("any.name", path).await;
+        assert!(code.is_client_error(), "{path}: {code}");
+        assert!(!body.contains("PASSWORD"), "{path}");
+    }
+}
+
+/// What the program has written to its log, once `what` is in it (or after
+/// ten seconds without): the lines come a moment after what they tell of.
+async fn logged(log: &Path, what: &str) -> String {
+    let read = || std::fs::read_to_string(log).expect("log");
+    eventually(Duration::from_secs(10), || read().contains(what)).await;
+    read()
+}
+
+/// A folder of PHP is one whose start page is missing: files are all that is
+/// sent from it. What it takes to run them is in the log.
+#[cfg(feature = "hosting")]
+#[tokio::test]
+async fn a_folder_of_php_is_not_run_and_the_log_says_so() {
+    let dir = TempDir::new("quick-php");
+    let site = dir.path().join("site");
+    std::fs::create_dir(&site).expect("mkdir");
+    std::fs::write(site.join("index.php"), "<?php phpinfo();").expect("write");
+    let web = free_port();
+    let log = dir.path().join("log.txt");
+    let child = quick(&[
+        "--proxy",
+        &format!(":{}=./site", web.port()),
+        "--bind",
+        "127.0.0.1",
+        "--admin",
+        "127.0.0.1:0",
+        "--state-dir",
+        "state",
+    ])
+    .current_dir(dir.path())
+    .stdout(std::fs::File::create(&log).expect("log"))
+    .stderr(Stdio::inherit())
+    .spawn()
+    .expect("start the gateway binary");
+    let _p = Proc(child);
+    assert!(
+        eventually(Duration::from_secs(10), || std::net::TcpStream::connect(
+            web
+        )
+        .is_ok())
+        .await,
+        "the site never listened: {}",
+        std::fs::read_to_string(&log).expect("log")
+    );
+    let (code, _, _) = HttpClient::new(web).get("any.name", "/").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let log = logged(&log, "index.html").await;
+    let said = log.lines().find(|l| l.contains("index.html"));
+    let said = said.unwrap_or_else(|| panic!("nothing about the start page: {log}"));
+    for part in ["index.php", "PHP is not run", "PHP-FPM"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+}
+
 #[test]
 fn print_config_writes_a_document_the_gateway_accepts_and_nothing_else() {
     let dir = TempDir::new("quick-print");
@@ -919,6 +1046,33 @@ fn print_config_writes_a_document_the_gateway_accepts_and_nothing_else() {
     );
 }
 
+/// What no start serves, no printed document holds either; a folder that is
+/// on another machine only may be printed.
+#[test]
+fn print_config_refuses_the_folders_a_start_refuses() {
+    let dir = TempDir::new("quick-print-folder");
+    let print = |site: &str| {
+        quick(&["--proxy", site, "--print-config", "--state-dir"])
+            .arg(dir.path().join("state"))
+            .output()
+            .expect("run")
+    };
+    for (site, says) in [
+        (":8080=/etc", "a folder of the system"),
+        (":8080=/etc/not-on-this-machine", "a folder of the system"),
+        (":8080=/home/somebody", "a whole home folder"),
+    ] {
+        let out = print(site);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(says), "{site}: {err}");
+        assert!(out.stdout.is_empty(), "{site}: printed all the same");
+    }
+    let out = print(":8080=/srv/not-on-this-machine/www");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("/srv/not-on-this-machine/www"));
+}
+
 #[test]
 fn a_state_directory_others_can_read_is_refused() {
     use std::os::unix::fs::PermissionsExt;
@@ -935,6 +1089,31 @@ fn a_state_directory_others_can_read_is_refused() {
     assert!(err.contains("readable by other users"), "{err}");
 }
 
+/// A second gateway beside one that runs, for example. Whoever does what the
+/// message says gets no further error.
+#[test]
+fn a_taken_admin_port_is_answered_with_what_to_give_instead() {
+    let dir = TempDir::new("quick-taken");
+    let other = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let taken = other.local_addr().expect("address").to_string();
+    let out = quick(&["--proxy", &format!(":{}=1", free_port().port())])
+        .args(["--bind", "127.0.0.1", "--admin", &taken, "--state-dir"])
+        .arg(dir.path().join("state"))
+        .output()
+        .expect("run");
+    assert_eq!(out.status.code(), Some(1));
+    let log = String::from_utf8_lossy(&out.stdout);
+    let said = log.lines().find(|l| l.contains("cannot bind"));
+    let said = said.unwrap_or_else(|| panic!("nothing about the port: {log}"));
+    for part in [
+        taken.as_str(),
+        "another program has this port",
+        "--admin takes another address, or off together with --admin-socket",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+}
+
 #[test]
 fn a_mistake_in_the_flags_is_explained_before_anything_starts() {
     for (args, says) in [
@@ -948,15 +1127,147 @@ fn a_mistake_in_the_flags_is_explained_before_anything_starts() {
             "--email goes with --proxy",
         ),
         (vec!["--proxy", ":8080=1", "--config", "x.json"], "pick one"),
+        // Copied from the documentation as it stands there.
+        (vec!["--proxy", "example.com=8080"], "put your own domain"),
+        (vec!["--proxy", ":8080=/no/such/folder"], "No such file"),
+        // What was probably meant, not a hundred lines of help.
+        (vec!["--prox", ":80=1"], "did you mean --proxy?"),
+        (vec!["--acme-stagin"], "did you mean --acme-staging?"),
+        (vec!["stauts"], "did you mean status?"),
+        (
+            vec!["--no-such-thing"],
+            "unknown option '--no-such-thing'; --help",
+        ),
+        // The help names these two, but they belong to other programs.
+        (
+            vec!["--sites-dir=/srv"],
+            "unknown option '--sites-dir=…': did you mean --state-dir?",
+        ),
+        (
+            vec!["--target", "3000"],
+            "unknown option '--target'; --help",
+        ),
+        (vec!["example.com=3000"], "needs --proxy before it"),
+        (vec!["gateway.json"], "needs --config before it"),
+        (
+            vec!["--access-log-max-mib", "100"],
+            "goes with --access-log-file",
+        ),
+        (
+            vec!["--access-log-file", "a.log", "--access-log-keep", "5"],
+            "goes with --access-log-max-mib",
+        ),
+        (
+            vec!["--access-log-file", "a.log", "--access-log-max-mib", "1G"],
+            "a number from 0 to",
+        ),
     ] {
         let out = quick(&args).output().expect("run");
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(says), "{args:?}: {err}");
         assert!(
-            !err.contains("ERROR"),
+            !err.contains("ERROR") && err.lines().count() == 1,
             "{args:?}: not a plain message: {err}"
         );
+    }
+}
+
+/// Such a message ends in the journal and in the logs of a pipeline.
+#[test]
+fn a_mistake_does_not_repeat_a_password_or_a_token() {
+    for (args, says) in [
+        (
+            &["--admin-token=s3cret"][..],
+            "unknown option '--admin-token=…': did you mean --admin-token-file?",
+        ),
+        (
+            &["--proxy=example.com=https://me:s3cret@10.0.0.5"],
+            "as in `--proxy <value>`",
+        ),
+        (&["https://me:s3cret@10.0.0.5"], "unknown option"),
+        #[cfg(feature = "docker")]
+        (
+            &["--consul", "http://me:s3cret@127.0.0.1:8500"],
+            "give the host and port",
+        ),
+        #[cfg(feature = "docker")]
+        (
+            &["--docker", "tcp://me:s3cret@127.0.0.1:2375"],
+            "tcp://host:port",
+        ),
+        #[cfg(feature = "docker")]
+        (
+            &["--consul", "http://127.0.0.1:1/?token=s3cret"],
+            "http://127.0.0.1:1/?…: give the host and port",
+        ),
+        (
+            &["--proxy", "app.test=https://10.0.0.5/?token=s3cret"],
+            "--proxy: an address ends before the ?",
+        ),
+        (
+            &["https://10.0.0.5/?token=s3cret"],
+            "'https://10.0.0.5/?…' needs --proxy",
+        ),
+    ] {
+        let out = quick(args).output().expect("run");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(says), "{args:?}: {err}");
+        assert!(!err.contains("s3cret"), "{args:?}: {err}");
+    }
+}
+
+/// `--acme-staging=true` is how some tools write a switch: a word after it
+/// would be the next mistake.
+#[test]
+fn an_option_without_a_value_is_not_shown_with_one() {
+    for option in [
+        "--acme-staging",
+        "--docker-swarm",
+        "--healthcheck",
+        "--ready",
+        "--version",
+        "--print-config",
+        "--content-php",
+    ] {
+        let out = quick(&[&format!("{option}=true")]).output().expect("run");
+        assert_eq!(out.status.code(), Some(2), "{option}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let says = format!("{option} takes no value");
+        assert!(err.contains(&says), "{option}: {err}");
+    }
+    for option in ["--proxy", "--config", "--admin", "--docker", "--acme-ca"] {
+        let out = quick(&[&format!("{option}=x")]).output().expect("run");
+        assert_eq!(out.status.code(), Some(2), "{option}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        let says = format!("as in `{option} <value>`");
+        assert!(err.contains(&says), "{option}: {err}");
+    }
+}
+
+#[test]
+fn a_mistake_in_the_environment_is_explained_too() {
+    for (name, value) in [
+        ("GATEWAY_ACCESS_LOG_MAX_MIB", "1G"),
+        ("GATEWAY_ACCESS_LOG_KEEP", "-1"),
+    ] {
+        let print = ["--print-config", "--proxy", ":8080=3000"];
+        let start = |file: &str| {
+            let mut gateway = quick(&print);
+            gateway.env("GATEWAY_ACCESS_LOG_FILE", file);
+            gateway.env(name, value).output().expect("run")
+        };
+        let out = start("access.log");
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("{name}: a number from 0 to")),
+            "{err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{err}");
+        // It is for a file, and there is none.
+        assert!(start("").status.success(), "{name}");
     }
 }
 
@@ -1150,9 +1461,10 @@ fn stderr_of(mut child: Child) -> (std::process::ExitStatus, String) {
 }
 
 /// A document that switches observability off cannot start with
-/// `--access-log-file`: the error names the module, the flag and the fix;
+/// `--otlp-endpoint`: the error names the module, the flag and the fix;
 /// a different last known good document that does start is used instead
 /// (and said so), and with none the start fails with that error.
+#[cfg(feature = "otel")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_document_that_disables_a_module_the_flags_run_fails_clearly_or_falls_back() {
     let one = upstream("one").await;
@@ -1162,10 +1474,8 @@ async fn a_document_that_disables_a_module_the_flags_run_fails_clearly_or_falls_
         d["modules"] = json!({"observability": {"enabled": false}});
         d
     };
-    let log = std::ffi::OsString::from("--access-log-file");
-    let logfile_dir = TempDir::new("flags-log");
-    let log_path = logfile_dir.path().join("access.log").into_os_string();
-    let flags = [log.as_os_str(), log_path.as_os_str()];
+    // (Nobody answers there: the exporter does not hold up a start.)
+    let flags = ["--otlp-endpoint", "http://127.0.0.1:9/v1/traces"].map(std::ffi::OsStr::new);
 
     // No fallback: a clear error, not a crash and not a silent start.
     let dir = TempDir::new("flags-none");
@@ -1177,7 +1487,7 @@ async fn a_document_that_disables_a_module_the_flags_run_fails_clearly_or_falls_
     let (status, err) = stderr_of(spawn_with(&dir, admin, &flags));
     assert!(!status.success());
     assert!(err.contains("observability"), "{err}");
-    assert!(err.contains("--access-log-file"), "{err}");
+    assert!(err.contains("--otlp-endpoint"), "{err}");
     assert!(err.contains("either start without"), "{err}");
 
     // With a good last known good document: it is used, and logged.
@@ -1197,6 +1507,34 @@ async fn a_document_that_disables_a_module_the_flags_run_fails_clearly_or_falls_
     let (_, st) = admin_get(admin, "/status", Some(TOKEN)).await;
     assert!(st.contains("\"revision\":\"good\""), "{st}");
     drop(second);
+}
+
+/// Whoever switches observability off closes `/metrics`; the log of requests
+/// goes on. An installed gateway always has one, so a document that does
+/// this must still start, and must still be taken while it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_are_logged_also_with_observability_switched_off() {
+    let one = upstream("one").await;
+    let (gw, dir, web, admin) = start_owned("log-no-observability", one.addr, |dir, _, admin| {
+        let path = dir.path().join("gateway.json");
+        let mut off: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        off["modules"] = json!({"observability": {"enabled": false}});
+        std::fs::write(path, off.to_string()).expect("write");
+        let mut cmd = with_log(dir, admin, log_file(dir));
+        cmd.arg("--access-log-file")
+            .arg(dir.path().join("access.log"));
+        cmd
+    })
+    .await;
+    let (code, _) = admin_get(admin, "/metrics", Some(TOKEN)).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _, _) = HttpClient::new(web).get("h.test", "/off").await;
+    assert_eq!(code, StatusCode::OK);
+    gw.signal("-TERM");
+    assert!(ends(gw).await.0.success());
+    let log = std::fs::read_to_string(dir.path().join("access.log")).expect("log");
+    assert!(log.contains("\"/off\""), "{log}");
 }
 
 /// With `--access-log-file` the requests go to that file only: the process
@@ -1252,18 +1590,92 @@ async fn an_access_log_file_keeps_requests_out_of_the_process_log_unless_rust_lo
             written.contains("/probe-path"),
             "access log file: {written}"
         );
-        drop(gw);
+        // One that cannot be read is a request too: whoever sends many of
+        // them must not fill the journal either.
+        let broken = b"GET /x HTTP/1.1\r\nHost: h.test\r\nBad Header: x\r\n\r\n";
+        let answer = raw(web, broken, Duration::from_secs(5)).await;
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        // (Told to end, not killed: that writes the last lines first.)
+        gw.signal("-TERM");
+        ends(gw).await;
+        let written = std::fs::read_to_string(&access).expect("access log");
+        assert!(written.contains("\"DownstreamStatus\":400"), "{written}");
         let err = std::fs::read_to_string(&err_path).expect("process log");
         assert!(
             err.contains("listening"),
             "the rest of the log stays: {err}"
         );
-        assert_eq!(
-            err.contains("/probe-path"),
-            on_stderr,
-            "RUST_LOG={rust_log:?}: {err}"
-        );
+        for request in ["/probe-path", "unparseable request"] {
+            assert_eq!(
+                err.contains(request),
+                on_stderr,
+                "RUST_LOG={rust_log:?}: {err}"
+            );
+        }
     }
+}
+
+/// A target that fails its first health check gets no request, and its
+/// visitors see a bare 503. The log names it, with what the check asked and
+/// what came back: once, not at every check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_fails_its_first_health_check_is_named_in_the_log() {
+    use std::sync::atomic::Ordering;
+    let app = upstream("app").await;
+    app.healthy.store(false, Ordering::SeqCst);
+    let (gw, dir, web, admin) = start_owned("first-check", app.addr, |dir, _, admin| {
+        let out = std::fs::File::create(dir.path().join("log.txt")).expect("log file");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ployrix-gateway"));
+        cmd.arg("--config")
+            .arg(dir.path().join("gateway.json"))
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
+            .arg("--admin")
+            .arg(admin.to_string())
+            .arg("--admin-token-file")
+            .arg(dir.path().join("token"))
+            .env_remove("RUST_LOG")
+            .stdout(out.try_clone().expect("clone"))
+            .stderr(out);
+        cmd
+    })
+    .await;
+    let mut checked = doc(web, app.addr, "checked");
+    checked["upstreams"][0]["id"] = json!("checked");
+    checked["upstreams"][0]["health_check"] =
+        json!({"path": "/health", "interval_ms": 500, "timeout_ms": 500});
+    checked["routes"][0]["action"]["upstream"] = json!("checked");
+    let (code, body) = admin_put(admin, &checked).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let client = HttpClient::new(web);
+    assert_eq!(
+        client.get("h.test", "/").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // More checks fail, then the application is ready.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    app.healthy.store(true, Ordering::SeqCst);
+    let mut code = StatusCode::SERVICE_UNAVAILABLE;
+    for _ in 0..200 {
+        code = client.get("h.test", "/").await.0;
+        if code == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(code, StatusCode::OK);
+    let log = logged(&dir.path().join("log.txt"), "target is healthy").await;
+    drop(gw);
+    let named: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("target is unhealthy"))
+        .collect();
+    assert_eq!(named.len(), 1, "{log}");
+    for part in ["WARN", "checked", "/health", "answered 500"] {
+        assert!(named[0].contains(part), "{part}: {}", named[0]);
+    }
+    assert!(log.contains("target is healthy"), "{log}");
 }
 
 /// `--content-dir`: the folder is reported in `/status`, its committed
@@ -1497,6 +1909,123 @@ async fn the_access_log_keeps_queries_only_when_asked() {
     panic!("no line with the query");
 }
 
+/// With `--access-log-max-mib` the gateway puts full files aside by itself;
+/// no request is missing from them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_access_log_is_turned_over_when_it_is_full() {
+    let one = upstream("one").await;
+    let (gw, dir, web, _) = start_owned("log-turn", one.addr, |dir, _, admin| {
+        let mut cmd = with_log(dir, admin, log_file(dir));
+        cmd.arg("--access-log-file")
+            .arg(dir.path().join("access.log"))
+            .args(["--access-log-max-mib", "1", "--access-log-keep", "3"]);
+        cmd
+    })
+    .await;
+    let text = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
+    let names = ["access.log.3", "access.log.2", "access.log.1", "access.log"];
+    let all = || -> String { names.iter().map(|name| text(name)).collect() };
+    // Some 8 KiB a line: a mebibyte is full after 130 of them. All are
+    // written before the next ones are sent, or two files' worth might come
+    // at once and stay together.
+    let long = "p".repeat(7_900);
+    let mut asked = 0;
+    while !dir.path().join("access.log.2").exists() {
+        assert!(asked < 400, "no second file after {asked} requests");
+        let mut asks = tokio::task::JoinSet::new();
+        for client in 0..4 {
+            let (c, long) = (HttpClient::new(web), long.clone());
+            asks.spawn(async move {
+                for n in asked..asked + 10 {
+                    let (code, _, _) = c.get("h.test", &format!("/{client}-{n}/{long}")).await;
+                    assert_eq!(code, StatusCode::OK);
+                }
+            });
+        }
+        while let Some(client) = asks.join_next().await {
+            client.expect("requests");
+        }
+        asked += 40;
+        for _ in 0..400 {
+            if all().lines().count() == asked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    gw.signal("-TERM");
+    assert!(ends(gw).await.0.success());
+    let all = all();
+    for name in ["access.log.1", "access.log.2"] {
+        assert!(text(name).len() >= 1024 * 1024, "{name} was not full");
+    }
+    assert_eq!(all.lines().count(), asked);
+    for (client, n) in [(0, 0), (3, 9), (2, asked - 40), (1, asked - 31)] {
+        assert!(all.contains(&format!("\"/{client}-{n}/p")), "{client}-{n}");
+    }
+}
+
+/// The unit of an installed gateway names the file in the environment, where
+/// an earlier release does not mind it. What somebody adds to it wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_environment_can_name_the_access_log() {
+    const FILE: &str = "GATEWAY_ACCESS_LOG_FILE";
+    const MAX: &str = "GATEWAY_ACCESS_LOG_MAX_MIB";
+    const KEEP: &str = "GATEWAY_ACCESS_LOG_KEEP";
+    let one = upstream("one").await;
+    // Full from the start, with an older one beside it.
+    let full = "x".repeat(1024 * 1024) + "\n";
+    for (changed, flags, written, turned_over) in [
+        (None, &[][..], "access.log", true),
+        (Some((MAX, "2")), &[], "access.log", false),
+        // logrotate sees to it.
+        (Some((MAX, "")), &[], "access.log", false),
+        (None, &["--access-log-max-mib", "2"], "access.log", false),
+        // The numbers are for the file that comes with them.
+        (None, &["--access-log-file", "own.log"], "own.log", false),
+        // As without any of them.
+        (Some((FILE, "")), &[], "log.txt", false),
+    ] {
+        let case = format!("{changed:?} {flags:?}");
+        let (gw, dir, web, _) = start_owned("log-environment", one.addr, |dir, _, admin| {
+            for (name, text) in [
+                ("access.log", full.as_str()),
+                ("access.log.1", "older\n"),
+                ("own.log", &full),
+            ] {
+                std::fs::write(dir.path().join(name), text).expect("write");
+            }
+            let mut cmd = with_log(dir, admin, log_file(dir));
+            cmd.current_dir(dir.path()).args(flags);
+            cmd.env(FILE, "access.log").env(MAX, "1").env(KEEP, "1");
+            cmd.envs(changed);
+            cmd
+        })
+        .await;
+        let text = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
+        let (code, _, _) = HttpClient::new(web).get("h.test", "/asked").await;
+        assert_eq!(code, StatusCode::OK);
+        gw.signal("-TERM");
+        assert!(ends(gw).await.0.success());
+        // (A full file is put aside after a line, so that one is in it.)
+        let access = text("access.log.1") + &text("access.log");
+        for (name, text) in [
+            ("access.log", access),
+            ("own.log", text("own.log")),
+            ("log.txt", text("log.txt")),
+        ] {
+            assert_eq!(text.contains("/asked"), name == written, "{case}: {name}");
+        }
+        let older = text("access.log.1");
+        assert_eq!(older.starts_with('x'), turned_over, "{case}");
+        assert_eq!(older == "older\n", !turned_over, "{case}");
+        assert_eq!(text("access.log").starts_with('x'), !turned_over, "{case}");
+        for name in ["access.log.2", "own.log.1"] {
+            assert!(!dir.path().join(name).exists(), "{case}: {name}");
+        }
+    }
+}
+
 /// Threat T14: nothing a visitor or an operator keeps secret reaches the
 /// logs, neither the process log at the gateway's most talkative level nor
 /// the access log, whether requests succeed, are refused or fail.
@@ -1581,7 +2110,8 @@ async fn secrets_of_requests_and_the_admin_token_are_never_logged() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(requests.matches("/probe-path").count(), 4, "{requests}");
-        drop(gw);
+        gw.signal("-TERM");
+        ends(gw).await;
         let process = std::fs::read_to_string(dir.path().join("log.txt")).expect("process log");
         assert!(
             process.contains("/probe-path"),
@@ -1593,4 +2123,462 @@ async fn secrets_of_requests_and_the_admin_token_are_never_logged() {
             }
         }
     }
+}
+
+/// A gateway on its `gateway.json` that writes its log to `log`.
+fn with_log(dir: &TempDir, admin: SocketAddr, log: Stdio) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ployrix-gateway"));
+    cmd.arg("--config")
+        .arg(dir.path().join("gateway.json"))
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .arg("--admin")
+        .arg(admin.to_string())
+        .arg("--admin-token-file")
+        .arg(dir.path().join("token"))
+        .env_remove("RUST_LOG")
+        .stdout(log)
+        .stderr(Stdio::inherit());
+    cmd
+}
+
+fn log_file(dir: &TempDir) -> Stdio {
+    std::fs::File::create(dir.path().join("log.txt"))
+        .expect("log file")
+        .into()
+}
+
+/// Waits for the process to end; how long it took.
+async fn ends(mut gw: Proc) -> (std::process::ExitStatus, Duration) {
+    let asked = std::time::Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let status = gw.0.wait().expect("wait");
+        (status, asked.elapsed())
+    })
+    .await
+    .expect("join")
+}
+
+/// Each request is a line of the process log, all of them, in the two
+/// formats their readers know, with the time of the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_request_is_a_line_of_the_process_log_in_either_format() {
+    let one = upstream("one").await;
+    for format in ["text", "json"] {
+        let (gw, dir, web, _) = start_owned("log-lines", one.addr, |dir, _, admin| {
+            let mut cmd = with_log(dir, admin, log_file(dir));
+            cmd.args(["--log-format", format]);
+            cmd
+        })
+        .await;
+        let clock = || {
+            let now = ployrix_gateway::access_log::rfc3339(std::time::SystemTime::now());
+            now[..26].to_owned()
+        };
+        let before = clock();
+        let c = HttpClient::new(web);
+        let (code, _, _) = c.get("h.test", "/a%20b/%C3%BC\"{}?secret=1").await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, page, _) = c
+            .send(
+                "no.test",
+                http::Method::POST,
+                "/",
+                bytes::Bytes::from_static(b"x"),
+                &[("accept", "application/json")],
+            )
+            .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let page: serde_json::Value = serde_json::from_str(&page).expect("json");
+        let id = page["request_id"].as_str().expect("a request id");
+        let after = clock();
+        gw.signal("-TERM");
+        let (status, _) = ends(gw).await;
+        assert!(status.success(), "{status:?}");
+
+        let log = std::fs::read_to_string(dir.path().join("log.txt")).expect("log");
+        let app = one.addr;
+        let (time_at, want) = match format {
+            "text" => (
+                0,
+                [
+                    format!(
+                        "  INFO access: listener=web peer=127.0.0.1 method=GET path=/a%20b/%C3%BC\"{{}} status=200 route=\"r\" upstream=\"u\" target_addr={app} request_id=\"-\" duration_us=<n>"
+                    ),
+                    format!(
+                        "  INFO access: listener=web peer=127.0.0.1 method=POST path=/ status=404 route=\"-\" upstream=\"-\" target_addr=- request_id=\"{id}\" duration_us=<n>"
+                    ),
+                ],
+            ),
+            _ => (
+                r#"{"timestamp":""#.len(),
+                [
+                    format!(
+                        r#"","level":"INFO","listener":"web","peer":"127.0.0.1","method":"GET","path":"/a%20b/%C3%BC\"{{}}","status":200,"route":"r","upstream":"u","target_addr":"{app}","request_id":"-","duration_us":<n>,"target":"access"}}"#
+                    ),
+                    format!(
+                        r#"","level":"INFO","listener":"web","peer":"127.0.0.1","method":"POST","path":"/","status":404,"route":"-","upstream":"-","target_addr":"-","request_id":"{id}","duration_us":<n>,"target":"access"}}"#
+                    ),
+                ],
+            ),
+        };
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("duration_us")).collect();
+        assert_eq!(lines.len(), want.len(), "{format}: {log}");
+        for (line, want) in lines.iter().zip(&want) {
+            // `2026-12-25T18:06:27.123456Z`.
+            let time = &line[time_at..time_at + 27];
+            assert!(time.ends_with('Z'), "{format}: {line}");
+            assert!(
+                before.as_str() <= &time[..26] && &time[..26] <= after.as_str(),
+                "{format}: not between {before} and {after}: {line}"
+            );
+            // How long it took is another number each time.
+            let mut line = line[time_at + 27..].to_owned();
+            let at = line.find("duration_us").expect("a duration") + "duration_us".len();
+            let at = at
+                + line[at..]
+                    .find(|c: char| c.is_ascii_digit())
+                    .expect("a number");
+            let digits = line[at..].bytes().take_while(u8::is_ascii_digit).count();
+            line.replace_range(at..at + digits, "<n>");
+            assert_eq!(line, *want, "{format}");
+        }
+    }
+}
+
+/// Somebody looks at the log in a terminal, which obeys U+009B as it does
+/// `ESC [`: a path that holds one is shown and not obeyed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_characters_of_a_path_do_not_reach_the_process_log() {
+    let one = upstream("one").await;
+    for (format, shown) in [
+        ("text", "path=/clear\\u{9b}2J "),
+        ("json", r#""path":"/clear\u009b2J""#),
+    ] {
+        let (gw, dir, web, _) = start_owned("log-controls", one.addr, |dir, _, admin| {
+            let mut cmd = with_log(dir, admin, log_file(dir));
+            cmd.args(["--log-format", format]);
+            cmd
+        })
+        .await;
+        let ask = "GET /clear\u{9b}2J HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n";
+        let answer = raw(web, ask.as_bytes(), Duration::from_secs(5)).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        gw.signal("-TERM");
+        ends(gw).await;
+        let log = std::fs::read_to_string(dir.path().join("log.txt")).expect("log");
+        assert!(log.contains(shown), "{format}: {log}");
+        for line in log.lines() {
+            assert!(!line.contains(char::is_control), "{format}: {line:?}");
+        }
+    }
+}
+
+/// Nobody reads the log (a pager that waits, a journal that hangs): that
+/// costs lines, never a request, and the gateway still ends when it is told
+/// to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_log_nobody_reads_holds_up_no_request_and_not_the_end() {
+    let one = upstream("one").await;
+    let (mut gw, _dir, web, _) = start_owned("log-unread", one.addr, |dir, _, admin| {
+        with_log(dir, admin, Stdio::piped())
+    })
+    .await;
+    // Held open and never read: a full pipe, not one that is gone.
+    let unread = gw.0.stdout.take().expect("its log");
+    let c = HttpClient::new(web);
+    // A pipe holds 64 KiB, some 400 of these lines.
+    for i in 0..3000 {
+        let answer = tokio::time::timeout(Duration::from_secs(20), c.get("h.test", "/")).await;
+        let (code, _, _) = answer.unwrap_or_else(|_| panic!("request {i} waits for the log"));
+        assert_eq!(code, StatusCode::OK);
+    }
+    drop(c);
+    gw.signal("-TERM");
+    let ended = tokio::time::timeout(Duration::from_secs(20), ends(gw)).await;
+    let (status, took) = ended.expect("the end waits for the log");
+    assert!(status.success(), "{status:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    drop(unread);
+}
+
+/// PHP that is down fails each visitor of its site: a line for each would
+/// fill the log.
+#[cfg(feature = "hosting")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_fails_every_request_is_told_a_few_times_a_minute() {
+    let one = upstream("one").await;
+    let (gw, dir, web, _) = start_owned("log-seldom", one.addr, |dir, _, admin| {
+        let site = dir.path().join("site");
+        std::fs::create_dir(&site).expect("folder");
+        std::fs::write(site.join("index.php"), "<?php").expect("script");
+        let file = dir.path().join("gateway.json");
+        let document = std::fs::read(&file).expect("document");
+        let mut document: serde_json::Value = serde_json::from_slice(&document).expect("json");
+        let fpm = format!("unix:{}", dir.path().join("none.sock").display());
+        document["routes"][0]["action"] =
+            serde_json::json!({"type": "php", "root": site, "fpm": fpm});
+        std::fs::write(&file, document.to_string()).expect("document");
+        with_log(dir, admin, log_file(dir))
+    })
+    .await;
+    let c = HttpClient::new(web);
+    for _ in 0..30 {
+        let (code, _, _) = c.get("h.test", "/index.php").await;
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+    }
+    gw.signal("-TERM");
+    assert!(ends(gw).await.0.success());
+    let log = std::fs::read_to_string(dir.path().join("log.txt")).expect("log");
+    let told = log.matches("cannot reach PHP-FPM").count();
+    assert_eq!(told, 10, "{log}");
+}
+
+/// What waits for a log when the gateway ends is written before it does:
+/// the last requests are the ones somebody will look for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_requests_are_in_the_log_when_the_gateway_has_ended() {
+    let one = upstream("one").await;
+    for to_file in [false, true] {
+        let (gw, dir, web, _) = start_owned("log-end", one.addr, |dir, _, admin| {
+            let mut cmd = with_log(dir, admin, log_file(dir));
+            if to_file {
+                cmd.arg("--access-log-file")
+                    .arg(dir.path().join("access.log"));
+            }
+            cmd
+        })
+        .await;
+        // One is still being answered when the signal comes: its line is
+        // the last thing the gateway has to say about requests.
+        let slow = {
+            let c = HttpClient::new(web);
+            tokio::spawn(async move { c.get("h.test", "/slow").await })
+        };
+        for _ in 0..4 {
+            let c = HttpClient::new(web);
+            for _ in 0..50 {
+                assert_eq!(c.get("h.test", "/quick").await.0, StatusCode::OK);
+            }
+        }
+        gw.signal("-TERM");
+        assert_eq!(slow.await.expect("slow request").0, StatusCode::OK);
+        let (status, _) = ends(gw).await;
+        assert!(status.success(), "{status:?}");
+        let log = dir
+            .path()
+            .join(if to_file { "access.log" } else { "log.txt" });
+        let log = std::fs::read_to_string(log).expect("log");
+        assert_eq!(log.matches("/quick").count(), 200, "to a file: {to_file}");
+        assert_eq!(log.matches("/slow").count(), 1, "to a file: {to_file}");
+    }
+}
+
+/// Lines that nobody has read yet wait for the log when the gateway ends. It
+/// gives a reader time for them, and none is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lines_that_wait_when_the_gateway_ends_are_written_before_it_does() {
+    let one = upstream("one").await;
+    let (mut gw, _dir, web, _) = start_owned("log-late", one.addr, |dir, _, admin| {
+        with_log(dir, admin, Stdio::piped())
+    })
+    .await;
+    let mut unread = gw.0.stdout.take().expect("its log");
+    // Several times what the pipe and the writer's hands hold.
+    let c = HttpClient::new(web);
+    for i in 0..2000 {
+        let (code, _, _) = c.get("h.test", &format!("/late-{i}-")).await;
+        assert_eq!(code, StatusCode::OK);
+    }
+    drop(c);
+    gw.signal("-TERM");
+    // It has nothing left to serve, and nobody has read a line.
+    while tokio::net::TcpStream::connect(web).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let read = tokio::task::spawn_blocking(move || {
+        let mut log = String::new();
+        std::io::Read::read_to_string(&mut unread, &mut log).map(|_| log)
+    });
+    let log = read.await.expect("join").expect("read");
+    let (status, _) = ends(gw).await;
+    assert!(status.success(), "{status:?}");
+    let missing = (0..2000).filter(|i| !log.contains(&format!("/late-{i}- ")));
+    assert_eq!(missing.count(), 0, "of 2000 requests");
+    assert!(log.contains("all connections closed"), "the last word");
+}
+
+/// A download that the end of the grace period cuts off was a request too:
+/// it has its line, with what was sent of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_that_the_end_cuts_off_are_in_the_access_log() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Begins a long answer and never ends it.
+    let app = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let app_addr = app.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut s, _)) = app.accept().await {
+            let _ = s.read(&mut [0u8; 4096]).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nbegin";
+            let _ = s.write_all(head.as_bytes()).await;
+            open.push(s);
+        }
+    });
+    // `0`: connections are served where they are accepted.
+    for workers in [None, Some("0")] {
+        let (gw, dir, web, admin) = start_owned("log-cut", app_addr, |dir, _, admin| {
+            let mut cmd = with_log(dir, admin, log_file(dir));
+            cmd.args(["--drain-seconds", "1", "--access-log-file"])
+                .arg(dir.path().join("access.log"));
+            if let Some(n) = workers {
+                cmd.env("GATEWAY_CONNECTION_WORKERS", n);
+            }
+            cmd
+        })
+        .await;
+        // A file is sent in another way than what an application answers.
+        // (Nothing of it is on the disk but its length.)
+        let site = dir.path().join("site");
+        std::fs::create_dir(&site).expect("site");
+        let file = std::fs::File::create(site.join("large.bin")).expect("file");
+        file.set_len(256 * 1024 * 1024).expect("length");
+        let mut d = doc(web, app_addr, "with-files");
+        d["routes"].as_array_mut().expect("routes").push(json!({
+            "id": "files", "tenant": "t", "listeners": ["web"], "hosts": ["files.test"],
+            "action": {"type": "static", "root": site}}));
+        let (code, body) = admin_put(admin, &d).await;
+        assert!(code.is_success(), "{code} {body}");
+
+        let mut open = Vec::new();
+        for (host, path) in [
+            ("h.test", "/cut-1"),
+            ("h.test", "/cut-2"),
+            ("h.test", "/cut-3"),
+            ("files.test", "/large.bin"),
+        ] {
+            let mut s = tokio::net::TcpStream::connect(web).await.expect("connect");
+            let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            s.write_all(ask.as_bytes()).await.expect("ask");
+            let mut got = Vec::new();
+            let begun = |got: &[u8]| {
+                let head = got.windows(4).position(|w| w == b"\r\n\r\n");
+                head.is_some_and(|at| got.len() > at + 4)
+            };
+            while !begun(&got) {
+                assert!(s.read_buf(&mut got).await.expect("read") > 0, "{path}");
+            }
+            open.push(s);
+        }
+        let tcp = tokio::net::TcpStream::connect(web).await.expect("connect");
+        let (mut h2, conn) =
+            hyper::client::conn::http2::handshake::<_, _, http_body_util::Empty<bytes::Bytes>>(
+                hyper_util::rt::TokioExecutor::new(),
+                hyper_util::rt::TokioIo::new(tcp),
+            )
+            .await
+            .expect("HTTP/2");
+        tokio::spawn(conn);
+        let ask = http::Request::get("http://h.test/cut-h2").body(http_body_util::Empty::new());
+        let answer = h2.send_request(ask.expect("request")).await;
+        let mut answer = answer.expect("answer").into_body();
+        let begin = http_body_util::BodyExt::frame(&mut answer).await;
+        let begin = begin.expect("a part").expect("a part").into_data();
+        assert_eq!(begin.expect("data"), "begin");
+
+        gw.signal("-TERM");
+        let (status, _) = ends(gw).await;
+        assert!(status.success(), "{status:?}");
+        let log = std::fs::read_to_string(dir.path().join("access.log")).expect("log");
+        let mut sent: Vec<(String, u64)> = log
+            .lines()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).expect("a whole line");
+                let path = line["RequestPath"].as_str().expect("path").to_owned();
+                (path, line["DownstreamContentSize"].as_u64().expect("size"))
+            })
+            .collect();
+        sent.sort();
+        let paths: Vec<&str> = sent.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["/cut-1", "/cut-2", "/cut-3", "/cut-h2", "/large.bin"],
+            "workers: {workers:?}"
+        );
+        for (path, size) in &sent[..4] {
+            assert_eq!(*size, 5, "{path}");
+        }
+        let large = sent[4].1;
+        assert!((1..256 * 1024 * 1024).contains(&large), "{large}");
+        drop((open, answer));
+    }
+}
+
+/// A disk that takes no more lines is told at once, with how many wait for
+/// it, and at the end what it has cost: where the requests have a file of
+/// their own, they are nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_disk_is_told_at_once_and_its_cost_at_the_end() {
+    const ASKED: usize = 600;
+    let one = upstream("one").await;
+    let (gw, dir, web, admin) = start_owned("log-full", one.addr, |dir, _, admin| {
+        let gw = with_log(dir, admin, Stdio::null());
+        // Its files cannot grow over 64 KiB (128 where the shell counts in
+        // KiB), which is less than all the lines take: over 200 KiB. The
+        // others are less than what the writer keeps in hand, 256 KiB.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "trap '' XFSZ; ulimit -f 128; exec \"$@\"", "sh"])
+            .arg(gw.get_program())
+            .args(gw.get_args())
+            .arg("--access-log-file")
+            .arg(dir.path().join("access.log"))
+            .env_remove("RUST_LOG")
+            .stdout(log_file(dir));
+        cmd
+    })
+    .await;
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).expect("read");
+    // The number in the last message with these words.
+    let told = |words: &str| -> Option<usize> {
+        let log = read("log.txt");
+        let line = log.lines().rfind(|line| line.contains(words))?;
+        assert!(line.contains("os error"), "it says why: {line}");
+        let (_, number) = line.split_once(" lines=")?;
+        number.split(' ').next()?.parse().ok()
+    };
+    let c = HttpClient::new(web);
+    for i in 0..ASKED {
+        let (code, _, _) = c.get("h.test", &format!("/{i}")).await;
+        assert_eq!(code, StatusCode::OK);
+    }
+    drop(c);
+    for _ in 0..200 {
+        if told("cannot be written").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let waiting = told("the access log cannot be written; its lines wait");
+    assert!(waiting.is_some_and(|n| n > 0), "{}", read("log.txt"));
+    // None is lost yet.
+    let (_, metrics) = admin_get(admin, "/metrics", None).await;
+    let none = "gateway_log_lines_lost_total{log=\"access\",reason=\"write_failed\"} 0\n";
+    assert!(metrics.contains(none), "{metrics}");
+
+    gw.signal("-TERM");
+    let (status, _) = ends(gw).await;
+    assert!(status.success(), "{status:?}");
+    let access = read("access.log");
+    let whole = |line: &&str| serde_json::from_str::<serde_json::Value>(line).is_ok();
+    let written = access.lines().filter(whole).count();
+    assert!((1..ASKED).contains(&written), "{written}");
+    assert_eq!(
+        told("requests are missing from the access log"),
+        Some(ASKED - written),
+        "{}",
+        read("log.txt")
+    );
 }

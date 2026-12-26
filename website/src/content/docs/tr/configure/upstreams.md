@@ -20,7 +20,6 @@ Bu sayfaya bir uygulamanın birden çok kopyasını çalıştırdığınızda, g
      "targets": [{"address": "10.0.0.5:8080", "weight": 2}, {"address": "10.0.0.6:8080"}],
      "balancing": "least_connections",
      "health_check": {"path": "/health", "interval_ms": 5000, "timeout_ms": 2000},
-     "passive_health": {"max_failures": 5, "ejection_seconds": 30},
      "timeouts": {"connect_ms": 3000, "response_header_ms": 30000}},
     {"id": "canary", "tenant": "me", "targets": [{"address": "10.0.0.9:8080"}]}
   ],
@@ -50,6 +49,8 @@ Bu ne yapar:
 | `weight` | `1` | 1 ile 1.000 arası | Diğerlerinden çok daha büyük bir ağırlık neredeyse tüm trafiği o target'a gönderir. |
 
 Adlar (`backend:80`) bir belge uygulandığında ve sonra her `resolver.refresh_ms` sürede (varsayılan 5000) yeniden çözümlenir. İstekler yalnızca çözümlenmiş adresleri görür. `resolver` bölümünde ayrıca `timeout_ms` vardır (varsayılan 2000).
+
+Gateway'in hesabı `unix:` soketini açabilmelidir; açamazsa her istek `503` alır. Soket başka bir grubunsa gateway'in servisine o grubu verin; [PHP-FPM](/tr/configure/static-php/#gatewayin-sokete-erişmesine-izin-verme) için yapıldığı gibi.
 
 ## Dengeleme
 
@@ -152,7 +153,7 @@ Bir upstream'in sağlık kontrolü varsa, bir target ancak art arda `healthy_thr
 "passive_health": {"max_failures": 5, "ejection_seconds": 30}
 ```
 
-Art arda `max_failures` isteği (varsayılan 5; bağlantı reddedildi ya da sıfırlandı, zamanında yanıt başlığı gelmedi) karşılayamayan bir target `ejection_seconds` süre (varsayılan 30) trafik almaz. Sonra tek bir deneme isteği geçer. Çalışırsa target geri döner. Başarısız olursa iki kat daha uzun süre dışarıda kalır. HTTP durum kodları asla sayılmaz: uygulamanızdan gelen bir `503` onun cevabıdır, bozuk bir target değil.
+Art arda `max_failures` isteği (varsayılan 5; bağlantı reddedildi ya da sıfırlandı, zamanında yanıt başlığı gelmedi) karşılayamayan bir target `ejection_seconds` süre (varsayılan 30) trafik almaz. Sonra tek bir deneme isteği geçer; sonucu belli olana kadar her saniye bir tane daha denenir. Çalışırsa target geri döner. Başarısız olursa iki kat daha uzun süre dışarıda kalır. HTTP durum kodları asla sayılmaz: uygulamanızdan gelen bir `503` onun cevabıdır, bozuk bir target değil. Ziyaretçinin yarıda bıraktığı istek de sayılmaz.
 
 Birden çok target varsa bu, ayar yazmasanız da varsayılan değerlerle açıktır. Yerleşik biçimi son kalan target'ı asla dışarıda bırakmaz. Başka sayılar istiyorsanız ya da bütün target'lar dışarıdayken hemen `503` dönmesini istiyorsanız `passive_health` yazın.
 
@@ -178,7 +179,12 @@ Bir bütçe dolduğunda ziyaretçi `504` alır.
 
 ## Yeniden denemeler
 
-`retry` politikası yoksa gateway yalnızca gövdesi olmayan ve bağlantısı kurulamayan bir istek için başka bir target'ta bir deneme daha yapar. Daha fazla denetim için bir `forward` rotasında `retry` ayarlayın:
+`retry` politikası yoksa gateway bir isteği yalnızca bunun zararı yoksa yeniden gönderir:
+
+- Target'a bağlanamadı. Hiçbir şey gönderilmediği için istek, gövdesi olsa bile, başka bir target'a gider.
+- Uygulama, açık tutulan bir bağlantıyı tam sıradaki istek gelirken kapattı. İstek, gövdesi yoksa ve yöntemi tekrarlanmaya uygunsa (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`), yeni bir bağlantıyla aynı target'a bir kez daha gider.
+
+Daha fazla denetim için bir `forward` rotasında `retry` ayarlayın:
 
 ```json
 "retry": {"attempts": 3, "statuses": [502, 503]}
@@ -192,7 +198,7 @@ Bir bütçe dolduğunda ziyaretçi `504` alır.
 | `budget_percent` | `20` | Her 10 saniyede, rotanın isteklerinin payı olarak izin verilen yeniden denemeler. |
 | `on_connect_failure` | `true` | Target'a ulaşılamadığında yeniden dener. |
 
-Gövdesi olan bir istek asla yeniden denenmez, çünkü gövde çoktan gitmiş olabilir. Yeniden deneme yalnızca cevabın hiçbir parçası ziyaretçiye ulaşmadan olur. Yazma işlemlerini yeniden denemeyin: bir ödeme iki kez yapılabilir.
+Politika, gövdesi olan bir isteği asla yeniden denemez, çünkü gövde çoktan gitmiş olabilir. Yeniden deneme yalnızca cevabın hiçbir parçası ziyaretçiye ulaşmadan olur. Yazma işlemlerini yeniden denemeyin: bir ödeme iki kez yapılabilir.
 
 ## Yansıtma
 

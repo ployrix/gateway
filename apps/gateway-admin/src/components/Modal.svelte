@@ -31,6 +31,8 @@
   // A click closes only when it both started and ended on the backdrop, so
   // selecting text and releasing outside does not dismiss the dialog.
   let pressedBackdrop = false;
+  /** What had the focus before the dialog opened. */
+  let opener: Element | null = null;
   const width = { sm: 'max-w-[26rem]', md: 'max-w-xl', lg: 'max-w-3xl', drawer: '' };
 
   /** Closes on a dismiss gesture, after asking when there are unsaved edits. */
@@ -51,10 +53,16 @@
   $effect(() => {
     if (!dlg) return;
     if (open && !dlg.open) {
+      opener = document.activeElement;
       dlg.showModal();
       // Start in the first field (or the marked control), not on the close button.
       dlg.querySelector<HTMLElement>('[autofocus], input:not([readonly]), select, textarea')?.focus();
     } else if (!open && dlg.open) dlg.close();
+  });
+  // Closing gives the focus back. A page that shows its dialog only while it is open takes it
+  // away instead, and the keyboard would start again at the top of the page.
+  $effect(() => () => {
+    if (!dlg?.isConnected && document.activeElement === document.body && opener instanceof HTMLElement) opener.focus({ preventScroll: true });
   });
 </script>
 

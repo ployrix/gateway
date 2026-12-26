@@ -27,7 +27,7 @@ Plain HTTP is refused unless the address is loopback.
 
 ## Screens
 
-Press the number key to jump to a screen, or `Tab` and the arrow keys `←` `→` to go through them.
+Press the number key to jump to a screen, or go through them with the arrow keys `←` `→`. `Tab` moves the keys to the sidebar and back.
 
 | Key | Screen | What it shows |
 |---|---|---|
@@ -49,7 +49,8 @@ Six more screens are reached with `Tab` or the command palette: Containers, Traf
 | Key | Action |
 |---|---|
 | `?` or `F1` | Show every key of the screen. |
-| `Tab`, `←` `→` | Switch screens. |
+| `←` `→` | Switch screens. |
+| `Tab` | To the sidebar and back. |
 | `1`-`9`, `0` | Jump to a screen. |
 | `↑` `↓` or `j` `k` | Select a row. |
 | `PgUp` `PgDn` | Move a page. |
@@ -71,7 +72,7 @@ Six more screens are reached with `Tab` or the command palette: Containers, Traf
 | Routes | `Enter` or `e` edit, `n` new, `a` add a domain, `m` middleware, `o` order of middlewares, `p` application preset, `d` delete |
 | Upstreams | `Enter` or `e` edit, `n` new, `c` canary, `d` delete |
 | Certificates | `i` import, `n` renew |
-| Middleware | `m` open a set, `a` apply a set to routes, `x` delete a set |
+| Middleware | `m` add or change one middleware of the selected route, `a` apply a set to routes, `x` delete a set |
 | Cache | `p` purge |
 | History | `R` roll back to the selected version |
 | Diagnostics | `Enter` or `f` fix: preview the change a finding proposes |
@@ -84,13 +85,13 @@ In forms: `Tab` or `↑` `↓` move between fields, `←` `→` choose a value, 
 
 ## Changes are previewed
 
-Every change shows what will change before it is applied: added values in green, removed in red, changed in amber. The bottom line says `y applies · any other key cancels`. Press `y` to apply. Any other key cancels. The change is applied against the version you read, so if someone else changed the configuration meanwhile, nothing changes and you read again.
+Every change shows what will change before it is applied: added values in green, removed in red, changed in amber. The bottom line names the keys: `y` applies, `Esc` leads back to what you typed, and `n` drops the change. Any other key does nothing, so a stray one neither applies nor drops it. The change is applied against the version you read, so if someone else changed the configuration meanwhile, nothing changes and you read again.
 
 ## Try it
 
 1. Press `2` to see the routes. Press `/` and type part of a host name to filter.
 2. Select a route and press `e`. Change a value and press `Enter`.
-3. Read the preview. Press `y` to apply, or any other key to cancel.
+3. Read the preview. Press `y` to apply, `Esc` to change something, or `n` to drop it.
 4. Press `8` for History. The new version is on top. Press `Z` right after a change to undo it, or select an older version and press `R`.
 
 ## Colors and display

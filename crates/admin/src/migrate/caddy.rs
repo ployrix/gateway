@@ -2,24 +2,42 @@
 //! admin API's `/config/`). Servers on port 443 get Caddy's automatic HTTPS:
 //! an ACME certificate per site and an HTTP → HTTPS redirect.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 use base64::Engine as _;
 use serde_json::Value;
 
-use super::{Action, Group, Import, Listener, Location, Mw, Site, prefix_of, quoted};
+use super::spelling::{Inside, Spelling, folded};
+use super::{Action, Group, Import, Listener, Location, Mw, Site, plain_host, prefix_of, quoted};
 use ployrix_gateway_config::HashBy;
 
 const MAX_DEPTH: usize = 16;
 
+/// Caddy's settings are in small letters, all of them. The names of its
+/// modules (`path`, `not`) are too, and are taken in no other letter case.
+pub(super) const SPELLING: Spelling = Spelling {
+    // What else the `vars` handler has are names of variables.
+    known: |handler, key| (handler != Some("vars")).then(|| folded(key)),
+    inside: |_, handler, key| match key {
+        "servers" | "named_routes" | "header" | "header_regexp" | "vars" | "vars_regexp"
+        | "set" | "add" | "delete" | "replace" | "env" | "logger_names" => Inside::Names,
+        "headers" if handler != Some("reverse_proxy") => Inside::Names,
+        "query" if handler != Some("rewrite") => Inside::Names,
+        _ => Inside::Settings,
+    },
+};
+
 pub fn read(text: &str) -> Result<Import, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| {
+    let mut v: Value = serde_json::from_str(text).map_err(|e| {
         format!(
             "Caddy's configuration is read as JSON ({e}): run caddy adapt --config Caddyfile \
              and paste its output"
         )
     })?;
+    if let Some(http) = v.pointer_mut("/apps/http") {
+        SPELLING.respell(http)?;
+    }
     let servers = v
         .pointer("/apps/http/servers")
         .and_then(Value::as_object)
@@ -30,124 +48,235 @@ pub fn read(text: &str) -> Result<Import, String> {
             imp.skip(k.clone(), k.clone(), "not converted");
         }
     }
+    let port = |key: &str, usual: u64| {
+        let told = v.pointer(&format!("/apps/http/{key}"));
+        told.and_then(Value::as_u64).unwrap_or(usual).to_string()
+    };
+    let ports = (port("http_port", 80), port("https_port", 443));
     let mut sites = Vec::new();
     let mut redirected = Vec::new();
     for (number, (name, s)) in servers.iter().enumerate() {
-        let listen: Vec<&str> = s["listen"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let port = |p: &str| listen.iter().any(|l| l.rsplit(':').next() == Some(p));
-        let auto = &s["automatic_https"];
-        let tls = port("443") && auto["disable"] != true;
+        let at = format!("server {name}");
+        // Every host, and each the server's routes name.
+        let names = names(&s["routes"], &mut imp);
+        let listen: Vec<&str> = strings(s, "listen").collect();
         for l in &listen {
-            if !matches!(l.rsplit(':').next(), Some("80" | "443")) {
+            if !matches!(port_of(l), "80" | "443") {
                 imp.skip(
-                    format!("server {name}"),
+                    at.clone(),
                     *l,
                     "port other than 80/443: served on the gateway's HTTP(S) listeners",
                 );
             }
         }
-        // A server bound to some addresses only was reached by fewer
-        // clients; the gateway serves every address.
-        let hosts: Vec<Option<&str>> = listen.iter().map(|l| listen_host(l)).collect();
-        let mut mw = Mw::default();
-        let mut closed = None;
-        if !hosts.is_empty() && hosts.iter().all(Option::is_some) {
-            if hosts.iter().flatten().all(|h| is_loopback(h)) {
-                mw.allow = vec!["127.0.0.0/8".into(), "::1".into()];
-            } else {
-                imp.skip(
-                    format!("server {name}"),
-                    listen.join(", "),
-                    "the server listens on these addresses only; the gateway serves every address, so it answers 403 until you add an allow list for the clients that reached it",
-                );
-                closed = Some(403);
+        let mut ways = Vec::new();
+        let mut redirects = false;
+        if speaks_tls(s, &listen, &names, &ports) {
+            let (plain, tls) = listen.iter().partition(|l| port_of(l) == ports.0);
+            ways.push((true, tls));
+            redirects = s["automatic_https"]["disable_redirects"] != true;
+            if !redirects && !Vec::is_empty(&plain) {
+                ways.push((false, plain));
             }
+        } else {
+            ways.push((false, listen));
         }
-        if s["tls_connection_policies"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|p| p.get("client_authentication").is_some_and(|c| !c.is_null()))
-        {
-            imp.skip(
-                format!("server {name}"),
-                "client_authentication",
-                "client certificates are not converted: the server's routes answer 403 until you add client_certificate to them",
-            );
-            closed = Some(403);
-        }
-        // Every host, and each the server's routes name.
-        let names = names(&s["routes"], &mut imp);
-        let ctx = Ctx {
-            at: format!("server {name}"),
-            hosts: std::iter::once(EVERY.to_owned())
-                .chain(names.iter().cloned())
-                .collect(),
-            added: names.iter().cloned().collect(),
-            gone: Rc::default(),
-            paths: Paths::all(),
-            mw,
-            strip: None,
-            root: None,
-            closed,
-            lost: false,
-            vague: false,
-            scopes: Vec::new(),
-        };
-        routes(list(s, "routes"), &ctx, Vec::new(), tls, &mut imp, 0);
-        let mut own = std::mem::take(&mut imp.sites);
-        if let Some(s) = silent(&names, &own, format!("server {name}"), tls, &mut imp) {
-            own.push(s);
-        }
-        // Caddy asks its routes in their order; the gateway does where a
-        // path expression needs it (`in_source_order`).
-        let mut left = i32::try_from(own.len()).unwrap_or(i32::MAX);
-        for l in own.iter_mut().flat_map(|s| &mut s.locations) {
-            l.priority = left;
-            left = left.saturating_sub(1).max(1);
-        }
-        let redirects = tls && auto["disable_redirects"] != true;
-        if redirects {
+        for (tls, listen) in ways {
+            let own = server(&at, s, &names, &listen, tls, &mut imp);
+            if tls && !redirects {
+                let hosts = own.iter().flat_map(|s| &s.hosts).map(|h| plain_host(h));
+                imp.https_alone.extend(hosts);
+            }
             let mut seen = HashSet::new();
             let hosts: Vec<String> = (own.iter().flat_map(|s| &s.hosts))
-                .filter(|h| seen.insert(*h))
+                .filter(|h| redirects && seen.insert(*h))
                 .cloned()
                 .collect();
             if !hosts.is_empty() {
+                let said = format!("{at} (automatic HTTPS redirect)");
                 redirected.push(Site {
-                    at: format!("server {name} (automatic HTTPS redirect)"),
                     hosts,
                     tls: false,
-                    locations: vec![Location {
-                        at: format!("server {name}"),
-                        prefix: "/".into(),
-                        exact: false,
-                        regex: None,
-                        taken: None,
-                        begins: None,
-                        priority: 0,
-                        methods: Vec::new(),
-                        action: Action::RedirectHttps(308),
-                        mw: Mw::default(),
-                    }],
+                    forwarded: None,
+                    locations: vec![Location::whole(at.clone(), Action::RedirectHttps(308))],
+                    at: said,
                 });
             }
+            let usual = |l: &&str| [&ports.0, &ports.1].iter().any(|p| port_of(l) == **p);
+            let on = Listener {
+                other_port: !listen.iter().any(usual),
+                some_addresses: !listen.is_empty()
+                    && listen.iter().all(|l| listen_host(l).is_some()),
+                // Its `[::]` is for IPv4 too.
+                ipv6_only: false,
+            };
+            sites.extend(own.into_iter().map(|s| (number, on, s)));
         }
-        let on = Listener {
-            other_port: !port("80") && !port("443"),
-            some_addresses: !hosts.is_empty() && hosts.iter().all(Option::is_some),
-        };
-        sites.extend(own.into_iter().map(|s| (number, on, s)));
     }
     imp.add_servers(sites, false);
     // Of what no server of their own answers.
     redirected.into_iter().for_each(|s| imp.add_site(s));
     Ok(imp)
+}
+
+/// The texts of a list.
+fn strings<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
+    list(v, key).iter().filter_map(Value::as_str)
+}
+
+/// The port of a `listen` address.
+fn port_of(l: &str) -> &str {
+    l.rsplit(':').next().unwrap_or_default()
+}
+
+/// Whether a server speaks TLS on what it listens on, as Caddy decides it:
+/// not on the port for HTTP, and elsewhere when it says so or has a name to
+/// get a certificate for. `ports`: the ones for HTTP and HTTPS.
+fn speaks_tls(
+    s: &Value,
+    listen: &[&str],
+    names: &BTreeSet<String>,
+    ports: &(String, String),
+) -> bool {
+    let on = |p: &str| listen.iter().filter(|l| port_of(l) == p).count();
+    if on(&ports.0) == listen.len() {
+        return false;
+    }
+    let auto = &s["automatic_https"];
+    let named = || (names.iter()).any(|n| strings(auto, "skip").all(|skip| skip != n));
+    !list(s, "tls_connection_policies").is_empty()
+        || auto["disable"] != true && (on(&ports.1) == listen.len() || named())
+}
+
+/// What the server `s` has for those who come by one scheme, and so by one
+/// of `listen`.
+fn server(
+    at: &str,
+    s: &Value,
+    names: &BTreeSet<String>,
+    listen: &[&str],
+    tls: bool,
+    imp: &mut Import,
+) -> Vec<Site> {
+    // A server bound to some addresses only was reached by fewer clients;
+    // the gateway serves every address.
+    let hosts: Vec<Option<&str>> = listen.iter().map(|l| listen_host(l)).collect();
+    let mut mw = Mw::default();
+    let mut closed = None;
+    if !hosts.is_empty() && hosts.iter().all(Option::is_some) {
+        if hosts.iter().flatten().all(|h| is_loopback(h)) {
+            mw.allow = vec!["127.0.0.0/8".into(), "::1".into()];
+        } else {
+            imp.skip(
+                at,
+                listen.join(", "),
+                "the server listens on these addresses only; the gateway serves every address, so it answers 403 until you add an allow list for the clients that reached it",
+            );
+            closed = Some(403);
+        }
+    }
+    let policies = list(s, "tls_connection_policies");
+    if (policies.iter()).any(|p| p.get("client_authentication").is_some_and(|c| !c.is_null())) {
+        imp.skip(
+            at,
+            "client_authentication",
+            "client certificates are not converted: the server's routes answer 403 until you add client_certificate to them",
+        );
+        closed = Some(403);
+    }
+    let ctx = Ctx {
+        at: at.to_owned(),
+        hosts: std::iter::once(EVERY.to_owned())
+            .chain(names.iter().cloned())
+            .collect(),
+        added: names.iter().cloned().collect(),
+        gone: Rc::default(),
+        paths: Paths::all(),
+        mw,
+        strip: None,
+        root: None,
+        closed,
+        lost: false,
+        vague: false,
+        unread: 0,
+        scopes: Vec::new(),
+    };
+    routes(list(s, "routes"), &ctx, Vec::new(), tls, imp, 0);
+    let mut own = std::mem::take(&mut imp.sites);
+    own.extend(silent(names, &own, at.to_owned(), tls, imp));
+    if tls && !policies.is_empty() {
+        refuse_unmet(policies, &mut own, at, imp);
+    }
+    // Caddy asks its routes in their order; the gateway does where a path
+    // expression needs it (`in_source_order`).
+    let mut left = i32::try_from(own.len()).unwrap_or(i32::MAX);
+    for l in own.iter_mut().flat_map(|s| &mut s.locations) {
+        l.priority = left;
+        left = left.saturating_sub(1).max(1);
+    }
+    own
+}
+
+/// Closes the hosts whose visitors get no TLS connection: the first policy
+/// that is for them drops it, or there is none.
+fn refuse_unmet(policies: &[Value], own: &mut Vec<Site>, at: &str, imp: &mut Import) {
+    let mut met: BTreeMap<String, bool> = BTreeMap::new();
+    for h in own.iter().flat_map(|s| &s.hosts) {
+        if !met.contains_key(h) {
+            imp.charge(policies.len() / 4);
+            met.insert(h.clone(), is_met(policies, h, imp));
+        }
+    }
+    let refused: Vec<String> = (met.into_iter())
+        .filter_map(|(h, met)| (!met).then_some(h))
+        .collect();
+    if refused.is_empty() {
+        return;
+    }
+    imp.skip(
+        at,
+        format!("tls_connection_policies for {}", refused.join(", ")),
+        "Caddy refuses the TLS connection of some or all visitors of these hosts: they answer 403 until you add that rule by hand",
+    );
+    for s in own.iter_mut() {
+        s.hosts.retain(|h| refused.binary_search(h).is_err());
+    }
+    own.retain(|s| !s.hosts.is_empty());
+    own.push(Site {
+        at: at.to_owned(),
+        hosts: refused,
+        tls: true,
+        forwarded: None,
+        locations: vec![Location::whole(at.to_owned(), Action::Respond(403))],
+    });
+}
+
+/// Whether everybody who asks for `host` gets a TLS connection.
+fn is_met(policies: &[Value], host: &str, imp: &mut Import) -> bool {
+    let host = host.to_ascii_lowercase();
+    for p in policies {
+        let conditions = p["match"].as_object().into_iter().flatten();
+        let (mut theirs, mut some) = (true, false);
+        for (kind, told) in conditions {
+            theirs &= match kind.as_str() {
+                "sni" => (told.as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .any(|n| covers(&n.to_ascii_lowercase(), &host)),
+                "sni_regexp" => (told["pattern"].as_str())
+                    .and_then(|x| imp.value_regex(x).ok())
+                    .is_some_and(|x| x.is_value(host.as_bytes())),
+                // By address: for some of them.
+                _ => {
+                    some = true;
+                    true
+                }
+            };
+        }
+        if theirs && (!some || p["drop"] == true) {
+            return p["drop"] != true;
+        }
+    }
+    false
 }
 
 /// The paths of a route. Caddy's patterns do not look at letter case and
@@ -496,6 +625,7 @@ fn silent(
         at,
         hosts,
         tls,
+        forwarded: None,
     })
 }
 
@@ -607,6 +737,9 @@ struct Ctx {
     lost: bool,
     /// It has a second path expression, and `paths` only that one.
     vague: bool,
+    /// How many matchers on the way here are not converted: these requests
+    /// are only some of those for its hosts and paths.
+    unread: usize,
     /// Earlier routes with a matcher whose handlers only adjust the request
     /// (`basic_auth /admin/*`, `header /api/* …`): they apply to the
     /// requests they match on the way to the routes after them. Shared: each
@@ -660,6 +793,7 @@ impl Ctx {
             closed: self.closed,
             lost: self.lost,
             vague: self.vague,
+            unread: self.unread,
             scopes: self.scopes.clone(),
         }
     }
@@ -746,7 +880,9 @@ fn routes(
             if ends || group.is_some() {
                 for c in ctxs.iter().filter(|c| !c.lost) {
                     if last || reach(&others, &c.paths, imp) {
-                        let live = imp.unsaid(|imp| unshadowed(c.clone(), group, &answered, imp));
+                        let around = parent.unread;
+                        let live =
+                            imp.unsaid(|imp| unshadowed(c.clone(), around, group, &answered, imp));
                         live.iter().for_each(|c| unanswered(c, 0, tls, imp));
                     }
                     answered.push(Answered::by(c, group, ends));
@@ -775,7 +911,13 @@ fn routes(
         }
         let mut live = Vec::new();
         for ctx in &ctxs {
-            live.extend(unshadowed(ctx.clone(), group, &answered, imp));
+            live.extend(unshadowed(
+                ctx.clone(),
+                parent.unread,
+                group,
+                &answered,
+                imp,
+            ));
         }
         if ends || group.is_some() {
             for c in &ctxs {
@@ -945,6 +1087,8 @@ struct Answered {
     paths: Paths,
     group: Option<String>,
     ends: bool,
+    /// As in its [`Ctx`].
+    unread: usize,
 }
 
 impl Answered {
@@ -954,6 +1098,7 @@ impl Answered {
             paths: c.paths.clone(),
             group: group.map(str::to_owned),
             ends,
+            unread: c.unread,
         }
     }
 }
@@ -1021,14 +1166,24 @@ fn sent_elsewhere(h: &Value) -> bool {
 }
 
 /// `c` without the hosts and paths an earlier route answers; what is left
-/// out is reported (the earlier route's answer is what Caddy gives).
-fn unshadowed(c: Ctx, group: Option<&str>, answered: &[Answered], imp: &mut Import) -> Vec<Ctx> {
+/// out is reported (the earlier route's answer is what Caddy gives). Around
+/// both are `around` matchers that are not converted.
+fn unshadowed(
+    c: Ctx,
+    around: usize,
+    group: Option<&str>,
+    answered: &[Answered],
+    imp: &mut Import,
+) -> Vec<Ctx> {
     let steps: usize = answered.iter().map(|a| a.hosts.len()).sum();
     if !imp.charge(steps.saturating_mul(c.hosts.len()) / 256) {
         return Vec::new();
     }
     let mut pieces = vec![c];
-    for a in answered {
+    // First those that take all of these requests: nothing gets past them.
+    let all = |a: &&Answered| a.unread <= around;
+    let some = answered.iter().filter(|a| !all(a));
+    for a in answered.iter().filter(all).chain(some) {
         if !(a.ends || (a.group.is_some() && a.group.as_deref() == group)) {
             continue;
         }
@@ -1057,7 +1212,11 @@ fn unshadowed(c: Ctx, group: Option<&str>, answered: &[Answered], imp: &mut Impo
                 imp.skip(
                     c.at.clone(),
                     format!("{} {}", said.join(", "), c.paths.prefix),
-                    "never reached in Caddy (an earlier route answers these requests first): not converted, so the earlier route's answer stays",
+                    if all(&a) {
+                        "never reached in Caddy (an earlier route answers these requests first): not converted, so the earlier route's answer stays"
+                    } else {
+                        "Caddy comes here for what an earlier route does not match. That one's matcher is not converted, so it refuses all of these requests until you convert both by hand"
+                    },
                 );
             }
             if !outside.is_empty() {
@@ -1082,11 +1241,11 @@ fn matched(m: &Value, parent: &Ctx, at: &str, imp: &mut Import) -> Vec<Ctx> {
     // `not`…) may be what refuses clients: the hosts and paths it names
     // answer 403 rather than being served by a broader route.
     let expression = obj.get("path_regexp").filter(|_| !obj.contains_key("path"));
-    let closed = match obj.iter().find(|(k, _)| {
-        !matches!(k.as_str(), "host" | "path")
-            && !(k.as_str() == "path_regexp" && expression.is_some())
-    }) {
-        Some((k, _)) => {
+    let unread = obj.keys().find(|k| {
+        !matches!(k.as_str(), "host" | "path") && !(*k == "path_regexp" && expression.is_some())
+    });
+    let closed = match unread {
+        Some(k) => {
             imp.skip(
                 at,
                 format!("{k} matcher"),
@@ -1162,6 +1321,7 @@ fn matched(m: &Value, parent: &Ctx, at: &str, imp: &mut Import) -> Vec<Ctx> {
         closed,
         lost: parent.lost || lost,
         vague: parent.vague || vague,
+        unread: parent.unread + usize::from(unread.is_some() || lost || vague),
         ..parent.on(hosts.clone(), added.clone(), paths.clone())
     };
     if paths.is_empty() {
@@ -1310,6 +1470,7 @@ fn scoped(mut loc: Location, s: &Scope, imp: &mut Import) -> Location {
         }
     }
     loc.mw.compress |= s.mw.compress;
+    s.mw.max_body.into_iter().for_each(|n| loc.mw.limit_body(n));
     if !s.mw.basic_auth.is_empty() {
         if loc.mw.basic_auth.is_empty() || loc.mw.basic_auth == s.mw.basic_auth {
             loc.mw.basic_auth.clone_from(&s.mw.basic_auth);
@@ -1431,7 +1592,8 @@ fn handle(
         );
         ctx.hosts.retain(|h| h != EVERY);
     }
-    for ctx in unshadowed(ctx, None, &answered, imp) {
+    let around = ctx.unread;
+    for ctx in unshadowed(ctx, around, None, &answered, imp) {
         if !ctx.hosts.is_empty() {
             place(&ctx, action.clone(), tls, imp);
         }
@@ -1477,7 +1639,8 @@ fn place(ctx: &Ctx, action: Action, tls: bool, imp: &mut Import) {
     {
         if let (Action::Proxy { rewrite, .. }, Some(gone)) = (&mut loc.action, &ctx.strip) {
             let left = paths.prefix.get(gone.len()..).unwrap_or_default();
-            *rewrite = Some(if left.is_empty() { "/" } else { left }.to_owned());
+            let left = if left.is_empty() { "/" } else { left };
+            *rewrite = Some(super::Rewrite::Matched(left.to_owned()));
         }
         if paths.prefix.contains(|c: char| c.is_ascii_uppercase()) && !loc.restricts() {
             imp.skip(
@@ -1494,6 +1657,7 @@ fn place(ctx: &Ctx, action: Action, tls: bool, imp: &mut Import) {
             at: ctx.at.clone(),
             hosts,
             tls,
+            forwarded: None,
             locations: vec![loc],
         });
     }
@@ -1556,6 +1720,7 @@ fn static_response(h: &Value, ctx: &Ctx, imp: &mut Import) -> Action {
 fn is_middleware(h: &Value) -> bool {
     match h["handler"].as_str().unwrap_or_default() {
         "vars" | "encode" | "headers" | "authentication" | "log" => true,
+        "request_body" => h.get("set").is_none(),
         "rewrite" => h.get("strip_path_prefix").is_some(),
         _ => false,
     }
@@ -1588,6 +1753,18 @@ fn middleware(h: &Value, ctx: &mut Ctx, imp: &mut Import) -> bool {
             ctx.strip = Some(gone.to_owned());
         }
         "encode" => ctx.mw.compress = true,
+        "request_body" => {
+            if let Some(n) = h["max_size"].as_u64().filter(|n| *n > 0) {
+                ctx.mw.limit_body(n);
+            }
+            if h.get("read_timeout").or(h.get("write_timeout")).is_some() {
+                imp.skip(
+                    ctx.at.clone(),
+                    "request_body timeouts",
+                    "the gateway's own limits on slow bodies apply",
+                );
+            }
+        }
         "headers" => headers(h, None, true, ctx, imp),
         "log" => imp.default_applies(ctx.at.clone(), "log"),
         "authentication" => {
@@ -2060,6 +2237,7 @@ mod tests {
                 closed: None,
                 lost: false,
                 vague: false,
+                unread: 0,
                 scopes: Vec::new(),
             };
             let h = serde_json::json!({"upstreams": [{"dial": "10.0.0.1:8443"}],
@@ -2114,7 +2292,9 @@ mod tests {
             matches!(&find("files.example.com", "/").locations[0].action, Action::Static { root, .. } if root == "/srv/files")
         );
         let api = &find("example.com", "/api").locations[0];
-        assert!(matches!(&api.action, Action::Proxy { rewrite: Some(w), .. } if w == "/"));
+        assert!(
+            matches!(&api.action, Action::Proxy { rewrite: Some(w), .. } if w.to_string() == "/")
+        );
         assert!(api.mw.compress);
         let root = &find("example.com", "/").locations[0];
         let Action::Proxy { group, .. } = &root.action else {
@@ -2203,10 +2383,11 @@ mod tests {
         let doc = serde_json::json!({"apps": {"http": {"servers": {"s": {"listen": [":80"], "routes": [
             {"match": [{"host": ["a.test"]}], "handle": [{"handler": "subroute", "routes": inner}]}
         ]}}}}});
-        let t = std::time::Instant::now();
+        let t = super::super::worked();
         let r = super::super::plan(
             &serde_json::json!({}),
             &super::super::Request {
+                acme: None,
                 source: super::super::Source::Caddy,
                 text: doc.to_string(),
                 tenant: None,
@@ -2214,9 +2395,9 @@ mod tests {
         );
         assert!(r.err().unwrap_or_default().contains("conversion steps"));
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(5),
+            (super::super::worked() - t) < std::time::Duration::from_secs(5),
             "{:?}",
-            t.elapsed()
+            (super::super::worked() - t)
         );
     }
 
@@ -2516,20 +2697,22 @@ mod tests {
         let doc = serde_json::json!({"apps": {"http": {"servers": {"s": {"listen": [":80"],
             "routes": [{"match": [{"host": ["a.test"]}], "handle": [sub(routes)]}]}}}}});
         let imp = read(&doc.to_string()).expect("read");
-        let rewrites: Vec<(&str, Option<&str>)> = imp
+        let rewrites: Vec<(&str, Option<String>)> = imp
             .sites
             .iter()
             .flat_map(|s| &s.locations)
             .filter_map(|l| match &l.action {
-                Action::Proxy { rewrite, .. } => Some((l.prefix.as_str(), rewrite.as_deref())),
+                Action::Proxy { rewrite, .. } => {
+                    Some((l.prefix.as_str(), rewrite.as_ref().map(ToString::to_string)))
+                }
                 _ => None,
             })
             .collect();
         assert_eq!(
             rewrites,
             [
-                ("/api/staff", Some("/staff")),
-                ("/api", Some("/")),
+                ("/api/staff", Some("/staff".into())),
+                ("/api", Some("/".into())),
                 ("/", None)
             ]
         );
@@ -2901,6 +3084,109 @@ mod tests {
         }
     }
 
+    /// Caddy speaks TLS on every port but the one for HTTP.
+    #[test]
+    fn what_is_served_by_https_only_is_not_served_plainly() {
+        let of = |app: Value, server: Value, host: &str| {
+            let mut s = json!({
+                "routes": [{"match": [{"host": ["s.test", "t.test"]}],
+                            "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "10.0.0.1:80"}]}]}]
+            });
+            for (k, v) in server.as_object().expect("an object") {
+                s[k] = v.clone();
+            }
+            let mut http = app;
+            http["servers"] = json!({"srv0": s});
+            let text = json!({"apps": {"http": http}}).to_string();
+            ["http", "https"].map(|scheme| {
+                let routes = super::super::planned_for(scheme, super::super::Source::Caddy, &text);
+                super::super::answer_to(&routes, host, "/x", &[])
+            })
+        };
+        let policies = json!([{}]);
+        for (app, server, both) in [
+            (json!({}), json!({"listen": [":443"]}), ["away", "open"]),
+            (json!({}), json!({"listen": [":80"]}), ["open", "none"]),
+            (json!({}), json!({"listen": [":8443"]}), ["away", "open"]),
+            (
+                json!({}),
+                json!({"listen": [":8443"], "automatic_https": {"skip": ["s.test", "t.test"]}}),
+                ["open", "none"],
+            ),
+            (
+                json!({}),
+                json!({"listen": [":443"], "automatic_https": {"disable": true}}),
+                ["open", "none"],
+            ),
+            (
+                json!({}),
+                json!({"listen": [":443"], "automatic_https": {"disable": true},
+                       "tls_connection_policies": policies}),
+                ["away", "open"],
+            ),
+            (
+                json!({}),
+                json!({"listen": [":443"], "automatic_https": {"disable_redirects": true}}),
+                ["none", "open"],
+            ),
+            (
+                json!({}),
+                json!({"listen": [":80", ":443"], "automatic_https": {"disable_redirects": true}}),
+                ["open", "open"],
+            ),
+            (
+                json!({"http_port": 8080, "https_port": 8443}),
+                json!({"listen": [":8080"]}),
+                ["open", "none"],
+            ),
+            (
+                json!({"http_port": 8080, "https_port": 8443}),
+                json!({"listen": [":80"]}),
+                ["away", "open"],
+            ),
+        ] {
+            let got = of(app.clone(), server.clone(), "s.test");
+            assert_eq!(got, both, "{app} {server}");
+        }
+        // Who gets no TLS connection.
+        for (policies, s, t) in [
+            (json!([{"match": {"sni": ["S.test"]}}]), "open", "403"),
+            (json!([{"match": {"sni": ["*.test"]}}]), "open", "open"),
+            (json!([{"match": {"sni": ["s.test"]}}, {}]), "open", "open"),
+            (
+                json!([{"match": {"sni": ["s.test"]}, "drop": true}, {}]),
+                "403",
+                "open",
+            ),
+            (json!([{"drop": true}]), "403", "403"),
+            (
+                json!([{"match": {"sni_regexp": {"pattern": "^t\\."}}, "drop": true}, {}]),
+                "open",
+                "403",
+            ),
+            // By address, for some of them.
+            (
+                json!([{"match": {"remote_ip": {"ranges": ["10.0.0.0/8"]}}, "drop": true}, {}]),
+                "403",
+                "403",
+            ),
+            (
+                json!([{"match": {"remote_ip": {"ranges": ["10.0.0.0/8"]}}}]),
+                "403",
+                "403",
+            ),
+            (
+                json!([{"match": {"local_ip": {"ranges": ["10.0.0.0/8"]}}}, {}]),
+                "open",
+                "open",
+            ),
+        ] {
+            let server = json!({"listen": [":443"], "tls_connection_policies": policies});
+            let got = ["s.test", "t.test"].map(|h| of(json!({}), server.clone(), h)[1].clone());
+            assert_eq!(got, [s, t], "{server}");
+        }
+    }
+
     #[test]
     fn a_listen_on_some_addresses_limits_or_closes() {
         let one = |listen: &str| {
@@ -3068,6 +3354,59 @@ mod tests {
         assert_eq!(served(&two, "a.test", "/adm/x"), "open");
         assert_eq!(served(&two, "b.test", "/adm/x"), "404");
         assert_eq!(served(&two, "b.test", "/x"), "open");
+    }
+
+    /// Caddy comes to a route for what the matchers before it leave. Where
+    /// one of them is not converted, the report does not say it never does.
+    #[test]
+    fn what_a_matcher_leaves_is_not_said_to_be_never_reached() {
+        use serde_json::json;
+        // What the report says of the app behind `routes`.
+        let said = |routes: Value| {
+            let doc = json!({"apps": {"http": {"servers": {"s": {"listen": [":80"],
+                "routes": [{"match": [{"host": ["a.test"]}], "handle": [sub(routes.clone())]}]}}}}});
+            let all = read(&doc.to_string()).expect("read").skipped;
+            let of = |text: &str| all.iter().any(|s| s.reason.contains(text));
+            assert_eq!(asked(&routes, "/x"), "403", "{routes}");
+            (of("never reached in Caddy"), of("Caddy comes here for"))
+        };
+        let away = json!({"handler": "static_response", "status_code": 301,
+            "headers": {"Location": ["https://{http.request.host}{http.request.uri}"]}});
+        for m in [
+            json!({"header": {"X-Forwarded-Proto": ["http"]}}),
+            json!({"method": ["POST"]}),
+            json!({"protocol": "http"}),
+            json!({"not": [{"path": ["/x/*"]}]}),
+            json!({"path": ["/*"], "remote_ip": {"ranges": ["10.0.0.0/8"]}}),
+            json!({"path": ["/x/{http.vars.a}"]}),
+        ] {
+            let first = json!({"match": [m], "handle": [deny()]});
+            let next = json!({"handle": [app()]});
+            assert_eq!(said(json!([first, next])), (false, true), "{m}");
+            // What is behind it in a block, and after the block.
+            let block = json!({"match": [m], "handle": [sub(json!([{"handle": [deny()]}]))]});
+            assert_eq!(said(json!([block, next])), (false, true), "{m}");
+            let inside =
+                json!({"match": [m], "handle": [sub(json!([{"handle": [deny()]}, next]))]});
+            assert!(!said(json!([inside])).1, "{m}");
+            // One that takes all of them, before or after it.
+            let all = json!({"handle": [deny()]});
+            assert_eq!(said(json!([first, all, next])), (true, true), "{m}");
+            // Blocks of one group.
+            let one = json!({"match": [m], "handle": [sub(json!([]))], "group": "g"});
+            let other = json!({"handle": [sub(json!([next]))], "group": "g"});
+            assert_eq!(said(json!([one, other])), (false, true), "{m}");
+        }
+        let header = json!([{"header": {"X-Forwarded-Proto": ["http"]}}]);
+        assert_eq!(
+            said(json!([{"match": header, "handle": [away]}, {"handle": [app()]}])),
+            (false, true)
+        );
+        let all = json!([{"handle": [deny()]}, {"handle": [app()]}]);
+        assert_eq!(said(all), (true, false));
+        let path = json!([{"path": ["/x"]}]);
+        let same = json!([{"match": path, "handle": [deny()]}, {"match": path, "handle": [app()]}]);
+        assert_eq!(said(same), (true, false));
     }
 
     #[test]
@@ -3273,7 +3612,7 @@ mod tests {
     #[test]
     fn many_expressions_and_sites_are_converted_or_refused_quickly() {
         use serde_json::json;
-        let started = std::time::Instant::now();
+        let started = super::super::worked();
         let mut routes = Vec::new();
         for i in 0..100 {
             routes.push(
@@ -3319,7 +3658,7 @@ mod tests {
         assert!(
             read(&doc.to_string()).is_err() || read(&doc.to_string()).is_ok_and(|i| i.exhausted())
         );
-        let took = started.elapsed();
+        let took = super::super::worked() - started;
         assert!(took < std::time::Duration::from_secs(8), "{took:?}");
     }
 }

@@ -4,16 +4,17 @@
 # for the host's arch. Needs only Docker and this directory.
 # Usage: scripts/build-image.sh [tag]   (default: dev)
 # GATEWAY_FEATURES adds cargo features of the gateway, comma-separated
-# (e.g. docker,kubernetes).
+# (default `release`: those of the released images, scripts/features.sh;
+# e.g. release,kubernetes, or docker alone).
 # GATEWAY_ARCH=amd64|arm64 builds for another architecture (emulated by the
 # Docker VM; slow, for checking the build and running it, not for timings).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tag="${1:-dev}"
 features=""
-IFS=',' read -r -a wanted <<<"${GATEWAY_FEATURES:-}"
+wanted_features="$("$here/scripts/features.sh" "${GATEWAY_FEATURES-release}")"
+IFS=',' read -r -a wanted <<<"$wanted_features"
 for f in ${wanted[@]+"${wanted[@]}"}; do
-  [[ "$f" =~ ^[a-z0-9-]+$ ]] || { echo "GATEWAY_FEATURES: bad feature '$f'" >&2; exit 1; }
   features="${features:+$features,}ployrix-gateway/$f"
 done
 host_arch="$(uname -m)"

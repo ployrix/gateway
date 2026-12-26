@@ -1,4 +1,5 @@
-//! Certificates obtained and renewed from an ACME CA with HTTP-01.
+//! Certificates obtained and renewed from an ACME CA with HTTP-01,
+//! TLS-ALPN-01 or DNS-01.
 //!
 //! The issuance task runs on the control path: it never holds the control
 //! lock while talking to the CA, and it installs a new certificate store
@@ -22,6 +23,8 @@ use ployrix_gateway_config::Certificate;
 #[cfg(feature = "acme")]
 use ployrix_gateway_config::{Acme, AcmeChallenge, DnsHook};
 #[cfg(feature = "acme")]
+use rustls::sign::CertifiedKey;
+#[cfg(feature = "acme")]
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -29,6 +32,8 @@ use std::collections::HashMap;
 use std::io::Write;
 #[cfg(feature = "acme")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "acme")]
+use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(feature = "acme")]
 use std::time::{Duration, SystemTime};
@@ -48,10 +53,16 @@ pub const MAX_SLEEP: Duration = Duration::from_secs(12 * 3600);
 
 pub const CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
 
-/// HTTP-01 key authorizations by token, served on `http` listeners, each
-/// with the host name its order is for.
+/// What validates the orders under way.
 #[derive(Debug, Default)]
-pub struct Challenges(Mutex<HashMap<Box<str>, Pending>>);
+pub struct Challenges {
+    /// HTTP-01 key authorizations by token, served on `http` listeners,
+    /// each with the host name its order is for.
+    http: Mutex<HashMap<Box<str>, Pending>>,
+    /// TLS-ALPN-01 certificates by host name (lower case).
+    #[cfg(feature = "acme")]
+    tls: Mutex<HashMap<Box<str>, Arc<CertifiedKey>>>,
+}
 
 /// A pending challenge's key authorization and its order's host name.
 #[derive(Debug)]
@@ -62,14 +73,15 @@ struct Pending {
 
 impl Challenges {
     pub fn get(&self, token: &str) -> Option<Box<str>> {
-        self.0.lock().ok()?.get(token).map(|c| c.key_auth.clone())
+        let m = self.http.lock().ok()?;
+        m.get(token).map(|c| c.key_auth.clone())
     }
 
     /// The key authorization of `token` if its order is for `host`: what
     /// another node gets when it passes a challenge on, so an answer
     /// never serves a host name the order was not placed for.
     pub fn get_for_host(&self, token: &str, host: &str) -> Option<Box<str>> {
-        self.0
+        self.http
             .lock()
             .ok()?
             .get(token)
@@ -79,7 +91,7 @@ impl Challenges {
 
     #[cfg(feature = "acme")]
     fn insert(&self, token: &str, key_auth: &str, host: &str) -> bool {
-        let Ok(mut m) = self.0.lock() else {
+        let Ok(mut m) = self.http.lock() else {
             return false;
         };
         if m.len() >= MAX_CHALLENGES {
@@ -97,13 +109,44 @@ impl Challenges {
 
     #[cfg(feature = "acme")]
     fn remove(&self, token: &str) {
-        if let Ok(mut m) = self.0.lock() {
+        if let Ok(mut m) = self.http.lock() {
             m.remove(token);
         }
     }
 
+    /// The certificate that answers a validation of `host` (lower case).
+    #[cfg(feature = "acme")]
+    pub(crate) fn tls(&self, host: &str) -> Option<Arc<CertifiedKey>> {
+        self.tls.lock().ok()?.get(host).cloned()
+    }
+
+    #[cfg(feature = "acme")]
+    fn insert_tls(&self, host: &str, answer: Arc<CertifiedKey>) -> bool {
+        let Ok(mut m) = self.tls.lock() else {
+            return false;
+        };
+        if m.len() >= MAX_CHALLENGES {
+            return false;
+        }
+        m.insert(host.into(), answer);
+        true
+    }
+
+    /// Takes `answer` back, not what a later order put in its place.
+    #[cfg(feature = "acme")]
+    fn remove_tls(&self, host: &str, answer: &Arc<CertifiedKey>) {
+        if let Ok(mut m) = self.tls.lock()
+            && m.get(host).is_some_and(|held| Arc::ptr_eq(held, answer))
+        {
+            m.remove(host);
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.0.lock().map_or(0, |m| m.len())
+        let http = self.http.lock().map_or(0, |m| m.len());
+        #[cfg(feature = "acme")]
+        let http = http + self.tls.lock().map_or(0, |m| m.len());
+        http
     }
 
     pub fn is_empty(&self) -> bool {
@@ -490,6 +533,7 @@ pub async fn issue(
         .await
         .map_err(|e| format!("new order: {e}"))?;
     let mut tokens = Vec::new();
+    let mut answers: Vec<(String, Arc<CertifiedKey>)> = Vec::new();
     let mut records: Vec<(String, String)> = Vec::new();
     // Bounded here, below the caller's order limit, so the challenges and
     // the published records are always cleaned up below.
@@ -518,8 +562,35 @@ pub async fn issue(
                         .map_err(|e| format!("challenge: {e}"))?;
                 }
             }
+            AcmeChallenge::TlsAlpn01 => {
+                let mut authorizations = order.authorizations();
+                while let Some(a) = authorizations.next().await {
+                    let mut a = a.map_err(|e| format!("authorization: {e}"))?;
+                    if !pending(a.status)? {
+                        continue;
+                    }
+                    let mut ch = a
+                        .challenge(ChallengeType::TlsAlpn01)
+                        .ok_or("the CA offers no TLS-ALPN-01 challenge")?;
+                    let Identifier::Dns(name) = ch.identifier().identifier else {
+                        return Err("not a DNS identifier".into());
+                    };
+                    let host = name.to_ascii_lowercase();
+                    let answer =
+                        crate::tls_alpn::answer(&host, ch.key_authorization().digest().as_ref())
+                            .map_err(|e| format!("challenge certificate: {e}"))?;
+                    if !challenges.insert_tls(&host, answer.clone()) {
+                        return Err("too many pending challenges".into());
+                    }
+                    answers.push((host, answer));
+                    ch.set_ready()
+                        .await
+                        .map_err(|e| format!("challenge: {e}"))?;
+                }
+            }
             AcmeChallenge::Dns01 => {
                 let publisher = Publisher::of(acme).ok_or("no dns_hook or dns_provider")?;
+                let mut follow = true;
                 // Publish every record, wait once, then ask for validation.
                 let mut authorizations = order.authorizations();
                 while let Some(a) = authorizations.next().await {
@@ -533,12 +604,12 @@ pub async fn issue(
                     let Identifier::Dns(name) = ch.identifier().identifier else {
                         return Err("not a DNS identifier".into());
                     };
-                    let record = (
-                        format!("_acme-challenge.{name}."),
-                        ch.key_authorization().dns_value(),
-                    );
-                    publisher.present(&record.0, &record.1).await?;
-                    records.push(record);
+                    let fqdn = format!("_acme-challenge.{name}.");
+                    let at = publisher.record_name(fqdn, &mut follow).await?;
+                    let value = ch.key_authorization().dns_value();
+                    // Before: it may be there though the answer was lost.
+                    records.push((at.clone(), value.clone()));
+                    publisher.present(&at, &value).await?;
                 }
                 let (seconds, check) = publisher.propagation();
                 let wait = Duration::from_secs(seconds.into());
@@ -596,6 +667,9 @@ pub async fn issue(
     });
     for t in &tokens {
         challenges.remove(t);
+    }
+    for (host, answer) in &answers {
+        challenges.remove_tls(host, answer);
     }
     if let Some(publisher) = Publisher::of(acme) {
         for (fqdn, value) in &records {
@@ -892,6 +966,34 @@ impl<'a> Publisher<'a> {
             (None, Some(p)) => Some(Self::Provider(p)),
             (None, None) => None,
         }
+    }
+
+    /// Where the record of `fqdn` goes: to the end of its CNAME, when it is
+    /// one. A hook gets the name as it is, and acme-dns has names of its own.
+    /// `follow` ends with the first lookup nobody answers: an order may have
+    /// a hundred names.
+    #[cfg_attr(
+        not(feature = "dns-check"),
+        allow(clippy::unused_async, unused_variables)
+    )]
+    async fn record_name(&self, fqdn: String, follow: &mut bool) -> Result<String, String> {
+        #[cfg(feature = "dns-check")]
+        if let Self::Provider(p) = self
+            && p.provider != ployrix_gateway_config::DnsProviderKind::AcmeDns
+            && *follow
+        {
+            use crate::dns_check::NoPlace;
+            match crate::dns_check::record_name(&fqdn, p.propagation_check.as_ref()).await {
+                Ok(Some(end)) => return Ok(end),
+                Ok(None) => {}
+                Err(NoPlace::Taken(why)) => return Err(why),
+                Err(NoPlace::Unknown(e)) => {
+                    *follow = false;
+                    tracing::warn!(name = %fqdn, error = %e, "could not look up whether the DNS-01 record's name is a CNAME; the record goes to the name itself");
+                }
+            }
+        }
+        Ok(fqdn)
     }
 
     async fn present(&self, fqdn: &str, value: &str) -> Result<(), String> {

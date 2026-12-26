@@ -27,6 +27,8 @@ export const DNS_PROVIDERS = [
   { value: 'porkbun', label: 'Porkbun', hint: 'The file holds API_KEY:SECRET_API_KEY.' },
   { value: 'hostinger', label: 'Hostinger', hint: 'API token. Hostinger tokens carry all of their user\'s rights: make it as a user with access to this domain only, with an expiry.' },
   { value: 'route53', label: 'Amazon Route 53', hint: 'The file holds ACCESS_KEY_ID:SECRET_ACCESS_KEY.' },
+  { value: 'rfc2136', label: 'Your own name server (RFC 2136)', hint: 'BIND, Knot, PowerDNS and others that take signed updates. The file holds the TSIG key as tsig-keygen writes it, or ALGORITHM:NAME:SECRET.' },
+  { value: 'acme_dns', label: 'acme-dns (any provider, one CNAME per name)', hint: 'The file holds the JSON answer of POST /register, or an object of such answers by domain. Point _acme-challenge of each name to its fulldomain with a CNAME.' },
 ] as const;
 
 // ---- contacts ------------------------------------------------------------------------------
@@ -60,7 +62,7 @@ export interface AcmeForm {
   ca_bundle: string;
   renew_before_days: string;
   dns: 'none' | 'provider' | 'hook';
-  provider: { kind: string; api_token_file: string; zone_id: string; zone: string; api_url: string; propagation_seconds: string };
+  provider: { kind: string; api_token_file: string; zone_id: string; zone: string; server: string; api_url: string; propagation_seconds: string };
   hook: { endpoint: string; username: string; password_file: string; propagation_seconds: string };
   provider_check: PropForm;
   hook_check: PropForm;
@@ -96,7 +98,7 @@ export function acmeToForm(a: Item | null): AcmeForm {
     ca_bundle: str(a ?? {}, 'ca_bundle'),
     renew_before_days: a ? numStr(a.renew_before_days) : '',
     dns: prov ? 'provider' : hook ? 'hook' : 'none',
-    provider: { kind: str(prov ?? {}, 'provider') || 'cloudflare', api_token_file: str(prov ?? {}, 'api_token_file'), zone_id: str(prov ?? {}, 'zone_id'), zone: str(prov ?? {}, 'zone'), api_url: str(prov ?? {}, 'api_url'), propagation_seconds: numStr(prov?.propagation_seconds) },
+    provider: { kind: str(prov ?? {}, 'provider') || 'cloudflare', api_token_file: str(prov ?? {}, 'api_token_file'), zone_id: str(prov ?? {}, 'zone_id'), zone: str(prov ?? {}, 'zone'), server: str(prov ?? {}, 'server'), api_url: str(prov ?? {}, 'api_url'), propagation_seconds: numStr(prov?.propagation_seconds) },
     hook: { endpoint: str(hook ?? {}, 'endpoint'), username: str(hook ?? {}, 'username'), password_file: str(hook ?? {}, 'password_file'), propagation_seconds: numStr(hook?.propagation_seconds) },
     provider_check: propToForm(obj(prov?.propagation_check)),
     hook_check: propToForm(obj(hook?.propagation_check)),
@@ -105,7 +107,7 @@ export function acmeToForm(a: Item | null): AcmeForm {
 
 export function formToAcme(original: Item | null, f: AcmeForm): Item {
   const url = f.directory_choice === 'custom' ? f.directory_url.trim() : (DIRECTORIES.find((d) => d.id === f.directory_choice)?.url ?? '');
-  const prov = f.dns === 'provider' ? merge(obj(original?.dns_provider), { provider: f.provider.kind, api_token_file: f.provider.api_token_file.trim(), zone_id: f.provider.kind === 'cloudflare' ? optStr(f.provider.zone_id) : undefined, zone: optStr(f.provider.zone), api_url: optStr(f.provider.api_url), propagation_seconds: optNum(f.provider.propagation_seconds), propagation_check: formToProp(obj(original?.dns_provider)?.propagation_check, f.provider_check) }) : undefined;
+  const prov = f.dns === 'provider' ? merge(obj(original?.dns_provider), { provider: f.provider.kind, api_token_file: f.provider.api_token_file.trim(), zone_id: f.provider.kind === 'cloudflare' ? optStr(f.provider.zone_id) : undefined, zone: f.provider.kind === 'acme_dns' ? undefined : optStr(f.provider.zone), server: f.provider.kind === 'rfc2136' ? optStr(f.provider.server) : undefined, api_url: f.provider.kind === 'rfc2136' ? undefined : optStr(f.provider.api_url), propagation_seconds: optNum(f.provider.propagation_seconds), propagation_check: formToProp(obj(original?.dns_provider)?.propagation_check, f.provider_check) }) : undefined;
   const hook = f.dns === 'hook' ? merge(obj(original?.dns_hook), { endpoint: f.hook.endpoint.trim(), username: f.hook.username.trim(), password_file: f.hook.password_file.trim(), propagation_seconds: optNum(f.hook.propagation_seconds), propagation_check: formToProp(obj(original?.dns_hook)?.propagation_check, f.hook_check) }) : undefined;
   return merge(original ?? { certificates: [] }, {
     directory_url: url,
@@ -119,7 +121,7 @@ export function formToAcme(original: Item | null, f: AcmeForm): Item {
   });
 }
 
-export type AcmeErrors = Errors<'directory_url' | 'agree' | 'contacts' | 'storage_dir' | 'ca_bundle' | 'renew' | 'token_file' | 'zone_id' | 'zone' | 'api_url' | 'endpoint' | 'username' | 'password_file' | 'prop_seconds' | 'resolvers' | 'nameservers' | 'port'>;
+export type AcmeErrors = Errors<'directory_url' | 'agree' | 'contacts' | 'storage_dir' | 'ca_bundle' | 'renew' | 'token_file' | 'zone_id' | 'zone' | 'server' | 'api_url' | 'endpoint' | 'username' | 'password_file' | 'prop_seconds' | 'resolvers' | 'nameservers' | 'port'>;
 
 function checkProp(e: AcmeErrors, seconds: string, c: PropForm) {
   const s = Number(seconds);
@@ -134,6 +136,16 @@ function checkProp(e: AcmeErrors, seconds: string, c: PropForm) {
   }
   const p = Number(c.port);
   if (c.port.trim() !== '' && !(Number.isInteger(p) && p >= 1 && p <= 65535)) e.port = 'A port from 1 to 65535.';
+}
+
+/** `host`, `host:port`, `address` or `[v6]:port`, as the gateway's `dns_server`. */
+export function dnsServerProblem(s: string): string | null {
+  const bad = 'A host name or address, with or without a port: ns1.example.com or 192.0.2.1:53.';
+  if (!s) return 'Required: the name server that takes the updates.';
+  if (!socketProblem(s) || !socketProblem(`${s}:53`) || !socketProblem(`[${s}]:53`)) return null;
+  const [host = '', port, more] = s.split(':');
+  const p = Number(port ?? 53);
+  return more === undefined && isDnsName(host) && !/^[\d.]+$/.test(host) && port !== '' && Number.isInteger(p) && p >= 1 && p <= 65535 ? null : bad;
 }
 
 export function validateAcme(f: AcmeForm): AcmeErrors {
@@ -159,9 +171,11 @@ export function validateAcme(f: AcmeForm): AcmeErrors {
     const tf = absolutePathProblem(p.api_token_file.trim());
     if (tf) e.token_file = tf === 'Required.' ? 'Required: the file that holds the API token.' : tf;
     if (p.kind === 'cloudflare' && p.zone_id.trim() && !/^[A-Za-z0-9]{1,64}$/.test(p.zone_id.trim())) e.zone_id = '1 to 64 letters and digits.';
-    const z = p.zone.trim();
+    if (p.kind === 'rfc2136') e.server = dnsServerProblem(p.server.trim()) ?? undefined;
+    const z = p.kind === 'acme_dns' ? '' : p.zone.trim();
     if (z && (z.length > 253 || z.split('.').length < 2 || !z.split('.').every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l)))) e.zone = 'A lower-case domain such as example.com.';
-    const u = p.api_url.trim();
+    const u = p.kind === 'rfc2136' ? '' : p.api_url.trim();
+    if (!u && p.kind === 'acme_dns') e.api_url = 'Required: the address of your acme-dns server.';
     if (u) {
       const loop = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/.test(u);
       if (!(loop || (u.startsWith('https://') && u.length > 8)) || /[?#@]/.test(u) || /[^\x21-\x7e]/.test(u)) e.api_url = 'https:// URL without credentials, query or fragment (http:// only to a loopback address).';
@@ -183,14 +197,15 @@ export function validateAcme(f: AcmeForm): AcmeErrors {
 
 // ---- managed certificates ------------------------------------------------------------------
 
+export type AcmeChallenge = 'http-01' | 'tls-alpn-01' | 'dns-01';
 export interface AcmeCertForm {
   name: string;
   hosts: string[];
-  challenge: 'http-01' | 'dns-01';
+  challenge: AcmeChallenge;
 }
 export type AcmeCertErrors = Errors<'name' | 'hosts' | 'challenge'>;
 
-export function validateAcmeCert(f: AcmeCertForm, ctx: { otherNames: string[]; fileNames: string[]; fileHosts: string[]; otherHosts: string[]; dnsConfigured: boolean; hasHttpListener: boolean }): AcmeCertErrors {
+export function validateAcmeCert(f: AcmeCertForm, ctx: { otherNames: string[]; fileNames: string[]; fileHosts: string[]; otherHosts: string[]; dnsConfigured: boolean; hasHttpListener: boolean; hasTlsListener: boolean; hasPeers: boolean }): AcmeCertErrors {
   const e: AcmeCertErrors = {};
   e.name = uniqueIdProblem(f.name, [...ctx.otherNames, ...ctx.fileNames], 'certificate') ?? undefined;
   if (f.hosts.length === 0 || f.hosts.length > 100) e.hosts = 'List 1 to 100 hosts.';
@@ -212,10 +227,20 @@ export function validateAcmeCert(f: AcmeCertForm, ctx: { otherNames: string[]; f
   }
   if (f.challenge === 'dns-01' && !ctx.dnsConfigured) e.challenge = 'dns-01 needs a DNS provider or hook in the ACME settings.';
   if (f.challenge === 'http-01' && !ctx.hasHttpListener) e.challenge = 'http-01 needs an http listener reachable on port 80.';
+  if (f.challenge === 'tls-alpn-01') {
+    if (!ctx.hasTlsListener) e.challenge = 'tls-alpn-01 needs an https listener reachable on port 443.';
+    else if (ctx.hasPeers) e.challenge = 'With several nodes use http-01 or dns-01: nodes pass on only http-01.';
+  }
   return e;
 }
 
-export const acmeCertToForm = (i: Item | null): AcmeCertForm => ({ name: str(i ?? {}, 'name'), hosts: strs(i ?? {}, 'hosts'), challenge: str(i ?? {}, 'challenge') === 'dns-01' ? 'dns-01' : 'http-01' });
+const CHALLENGES: AcmeChallenge[] = ['http-01', 'tls-alpn-01', 'dns-01'];
+/** `usual`: the challenge a new certificate starts with. */
+export const acmeCertToForm = (i: Item | null, usual: AcmeChallenge = 'http-01'): AcmeCertForm => ({
+  name: str(i ?? {}, 'name'),
+  hosts: strs(i ?? {}, 'hosts'),
+  challenge: i ? (CHALLENGES.find((c) => c === str(i, 'challenge')) ?? 'http-01') : usual,
+});
 export const formToAcmeCert = (original: Item | null, f: AcmeCertForm): Item => merge(original, { name: f.name, hosts: [...f.hosts], challenge: f.challenge });
 
 /** One line for the "how DNS-01 is done" fact. */
@@ -223,5 +248,5 @@ export function dnsSummary(a: Item): string {
   const p = obj(a.dns_provider);
   if (p) return `Provider ${DNS_PROVIDERS.find((d) => d.value === str(p, 'provider'))?.label ?? str(p, 'provider')}`;
   const h = obj(a.dns_hook);
-  return h ? `Hook ${str(h, 'endpoint')}` : 'Not set up (http-01 only)';
+  return h ? `Hook ${str(h, 'endpoint')}` : 'Not set up (no wildcards)';
 }

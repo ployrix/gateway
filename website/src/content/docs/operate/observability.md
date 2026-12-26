@@ -9,7 +9,7 @@ Use this page when you want to answer "is it working?", "what happened to that r
 
 ## Process log
 
-The process log is the program's own diary: what it listens on, configuration applied or refused, certificate problems. It goes to standard error. With systemd, read it with `journalctl`:
+The process log is the program's own diary: what it listens on, configuration applied or refused, certificate problems. It goes to standard output: in the journal when systemd runs the gateway, in `docker logs` when a container does.
 
 ```bash
 sudo journalctl -u ployrix-gateway -n 50 --no-pager
@@ -28,7 +28,7 @@ Warnings tell you about risky setups, for example `credential file is readable b
 | Setting | Default | Allowed values | What goes wrong |
 |---|---|---|---|
 | `--log-format` | `text` | `text`, `json` | `json` suits log shippers. A shipper that expects text will not parse it. |
-| `RUST_LOG` (environment) | `info` | A filter such as `debug`, `warn`, `info,access=off` | `debug` is noisy and slows a busy gateway. `warn` hides the `configuration applied` lines you may want when you debug a reload. |
+| `RUST_LOG` (environment) | `info`; `info,access=off` with an access log file | A filter such as `debug`, `warn`, `info,access=off` | `debug` is noisy and slows a busy gateway. `warn` hides the `configuration applied` lines you may want when you debug a reload. |
 
 ```bash
 ployrix-gateway --config gateway.json --log-format json
@@ -39,15 +39,25 @@ Credentials are never written to the log.
 
 ## Access log
 
-By default each request is one event in the process log with the listener, peer address, method, path (without the query string), status, route, upstream, target and duration.
+The access log has one line for each request. Where it is depends on how the gateway was started:
 
-To write one JSON object per request to its own file, give a path:
+| Started | Where the requests are |
+|---|---|
+| By the installer | In a file of their own, `/var/log/ployrix-gateway/access.log`. The journal keeps what the gateway itself has to say. |
+| By hand or in a container | In the process log: the listener, peer address, method, path (without the query string), status, route, upstream, target and duration. |
 
 ```bash
-ployrix-gateway --config gateway.json --access-log-file /var/log/ployrix-gateway/access.json
+sudo tail -F /var/log/ployrix-gateway/access.log
 ```
 
-The per-request lines in the process log are then off unless `RUST_LOG` turns them on. One line of that file, for a request that could not reach its backend:
+To give the requests a file of their own where you start the gateway yourself, name it:
+
+```bash
+ployrix-gateway --config gateway.json --access-log-file /var/log/ployrix-gateway/access.log \
+  --access-log-max-mib 100
+```
+
+The process log then has no line per request, unless you ask for both with `RUST_LOG=info`. The file has one JSON object per line. This one is for a request that could not reach its backend:
 
 ```json
 {"StartUTC":"2026-12-19T10:49:12.680047561Z","RequestMethod":"GET","RequestHost":"example.com","RequestPath":"/","RequestProtocol":"HTTP/1.1","DownstreamStatus":503,"Duration":10709758,"DownstreamContentSize":24,"RequestContentSize":0,"ClientAddr":"192.168.172.1:57248","ClientHost":"192.168.172.1","ClientPort":"57248","RouterName":"site","ServiceName":"app","entryPointName":"web"}
@@ -61,8 +71,49 @@ The per-request lines in the process log are then off unless `RUST_LOG` turns th
 | `RouterName`, `ServiceName` | The route id and the upstream id. |
 | `ClientAddr` | The client address the gateway used (see `trusted_proxies` in [Security settings](/configure/security/#trusted-proxies)). |
 | `entryPointName` | The listener name. |
+| `request_id` | The id on an error page of the gateway. Only there: an answer of your application has none. |
 
-The directory must exist and be writable by the gateway's account. Rotate the file with your usual tool, and check afterwards that the gateway writes to the new file and not to a deleted one. The query string is not logged, so tokens in URLs stay out of the log. If a tool needs it, for example to look for attacks, add `--access-log-query` and treat the file as a secret.
+A line is written when the answer has been sent to its end, so a long download appears when it is over. A WebSocket has its line when it is opened: how long it stays open and how much goes through it are not in it. A request that nobody could read (broken headers, for example) has the method `-` and neither host nor path.
+
+The query string is not logged, so tokens in URLs stay out of the log. If a tool needs it, for example to look for attacks, add `--access-log-query` and treat the file as a secret.
+
+### A new file when one is full
+
+The gateway can begin a new file by itself, so the log does not fill the disk:
+
+| Flag | Variable | Default | Meaning |
+|---|---|---|---|
+| `--access-log-file <file>` | `GATEWAY_ACCESS_LOG_FILE` | none | The file. |
+| `--access-log-max-mib <n>` | `GATEWAY_ACCESS_LOG_MAX_MIB` | never | Begin a new file once this one has `n` MiB. The full one becomes `access.log.1`, the one before it `access.log.2`, and so on. |
+| `--access-log-keep <n>` | `GATEWAY_ACCESS_LOG_KEEP` | `5` | How many full files are kept. The oldest one goes. |
+
+The installed service has the variables, with `100` and `5`: the log takes about 600 MiB at most. For other numbers run `sudo systemctl edit ployrix-gateway`, write what you want there, and restart the service. An update does not touch it:
+
+```ini
+[Service]
+Environment=GATEWAY_ACCESS_LOG_KEEP=20
+```
+
+If you use logrotate, leave the size out. In the installed service that is `Environment=GATEWAY_ACCESS_LOG_MAX_MIB=` with nothing behind it. The gateway sees within 5 seconds that its file was moved and goes on in a new one, without a signal.
+
+### What it needs
+
+- **The folder** must be there, and the gateway's account must be able to write to it. Otherwise the gateway does not start and says why. The installer takes care of it.
+- **A full disk** does not stop the gateway: requests are served, also after a restart, and the log goes on when there is room. Until then the first 256 KiB of lines wait (some 800), and the ones after them are lost. Those that still wait when the gateway ends are lost too. The process log says at once that the file cannot be written, and then once a minute how many lines wait and how many are missing.
+- **No request waits for a log.** When more come than can be written, lines are lost, not requests. The process log says how many, once a minute at most, and the metric `gateway_log_lines_lost_total` counts them.
+- **What fails every request is told ten times a minute.** While PHP-FPM, a forward-auth service, an LDAP directory or a login provider is down, each visitor would bring a warning. The first ten of a minute are written for each site or service, and the next one says in `not_logged` how many were left out. What PHP scripts write to their error output has 100 lines a minute for each site.
+- **Who may read it:** the file has the addresses of your visitors. On an installed gateway only root and the gateway's account can open it, and the panel refuses a route that would serve the folder.
+
+### Let another program read it
+
+A log shipper with an account of its own, here `shipper`, gets access with an ACL (package `acl`). The folder needs one too, so that every new file has it. The second command is for the files that are there already; only root can see their names, hence the quotes:
+
+```bash
+sudo setfacl -m u:shipper:rx,d:u:shipper:r,d:g::- /var/log/ployrix-gateway
+sudo sh -c 'setfacl -m u:shipper:r /var/log/ployrix-gateway/access.log*'
+```
+
+Giving the file to another group does not last: the next file does not have it. Do not put the account into the group `ployrix-gateway`: it could control the gateway then.
 
 ## Watch requests
 
@@ -146,6 +197,7 @@ Counters worth alerting on:
 | `gateway_acme_certificate_failing` | `1` when a certificate order is failing. |
 | `gateway_certificate_file_reloads_total` | Certificate file reloads, `reloaded` or `refused`. |
 | `gateway_memory_shedding` | `1` while memory shedding is active. |
+| `gateway_log_lines_lost_total` | Lines missing from a log, by `log` (`access`, `process`) and `reason`: `queue_full` (more came than could be written) or `write_failed` (a full disk, for example). |
 
 A minimal Prometheus job (a gateway with a TCP admin listener on loopback):
 
@@ -160,7 +212,7 @@ With the installer the admin API has no TCP port, so there is nothing for Promet
 
 ## Tracing
 
-A trace follows one request across several systems, for example the gateway, your application and a database. Trace export is a build option (the `otel` feature, off by default) and sends OTLP over HTTP:
+A trace follows one request across several systems, for example the gateway, your application and a database. Trace export is in the released programs, off until you name a collector, and sends OTLP over HTTP:
 
 ```bash
 ployrix-gateway --config gateway.json \
@@ -186,5 +238,8 @@ Only traces are sent over OTLP. Logs and metrics are not.
 |---|---|
 | `curl` to `/metrics` is refused | The admin listener is off (`--admin off`) or on a socket. Use `--unix-socket`. |
 | `/status` answers `401` | The token is missing or wrong. A token is the whole content of the token file. |
-| The access log file stays empty | The directory is missing, or the account cannot write to it. The process log says why. |
+| The journal has no line for my requests | On an installed gateway they are in `/var/log/ployrix-gateway/access.log`. |
+| `cannot open the access log` and the gateway does not start | The folder is missing, or the gateway's account cannot write to it. With `--access-log-max-mib` the name may not be a link either. |
+| `the access log cannot be written; its lines wait` | The disk is full. Make room, and the lines are written. |
+| A download is not in the access log file | It is still going on. Its line is written at the end. |
 | `/metrics` answers `404` | The `observability` module is turned off in `modules`. |

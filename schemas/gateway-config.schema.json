@@ -179,10 +179,17 @@
       ]
     },
     "tcp_routes": {
-      "description": "Routes for `tcp` listeners: raw TCP and TLS passthrough.",
+      "description": "Routes for `tcp` listeners: raw TCP, TLS passed on as it is and TLS\nthat ends at the gateway.",
       "type": "array",
       "items": {
         "$ref": "#/definitions/TcpRoute"
+      }
+    },
+    "udp_routes": {
+      "description": "Routes for `udp` listeners.",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/UdpRoute"
       }
     },
     "upstreams": {
@@ -339,9 +346,14 @@
           "const": "http-01"
         },
         {
-          "description": "A TXT record published through `acme.dns_hook` (wildcards allowed).",
+          "description": "A TXT record published through `acme.dns_hook` or\n`acme.dns_provider` (wildcards allowed).",
           "type": "string",
           "const": "dns-01"
+        },
+        {
+          "description": "A handshake answered on the gateway's TLS port, for hosts whose port\n80 the CA cannot reach (no wildcards).",
+          "type": "string",
+          "const": "tls-alpn-01"
         }
       ]
     },
@@ -1675,7 +1687,7 @@
           "type": "string"
         },
         "api_url": {
-          "description": "The API's base URL (default: the provider's public API); `https://`,\nor `http://` to a loopback address for tests.",
+          "description": "The API's base URL (default: the provider's public API, if it has\none); `https://`, or `http://` to a loopback address.",
           "type": [
             "string",
             "null"
@@ -1700,6 +1712,13 @@
         },
         "provider": {
           "$ref": "#/definitions/DnsProviderKind"
+        },
+        "server": {
+          "description": "`rfc2136` only: the name server that takes the updates, `host`,\n`host:port` or an address (port 53).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "zone": {
           "description": "The zone (its apex name, e.g. `example.com`) that holds the\nrecords; found from the record's name through the API when absent.",
@@ -1774,6 +1793,16 @@
           "description": "Amazon Route 53; the file holds `ACCESS_KEY_ID:SECRET_ACCESS_KEY`\nof a user allowed `route53:ListHostedZonesByName`,\n`route53:ListResourceRecordSets`, `route53:ChangeResourceRecordSets`\nand `route53:GetChange`.",
           "type": "string",
           "const": "route53"
+        },
+        {
+          "description": "Any name server that takes signed updates (RFC 2136 with TSIG), at\n`server`: BIND, Knot, PowerDNS and others. The file holds the key as\n`tsig-keygen` writes it, or `ALGORITHM:NAME:SECRET`; `hmac-sha256`,\n`hmac-sha384` or `hmac-sha512`.",
+          "type": "string",
+          "const": "rfc2136"
+        },
+        {
+          "description": "An acme-dns server at `api_url`, which each name's `_acme-challenge`\nrecord leads to with a CNAME: for providers without an API. The file\nholds the JSON answer of its `POST /register`, or an object of such\nanswers by domain.",
+          "type": "string",
+          "const": "acme_dns"
         }
       ]
     },
@@ -1959,9 +1988,13 @@
       ]
     },
     "HeaderMatch": {
-      "description": "A request header condition: the name (case-insensitive) must carry\nexactly `value` (case-sensitive), or a value in which `regex` is found.\nExactly one of the two is given. A header sent more than once matches\nwith any of its values.",
+      "description": "A request header condition: the name (case-insensitive) must carry\nexactly `value` (case-sensitive), or a value in which `regex` is found.\nExactly one of the two is given. A header sent more than once matches\nwith any of its values, unless they are `joined`.",
       "type": "object",
       "properties": {
+        "joined": {
+          "description": "A header sent more than once has one value: all of its lines, with\n`, ` between them. So NGINX reads it, and an import from there: a\nline that a proxy adds to those of the visitor then counts.",
+          "type": "boolean"
+        },
         "name": {
           "type": "string"
         },
@@ -2719,9 +2752,14 @@
           "const": "https"
         },
         {
-          "description": "Raw TCP for `tcp_routes`: bytes are relayed as they are. When a\nroute on the listener names server names, connections must start\nwith a TLS ClientHello, which picks the route (TLS passthrough; the\ngateway never terminates that TLS).",
+          "description": "Raw TCP for `tcp_routes`: bytes are relayed as they are. When a\nroute on the listener names server names or has `tls`, connections\nmust start with a TLS ClientHello (or with PostgreSQL's request for\nTLS), which picks the route. The TLS is passed on as it is, or ends\nat the gateway where the route has `tls`.",
           "type": "string",
           "const": "tcp"
+        },
+        {
+          "description": "Datagrams for `udp_routes`.",
+          "type": "string",
+          "const": "udp"
         }
       ]
     },
@@ -2914,7 +2952,7 @@
           ]
         },
         "compress": {
-          "description": "Compress text-like responses with Brotli or gzip. Off by default:\na page that reflects input next to a secret can leak the secret\nthrough its compressed size (BREACH).",
+          "description": "Compress text-like responses with Zstandard, Brotli or gzip. Off by\ndefault: a page that reflects input next to a secret can leak the\nsecret through its compressed size (BREACH).",
           "type": "boolean"
         },
         "cors": {
@@ -3531,6 +3569,28 @@
             "type",
             "with"
           ]
+        },
+        {
+          "description": "What a regular expression finds in the path is replaced by `with`\n([`path_replace`]), in which `$1`, `${1}` and `${name}` are the\nexpression's parts: `^/api/v[0-9]+/(.*)$` with `/$1` sends\n`/api/v2/users` as `/users`. A path without a match goes on as it is.",
+          "type": "object",
+          "properties": {
+            "regex": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "replace_regex"
+            },
+            "with": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "regex",
+            "with"
+          ]
         }
       ]
     },
@@ -3957,7 +4017,7 @@
           ]
         },
         "path_exact": {
-          "description": "`path_prefix` must equal the whole path. Exact paths are tried\nbefore prefixes of the same priority.",
+          "description": "`path_prefix` must equal the whole path, and may end with `/` then.\nExact paths are tried before prefixes of the same priority.",
           "type": "boolean"
         },
         "path_prefix": {
@@ -3966,7 +4026,7 @@
           "default": "/"
         },
         "path_regex": {
-          "description": "A regular expression that must also be found in the path, for\nexample `^/users/[0-9]+/orders$` ([`path_regex`]). Without `^` and\n`$` it may match anywhere in it. Among routes of the same priority\nit is as specific as the plain text it begins with after `^`.",
+          "description": "A regular expression that must also be found in the path, for\nexample `^/users/[0-9]+/orders$` ([`path_regex`]). Without `^` and\n`$` it may match anywhere in it. Among routes of the same priority\nit is as specific as the text it begins with after `^`, which may\nbe of either letter case (`(?i)^/users`).",
           "type": [
             "string",
             "null"
@@ -4300,6 +4360,15 @@
           "format": "uint32",
           "minimum": 0
         },
+        "max_request_body_bytes": {
+          "description": "Largest request body of this route, instead of\n`limits.max_request_body_bytes`: larger or smaller; 0 takes none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "protection": {
           "description": "Profile for the fields left unset (beats `limits.protection`).",
           "anyOf": [
@@ -4543,6 +4612,68 @@
         },
         "sni": {
           "description": "TLS server names (exact or `*.` wildcards) read from the ClientHello.\nEmpty: the listener's catch-all, for connections whose name matches\nno route (and every connection on a listener without named routes).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tenant": {
+          "type": "string"
+        },
+        "tls": {
+          "description": "TLS ends at the gateway, which shows the certificate of the server\nname asked for (`certificates`, `acme`) and passes the plain bytes\non; to a target written `https://`, over TLS of its own. Absent: the\nclient's bytes are passed on as they are.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TcpTls"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "upstream": {
+          "description": "An upstream of the same tenant.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "tenant",
+        "listeners",
+        "upstream"
+      ]
+    },
+    "TcpTls": {
+      "description": "TLS that ends at the gateway on a TCP route.",
+      "type": "object",
+      "properties": {
+        "alpn": {
+          "description": "Protocol names (ALPN) the application speaks, best first, such as\n`postgresql`, `mqtt` or `h2`. A client that offers only others is\nrefused; one that offers none is served. Empty: none is agreed on.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "UdpRoute": {
+      "description": "Sends the datagrams of a `udp` listener to an upstream and its answers\nback. A client keeps its target for as long as datagrams go either way.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "idle_timeout_seconds": {
+          "description": "Forgets a client after this long without a datagram either way. One\nthat has not sent again after an answer is forgotten after 30\nseconds at most.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 60,
+          "minimum": 0
+        },
+        "listeners": {
+          "description": "`udp` listeners this route is attached to; each has one route.",
           "type": "array",
           "items": {
             "type": "string"

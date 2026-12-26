@@ -260,6 +260,29 @@ impl Source for SystemSource {
     }
 }
 
+/// The memory this process may use, in bytes: the limit of its cgroup, else
+/// the host's memory.
+pub fn limit() -> Option<u64> {
+    // Without cgroup v2 there may be a limit in the place of the first.
+    let v1 = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok();
+    let v1 = v1.and_then(|s| s.trim().parse().ok());
+    let now = SystemSource::new(None).read().map(|r| r.limit);
+    [v1, now].into_iter().flatten().min()
+}
+
+/// How many threads this process may have, with those of the others in its
+/// cgroup, where there is a limit.
+#[cfg(feature = "hosting")]
+pub(crate) fn most_threads() -> Option<u64> {
+    let root = Path::new("/sys/fs/cgroup");
+    let own = cgroup_dir(Path::new("/proc/self/cgroup"), root).ok()??;
+    own.ancestors()
+        .take_while(|d| d.starts_with(root))
+        .filter_map(|d| std::fs::read_to_string(d.join("pids.max")).ok())
+        .filter_map(|max| parse_max(&max).flatten())
+        .min()
+}
+
 /// The cgroup v2 directory of this process (`0::<path>` in
 /// `/proc/self/cgroup`), if it has the memory controller's files. An error
 /// when that file is there and cannot be read now (one that may never be

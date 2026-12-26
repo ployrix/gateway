@@ -21,14 +21,17 @@ mod balancing;
 pub mod blocklist;
 mod client_certificate;
 mod cors;
+pub mod cut_off;
 mod forward_auth;
 pub mod ldap;
 pub mod log_line;
 pub mod modules;
 pub mod path_regex;
+pub mod path_replace;
 pub mod security_headers;
 pub mod shared_usage;
 mod sticky;
+mod unreadable;
 mod upstream_tls;
 pub mod waf;
 pub use ai_gateway::{AiGatewaySettings, AiRoute};
@@ -49,6 +52,7 @@ pub use security_headers::{
     SecurityProfile,
 };
 pub use sticky::{MAX_STICKY_AGE_SECONDS, Sticky};
+pub use unreadable::unreadable;
 pub use upstream_tls::{
     HttpsAddress, HttpsHost, MAX_UPSTREAM_CA_BYTES, MAX_UPSTREAM_PINS, UpstreamClientCertificate,
     UpstreamTls,
@@ -69,6 +73,9 @@ pub mod bounds {
     pub const MAX_UPSTREAMS: usize = 50_000;
     pub const MAX_ROUTES: usize = 100_000;
     pub const MAX_TCP_ROUTES: usize = 10_000;
+    pub const MAX_UDP_ROUTES: usize = 1_000;
+    /// Protocol names in a TCP route's `tls.alpn`.
+    pub const MAX_ALPN: usize = 16;
     pub const MAX_TARGETS_PER_UPSTREAM: usize = 1_024;
     pub const MAX_HOSTS_PER_ROUTE: usize = 256;
     /// Hosts of routes on listeners, all together: a route for 3 hosts on 2
@@ -143,9 +150,13 @@ pub struct GatewayConfig {
     pub upstreams: Vec<Upstream>,
     #[serde(default)]
     pub routes: Vec<Route>,
-    /// Routes for `tcp` listeners: raw TCP and TLS passthrough.
+    /// Routes for `tcp` listeners: raw TCP, TLS passed on as it is and TLS
+    /// that ends at the gateway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tcp_routes: Vec<TcpRoute>,
+    /// Routes for `udp` listeners.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp_routes: Vec<UdpRoute>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -1015,6 +1026,16 @@ pub enum DnsProviderKind {
     /// `route53:ListResourceRecordSets`, `route53:ChangeResourceRecordSets`
     /// and `route53:GetChange`.
     Route53,
+    /// Any name server that takes signed updates (RFC 2136 with TSIG), at
+    /// `server`: BIND, Knot, PowerDNS and others. The file holds the key as
+    /// `tsig-keygen` writes it, or `ALGORITHM:NAME:SECRET`; `hmac-sha256`,
+    /// `hmac-sha384` or `hmac-sha512`.
+    Rfc2136,
+    /// An acme-dns server at `api_url`, which each name's `_acme-challenge`
+    /// record leads to with a CNAME: for providers without an API. The file
+    /// holds the JSON answer of its `POST /register`, or an object of such
+    /// answers by domain.
+    AcmeDns,
 }
 
 impl DnsProviderKind {
@@ -1031,6 +1052,8 @@ impl DnsProviderKind {
             Self::Porkbun => "Porkbun",
             Self::Hostinger => "Hostinger",
             Self::Route53 => "Route 53",
+            Self::Rfc2136 => "RFC 2136",
+            Self::AcmeDns => "acme-dns",
         }
     }
 }
@@ -1051,8 +1074,12 @@ pub struct DnsProvider {
     /// records; found from the record's name through the API when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
-    /// The API's base URL (default: the provider's public API); `https://`,
-    /// or `http://` to a loopback address for tests.
+    /// `rfc2136` only: the name server that takes the updates, `host`,
+    /// `host:port` or an address (port 53).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// The API's base URL (default: the provider's public API, if it has
+    /// one); `https://`, or `http://` to a loopback address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
     /// As in `dns_hook`.
@@ -1060,6 +1087,28 @@ pub struct DnsProvider {
     pub propagation_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub propagation_check: Option<PropagationCheck>,
+}
+
+/// Host and port of [`DnsProvider::server`]: `ns1.example.com`,
+/// `ns1.example.com:5353`, `192.0.2.1` or `[2001:db8::1]:53`.
+pub fn dns_server(s: &str) -> Option<(&str, u16)> {
+    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        return (!ip.is_unspecified()).then_some((s, 53));
+    }
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().ok().filter(|p| *p > 0)?),
+        None => (s, 53),
+    };
+    if let Some(v6) = host.strip_prefix('[') {
+        let v6 = v6.strip_suffix(']')?;
+        let ip: std::net::Ipv6Addr = v6.parse().ok()?;
+        return (!ip.is_unspecified()).then_some((v6, port));
+    }
+    let ok = match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => !ip.is_unspecified(),
+        Err(_) => !host.contains('*') && check_host_pattern(host).is_ok(),
+    };
+    ok.then_some((host, port))
 }
 
 /// An HTTP endpoint that publishes DNS-01 records, in the form of lego's
@@ -1134,9 +1183,14 @@ pub enum AcmeChallenge {
     #[default]
     #[serde(rename = "http-01")]
     Http01,
-    /// A TXT record published through `acme.dns_hook` (wildcards allowed).
+    /// A TXT record published through `acme.dns_hook` or
+    /// `acme.dns_provider` (wildcards allowed).
     #[serde(rename = "dns-01")]
     Dns01,
+    /// A handshake answered on the gateway's TLS port, for hosts whose port
+    /// 80 the CA cannot reach (no wildcards).
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
 }
 
 fn default_renew_before_days() -> u32 {
@@ -1360,10 +1414,13 @@ pub enum ListenerProtocol {
     /// TLS with ALPN `h2` and `http/1.1`; certificates chosen by SNI.
     Https,
     /// Raw TCP for `tcp_routes`: bytes are relayed as they are. When a
-    /// route on the listener names server names, connections must start
-    /// with a TLS ClientHello, which picks the route (TLS passthrough; the
-    /// gateway never terminates that TLS).
+    /// route on the listener names server names or has `tls`, connections
+    /// must start with a TLS ClientHello (or with PostgreSQL's request for
+    /// TLS), which picks the route. The TLS is passed on as it is, or ends
+    /// at the gateway where the route has `tls`.
     Tcp,
+    /// Datagrams for `udp_routes`.
+    Udp,
 }
 
 /// Sends a connection on a `tcp` listener to an upstream, byte for byte.
@@ -1380,6 +1437,12 @@ pub struct TcpRoute {
     /// no route (and every connection on a listener without named routes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sni: Vec<String>,
+    /// TLS ends at the gateway, which shows the certificate of the server
+    /// name asked for (`certificates`, `acme`) and passes the plain bytes
+    /// on; to a target written `https://`, over TLS of its own. Absent: the
+    /// client's bytes are passed on as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TcpTls>,
     /// An upstream of the same tenant.
     pub upstream: String,
     /// Tells the upstream who the client is with a PROXY protocol header.
@@ -1392,6 +1455,41 @@ pub struct TcpRoute {
 
 fn default_tcp_idle_seconds() -> u64 {
     3_600
+}
+
+/// TLS that ends at the gateway on a TCP route.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TcpTls {
+    /// Protocol names (ALPN) the application speaks, best first, such as
+    /// `postgresql`, `mqtt` or `h2`. A client that offers only others is
+    /// refused; one that offers none is served. Empty: none is agreed on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
+}
+
+/// Sends the datagrams of a `udp` listener to an upstream and its answers
+/// back. A client keeps its target for as long as datagrams go either way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UdpRoute {
+    pub id: String,
+    pub tenant: String,
+    /// `udp` listeners this route is attached to; each has one route.
+    pub listeners: Vec<String>,
+    /// An upstream of the same tenant.
+    pub upstream: String,
+    /// Forgets a client after this long without a datagram either way. One
+    /// that has not sent again after an answer is forgotten after 30
+    /// seconds at most.
+    #[serde(default = "default_udp_idle_seconds")]
+    pub idle_timeout_seconds: u64,
+}
+
+fn default_udp_idle_seconds() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1676,10 +1774,11 @@ pub enum TargetAddress {
         port: u16,
     },
     /// `unix:/absolute/path`: an HTTP server listening on a Unix domain
-    /// socket. Only HTTP routes can use it, not `tcp_routes`.
+    /// socket. Only HTTP routes can use it, not `tcp_routes` or
+    /// `udp_routes`.
     Unix(PathBuf),
-    /// `https://host:port`: reached over TLS, its certificate checked.
-    /// Only HTTP routes can use it, not `tcp_routes`.
+    /// `https://host:port`: reached over TLS, its certificate checked. For
+    /// HTTP routes and `tcp_routes` with `tls`.
     Https(HttpsAddress),
 }
 
@@ -1765,8 +1864,12 @@ fn port_number(text: &str) -> Option<u16> {
 }
 
 /// A host name as the gateway uses it: lower case, without space around it
-/// and without the dot of a fully qualified one.
+/// and without the dot of a fully qualified one; an IPv6 address in its one
+/// standard spelling (RFC 5952), as they are compared as text.
 fn normal_name(host: &str) -> String {
+    if let Some(ip) = ipv6_host(host.trim()) {
+        return format!("[{ip}]");
+    }
     let mut h = host.trim().to_ascii_lowercase();
     if h.ends_with('.') {
         h.pop();
@@ -1803,9 +1906,15 @@ impl std::str::FromStr for TargetAddress {
         if let Some(rest) = s.strip_prefix("https://") {
             return HttpsAddress::parse(rest).map(Self::Https);
         }
+        let shown = without_credentials(s);
         if s.starts_with("http://") {
             return Err(format!(
-                "'{s}': write host:port for an application without TLS, https://host:port for one with it"
+                "'{shown}': write host:port for an application without TLS, https://host:port for one with it"
+            ));
+        }
+        if s.contains('@') {
+            return Err(format!(
+                "'{shown}': an address must not hold a user name or password"
             ));
         }
         if let Ok(a) = s.parse::<SocketAddr>() {
@@ -1815,7 +1924,7 @@ impl std::str::FromStr for TargetAddress {
             .rsplit_once(':')
             .ok_or_else(|| format!("'{s}' is not host:port"))?;
         if host.contains(':') || host.starts_with('[') {
-            return Err(format!("'{s}' is not a valid IPv6 socket address"));
+            return Err(format!("'{s}': write an IPv6 address as [::1]:8080"));
         }
         let port = port_number(port).ok_or_else(|| format!("'{s}' has an invalid port"))?;
         Ok(Self::Name {
@@ -1997,14 +2106,15 @@ pub struct Route {
     /// `/api/x`, not `/apix`. Defaults to `/`.
     #[serde(default = "default_path_prefix")]
     pub path_prefix: String,
-    /// `path_prefix` must equal the whole path. Exact paths are tried
-    /// before prefixes of the same priority.
+    /// `path_prefix` must equal the whole path, and may end with `/` then.
+    /// Exact paths are tried before prefixes of the same priority.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub path_exact: bool,
     /// A regular expression that must also be found in the path, for
     /// example `^/users/[0-9]+/orders$` ([`path_regex`]). Without `^` and
     /// `$` it may match anywhere in it. Among routes of the same priority
-    /// it is as specific as the plain text it begins with after `^`.
+    /// it is as specific as the text it begins with after `^`, which may
+    /// be of either letter case (`(?i)^/users`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_regex: Option<String>,
     /// Higher wins among routes for the same host kind (see the routing
@@ -2152,6 +2262,10 @@ pub struct RouteLimits {
     /// Longest wait in the queue (default 1000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_timeout_ms: Option<u64>,
+    /// Largest request body of this route, instead of
+    /// `limits.max_request_body_bytes`: larger or smaller; 0 takes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_body_bytes: Option<u64>,
 }
 
 /// Retries of a forwarded request. Only requests without a body and with
@@ -2353,9 +2467,9 @@ pub struct Middlewares {
     /// `+` before the name adds the value to those there.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub response_headers: BTreeMap<String, String>,
-    /// Compress text-like responses with Brotli or gzip. Off by default:
-    /// a page that reflects input next to a secret can leak the secret
-    /// through its compressed size (BREACH).
+    /// Compress text-like responses with Zstandard, Brotli or gzip. Off by
+    /// default: a page that reflects input next to a secret can leak the
+    /// secret through its compressed size (BREACH).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compress: bool,
     /// Answer from and fill the response cache (needs the top-level
@@ -3251,6 +3365,13 @@ pub const RESERVED_HEADERS: [&str; 10] = [
     "x-forwarded-prefix",
 ];
 
+/// Whether a middleware may set, add or remove the header `name` (lower
+/// case). `X-Forwarded-Prefix` is written by the gateway for a rewritten
+/// path; a route may say another one to the application.
+pub fn may_set_header(name: &str, of_request: bool) -> bool {
+    !RESERVED_HEADERS.contains(&name) || (of_request && name == "x-forwarded-prefix")
+}
+
 /// The header a name in `request_headers` or `response_headers` is about:
 /// without the `+` of an added value.
 pub fn ruled_header(name: &str) -> &str {
@@ -3260,8 +3381,8 @@ pub fn ruled_header(name: &str) -> &str {
 /// A request header condition: the name (case-insensitive) must carry
 /// exactly `value` (case-sensitive), or a value in which `regex` is found.
 /// Exactly one of the two is given. A header sent more than once matches
-/// with any of its values.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// with any of its values, unless they are `joined`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HeaderMatch {
@@ -3274,6 +3395,11 @@ pub struct HeaderMatch {
     /// match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex: Option<String>,
+    /// A header sent more than once has one value: all of its lines, with
+    /// `, ` between them. So NGINX reads it, and an import from there: a
+    /// line that a proxy adds to those of the visitor then counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 /// A query parameter condition. Name and value are written as the
@@ -3455,6 +3581,11 @@ pub enum PathRewrite {
     /// sends it as `/v1/x`. The removed prefix goes upstream in
     /// `X-Forwarded-Prefix`.
     ReplacePrefix { with: String },
+    /// What a regular expression finds in the path is replaced by `with`
+    /// ([`path_replace`]), in which `$1`, `${1}` and `${name}` are the
+    /// expression's parts: `^/api/v[0-9]+/(.*)$` with `/$1` sends
+    /// `/api/v2/users` as `/users`. A path without a match goes on as it is.
+    ReplaceRegex { regex: String, with: String },
 }
 
 impl PathRewrite {
@@ -3465,6 +3596,8 @@ impl PathRewrite {
         let (field, value) = match self {
             Self::Replace { path } => ("path", path),
             Self::ReplacePrefix { with } => ("with", with),
+            // [`Validator::rewrite`].
+            Self::ReplaceRegex { .. } => return Ok(()),
         };
         let value = match value.strip_suffix('/') {
             Some(t) if !t.is_empty() => t,
@@ -3756,6 +3889,8 @@ impl Default for Limits {
 fn default_max_connections() -> u32 {
     10_000
 }
+/// Highest `max_request_body_bytes`: 1 TiB.
+pub const MAX_BODY_LIMIT: u64 = 1 << 40;
 fn default_max_body() -> u64 {
     100 * 1024 * 1024
 }
@@ -3846,7 +3981,8 @@ impl std::error::Error for ValidationErrors {}
 /// Errors from [`GatewayConfig::from_json`].
 #[derive(Debug)]
 pub enum ParseError {
-    Json(serde_json::Error),
+    /// What does not fit the schema and where, never the value itself.
+    Json(String),
     Invalid(ValidationErrors),
 }
 
@@ -3881,6 +4017,7 @@ impl GatewayConfig {
             upstreams: Vec::new(),
             routes: Vec::new(),
             tcp_routes: Vec::new(),
+            udp_routes: Vec::new(),
             limits: Limits::default(),
             resolver: Resolver::default(),
             acme: None,
@@ -3910,9 +4047,13 @@ impl GatewayConfig {
             .collect()
     }
 
+    fn read(bytes: &[u8]) -> Result<Self, ParseError> {
+        serde_json::from_slice(bytes).map_err(|e| ParseError::Json(unreadable(&e, bytes)))
+    }
+
     /// Parses and validates a JSON document.
     pub fn from_json(bytes: &[u8]) -> Result<Self, ParseError> {
-        let mut cfg: Self = serde_json::from_slice(bytes).map_err(ParseError::Json)?;
+        let mut cfg = Self::read(bytes)?;
         cfg.normalize();
         cfg.validate().map_err(ParseError::Invalid)?;
         Ok(cfg)
@@ -3926,15 +4067,15 @@ impl GatewayConfig {
     /// and returned; the rest is validated as usual. Never for a new write: that goes through
     /// [`Self::from_json`] and is refused.
     pub fn from_stored_json(bytes: &[u8]) -> Result<(Self, Vec<modules::ModuleUse>), ParseError> {
-        let mut cfg: Self = serde_json::from_slice(bytes).map_err(ParseError::Json)?;
+        let mut cfg = Self::read(bytes)?;
         let left_out = cfg.leave_out_unbuilt();
         cfg.normalize();
         cfg.validate_stored().map_err(ParseError::Invalid)?;
         Ok((cfg, left_out))
     }
 
-    /// Lower-cases host names and strips a trailing dot, so equal names
-    /// compare equal. [`Self::from_json`] calls this before validating.
+    /// Lower-cases host names, strips a trailing dot and writes an IPv6
+    /// address the usual way, so equal names compare equal. [`Self::from_json`] calls this before validating.
     pub fn normalize(&mut self) {
         for r in &mut self.routes {
             for h in &mut r.headers {
@@ -3965,6 +4106,7 @@ impl GatewayConfig {
             );
         let target_names = self.upstreams.iter_mut().flat_map(|u| {
             let sni = u.tls.as_mut().and_then(|t| t.server_name.as_mut());
+            let check = u.health_check.as_mut().and_then(|h| h.host.as_mut());
             u.targets
                 .iter_mut()
                 .filter_map(|t| match &mut t.address {
@@ -3976,6 +4118,7 @@ impl GatewayConfig {
                     TargetAddress::Ip(_) | TargetAddress::Unix(_) | TargetAddress::Https(_) => None,
                 })
                 .chain(sni)
+                .chain(check)
         });
         for host in hosts.chain(target_names) {
             *host = normal_name(host);
@@ -4481,9 +4624,12 @@ impl Validator {
         let http = http.map(|(i, r)| ("routes", i, &r.listeners, "hosts", &r.hosts));
         let tcp = c.tcp_routes.iter().enumerate();
         let tcp = tcp.map(|(i, r)| ("tcp_routes", i, &r.listeners, "sni", &r.sni));
+        let none = Vec::new();
+        let udp = c.udp_routes.iter().enumerate();
+        let udp = udp.map(|(i, r)| ("udp_routes", i, &r.listeners, "", &none));
         let before = self.errors.len();
         let mut places = 0usize;
-        for (list, i, listeners, field, hosts) in http.chain(tcp) {
+        for (list, i, listeners, field, hosts) in http.chain(tcp).chain(udp) {
             if listeners.len() > MAX_LISTENERS {
                 self.err(
                     format!("{list}[{i}].listeners"),
@@ -4579,6 +4725,7 @@ impl Validator {
             ("upstreams", c.upstreams.len(), MAX_UPSTREAMS),
             ("routes", c.routes.len(), MAX_ROUTES),
             ("tcp_routes", c.tcp_routes.len(), MAX_TCP_ROUTES),
+            ("udp_routes", c.udp_routes.len(), MAX_UDP_ROUTES),
         ] {
             if n > max {
                 self.err(what, format!("{n} entries exceed the limit of {max}"));
@@ -4705,8 +4852,18 @@ impl Validator {
                     "needs trusted_proxies (a PROXY header is believed only from them)",
                 );
             }
+            let udp = l.protocol == ListenerProtocol::Udp;
+            if udp && !l.trusted_proxies.is_empty() {
+                self.err(
+                    format!("{p}.trusted_proxies"),
+                    "a udp listener takes the client from the datagram; nothing in it could name another",
+                );
+            }
             // Port 0 asks the OS for a free port, so it cannot clash.
-            if l.address.port() != 0 && !addresses.insert(l.address) {
+            // (TCP and UDP have ports of their own; HTTP/3 takes both.)
+            let twice = !udp && !addresses.insert((false, l.address))
+                || (udp || l.http3.is_some()) && !addresses.insert((true, l.address));
+            if l.address.port() != 0 && twice {
                 self.err(
                     format!("{p}.address"),
                     format!("address {} is used twice", l.address),
@@ -4717,12 +4874,15 @@ impl Validator {
             .listeners
             .iter()
             .any(|l| l.protocol == ListenerProtocol::Https);
+        let ends_tls = c.tcp_routes.iter().any(|r| r.tls.is_some());
         let acme_certs = c.acme.as_ref().map_or(0, |a| a.certificates.len());
         if has_https && c.certificates.is_empty() && acme_certs == 0 {
             self.err(
                 "certificates",
                 "an https listener needs at least one certificate",
             );
+        } else if ends_tls && c.certificates.is_empty() && acme_certs == 0 {
+            self.err("certificates", "a tcp route with tls needs a certificate");
         }
 
         let mut cert_names = BTreeSet::new();
@@ -4832,6 +4992,10 @@ impl Validator {
                         format!("{p}.listeners[{j}]"),
                         format!("listener '{l}' is a tcp listener; use tcp_routes"),
                     ),
+                    Some(ListenerProtocol::Udp) => self.err(
+                        format!("{p}.listeners[{j}]"),
+                        format!("listener '{l}' is a udp listener; use udp_routes"),
+                    ),
                     Some(_) => {}
                 }
             }
@@ -4850,6 +5014,12 @@ impl Validator {
                     l.queue_timeout_ms,
                     l.protection.unwrap_or(protection).route().is_some(),
                 );
+                if l.max_request_body_bytes.is_some_and(|m| m > MAX_BODY_LIMIT) {
+                    self.err(
+                        format!("{p}.limits.max_request_body_bytes"),
+                        format!("must be between 0 and {MAX_BODY_LIMIT}"),
+                    );
+                }
             }
             self.retry_and_mirror(&upstreams, &p, r);
             self.middlewares(&p, &r.middlewares);
@@ -4933,7 +5103,11 @@ impl Validator {
                     );
                 }
             }
-            if let Err(why) = check_path_prefix(&r.path_prefix) {
+            let path = match r.path_prefix.strip_suffix('/') {
+                Some(path) if r.path_exact && !path.is_empty() => path,
+                _ => &r.path_prefix,
+            };
+            if let Err(why) = check_path_prefix(path) {
                 self.err(format!("{p}.path_prefix"), why);
             }
             if let Some(pattern) = &r.path_regex {
@@ -4956,8 +5130,8 @@ impl Validator {
                         ),
                         Some(_) => {}
                     }
-                    if let Some(Err((field, why))) = rewrite.as_ref().map(PathRewrite::check) {
-                        self.err(format!("{p}.action.rewrite.{field}"), why);
+                    if let Some(rewrite) = rewrite {
+                        self.rewrite(&format!("{p}.action.rewrite"), rewrite);
                     }
                 }
                 RouteAction::RedirectHttps { status } => {
@@ -5060,6 +5234,8 @@ impl Validator {
             );
         }
         self.tcp_routes(c, &listener_names, &upstreams, &mut host_owner);
+        self.udp_routes(c, &listener_names, &upstreams);
+        self.addresses(&host_owner);
         self.cross_tenant_wildcards(&host_owner);
     }
 
@@ -5131,49 +5307,147 @@ impl Validator {
                     }
                 }
             }
-            match upstreams.get(r.upstream.as_str()) {
-                None => self.err(
+            // Bytes passed on as they are get no TLS around them.
+            let all = self.raw_upstreams(&p, "tcp", &r.upstream, &r.tenant, upstreams);
+            let https = all.iter().find(|u| r.tls.is_none() && u.is_https());
+            if let Some(u) = https {
+                self.err(
                     format!("{p}.upstream"),
-                    format!("unknown upstream '{}'", r.upstream),
-                ),
-                Some(u) if u.tenant != r.tenant => self.err(
-                    format!("{p}.upstream"),
-                    format!("upstream '{}' belongs to another tenant", r.upstream),
-                ),
-                Some(u) => {
-                    // The TCP relay connects with TcpStream only.
-                    if let Some(i) = u
-                        .targets
-                        .iter()
-                        .position(|t| matches!(t.address, TargetAddress::Unix(_)))
-                    {
+                    format!(
+                        "upstream '{}' has https:// targets; a tcp route without tls passes \
+                         bytes on without adding TLS, so write its targets as host:port",
+                        u.id
+                    ),
+                );
+            }
+            if let Some(tls) = &r.tls {
+                if tls.alpn.len() > bounds::MAX_ALPN {
+                    self.err(
+                        format!("{p}.tls.alpn"),
+                        format!("at most {} protocol names", bounds::MAX_ALPN),
+                    );
+                }
+                for (j, name) in tls.alpn.iter().enumerate() {
+                    let fits = (1..=255).contains(&name.len());
+                    if !fits || !name.bytes().all(|b| b.is_ascii_graphic()) {
                         self.err(
-                            format!("{p}.upstream"),
-                            format!(
-                                "upstream '{}' has a unix socket target (targets[{i}]); \
-                                 tcp routes can only use ip or host targets",
-                                r.upstream
-                            ),
-                        );
-                    }
-                    // It passes the client's bytes on as they are.
-                    if u.is_https() {
-                        self.err(
-                            format!("{p}.upstream"),
-                            format!(
-                                "upstream '{}' has https:// targets; tcp routes pass bytes on \
-                                 without adding TLS, so write its targets as host:port",
-                                r.upstream
-                            ),
+                            format!("{p}.tls.alpn[{j}]"),
+                            "a protocol name of 1 to 255 characters, such as postgresql",
                         );
                     }
                 }
             }
-            if !(1..=86_400).contains(&r.idle_timeout_seconds) {
+            self.raw_idle(&p, r.idle_timeout_seconds);
+        }
+    }
+
+    /// Udp routes: like tcp ones, with one route for each listener.
+    fn udp_routes(
+        &mut self,
+        c: &GatewayConfig,
+        listener_names: &HashMap<&str, ListenerProtocol>,
+        upstreams: &HashMap<&str, &Upstream>,
+    ) {
+        let mut ids = BTreeSet::new();
+        let mut taken = BTreeSet::new();
+        for (i, r) in c.udp_routes.iter().enumerate() {
+            let p = format!("udp_routes[{i}]");
+            self.id(&format!("{p}.id"), &r.id);
+            self.id(&format!("{p}.tenant"), &r.tenant);
+            if !ids.insert(r.id.as_str()) {
+                self.err(format!("{p}.id"), format!("duplicate udp route '{}'", r.id));
+            }
+            if r.listeners.is_empty() {
+                self.err(format!("{p}.listeners"), "must name at least one listener");
+            }
+            for (j, l) in r.listeners.iter().enumerate() {
+                let why = match listener_names.get(l.as_str()) {
+                    None => format!("unknown listener '{l}'"),
+                    Some(ListenerProtocol::Udp) if taken.insert(l.as_str()) => continue,
+                    Some(ListenerProtocol::Udp) => format!("listener '{l}' already has a route"),
+                    Some(_) => format!("listener '{l}' is not a udp listener"),
+                };
+                self.err(format!("{p}.listeners[{j}]"), why);
+            }
+            let all = self.raw_upstreams(&p, "udp", &r.upstream, &r.tenant, upstreams);
+            if let Some(u) = all.iter().find(|u| u.is_https()) {
                 self.err(
-                    format!("{p}.idle_timeout_seconds"),
-                    "must be between 1 and 86400",
+                    format!("{p}.upstream"),
+                    format!(
+                        "upstream '{}' has https:// targets; write its targets as host:port",
+                        u.id
+                    ),
                 );
+            }
+            self.raw_idle(&p, r.idle_timeout_seconds);
+        }
+    }
+
+    /// The upstream of the `kind` route at `p` and its fallback, if it may
+    /// use them: its own tenant's, and reached by address (the relays
+    /// connect to nothing else).
+    fn raw_upstreams<'a>(
+        &mut self,
+        p: &str,
+        kind: &str,
+        id: &str,
+        tenant: &str,
+        upstreams: &HashMap<&str, &'a Upstream>,
+    ) -> Vec<&'a Upstream> {
+        let why = match upstreams.get(id) {
+            None => format!("unknown upstream '{id}'"),
+            Some(u) if u.tenant != tenant => format!("upstream '{id}' belongs to another tenant"),
+            Some(u) => {
+                // (Whose the fallback is, is checked with the upstream.)
+                let fallback = u.fallback.as_ref().and_then(|f| upstreams.get(f.as_str()));
+                let all: Vec<&Upstream> =
+                    [Some(u), fallback].into_iter().flatten().copied().collect();
+                let unix = all.iter().find_map(|u| {
+                    let mut targets = u.targets.iter();
+                    let at = targets.position(|t| matches!(t.address, TargetAddress::Unix(_)));
+                    Some((&u.id, at?))
+                });
+                match unix {
+                    None => return all,
+                    Some((id, i)) => format!(
+                        "upstream '{id}' has a unix socket target (targets[{i}]); \
+                         {kind} routes can only use ip or host targets"
+                    ),
+                }
+            }
+        };
+        self.err(format!("{p}.upstream"), why);
+        Vec::new()
+    }
+
+    fn raw_idle(&mut self, p: &str, seconds: u64) {
+        if !(1..=86_400).contains(&seconds) {
+            self.err(
+                format!("{p}.idle_timeout_seconds"),
+                "must be between 1 and 86400",
+            );
+        }
+    }
+
+    /// A certificate for an address is validated under its reverse name
+    /// (RFC 8738), so that name is of the same tenant, wildcards included.
+    fn addresses(&mut self, owners: &BTreeMap<&str, &str>) {
+        for (host, tenant) in owners {
+            let Some(reverse) = reverse_name(host) else {
+                continue;
+            };
+            let wildcard = reverse
+                .split_once('.')
+                .map(|(_, parent)| format!("*.{parent}"));
+            for name in [Some(reverse), wildcard].into_iter().flatten() {
+                if owners.get(name.as_str()).is_some_and(|o| o != tenant) {
+                    self.err(
+                        "routes",
+                        format!(
+                            "'{name}' is the reverse name of host '{host}', which belongs to another tenant"
+                        ),
+                    );
+                }
             }
         }
     }
@@ -5402,7 +5676,7 @@ impl Validator {
                 "max_request_body_bytes",
                 l.max_request_body_bytes,
                 0,
-                1 << 40,
+                MAX_BODY_LIMIT,
             ),
             (
                 "request_header_timeout_ms",
@@ -5650,6 +5924,41 @@ impl Validator {
                     );
                 }
             }
+            let rfc2136 = p.provider == DnsProviderKind::Rfc2136;
+            let acme_dns = p.provider == DnsProviderKind::AcmeDns;
+            match &p.server {
+                Some(_) if !rfc2136 => self.err(
+                    "acme.dns_provider.server",
+                    "is for rfc2136; the others have an API (api_url)",
+                ),
+                None if rfc2136 => self.err(
+                    "acme.dns_provider.server",
+                    "rfc2136 needs the name server that takes the updates",
+                ),
+                Some(s) if dns_server(s).is_none() => self.err(
+                    "acme.dns_provider.server",
+                    "must be a host name or address, with or without a port",
+                ),
+                _ => {}
+            }
+            if acme_dns && p.zone.is_some() {
+                self.err(
+                    "acme.dns_provider.zone",
+                    "acme-dns has no zones: its file says where each name's records go",
+                );
+            }
+            if acme_dns && p.api_url.is_none() {
+                self.err(
+                    "acme.dns_provider.api_url",
+                    "acme_dns needs the address of your acme-dns server's API",
+                );
+            }
+            if rfc2136 && p.api_url.is_some() {
+                self.err(
+                    "acme.dns_provider.api_url",
+                    "rfc2136 has no API; give the name server in server",
+                );
+            }
             if let Some(u) = &p.api_url {
                 let loopback_http = u.strip_prefix("http://").is_some_and(|r| {
                     let host = r.split(['/', ':']).next().unwrap_or("");
@@ -5687,8 +5996,29 @@ impl Validator {
         {
             self.err(
                 "acme.certificates",
-                "HTTP-01 validation needs an http listener reachable on port 80",
+                "HTTP-01 validation needs an http listener reachable on port 80 (tls-alpn-01 needs only port 443)",
             );
+        }
+        if wants(AcmeChallenge::TlsAlpn01) {
+            if !c
+                .listeners
+                .iter()
+                .any(|l| matches!(l.protocol, ListenerProtocol::Https | ListenerProtocol::Tcp))
+            {
+                self.err(
+                    "acme.certificates",
+                    "TLS-ALPN-01 validation needs an https or tcp listener reachable on port 443",
+                );
+            }
+            if c.cluster
+                .as_ref()
+                .is_some_and(|cl| !cl.challenge_peers.is_empty())
+            {
+                self.err(
+                    "acme.certificates",
+                    "nodes pass on HTTP-01 validations only: with cluster.challenge_peers use http-01 or dns-01",
+                );
+            }
         }
         let explicit: BTreeSet<&str> = c
             .certificates
@@ -6087,8 +6417,8 @@ impl Validator {
             if let Err(why) = check_redirect_origin(&r.to) {
                 self.err(format!("{p}.redirect.to"), why);
             }
-            if let Some(Err((field, why))) = r.path.as_ref().map(PathRewrite::check) {
-                self.err(format!("{p}.redirect.path.{field}"), why);
+            if let Some(path) = &r.path {
+                self.rewrite(&format!("{p}.redirect.path"), path);
             }
             match r.status {
                 None | Some(301 | 308) => {}
@@ -6176,7 +6506,7 @@ impl Validator {
                         .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
                 if !token {
                     self.err(format!("{p}.{field}.{key}"), "must be an HTTP header name");
-                } else if RESERVED_HEADERS.contains(&lower.as_str()) && !is_host {
+                } else if !may_set_header(&lower, field == "request_headers") && !is_host {
                     self.err(
                         format!("{p}.{field}.{key}"),
                         "cannot be set by a middleware",
@@ -6364,7 +6694,7 @@ impl Validator {
         &mut self,
         at: &str,
         x: &str,
-        size: fn(&str) -> Result<path_regex::Size, String>,
+        size: impl FnOnce(&str) -> Result<path_regex::Size, String>,
     ) {
         if self.refused_expressions >= 8
             || self.path_tables > path_regex::MAX_TABLES
@@ -6394,6 +6724,31 @@ impl Validator {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn rewrite(&mut self, at: &str, rewrite: &PathRewrite) {
+        if let Err((field, why)) = rewrite.check() {
+            self.err(format!("{at}.{field}"), why);
+        }
+        if let PathRewrite::ReplaceRegex { regex, with } = rewrite {
+            let mut wrong_with = None;
+            self.expression(&format!("{at}.regex"), regex, |x| {
+                match path_replace::Replacement::check(x, with) {
+                    Ok(size) => Ok(size),
+                    Err(("with", why)) => {
+                        wrong_with = Some(why);
+                        Ok(path_regex::Size {
+                            memory: 0,
+                            steps: path_regex::LEAST_STEPS,
+                        })
+                    }
+                    Err((_, why)) => Err(why),
+                }
+            });
+            if let Some(why) = wrong_with {
+                self.err(format!("{at}.with"), why);
             }
         }
     }
@@ -6675,6 +7030,84 @@ pub fn url_without_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(format!("{scheme}{sep}{host}{tail}"))
 }
 
+/// `address` for a message that says what is wrong with it. Unlike
+/// [`url_without_userinfo`] it takes any text for one: all that stands
+/// before the last `@` is left out, whatever a password consists of, and so
+/// is what follows a `?` or a `#`, which can be a token.
+pub fn without_credentials(address: &str) -> std::borrow::Cow<'_, str> {
+    let (before, rest) = match address.rsplit_once('@') {
+        Some((before, rest)) => (Some(before), rest),
+        None => (None, address),
+    };
+    // The `@` may be one in a query, whose next value follows an `&`: then
+    // no more is shown than a host.
+    let in_query = before.is_some_and(|b| b.contains(['?', '#']));
+    let of_a_host = |c: char| c.is_ascii_alphanumeric() || ".:-[]".contains(c);
+    let end = rest.find(|c| matches!(c, '?' | '#') || in_query && !of_a_host(c));
+    let (rest, more) = match end.and_then(|at| Some((at, rest[at..].chars().next()?))) {
+        Some((at, c)) => (&rest[..at + c.len_utf8()], "…"),
+        None => (rest, ""),
+    };
+    if before.is_none() {
+        return match more {
+            "" => address.into(),
+            more => format!("{rest}{more}").into(),
+        };
+    }
+    let scheme = (["https://", "http://"].iter())
+        .find(|scheme| address.starts_with(**scheme))
+        .unwrap_or(&"");
+    format!("{scheme}***@{rest}{more}").into()
+}
+
+/// `text` without the user names and passwords of the addresses in it, for
+/// what shows a configuration or a part of one: `proxy_pass http://me:pw@app;`
+/// is shown as `proxy_pass http://***@app;`. An @ elsewhere, as in an email
+/// address or a path, stays.
+pub fn hide_passwords(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('@') {
+        return text.into();
+    }
+    let mut shown = String::with_capacity(text.len());
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`');
+    for word in text.split_inclusive(ends) {
+        let mut rest = word;
+        while let Some((scheme, after)) = rest.split_once("://") {
+            shown.extend([scheme, "://"]);
+            let host = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
+            // A password can hold a `/` as well. What follows the colon of a
+            // host is a number.
+            let port = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+            let whole = host.starts_with('[') || host.rsplit_once(':').is_none_or(|(_, p)| port(p));
+            let end = match whole {
+                true => host.len(),
+                false => after.find("://").unwrap_or(after.len()),
+            };
+            rest = match after[..end].rfind('@') {
+                Some(at) => {
+                    shown.push_str("***");
+                    &after[at..]
+                }
+                None => after,
+            };
+        }
+        // Without a scheme, `name:password@` is what gives it away.
+        let bare = (rest.len() == word.len())
+            .then(|| rest.rfind('@'))
+            .flatten();
+        let named = |at: usize| {
+            (rest[..at].split_once(':'))
+                .is_some_and(|(name, _)| !name.contains('/') && !matches!(name, "mailto" | "unix"))
+        };
+        if let Some(at) = bare.filter(|at| named(*at)) {
+            shown.push_str("***");
+            rest = &rest[at..];
+        }
+        shown.push_str(rest);
+    }
+    shown.into()
+}
+
 /// Identifier syntax shared by every named object.
 pub fn is_valid_id(s: &str) -> bool {
     let b = s.as_bytes();
@@ -6693,10 +7126,13 @@ pub fn check_host_pattern(h: &str) -> Result<(), String> {
     if h.parse::<std::net::Ipv4Addr>().is_ok() {
         return Ok(());
     }
-    if let Some(inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-        && inner.parse::<std::net::Ipv6Addr>().is_ok()
-    {
-        return Ok(());
+    if let Some(ip) = ipv6_host(h) {
+        let usual = format!("[{ip}]");
+        return if h == usual {
+            Ok(())
+        } else {
+            Err(format!("'{h}' is written '{usual}'"))
+        };
     }
     let (name, wildcard) = match h.strip_prefix("*.") {
         Some(rest) => (rest, true),
@@ -6712,6 +7148,28 @@ pub fn check_host_pattern(h: &str) -> Result<(), String> {
     } else {
         Err(format!("'{h}' is not a valid lower-case host name"))
     }
+}
+
+/// The address of the host `[::1]`.
+fn ipv6_host(host: &str) -> Option<std::net::Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
+/// `1.0.0.127.in-addr.arpa` for the host `127.0.0.1`, the same in `ip6.arpa`
+/// for `[::1]`. Nothing for a name.
+pub fn reverse_name(host: &str) -> Option<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        for b in ip.octets().iter().rev() {
+            let _ = write!(out, "{b}.");
+        }
+        return Some(out + "in-addr.arpa");
+    }
+    for b in ipv6_host(host)?.octets().iter().rev() {
+        let _ = write!(out, "{:x}.{:x}.", b & 15, b >> 4);
+    }
+    Some(out + "ip6.arpa")
 }
 
 /// A lower-case DNS name: labels of 1-63 characters of a-z, 0-9 and '-'

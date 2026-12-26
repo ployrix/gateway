@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { certificateToForm, describeAction, formToCertificate, formToListener, formToRoute, formToUpstream, listenerToForm, routeToForm, upstreamToForm } from './forms';
+import { certificateToForm, describeAction, describeRoute, formToCertificate, formToListener, formToRoute, formToUpstream, listenerToForm, routeRedirect, routeToForm, upstreamToForm } from './forms';
 import { validateUpstream } from './validation';
 
 const route = { id: 'r', tenant: 't', listeners: ['web'], hosts: ['a.com'], path_prefix: '/api', priority: 3, middlewares: { compress: true }, action: { type: 'forward', upstream: 'app', rewrite: { type: 'replace_prefix', with: '/' } } };
@@ -109,6 +109,31 @@ describe('certificate and listener', () => {
     const l = { name: 'web', address: '0.0.0.0:80', protocol: 'http', proxy_protocol: true };
     expect(formToListener(l, { ...listenerToForm(l), address: ' 0.0.0.0:8080 ' })).toEqual({ ...l, address: '0.0.0.0:8080' });
     expect(listenerToForm(null)).toEqual({ name: '', address: '', protocol: 'http' });
+  });
+});
+
+describe('describeRoute', () => {
+  it('names where a route really leads', () => {
+    const action = { type: 'forward', upstream: 'app' };
+    expect(describeRoute({ action })).toBe('forward to app');
+    expect(describeRoute({ action, middlewares: { compress: true } })).toBe('forward to app');
+    // The alias of a domain: its action never runs.
+    expect(describeRoute({ action, middlewares: { redirect: { to: 'https://a.test', permanent: true, status: 308 } } })).toBe('redirect to https://a.test (308)');
+    expect(describeRoute({ action, middlewares: { redirect: { to: 'https://a.test', permanent: true } } })).toBe('redirect to https://a.test (301)');
+    // Turned off, it does.
+    expect(describeRoute({ action, middlewares: { redirect: { to: 'https://a.test' }, disabled: ['redirect'] } })).toBe('forward to app');
+  });
+  it('leaves the route its action when the redirect is only for some paths', () => {
+    const action = { type: 'forward', upstream: 'app' };
+    const path = { type: 'replace_regex', regex: '^/blog/([0-9]+)/', with: '/posts/$1/' };
+    const some = { action, middlewares: { redirect: { to: 'https://{host}', permanent: true, path } } };
+    expect(routeRedirect(some)).toBeNull();
+    expect(describeRoute(some)).toBe('forward to app');
+    // Any other new path is for every request, and so is a route that itself has only some paths.
+    for (const every of [{ type: 'replace', path: '/' }, { type: 'replace_prefix', with: '/new' }]) {
+      expect(describeRoute({ action, middlewares: { redirect: { to: 'https://a.test', path: every } } })).toBe('redirect to https://a.test (302)');
+    }
+    expect(describeRoute({ path_prefix: '/old', action, middlewares: { redirect: { to: 'https://a.test' } } })).toBe('redirect to https://a.test (302)');
   });
 });
 

@@ -325,6 +325,51 @@ async fn an_unreachable_service_refuses_and_a_second_target_is_asked() {
     }
 }
 
+/// The service closes a connection it has kept just when the next question
+/// comes on it. That is asked again on a new one, and what is said there
+/// decides: nobody gets in because a question was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_lost_with_a_kept_connection_is_asked_again() {
+    let app = upstream("app").await;
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let auth = l.local_addr().expect("addr");
+    let heads: Heads = Arc::default();
+    let seen = heads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                for kept in [false, true] {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if s.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let answer = {
+                        let mut seen = seen.lock().expect("lock");
+                        seen.push(String::from_utf8_lossy(&head).to_lowercase());
+                        match seen.len() {
+                            1 => OK,
+                            _ => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+                        }
+                    };
+                    if !kept {
+                        s.write_all(answer.as_bytes()).await.expect("answer");
+                    }
+                }
+            });
+        }
+    });
+    let (_gw, c, _) = start(doc(app.addr, auth, &json!({}))).await;
+    assert_eq!(c.get("h.test", "/").await.0, StatusCode::OK);
+    assert_eq!(c.get("h.test", "/").await.0, StatusCode::FORBIDDEN);
+    let asked = heads.lock().expect("lock").clone();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[1], asked[2], "the same question");
+    assert_eq!(app.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn questions_at_once_are_bounded() {
     let app = upstream("app").await;

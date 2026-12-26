@@ -13,6 +13,7 @@ use ployrix_gateway_config::path_regex::PathRegex;
 use ployrix_gateway_config::{GatewayConfig, Limits, ListenerProtocol, ModuleSet, RouteAction};
 use std::collections::HashMap;
 use std::hash::BuildHasher;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,9 @@ pub struct Snapshot {
     pub config: Arc<GatewayConfig>,
     pub listeners: HashMap<Arc<str>, ListenerTable>,
     pub upstreams: HashMap<Arc<str>, Arc<UpstreamRt>>,
+    /// Where the UDP routes lead, all of them, their upstreams' fallbacks
+    /// included, each with one of the routes: nobody there is a client.
+    pub udp_targets: HashMap<SocketAddr, Box<str>>,
     pub certs: CertStore,
     pub limits: Limits,
     /// The modules the document has on. Disabled modules are already
@@ -61,6 +65,8 @@ pub struct ListenerTable {
     pub router: Router,
     /// Routes of a `tcp` listener.
     pub tcp: crate::tcp::TcpTable,
+    /// The route of a `udp` listener.
+    pub udp: Option<Arc<crate::udp::UdpRouteRt>>,
     /// Requests that matched no route.
     pub unmatched: RouteMetrics,
 }
@@ -109,6 +115,7 @@ impl Snapshot {
             config: Arc::new(GatewayConfig::empty()),
             listeners: HashMap::new(),
             upstreams: HashMap::new(),
+            udp_targets: HashMap::new(),
             certs: CertStore::default(),
             limits: Limits::default(),
             modules: ModuleSet::defaults(),
@@ -232,6 +239,7 @@ impl Snapshot {
                         h3_advertise_port: l.http3.as_ref().and_then(|h| h.advertise_port),
                         router: Router::default(),
                         tcp: crate::tcp::TcpTable::default(),
+                        udp: None,
                         unmatched: metrics
                             .route(&l.name, ployrix_gateway_config::UNMATCHED_ROUTE_LABEL),
                     },
@@ -247,8 +255,15 @@ impl Snapshot {
         #[cfg(feature = "hosting")]
         let mut pools = crate::php::Pools::default();
         for r in &cfg.routes {
+            let mut broken = false;
             let action = match &r.action {
                 RouteAction::Forward { upstream, rewrite } => {
+                    let rewrite = rewrite.as_ref().map(|rw| Rewrite::new(rw, &r.path_prefix));
+                    let rewrite = rewrite.transpose().unwrap_or_else(|e| {
+                        tracing::error!(route = %r.id, error = %e, "the rewrite does not compile; the route answers 503");
+                        broken = true;
+                        None
+                    });
                     let resolved = upstreams.get(upstream.as_str()).cloned();
                     let fallback = resolved
                         .as_ref()
@@ -263,7 +278,7 @@ impl Snapshot {
                         upstream: upstream.as_str().into(),
                         resolved,
                         fallback,
-                        rewrite: rewrite.as_ref().map(|rw| Rewrite::new(rw, &r.path_prefix)),
+                        rewrite,
                         retry: r
                             .retry
                             .as_ref()
@@ -353,8 +368,8 @@ impl Snapshot {
                 #[cfg(not(feature = "ai-gateway"))]
                 RouteAction::Ai(_) => Action::Respond(http::StatusCode::NOT_IMPLEMENTED),
             };
-            // Validation guarantees that conditions, middlewares and
-            // security headers compile. Should one not, the route keeps its
+            // Validation guarantees that conditions, rewrites, middlewares
+            // and security headers compile. Should one not, the route keeps its
             // place behind its hosts and path and answers 503 without
             // middlewares: left out, its requests would go to a broader
             // route of the host or another tenant's catch-all, and served
@@ -363,7 +378,6 @@ impl Snapshot {
             // this ([`unplaceable_routes`]), so only a stored document can
             // get here with one; the route then matches on hosts and path
             // alone.
-            let mut broken = false;
             let (headers, methods, path_regex) = match route_conditions(r) {
                 Ok(c) => c,
                 Err(e) => {
@@ -519,6 +533,7 @@ impl Snapshot {
                     metrics: metrics.route(l, &r.id),
                     gate: gate.clone(),
                     tenant_gate: tenant_gate.clone(),
+                    max_body: r.limits.as_ref().and_then(|l| l.max_request_body_bytes),
                     security: security.clone(),
                     flat_ok: crate::router::flat_ok(&action, middlewares.as_deref()),
                     rules: rules.clone(),
@@ -536,11 +551,40 @@ impl Snapshot {
                 }
             }
         }
+        for r in &cfg.udp_routes {
+            let compiled = Arc::new(crate::udp::UdpRouteRt::new(r));
+            for l in &r.listeners {
+                if let Some(table) = listeners.get_mut(l.as_str()) {
+                    table.udp = Some(compiled.clone());
+                }
+            }
+        }
+        let mut udp_targets = HashMap::new();
+        for r in &cfg.udp_routes {
+            let up = upstreams.get(r.upstream.as_str());
+            let fallback = up.and_then(|up| upstreams.get(up.fallback.as_ref()?));
+            for e in [up, fallback]
+                .into_iter()
+                .flatten()
+                .flat_map(|up| up.balancer.endpoints())
+            {
+                if let Some(a) = e.address.tcp() {
+                    let a = SocketAddr::new(a.ip().to_canonical(), a.port());
+                    udp_targets.entry(a).or_insert_with(|| r.id.as_str().into());
+                }
+            }
+        }
         let kept = Arc::new(crate::router::Owners::of(&cfg));
+        // Only a catch-all that passes TLS on asks for them.
+        let mut raw = cfg.tcp_routes.iter();
+        let raw = raw.any(|r| r.sni.is_empty() && r.tls.is_none());
+        let everybody = raw.then(|| crate::router::Owners::everybody(&cfg));
+        let everybody = Arc::new(everybody.unwrap_or_default());
         for t in listeners.values_mut() {
             t.router.finish();
             let https = t.protocol == ployrix_gateway_config::ListenerProtocol::Https;
             t.router.keep(&kept, https);
+            t.tcp.keep(&kept, &everybody);
         }
         guards.retain(&guarded);
         rates.retain(&limited);
@@ -553,6 +597,7 @@ impl Snapshot {
             config: cfg,
             listeners,
             upstreams,
+            udp_targets,
             certs,
             challenges: Arc::default(),
             access_log: None,
@@ -578,21 +623,25 @@ fn route_conditions(r: &ployrix_gateway_config::Route) -> Result<Conditions, Str
         .headers
         .iter()
         .map(|h| {
+            let want = match &h.regex {
+                Some(p) => PathRegex::shared_value(p)
+                    .map(Wanted::Like)
+                    .map_err(|e| format!("header condition '{}': {e}", h.name))?,
+                None => http::HeaderValue::try_from(h.value.as_str())
+                    .map(Wanted::Exactly)
+                    .map_err(|_| {
+                        format!(
+                            "header condition '{}' has a value that does not parse",
+                            h.name
+                        )
+                    })?,
+            };
             Ok((
                 http::HeaderName::try_from(h.name.as_str())
                     .map_err(|_| format!("header condition '{}' is not a header name", h.name))?,
-                match &h.regex {
-                    Some(p) => PathRegex::shared_value(p)
-                        .map(Wanted::Like)
-                        .map_err(|e| format!("header condition '{}': {e}", h.name))?,
-                    None => http::HeaderValue::try_from(h.value.as_str())
-                        .map(Wanted::Exactly)
-                        .map_err(|_| {
-                            format!(
-                                "header condition '{}' has a value that does not parse",
-                                h.name
-                            )
-                        })?,
+                match h.joined {
+                    true => Wanted::Joined(Box::new(want)),
+                    false => want,
                 },
             ))
         })
@@ -634,10 +683,9 @@ pub fn unplaceable_routes(
     for (i, r) in cfg.routes.iter().enumerate() {
         match route_conditions(r) {
             Ok((headers, _, path)) => {
-                let like = headers.into_iter().filter_map(|(_, w)| match w {
-                    Wanted::Like(x) => Some(x),
-                    Wanted::Exactly(_) => None,
-                });
+                let like = headers
+                    .into_iter()
+                    .filter_map(|(_, w)| w.expression().cloned());
                 expressions.extend(like.chain(path));
             }
             Err(e) => bad.push(ployrix_gateway_config::ConfigError {

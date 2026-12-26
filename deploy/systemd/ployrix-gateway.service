@@ -20,6 +20,8 @@
 # run --check-config before reload or restart instead. `systemctl stop` drains open connections for up to 30 s.
 # ACME storage, the last known good document and Kubernetes certificates live
 # in /var/lib/ployrix-gateway (put "storage_dir": "/var/lib/ployrix-gateway/acme").
+# Requests are in /var/log/ployrix-gateway/access.log (600 MiB at most with the
+# older files), everything else the gateway says in the journal.
 
 [Unit]
 Description=Ployrix Gateway
@@ -27,6 +29,9 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
+Environment=GATEWAY_ACCESS_LOG_FILE=/var/log/ployrix-gateway/access.log
+Environment=GATEWAY_ACCESS_LOG_MAX_MIB=100
+Environment=GATEWAY_ACCESS_LOG_KEEP=5
 ExecStart=/usr/local/bin/ployrix-gateway \
     --config /etc/ployrix-gateway/gateway.json \
     --state-dir /var/lib/ployrix-gateway \
@@ -44,6 +49,8 @@ RestartPreventExitStatus=2
 DynamicUser=yes
 StateDirectory=ployrix-gateway
 StateDirectoryMode=0700
+LogsDirectory=ployrix-gateway
+LogsDirectoryMode=0750
 ConfigurationDirectory=ployrix-gateway
 UMask=0077
 LimitNOFILE=1048576

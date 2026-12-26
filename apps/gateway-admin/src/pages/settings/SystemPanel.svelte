@@ -276,7 +276,7 @@
               <Field id="sys-token" label="Token file (optional)" error={showErr('tokenFile')} hint="A file on the server that holds the ACL token (never the token itself).">
                 <input id="sys-token" class="input mono" bind:value={form.tokenFile} disabled={!i.can_manage} />
               </Field>
-              <Field id="sys-cadir" label="CA bundle (optional)" error={showErr('catalogCa')} hint="Absolute path; only with an https:// address.">
+              <Field id="sys-cadir" label="CA bundle" error={showErr('catalogCa')} hint="Absolute path. An https:// address needs it; an http:// one has none.">
                 <input id="sys-cadir" class="input mono" bind:value={form.catalogCa} disabled={!i.can_manage} />
               </Field>
             {/if}

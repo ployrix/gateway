@@ -1,0 +1,13 @@
+http:
+  routers:
+    r: {rule: "Host(`bench.test`)", entryPoints: [web], service: s}
+    t: {rule: "Host(`bench.test`)", entryPoints: [websecure], tls: {}, service: s}
+    x: {rule: "Host(`text.test`)", entryPoints: [web], middlewares: [zip], service: s}
+    h: {rule: "Host(`h2.test`)", entryPoints: [web], service: h}
+  middlewares:
+    zip: {compress: {}}
+  services:
+    s: {loadBalancer: {servers: [{url: "http://192.168.237.2:8080"}]}}
+    h: {loadBalancer: {servers: [{url: "h2c://192.168.237.2:8080"}]}}
+tls:
+  stores: {default: {defaultCertificate: {certFile: /certs/cert.pem, keyFile: /certs/key.pem}}}

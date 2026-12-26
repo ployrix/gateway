@@ -37,13 +37,28 @@ const ACME_ACCOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(feature = "acme")]
 const ACME_ORDER_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// What to do about an address that cannot be listened on, to go after the
+/// system's own words for it.
+pub fn why_not_bound(e: &std::io::Error, address: SocketAddr) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::AddrInUse => {
+            ": another program has this port (`ss -ltnp` or `lsof -i` shows which)"
+        }
+        std::io::ErrorKind::PermissionDenied if address.port() < 1024 => {
+            ": ports below 1024 need root or CAP_NET_BIND_SERVICE (Docker: --cap-add NET_BIND_SERVICE)"
+        }
+        std::io::ErrorKind::AddrNotAvailable => ": this machine does not have that address",
+        _ => "",
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
     #[error("{0}")]
     Invalid(ValidationErrors),
     #[error("{0}")]
     Certificate(#[from] CertError),
-    #[error("listener '{name}' cannot bind {address}: {source}")]
+    #[error("listener '{name}' cannot bind {address}: {source}{}", why_not_bound(.source, *.address))]
     Bind {
         name: String,
         address: SocketAddr,
@@ -150,6 +165,11 @@ pub struct Status {
     /// certificate is still served.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub certificate_problems: Vec<crate::cert_watch::CertFileProblem>,
+    /// Folders of sites that cannot be opened: their visitors are answered
+    /// with 404, or 503 where storage does not answer.
+    #[cfg(feature = "hosting")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folder_problems: Vec<crate::folders::FolderProblem>,
     /// Parts of the stored last known good document that are not served
     /// because this build lacks their module (at most 50; see
     /// [`Gateway::apply_stored`]). Empty again after the next applied
@@ -169,6 +189,34 @@ fn beside_the_rest<T>(work: impl FnOnce() -> T) -> T {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
         _ => work(),
     }
+}
+
+/// The files and folders that `cfg` names and that applying it reads, those
+/// aside that may be left out (block lists) last.
+fn files_named_by(cfg: &GatewayConfig) -> Vec<PathBuf> {
+    let certificates = certificate_files(cfg);
+    let pairs = certificates
+        .iter()
+        .flat_map(|c| [&c.cert_path, &c.key_path]);
+    let errors = cfg
+        .routes
+        .iter()
+        .filter_map(|r| r.middlewares.errors.as_ref()?.dir.as_ref());
+    let databases = cfg.geoip.iter().flat_map(|g| {
+        let asn = g.asn_database.as_ref().filter(|_| cfg.uses_asns());
+        g.database.iter().chain(asn)
+    });
+    let mut files: Vec<_> = pairs.chain(errors).chain(databases).cloned().collect();
+    files.sort_unstable();
+    files.dedup();
+    if let Some(b) = &cfg.blocklist {
+        use ployrix_gateway_config::blocklist::Source;
+        files.extend(b.sources.iter().filter_map(|s| match Source::parse(s) {
+            Ok(Source::File(path)) => Some(path),
+            _ => None,
+        }));
+    }
+    files
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -389,6 +437,9 @@ pub struct Gateway {
     drain: watch::Sender<bool>,
     state_dir: Option<PathBuf>,
     control: Mutex<ControlState>,
+    /// Applies take turns, in the order they came. Who holds this must not
+    /// apply anything.
+    turn: Mutex<()>,
     lookup: Lookup,
     me: Weak<Gateway>,
     challenges: Arc<acme::Challenges>,
@@ -661,6 +712,8 @@ impl Gateway {
             tracker: Arc::new(ConnTracker::default()),
             draining,
             tls_provider: tls::provider(),
+            relayed_tls: Arc::default(),
+            udp: Arc::default(),
             client_certs: Arc::default(),
             client_connections: Arc::default(),
             client_requests: Arc::default(),
@@ -732,6 +785,7 @@ impl Gateway {
             plane,
             drain,
             state_dir,
+            turn: Mutex::new(()),
             control: Mutex::new(ControlState {
                 health: HealthRegistry::new(metrics),
                 listeners: HashMap::new(),
@@ -1011,6 +1065,7 @@ impl Gateway {
     /// Writes the access log to `log` from the next applied document on;
     /// call it before the first apply.
     pub fn set_access_log(&self, log: Arc<crate::access_log::AccessLog>) {
+        self.plane.metrics.watch_log("access", log.lost());
         if let Ok(mut l) = self.access_log.lock() {
             *l = Some(log);
         }
@@ -1182,13 +1237,59 @@ impl Gateway {
     /// [`GatewayConfig::validate_stored`] rather than as a new write.
     async fn apply_with(
         &self,
+        cfg: GatewayConfig,
+        expected: Option<u64>,
+        pushed: Option<Pushed>,
+        left_out: Vec<ModuleUse>,
+        stored: bool,
+    ) -> Result<Applied, ApplyError> {
+        let stopping = || ApplyError::Busy("the gateway is stopping".to_owned());
+        let me = self.me.upgrade().ok_or_else(stopping)?;
+        // In a task of its own: an apply that has begun goes on to its end,
+        // also when who asked for it is gone (a request to the admin API
+        // that is given up). One that ended on the way would leave a
+        // document stored, and only a part of it in use.
+        let whole = async move {
+            me.apply_whole(cfg, expected, pushed, left_out, stored)
+                .await
+        };
+        match tokio::spawn(whole).await {
+            Ok(result) => result,
+            Err(e) => match e.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Err(stopping()),
+            },
+        }
+    }
+
+    async fn apply_whole(
+        &self,
         mut cfg: GatewayConfig,
         expected: Option<u64>,
         pushed: Option<Pushed>,
         left_out: Vec<ModuleUse>,
         stored: bool,
     ) -> Result<Applied, ApplyError> {
+        // One after the other, also while a folder or a file is waited for:
+        // an older document does not replace one that came later. (Nothing
+        // but an apply needs this: the status, or a certificate that was
+        // renewed, does not wait here.)
+        let _turn = self.turn.lock().await;
         cfg.compact();
+        // The folders of the sites, as far as they answer. One on storage
+        // that does not is waited for: before the control lock, so that
+        // nobody else waits, too. (Held until the sites are made, which
+        // take what was found.)
+        #[cfg(feature = "hosting")]
+        let _roots = crate::document_root::of_sites(&cfg).await;
+        // The other files it names are read below, while the control lock is
+        // held. One that does not answer is waited for here, and then fails
+        // there at once.
+        let files = files_named_by(&cfg);
+        if !files.is_empty() {
+            let asked = tokio::task::spawn_blocking(move || crate::waiting::ask_for(&files));
+            let _ = asked.await;
+        }
         // Roots in the content folder must be committed releases; the hold
         // keeps any from being removed until the document is applied. It is
         // taken before the control lock (never while holding it), so a busy
@@ -1275,7 +1376,12 @@ impl Gateway {
             }
             Err(e) => {
                 self.plane.metrics.reload(false, st.generation);
-                tracing::warn!(revision = ?revision, error = %e, "configuration rejected; previous configuration stays live");
+                let stays = if st.generation == 0 {
+                    ""
+                } else {
+                    "; previous configuration stays live"
+                };
+                tracing::warn!(revision = ?revision, error = %e, "configuration rejected{stays}");
                 st.last_rejected = Some(Rejection {
                     at_unix: now_unix(),
                     revision,
@@ -1507,8 +1613,10 @@ impl Gateway {
         // providers' tasks, never by the apply: an issuer that is down
         // does not refuse a document.
         #[cfg(feature = "api-gateway")]
-        let api = crate::api_gateway::ApiRuntime::prepare(cfg, &self.jwks, &self.api_shared)
-            .map_err(|e| ApplyError::Invalid(ValidationErrors(vec![e])))?;
+        let api = beside_the_rest(|| {
+            crate::api_gateway::ApiRuntime::prepare(cfg, &self.jwks, &self.api_shared)
+        })
+        .map_err(|e| ApplyError::Invalid(ValidationErrors(vec![e])))?;
         // Saved day and month quota counters are read before the first
         // document that counts them is served (a restart does not reset a
         // monthly quota).
@@ -1528,7 +1636,7 @@ impl Gateway {
         // AI providers: built now (CA bundles read here); keys are read
         // from their files at the first call, never by the apply.
         #[cfg(feature = "ai-gateway")]
-        let ai = crate::ai_gateway::AiRuntime::prepare(cfg, &self.ai_shared)
+        let ai = beside_the_rest(|| crate::ai_gateway::AiRuntime::prepare(cfg, &self.ai_shared))
             .map_err(|e| ApplyError::Invalid(ValidationErrors(vec![e])))?;
         // Saved AI spend is read before the first document with budgets is
         // served (a restart does not reset a monthly budget).
@@ -1550,9 +1658,10 @@ impl Gateway {
             .map_err(|e| ApplyError::Invalid(ValidationErrors(vec![e])))?;
         // Stamped through the files as read, so a change after the read
         // is seen by the file watch.
-        let (explicit, keys, stamps) =
-            CertStore::load_stamped(&certificate_files(cfg), &self.plane.tls_provider)?;
-        let (certs, acme_problems) = self.with_acme_certs(&explicit, cfg);
+        let (explicit, keys, stamps) = beside_the_rest(|| {
+            CertStore::load_stamped(&certificate_files(cfg), &self.plane.tls_provider)
+        })?;
+        let (certs, acme_problems) = beside_the_rest(|| self.with_acme_certs(&explicit, cfg));
         // Name lookups never reject a document: DNS is outside the
         // document's control, and a failure keeps the previous addresses.
         let pass =
@@ -1650,6 +1759,7 @@ impl Gateway {
             0,
             std::time::Duration::ZERO,
         );
+        self.plane.udp.give_back(&self.plane.connections);
         #[cfg(feature = "api-gateway")]
         {
             self.jwks.commit(
@@ -2371,7 +2481,19 @@ impl Gateway {
         let mut reloaded = false;
         for ((change, w), c) in changes.into_iter().zip(st.watched.iter_mut()).zip(&files) {
             match change {
-                crate::cert_watch::Change::Unchanged => {}
+                crate::cert_watch::Change::Unchanged => {
+                    // (It answers again, and nothing has changed.)
+                    if (w.problem.as_ref()).is_some_and(|(e, _)| e == crate::cert_watch::SILENT) {
+                        tracing::info!(certificate = %c.name, "the storage of the certificate files answers again");
+                        w.problem = None;
+                    }
+                }
+                crate::cert_watch::Change::Silent if w.problem.is_none() => {
+                    let why = crate::cert_watch::SILENT;
+                    tracing::warn!(certificate = %c.name, "{why}; the loaded certificate is kept");
+                    w.problem = Some((why.to_owned(), now_unix()));
+                }
+                crate::cert_watch::Change::Silent => {}
                 crate::cert_watch::Change::Reloaded(stamp, key) => {
                     tracing::info!(certificate = %c.name, "certificate files changed; new connections get the new certificate");
                     self.plane.metrics.cert_file_reload(true);
@@ -2451,7 +2573,10 @@ impl Gateway {
         }
         let pass = resolve::resolve_all(&snap.config, &self.lookup, &previous, &failures).await;
         let mut st = self.control.lock().await;
-        if !Arc::ptr_eq(&self.plane.snapshot.load().config, &snap.config) {
+        // (Anew: a certificate may have been renewed since.)
+        let before = snap;
+        let snap = self.plane.snapshot.load_full();
+        if !Arc::ptr_eq(&snap.config, &before.config) {
             return false;
         }
         st.resolve_failures = pass.failures;
@@ -2489,7 +2614,7 @@ impl Gateway {
 
     pub async fn status(&self) -> Status {
         let st = self.control.lock().await;
-        let snap = self.plane.snapshot.load();
+        let snap = self.plane.snapshot.load_full();
         let mut listeners: Vec<ListenerStatus> = st
             .listeners
             .values()
@@ -2505,7 +2630,8 @@ impl Gateway {
             .map(|u| upstream_status(u))
             .collect();
         upstreams.sort_by(|a, b| a.id.cmp(&b.id));
-        Status {
+        #[cfg_attr(not(feature = "hosting"), allow(unused_mut))]
+        let mut status = Status {
             node_id: self.node_id.get().cloned(),
             generation: st.generation,
             revision: snap.config.revision.clone(),
@@ -2546,6 +2672,8 @@ impl Gateway {
                         })
                 })
                 .collect(),
+            #[cfg(feature = "hosting")]
+            folder_problems: Vec::new(),
             left_out: st
                 .left_out
                 .iter()
@@ -2553,7 +2681,14 @@ impl Gateway {
                 .cloned()
                 .collect(),
             left_out_total: st.left_out.len(),
+        };
+        // (Folders can take a moment to answer: others may go on meanwhile.)
+        drop(st);
+        #[cfg(feature = "hosting")]
+        {
+            status.folder_problems = crate::folders::problems(&snap.config).await;
         }
+        status
     }
 
     /// The targets an upstream uses in the live snapshot. Reads the
@@ -2589,13 +2724,12 @@ impl Gateway {
     }
 
     /// Stops accepting everywhere, asks open connections to finish their
-    /// in-flight requests, and waits up to `grace` for them.
+    /// in-flight requests, and waits up to `grace` for them. What has been
+    /// counted is saved meanwhile, and no longer waited for than that: a
+    /// disk may not answer.
     pub async fn drain(&self, grace: Duration) -> bool {
+        const SAVED_WITHIN: Duration = Duration::from_secs(5);
         let _ = self.drain.send(true);
-        #[cfg(feature = "api-gateway")]
-        self.save_quotas().await;
-        #[cfg(feature = "ai-gateway")]
-        self.save_ai_budgets().await;
         #[cfg(feature = "cache")]
         if let Some(b) = self
             .background
@@ -2605,9 +2739,36 @@ impl Gateway {
         {
             b.stop();
         }
-        tokio::time::timeout(grace, self.plane.tracker.wait_idle())
-            .await
-            .is_ok()
+        let (_, idle) = tokio::join!(
+            self.save_counters(grace.max(SAVED_WITHIN)),
+            tokio::time::timeout(grace, self.plane.tracker.wait_idle()),
+        );
+        idle.is_ok()
+    }
+
+    /// Ends the connections that are still open on the workers, for
+    /// `limit` at most; whether all have ended. For the end of the process,
+    /// after [`Self::drain`]: see [`crate::connection_workers::Workers::end`].
+    /// What requests have cost that ended since then is saved too, for which
+    /// a disk has a second.
+    pub async fn close_connections(&self, limit: Duration) -> bool {
+        let ended = self.plane.workers.end(limit).await;
+        self.save_counters(Duration::from_secs(1)).await;
+        ended
+    }
+
+    /// Writes the counters of quotas and budgets where they have changed, and
+    /// waits `limit` at most: a disk may not answer.
+    async fn save_counters(&self, limit: Duration) {
+        let save = async {
+            #[cfg(feature = "api-gateway")]
+            self.save_quotas().await;
+            #[cfg(feature = "ai-gateway")]
+            self.save_ai_budgets().await;
+        };
+        if tokio::time::timeout(limit, save).await.is_err() {
+            tracing::warn!("the counters of quotas and budgets could not be saved in time");
+        }
     }
 }
 

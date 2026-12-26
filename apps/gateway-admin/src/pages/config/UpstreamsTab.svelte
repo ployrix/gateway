@@ -8,7 +8,8 @@
   import Modal from '../../components/Modal.svelte';
   import type { ConfigDraft } from '../../lib/draft.svelte';
   import { BALANCING, HASH_BY, formToUpstream, upstreamToForm } from '../../lib/forms';
-  import { commonTenant, list, removeAt, str, upsert, usedBy, type Item } from '../../lib/gwconfig';
+  import { commonTenant, list, mayChange, removeAt, str, upsert, usedBy, type Item } from '../../lib/gwconfig';
+  import { session } from '../../lib/session.svelte';
   import type { Column } from '../../lib/table';
   import { HASH_NAMED, hasErrors, isHttpsTarget, validateUpstream, type UpstreamForm } from '../../lib/validation';
   import Blocked from './Blocked.svelte';
@@ -101,6 +102,7 @@
       {:else if c.id === 'balancing'}{BALANCING.find((b) => b.value === (str(r.item, 'balancing') || 'round_robin'))?.label ?? str(r.item, 'balancing')}
       {:else if c.id === 'health'}
         {#if r.item.health_check && typeof r.item.health_check === 'object'}<span class="mono">{str(r.item.health_check as Item, 'path')}</span>{:else}<span class="text-muted">none</span>{/if}
+      {:else if canWrite && !mayChange(r.item, session.me?.user.role === 'owner')}<span class="text-[12px] text-muted">Only an owner may change it</span>
       {:else if canWrite}
         <span class="inline-flex gap-1.5">
           <button class="btn btn-sm" onclick={() => openForm(r)} aria-label="Edit upstream {str(r.item, 'id')}">Edit</button>

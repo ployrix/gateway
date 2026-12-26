@@ -1,6 +1,7 @@
 // Conversions between document items and the strings the forms edit. Fields a form does not
 // show stay on the item (`merge` keeps them), so editing a route never drops its middlewares.
 import { isObject, merge, str, strs, type Item } from './gwconfig';
+import { redirectStatus } from './middleware';
 import { HASH_NAMED, isHttpsTarget, lines, type CertificateForm, type ListenerForm, type RouteForm, type UpstreamForm } from './validation';
 
 export const ACTIONS = [
@@ -159,7 +160,24 @@ export function formToListener(original: Item | null, f: ListenerForm): Item {
   return merge(original, { name: f.name, address: f.address.trim(), protocol: f.protocol });
 }
 
-/** One line describing a route's action for tables. */
+/**
+ * The `redirect` middleware of a route that sends every request on; its action then never runs.
+ * One that looks for something in the path is only for the paths that have it: null, for the
+ * action answers the others.
+ */
+export function routeRedirect(route: Item): Item | null {
+  const m = isObject(route.middlewares) ? route.middlewares : {};
+  if (!isObject(m.redirect) || !str(m.redirect, 'to') || strs(m, 'disabled').includes('redirect')) return null;
+  return isObject(m.redirect.path) && m.redirect.path.type === 'replace_regex' ? null : m.redirect;
+}
+
+/** One line on what a route does with a request, for tables. */
+export function describeRoute(route: Item): string {
+  const to = routeRedirect(route);
+  return to ? `redirect to ${str(to, 'to')} (${redirectStatus(to)})` : describeAction(route.action);
+}
+
+/** One line describing a route's action. */
 export function describeAction(a: unknown): string {
   if (!isObject(a)) return '—';
   const t = str(a, 'type');

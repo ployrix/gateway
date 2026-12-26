@@ -7,13 +7,13 @@
   import Modal from '../../components/Modal.svelte';
   import type { ConfigDraft } from '../../lib/draft.svelte';
   import { commonTenant, list, removeAt, str, strs, upsert, type Item } from '../../lib/gwconfig';
-  import { formToTcpRoute, PROXY_PROTOCOLS, sniSummary, tcpRouteToForm, TCP_IDLE_DEFAULT, TCP_IDLE_MAX, validateTcpRoute, type TcpRouteForm } from '../../lib/tcp';
+  import { endsTls, formToTcpRoute, PROXY_PROTOCOLS, sniSummary, tcpRouteToForm, TCP_IDLE_DEFAULT, TCP_IDLE_MAX, validateTcpRoute, type TcpRouteForm } from '../../lib/tcp';
   import type { Column } from '../../lib/table';
   import { hasErrors, splitList } from '../../lib/validation';
   import Blocked from './Blocked.svelte';
 
-  // Raw TCP and TLS passthrough: routes for `tcp` listeners. The gateway never terminates the
-  // TLS it passes through; it only reads the server name from the ClientHello.
+  // Routes for `tcp` listeners: raw TCP, TLS passed through (only the server name is read from the
+  // ClientHello), and TLS that ends at the gateway.
   let { draft, canWrite }: { draft: ConfigDraft; canWrite: boolean } = $props();
 
   interface Row {
@@ -71,6 +71,7 @@
     { id: 'sni', label: 'Server names', sort: (r) => strs(r.item, 'sni')[0] ?? '' },
     { id: 'listeners', label: 'Listeners', class: 'hidden md:table-cell' },
     { id: 'upstream', label: 'Upstream', sort: (r) => str(r.item, 'upstream'), class: 'hidden sm:table-cell' },
+    { id: 'tls', label: 'TLS', class: 'hidden lg:table-cell' },
     { id: 'proxy', label: 'PROXY', class: 'hidden lg:table-cell' },
     { id: 'idle', label: 'Idle timeout', class: 'hidden xl:table-cell' },
     { id: 'actions', label: '', end: true },
@@ -93,6 +94,7 @@
       {:else if c.id === 'sni'}<span class="mono inline-block min-w-[7.5rem] break-words {strs(r.item, 'sni').length ? '' : 'text-muted'}">{sniSummary(r.item)}</span>
       {:else if c.id === 'listeners'}<span class="mono break-all">{strs(r.item, 'listeners').join(', ') || '—'}</span>
       {:else if c.id === 'upstream'}<span class="mono">{str(r.item, 'upstream') || '—'}</span>
+      {:else if c.id === 'tls'}{endsTls(r.item) ? 'ends here' : 'passed on'}
       {:else if c.id === 'proxy'}{str(r.item, 'send_proxy_protocol') || 'off'}
       {:else if c.id === 'idle'}<span class="mono">{typeof r.item.idle_timeout_seconds === 'number' ? r.item.idle_timeout_seconds : TCP_IDLE_DEFAULT} s</span>
       {:else if canWrite}
@@ -112,9 +114,16 @@
       <Field id="tr-tenant" label="Tenant" error={shown.tenant} hint="Owner of the route. Its upstream must have the same tenant."><input id="tr-tenant" class="input mono" bind:value={f.tenant} autocomplete="off" aria-invalid={!!shown.tenant} /></Field>
     </div>
     <CheckGroup legend="Listeners" options={tcpListeners} bind:selected={f.listeners} error={shown.listeners} hint="Only listeners with the TCP protocol." empty="Add a listener with the TCP protocol first (Listeners tab)." />
-    <Field id="tr-sni" label="TLS server names (SNI)" error={shown.sni} hint="One per line: exact names or *.example.com. The name comes from the TLS ClientHello and the TLS stays encrypted end to end. Empty: this route takes every connection that no named route claims (one catch-all per listener).">
+    <Field id="tr-sni" label="TLS server names (SNI)" error={shown.sni} hint="One per line: exact names or *.example.com. The name comes from the TLS ClientHello. Empty: this route takes every connection that no named route claims (one catch-all per listener).">
       <textarea id="tr-sni" class="input mono h-20" bind:value={sniText} spellcheck="false" autocapitalize="off" aria-invalid={!!shown.sni}></textarea>
     </Field>
+    <div class="flex flex-col gap-1.5">
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" bind:checked={f.tls} /> End TLS at the gateway</label>
+      <p class="text-xs text-muted">{f.tls ? 'The gateway shows its certificate for the name asked for and passes on what is inside. PostgreSQL clients work too.' : 'Off: connections are passed on as they are, and TLS stays encrypted up to the application.'}</p>
+    </div>
+    {#if f.tls}
+      <Field id="tr-alpn" label="Protocol names (ALPN)" error={shown.alpn} hint="Optional, best first: postgresql, mqtt. Clients that offer only other protocols are refused, so TLS meant for another service cannot be sent here."><input id="tr-alpn" class="input mono" bind:value={f.alpn} spellcheck="false" autocapitalize="off" autocomplete="off" aria-invalid={!!shown.alpn} /></Field>
+    {/if}
     <Field id="tr-up" label="Upstream" error={shown.upstream} hint="An upstream of the same tenant with ip or host targets (no unix sockets).">
       <select id="tr-up" class="input" bind:value={f.upstream} aria-invalid={!!shown.upstream}>
         <option value="">Choose…</option>

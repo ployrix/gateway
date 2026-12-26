@@ -119,12 +119,14 @@ pub fn apply(text: &mut String, at: &mut usize, e: Edit) -> bool {
     before != (text.len(), *at)
 }
 
-/// Inserts `s` at the cursor, without control characters, as long as the
-/// text stays within `max` characters; returns how many were taken.
-pub fn insert(text: &mut String, at: &mut usize, s: &str, max: usize) -> usize {
+/// Inserts `s` at the cursor, without control characters. It is for the
+/// caller to say what is too long: cut here, a list or a password would be
+/// another one.
+pub fn insert(text: &mut String, at: &mut usize, s: &str) {
     *at = clamp(text, *at);
-    let room = max.saturating_sub(text.chars().count());
-    let clean: String = s.chars().filter(|c| !c.is_control()).take(room).collect();
+    // Wiped after use and never moved while it grows: it may be a secret.
+    let mut clean = zeroize::Zeroizing::new(String::with_capacity(s.len()));
+    clean.extend(s.chars().filter(|c| !c.is_control()));
     text.insert_str(*at, &clean);
     *at += clean.len();
     // A combining mark joins the grapheme before it: keep the cursor on
@@ -133,7 +135,6 @@ pub fn insert(text: &mut String, at: &mut usize, s: &str, max: usize) -> usize {
     if *at < text.len() && !text.is_char_boundary(*at) {
         *at = next(text, *at);
     }
-    clean.chars().count()
 }
 
 /// The display width of `text`.
@@ -253,10 +254,10 @@ mod tests {
         for _ in 0..8 {
             apply(&mut t, &mut at, Edit::Left);
         }
-        insert(&mut t, &mut at, "a", 100);
+        insert(&mut t, &mut at, "a");
         assert_eq!(t, "example.com");
         apply(&mut t, &mut at, Edit::Home);
-        insert(&mut t, &mut at, "www.", 100);
+        insert(&mut t, &mut at, "www.");
         assert_eq!((t.as_str(), at), ("www.example.com", 4));
     }
 
@@ -285,15 +286,15 @@ mod tests {
     }
 
     #[test]
-    fn insert_keeps_limits_and_drops_control_characters() {
+    fn insert_drops_control_characters_and_nothing_else() {
         let mut t = String::new();
         let mut at = 0;
-        assert_eq!(insert(&mut t, &mut at, "a\nb\x1b[31mc", 100), 7);
-        assert_eq!(t, "ab[31mc");
+        insert(&mut t, &mut at, "a\nb\x1b[31mc");
+        assert_eq!((t.as_str(), at), ("ab[31mc", 7));
         let mut t = "abc".to_owned();
         let mut at = 1;
-        assert_eq!(insert(&mut t, &mut at, "xyz", 4), 1);
-        assert_eq!((t.as_str(), at), ("axbc", 2));
+        insert(&mut t, &mut at, "xyz");
+        assert_eq!((t.as_str(), at), ("axyzbc", 4));
     }
 
     #[test]

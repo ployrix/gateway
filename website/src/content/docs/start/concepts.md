@@ -44,9 +44,9 @@ A listener is a socket the gateway accepts connections on: an address and a port
 |---|---|---|
 | `name` | The name routes use to refer to it. | A name as above. |
 | `address` | IP address and port. `0.0.0.0` means "every IPv4 address of this machine". | `ip:port`, for example `0.0.0.0:443` |
-| `protocol` | What the listener speaks. | `http` (plain), `https` (TLS), `tcp` (raw bytes) |
+| `protocol` | What the listener speaks. | `http` (plain), `https` (TLS), `tcp` (other services), `udp` (datagrams) |
 
-An `https` listener ends TLS: it decrypts the traffic and picks a certificate by SNI (see [Certificate, SNI and TLS](#certificate-sni-and-tls)). A `tcp` listener is for raw TCP routes and for TLS passthrough. If another program already uses the port, the gateway cannot bind it and refuses the configuration: see [Troubleshooting](/operate/troubleshooting/).
+An `https` listener ends TLS: it decrypts the traffic and picks a certificate by SNI (see [Certificate, SNI and TLS](#certificate-sni-and-tls)). A `tcp` listener is for services that do not speak HTTP, such as databases, a `udp` listener for those that use datagrams, such as DNS. If another program already uses the port, the gateway cannot bind it and refuses the configuration: see [Troubleshooting](/operate/troubleshooting/).
 
 ## Host, path and route
 
@@ -115,6 +115,7 @@ You can give the gateway certificate files (`certificates`), or let it get certi
 The authority must first see that you control the name. It sets a challenge:
 
 - **HTTP-01**: the authority fetches a small file from your site over plain HTTP. The gateway answers on an `http` listener. This needs port 80 reachable from the internet and public DNS that points at the gateway. It cannot issue wildcards.
+- **TLS-ALPN-01**: the authority opens a TLS connection to port 443 and the gateway answers in the handshake. This is for servers whose port 80 is closed. It cannot issue wildcards.
 - **DNS-01**: the gateway publishes a TXT record in the name's DNS zone, through your DNS provider's API. It works behind a firewall and is the way to get a **wildcard** certificate (`*.example.com`, valid for every one-level subdomain).
 
 ```json

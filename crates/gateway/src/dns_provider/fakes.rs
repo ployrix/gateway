@@ -94,6 +94,7 @@ fn provider(kind: K, url: &str, secret: &str) -> DnsProvider {
         api_token_file: f,
         zone_id: None,
         zone: None,
+        server: None,
         api_url: Some(url.into()),
         propagation_seconds: 0,
         propagation_check: None,
@@ -1014,5 +1015,63 @@ mod hostinger {
             "{e}"
         );
         assert_eq!(state.lock().unwrap().texts(), ["v"]);
+    }
+}
+
+mod acme_dns {
+    use super::*;
+
+    const REGISTERED: &str = r#"{"username": "u-1", "password": "adns-tok",
+        "fulldomain": "s-1.auth.test", "subdomain": "s-1", "allowfrom": []}"#;
+
+    /// Keeps the two newest values, and removes none.
+    fn api() -> Handler {
+        Arc::new(|m, pq, hd, b, st| {
+            assert_eq!((m.as_str(), pq), ("POST", "/update"));
+            if (header(hd, "x-api-user"), header(hd, "x-api-key")) != ("u-1", "adns-tok") {
+                return (401, json!({"error": "forbidden"}).to_string());
+            }
+            let b = body(b);
+            assert_eq!(b["subdomain"], "s-1");
+            let txt = b["txt"].as_str().unwrap_or("").to_owned();
+            if txt.len() != 43 {
+                return (400, json!({"error": "bad_txt"}).to_string());
+            }
+            st.add(txt.clone());
+            if st.values.len() > 2 {
+                st.values.remove(0);
+            }
+            (200, json!({"txt": txt}).to_string())
+        })
+    }
+
+    #[tokio::test]
+    async fn two_values_at_a_time() {
+        let (url, state) = serve(api()).await;
+        let p = provider(K::AcmeDns, &url, REGISTERED);
+        let [a, b, c] = ["a", "b", "c"].map(|v| v.repeat(43));
+        let there = || state.lock().unwrap().texts();
+        // One the server refuses takes no place.
+        let e = present(&p, NAME, "short").await.unwrap_err();
+        assert!(e.contains("HTTP 400") && e.contains("bad_txt"), "{e}");
+        present(&p, NAME, &a).await.unwrap();
+        present(&p, NAME, &b).await.unwrap();
+        // It would push out the first, which its order still needs.
+        let e = present(&p, NAME, &c).await.unwrap_err();
+        assert!(e.contains("two are in use"), "{e}");
+        assert_eq!(there(), [a.clone(), b.clone()]);
+        cleanup(&p, NAME, &a).await.unwrap();
+        present(&p, NAME, &c).await.unwrap();
+        assert_eq!(there(), [b.clone(), c.clone()]);
+        cleanup(&p, NAME, &b).await.unwrap();
+        cleanup(&p, NAME, &c).await.unwrap();
+
+        let p = provider(
+            K::AcmeDns,
+            &url,
+            &REGISTERED.replace("adns-tok", "other-tok"),
+        );
+        let e = present(&p, NAME, &a).await.unwrap_err();
+        assert!(e.contains("HTTP 401") && !e.contains("other-tok"), "{e}");
     }
 }

@@ -34,6 +34,8 @@ What this does: a request for `docs.example.com/guide/start.html` returns the fi
 
 The path in a request is joined to `root`: the request `/guide/start.html` is the file `<root>/guide/start.html`. There is no separate "prefix" to strip. If you want a site under `/docs`, put the files in a `docs` subfolder of the root.
 
+`root` may be a link or have one on its way, such as the `current` link of a deployment tool (`/srv/site/current/public`). Switch the link, and the new release is served within a second, without a reload. The link must belong to root or to the account that owns the folder it leads to. Otherwise every file answers `404`, and the log says why.
+
 ### What can never be served
 
 Nothing outside `root` can be reached. Neither `..` nor a symbolic link can leave it. Hidden files (a path segment starting with `.`) are never served, except `/.well-known/`. Source files, keys, databases, backups, logs and environment files are never served either. They answer `404`.
@@ -50,9 +52,20 @@ sudo -u ployrix-gateway ls /srv/docs
 
 If this prints `Permission denied`, change the owner or the permissions of the folder.
 
+With the panel or the terminal mode you are told so. When you plan a site from a folder (`domain add`, `app setup` or a wizard), the gateway looks at it first. The plan says when the folder is missing, cannot be opened, has no start page, or has PHP in it that a static site does not run. `ployrix-gateway status` lists the folders in use that cannot be opened.
+
 ### Sites under `/home`
 
-The installer's systemd unit protects home directories. A site under `/home` needs `ProtectHome=read-only` in a drop-in (`systemctl edit ployrix-gateway`).
+With the panel or the terminal mode, put a site's files under `/srv` or `/var/www`. A folder under `/home` is refused there (`is a protected location`), and no setting changes that.
+
+In headless mode a site under `/home` is possible, but the installer's systemd unit keeps the gateway out of home directories. Allow it to read them with a drop-in: run `sudo systemctl edit ployrix-gateway`, add these lines and restart the service.
+
+```ini
+[Service]
+ProtectHome=read-only
+```
+
+The gateway's account must be able to enter every folder on the way, too.
 
 ## PHP site
 
@@ -85,6 +98,35 @@ What this does: an existing `.php` file runs in PHP-FPM. Other existing files ar
 | `cache_control` | none | `Cache-Control` for static files. |
 
 If PHP-FPM is not running, visitors get `502` or `503`. Check the socket path with `ls -l /run/php/`.
+
+### Let the gateway open the socket
+
+A PHP-FPM from a package opens its socket only for the web server of the distribution. On Debian and Ubuntu that is the group `www-data`. The gateway runs under its own account and may not open it: visitors get `502` although PHP runs and the path is right, and the log says `cannot reach PHP-FPM` with `Permission denied`.
+
+Give the gateway's service the group of the socket:
+
+```bash
+sudo systemctl edit ployrix-gateway
+```
+
+An editor opens. Add these two lines and save:
+
+```ini
+[Service]
+SupplementaryGroups=www-data
+```
+
+Then restart the service:
+
+```bash
+sudo systemctl restart ployrix-gateway
+```
+
+The gateway can now also read the files this group may read, which is why the installer does not do it by itself. Updates and repairs leave your two lines alone.
+
+On Fedora and Red Hat the PHP pool names accounts instead of a group, and the socket belongs to `root`: add `ployrix-gateway` to `listen.acl_users` in `/etc/php-fpm.d/www.conf` and restart PHP-FPM. Do the same in the pool's file wherever `ls -l` shows a group that is not the web server's. Never give the service the group `root`: the program that faces the internet could then read every file that is open to that group.
+
+With PHP on a port (`host:9000`) none of this is needed.
 
 ## Upload sites from the panel
 

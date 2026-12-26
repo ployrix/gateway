@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { LETSENCRYPT_STAGING } from './acme';
-import { certificateState, directoryName, importRequest, type CertInfo } from './certificates';
+import { certificateState, directoryName, importRequest, keyHint, type CertInfo } from './certificates';
 
 const now = 1_900_000_000;
 const day = 86_400;
@@ -47,5 +47,9 @@ describe('import request', () => {
     expect(importRequest({ name: 'x', certPem: 'nope', keyPem: key, hosts: '', isDefault: false })).toContain('certificate');
     expect(importRequest({ name: 'x', certPem: pem, keyPem: pem, hosts: '', isDefault: false })).toContain('private key');
     expect(importRequest({ name: 'x', certPem: pem + 'x'.repeat(70_000), keyPem: key, hosts: '', isDefault: false })).toContain('64 KiB');
+  });
+  it('says at the key field when the key left the page, and that a change needs it again', () => {
+    expect(keyHint(false)).toBe('Sent once to the gateway over this session; it is never shown again.');
+    expect(keyHint(true)).toBe('The gateway has the key now, and it is gone from this page. After a change, paste or choose it again.');
   });
 });

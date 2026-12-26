@@ -348,6 +348,10 @@ async fn route(
         (&Method::POST, usage::PATH) => shared_usage(req, gw).await,
         (&Method::GET, "/providers") => json(StatusCode::OK, &gw.provider_reports()),
         (&Method::POST, "/explain") => explain(req, &gw).await,
+        #[cfg(feature = "hosting")]
+        (&Method::POST, "/folder") => folder(req).await,
+        #[cfg(feature = "hosting")]
+        (_, "/folder") => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n"),
         (&Method::POST, "/requests") => requests(req, &gw).await,
         (&Method::GET, "/modules") => json(StatusCode::OK, &gw.modules().await),
         (_, "/cache/purge" | "/cache/stats" | "/cache/paths")
@@ -648,27 +652,30 @@ async fn put_config(req: Request<Incoming>, gw: &Gateway) -> Response<Body> {
     }
 }
 
-/// Largest Route Inspector question.
-const MAX_EXPLAIN_BYTES: usize = 64 * 1024;
+/// Largest question about a request, or a folder.
+const MAX_QUESTION_BYTES: usize = 64 * 1024;
+
+/// The question in a request's body, or what to answer where there is none.
+async fn question<T: serde::de::DeserializeOwned>(
+    req: Request<Incoming>,
+) -> Result<T, Response<Body>> {
+    let body = Limited::new(req.into_body(), MAX_QUESTION_BYTES);
+    let bytes = body.collect().await.map_err(|_| {
+        json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &error_body("question too large or unreadable"),
+        )
+    })?;
+    serde_json::from_slice(&bytes.to_bytes())
+        .map_err(|e| json(StatusCode::BAD_REQUEST, &error_body(&e.to_string())))
+}
 
 /// `POST /explain`: the route each listener of the running configuration
 /// gives a request ([`crate::explain`]). Read-only.
 async fn explain(req: Request<Incoming>, gw: &Gateway) -> Response<Body> {
-    let bytes = match Limited::new(req.into_body(), MAX_EXPLAIN_BYTES)
-        .collect()
-        .await
-    {
-        Ok(b) => b.to_bytes(),
-        Err(_) => {
-            return json(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &error_body("question too large or unreadable"),
-            );
-        }
-    };
-    let q: crate::explain::Question = match serde_json::from_slice(&bytes) {
+    let q: crate::explain::Question = match question(req).await {
         Ok(q) => q,
-        Err(e) => return json(StatusCode::BAD_REQUEST, &error_body(&e.to_string())),
+        Err(answer) => return answer,
     };
     match crate::explain::explain(&gw.snapshot(), &q) {
         Ok(v) => json(StatusCode::OK, &v),
@@ -676,24 +683,31 @@ async fn explain(req: Request<Incoming>, gw: &Gateway) -> Response<Body> {
     }
 }
 
+/// `POST /folder`: whether a site can be served from a folder of this
+/// machine ([`crate::folders::look`]). Read-only.
+#[cfg(feature = "hosting")]
+async fn folder(req: Request<Incoming>) -> Response<Body> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Question {
+        path: std::path::PathBuf,
+    }
+    match question::<Question>(req).await {
+        Ok(q) if !q.path.is_absolute() => json(
+            StatusCode::BAD_REQUEST,
+            &error_body("path: write the folder's whole path"),
+        ),
+        Ok(q) => json(StatusCode::OK, &crate::folders::look(&q.path).await),
+        Err(answer) => answer,
+    }
+}
+
 /// `POST /requests`: the requests answered since the last question
 /// ([`crate::recent`]). Asking is what makes the gateway keep them.
 async fn requests(req: Request<Incoming>, gw: &Gateway) -> Response<Body> {
-    let bytes = match Limited::new(req.into_body(), MAX_EXPLAIN_BYTES)
-        .collect()
-        .await
-    {
-        Ok(b) => b.to_bytes(),
-        Err(_) => {
-            return json(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &error_body("question too large or unreadable"),
-            );
-        }
-    };
-    let q: crate::recent::Question = match serde_json::from_slice(&bytes) {
+    let q: crate::recent::Question = match question(req).await {
         Ok(q) => q,
-        Err(e) => return json(StatusCode::BAD_REQUEST, &error_body(&e.to_string())),
+        Err(answer) => return answer,
     };
     match gw.recent().look(&q) {
         Ok(a) => json(StatusCode::OK, &a),

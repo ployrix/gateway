@@ -59,12 +59,17 @@ pub struct Recent {
     /// others does not make its target look slow, all pages taking twice as
     /// long do.
     ms: f32,
+    /// How many times to an answer went into it, up to [`ENOUGH`].
+    times: u8,
     /// The part of the answers that were failures, 0 to 1.
     failing: f32,
     /// When the last sample was taken, in steps of 16 ms.
     at: u32,
 }
 
+/// From this many times to an answer on they say how quick a target is. The
+/// first answer says more about its cold caches, and is forgotten.
+const ENOUGH: u8 = 3;
 /// After this long a sample, or the memory of it, counts for a third.
 const FADES_MS: f32 = 5_000.0;
 /// The same for failures while they come in: sooner, visitors see them.
@@ -75,6 +80,11 @@ const KEPT_MS: u32 = 30_000;
 const WARM_UP_MS: u64 = 30_000;
 /// The share it begins with, in thousandths.
 const WARM_UP_FROM: u64 = 100;
+/// How long the one request let through after an ejection keeps others
+/// back. Then another one goes out, for the first may have asked for a page
+/// that takes long; and after it none for twice as long, and so on, for the
+/// target may hang, and who is sent there waits for all of its timeout.
+const TRIAL_MS: u32 = 1_000;
 /// The whole share, in thousandths.
 pub const FULL_SHARE: u32 = 1_000;
 
@@ -82,11 +92,15 @@ impl Recent {
     /// `at` has 24 bits in the packed word and comes round in three days.
     pub(crate) const STEPS: u32 = (1 << 24) - 1;
 
-    /// Three numbers in one word, so that they are read and changed as one.
+    /// `failing` as it is written down.
+    const FAILING: u16 = (1 << 14) - 1;
+
+    /// Four numbers in one word, so that they are read and changed as one.
     fn unpack(word: u64) -> Option<Self> {
         (word != 0).then(|| Self {
             ms: f32::from_bits(((word >> 40) as u32) << 8),
-            failing: f32::from((word >> 24) as u16) / f32::from(u16::MAX),
+            times: (word >> 38) as u8 & 3,
+            failing: f32::from((word >> 24) as u16 & Self::FAILING) / f32::from(Self::FAILING),
             at: word as u32 & Self::STEPS,
         })
     }
@@ -94,7 +108,8 @@ impl Recent {
     fn pack(self) -> u64 {
         // (The last 8 of the 23 bits after the point make no difference.)
         (u64::from(self.ms.to_bits() >> 8) << 40)
-            | (u64::from((self.failing * f32::from(u16::MAX)) as u16) << 24)
+            | (u64::from(self.times) << 38)
+            | (u64::from((self.failing * f32::from(Self::FAILING)) as u16) << 24)
             | u64::from(self.at)
     }
 
@@ -104,19 +119,26 @@ impl Recent {
     }
 
     /// Milliseconds from `at` to `step`; 0 when another thread's clock
-    /// reading was the later one.
+    /// reading was a little later. (Not half of all steps: what is known of
+    /// a target would come from now for a day and a half.)
     fn age(self, step: u32) -> u32 {
-        let steps = step.wrapping_sub(self.at) & Self::STEPS;
-        if steps > Self::STEPS / 2 {
+        const LATER: u32 = 10_000 / 16;
+        let ahead = self.at.wrapping_sub(step) & Self::STEPS;
+        if ahead <= LATER {
             0
         } else {
-            steps * 16
+            (step.wrapping_sub(self.at) & Self::STEPS) * 16
         }
     }
 
     /// The time to an answer in milliseconds, when it is known.
     pub fn ms(self) -> Option<f32> {
         (self.ms > 0.0).then_some(self.ms)
+    }
+
+    /// The same, when enough answers came to compare targets by it.
+    pub fn speed(self) -> Option<f32> {
+        self.ms().filter(|_| self.times >= ENOUGH)
     }
 
     /// By how much failures make the target worse than its time says: 1
@@ -133,6 +155,19 @@ impl Recent {
 /// What is left of something after `age` milliseconds.
 fn left(age: u32, fades: f32) -> f32 {
     (-(age as f32) / fades).exp()
+}
+
+/// Whether the trials in `word` ([`TargetHealth::trials`]) still keep others
+/// back.
+fn on_trial(word: u64, now: u64) -> bool {
+    let began = word as u32;
+    let wait = TRIAL_MS << (word >> 32).saturating_sub(1).min(6);
+    began != 0 && (now as u32).wrapping_sub(began) < wait
+}
+
+/// The word after one more trial, which began at `began`.
+fn one_more(word: u64, began: u32) -> u64 {
+    (((word >> 32) + 1) << 32) | u64::from(began)
 }
 
 /// How an outcome is taken by the passive breaker.
@@ -154,7 +189,14 @@ pub enum Kind {
 #[derive(Debug)]
 pub struct TargetHealth {
     healthy: AtomicBool,
-    trial: AtomicBool,
+    /// The breaker's trials. Low half: when the last one went out, on
+    /// [`now_ms`]'s clock without its upper half; 0: it is over. High half:
+    /// how many are out.
+    trials: AtomicU64,
+    /// The last trial whose outcome its client may leave open, written in
+    /// the same way. It keeps back only others like it: a flood of requests
+    /// that never end must not keep a target away from everybody.
+    open_trial: AtomicU64,
     successes: AtomicU32,
     failures: AtomicU32,
     /// Consecutive failed requests (passive health).
@@ -188,7 +230,8 @@ pub fn now_ms() -> u64 {
 pub enum Admission {
     No,
     Yes,
-    Trial,
+    /// With when it went out, for [`TargetHealth::release_trial`].
+    Trial(u32),
 }
 
 /// The longest ejection of a `passive_health` that is written.
@@ -198,7 +241,8 @@ impl TargetHealth {
     pub fn new(healthy: bool) -> Self {
         Self {
             healthy: AtomicBool::new(healthy),
-            trial: AtomicBool::new(false),
+            trials: AtomicU64::new(0),
+            open_trial: AtomicU64::new(0),
             successes: AtomicU32::new(0),
             failures: AtomicU32::new(0),
             passive_failures: AtomicU32::new(0),
@@ -268,13 +312,20 @@ impl TargetHealth {
     }
 
     /// A request was given up by its client after `ms` without an answer:
-    /// the target takes at least that long. (With nothing to compare it to,
-    /// only a wait that people notice says anything.)
+    /// the target takes at least that long. When its speed is known, that is
+    /// news if it is more than what is left of it by now ([`Self::faded`]).
+    /// Until then only a wait that people notice says anything.
     pub fn no_answer_for(&self, ms: u64, now: u64) {
-        let known = self.recent(now).and_then(Recent::ms);
-        if ms as f32 > known.unwrap_or(100.0) {
-            self.sample(Some(ms), false, now);
-        }
+        let known = self.faded(now);
+        let least = match known.and_then(Recent::speed) {
+            Some(speed) if ms as f32 > speed => ms,
+            None if ms > 100 => match self.recent(now) {
+                Some(k) if k.times > 1 => ms.max(k.ms as u64),
+                _ => ms,
+            },
+            _ => return,
+        };
+        self.sample(Some(least), false, now);
     }
 
     #[inline]
@@ -282,6 +333,13 @@ impl TargetHealth {
         let word = self.hot.recent.load(Ordering::Relaxed);
         let step = Recent::step(now);
         let before = Recent::unpack(word);
+        // An answer without a time says that the target does not fail. Of one
+        // that does not it says nothing, and what is known must get old, or a
+        // target that was slow once stays so as long as somebody asks for
+        // pages that are not there.
+        if ms.is_none() && !failed && before.is_none_or(|b| b.failing < 0.02) {
+            return;
+        }
         // (Under load nearly every answer ends here.)
         if before.is_none_or(|b| b.age(step) > 0) {
             self.take(before, word, step, ms, failed);
@@ -299,17 +357,22 @@ impl TargetHealth {
                 let fades = if failed { FAILURES_RISE_MS } else { FADES_MS };
                 let old_part = left(age, fades);
                 Recent {
-                    ms: match (b.ms > 0.0, ms > 0.0) {
-                        (true, true) => b.ms * (ms / b.ms).powf(1.0 - old),
-                        (true, false) => b.ms,
-                        (false, _) => ms,
+                    ms: match (b.times > 1, ms > 0.0) {
+                        (true, true) => {
+                            let least = if b.times < ENOUGH { 0.5 } else { 0.0 };
+                            b.ms * (ms / b.ms).powf((1.0 - old).max(least))
+                        }
+                        (false, true) => ms,
+                        (_, false) => b.ms,
                     },
+                    times: (b.times + u8::from(ms > 0.0)).min(ENOUGH),
                     failing: b.failing * old_part + part * (1.0 - old_part),
                     at: step,
                 }
             }
             _ => Recent {
                 ms,
+                times: u8::from(ms > 0.0),
                 failing: part,
                 at: step,
             },
@@ -345,7 +408,7 @@ impl TargetHealth {
         Some(Recent {
             ms: r.ms * left,
             failing: r.failing * left,
-            at: r.at,
+            ..r
         })
     }
 
@@ -387,30 +450,82 @@ impl TargetHealth {
         self.ejected_until.load(Ordering::Acquire) != 0
     }
 
-    /// Whether the breaker lets a request through at `now`, without taking
-    /// the trial slot.
-    pub fn may_admit(&self, now: u64) -> bool {
+    /// Whether the breaker lets a request through at `now`, without making
+    /// it a trial. `open`: how it ends may stay open for as long as its
+    /// client likes.
+    pub fn may_admit(&self, now: u64, open: bool) -> bool {
         let until = self.ejected_until.load(Ordering::Acquire);
-        until == 0 || (now >= until && !self.trial.load(Ordering::Acquire))
+        until == 0 || self.next_trial(until, now, open).is_some()
     }
 
-    /// Takes a request slot: `Yes` with the breaker closed, `Trial` for the
-    /// one request let through after an ejection, `No` otherwise.
-    pub fn admit(&self, now: u64) -> Admission {
+    /// What the breaker says to a request: `Yes` when it is closed, `Trial`
+    /// for the one let through after an ejection, `No` otherwise.
+    pub fn admit(&self, now: u64, open: bool) -> Admission {
         let until = self.ejected_until.load(Ordering::Acquire);
         if until == 0 {
             return Admission::Yes;
         }
-        if now < until {
-            return Admission::No;
+        match self.next_trial(until, now, open) {
+            Some((place, was, is))
+                if place
+                    .compare_exchange(was, is, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok() =>
+            {
+                Admission::Trial(is as u32)
+            }
+            _ => Admission::No,
         }
-        match self
-            .trial
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => Admission::Trial,
-            Err(_) => Admission::No,
+    }
+
+    /// The trial a request could be at `now`, after an ejection until
+    /// `until`: where it is written, what is there and what will be.
+    #[cold]
+    fn next_trial(&self, until: u64, now: u64, open: bool) -> Option<(&AtomicU64, u64, u64)> {
+        let out = self.trials.load(Ordering::Acquire);
+        if now < until || on_trial(out, now) {
+            return None;
         }
+        let begins = (now as u32).max(1);
+        if !open {
+            return Some((&self.trials, out, one_more(out, begins)));
+        }
+        // Only where no other request came for a while, and one at a time.
+        let last = self.open_trial.load(Ordering::Acquire);
+        let waits = now < until.saturating_add(TRIAL_MS.into()) || on_trial(last, now);
+        (!waits).then(|| (&self.open_trial, last, one_more(0, begins)))
+    }
+
+    /// The target has everything of the trial that went out at `began`: how
+    /// it ends is up to the target now, as with any other.
+    pub(crate) fn has_all_of_trial(&self, began: u32, now: u64) {
+        let out = self.trials.load(Ordering::Acquire);
+        if self.is_ejected() && !on_trial(out, now) {
+            let _ = self.trials.compare_exchange(
+                out,
+                one_more(out, began),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// The trial that went out at `began` ended without an outcome (its
+    /// client went away): as if it had not been sent.
+    pub fn release_trial(&self, began: u32) {
+        for place in [&self.trials, &self.open_trial] {
+            let word = place.load(Ordering::Acquire);
+            // (Not when a later one is out.)
+            if word as u32 == began {
+                let others = (word >> 32).saturating_sub(1) << 32;
+                let _ = place.compare_exchange(word, others, Ordering::AcqRel, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// None of the trials keeps anybody back.
+    fn end_trials(&self) {
+        self.trials.store(0, Ordering::Release);
+        self.open_trial.store(0, Ordering::Release);
     }
 
     /// Records a request's outcome for the passive breaker. `longest` is the
@@ -423,6 +538,12 @@ impl TargetHealth {
         longest: u64,
         now: u64,
     ) {
+        let until = self.ejected_until.load(Ordering::Acquire);
+        // A trial that took so long that another one was let through, which
+        // failed: that is the later word.
+        if kind == Kind::Trial && now < until {
+            return;
+        }
         if ok {
             // (Mostly 0 already: a read leaves the cache line shared.)
             if self.passive_failures.load(Ordering::Relaxed) != 0 {
@@ -430,24 +551,25 @@ impl TargetHealth {
             }
             // Only a request sent after the ejection closes the breaker: one
             // admitted before it proves nothing about the target now.
-            if kind != Kind::Normal && self.is_ejected() {
+            if kind != Kind::Normal && until != 0 {
                 self.ejections.store(0, Ordering::Relaxed);
                 self.start_slowly(now);
                 self.ejected_until.store(0, Ordering::Release);
-                self.trial.store(false, Ordering::Release);
+                self.end_trials();
             }
             return;
         }
         let eject = match kind {
-            Kind::Trial => true,
+            Kind::Trial if until != 0 => true,
             // It is ejected already, and stays so for as long as it was.
             Kind::Regardless => false,
-            Kind::Normal => {
+            // (Also a trial after another one closed the breaker.)
+            Kind::Normal | Kind::Trial => {
                 let n = self
                     .passive_failures
                     .fetch_add(1, Ordering::Relaxed)
                     .saturating_add(1);
-                n >= cfg.max_failures && !self.is_ejected()
+                n >= cfg.max_failures && until == 0
             }
         };
         if eject {
@@ -460,14 +582,8 @@ impl TargetHealth {
                 .min(longest);
             self.ejected_until
                 .store(now.saturating_add(ms), Ordering::Release);
-            self.trial.store(false, Ordering::Release);
+            self.end_trials();
         }
-    }
-
-    /// A trial that ended without an outcome (the client went away): the
-    /// next request after the ejection may try again.
-    pub fn release_trial(&self) {
-        self.trial.store(false, Ordering::Release);
     }
 
     pub fn is_healthy(&self) -> bool {
@@ -643,11 +759,11 @@ impl HealthRegistry {
         }
 
         let probes = first_checks.iter().map(|(key, health, checked)| {
-            let (addr, health, checked) = (key.1.clone(), health.clone(), checked.clone());
+            let (key, health, checked) = (key.clone(), health.clone(), checked.clone());
             let running = running.contains(&key.0);
             async move {
                 let Some(check) = &checked.check else { return };
-                match probe(&addr, check, checked.tls.as_deref()).await {
+                match probe(&key.1, check, checked.tls.as_deref()).await {
                     // One pass admits a new target only when the threshold
                     // is 1; otherwise the task finishes the count.
                     Ok(()) => {
@@ -656,7 +772,12 @@ impl HealthRegistry {
                             health.start_at_once();
                         }
                     }
-                    Err(why) => health.set_check_error(Some(why)),
+                    // It has no requests from the start. Said here: later
+                    // checks only tell of a change, and there may be none.
+                    Err(why) => {
+                        warn_unhealthy(&key, check, &why);
+                        health.set_check_error(Some(why));
+                    }
                 }
             }
         });
@@ -701,13 +822,24 @@ fn spawn_checker(
                 if state {
                     tracing::info!(upstream = %key.0, target = %key.1, "target is healthy");
                 } else {
-                    let why = why.as_deref().unwrap_or_default();
-                    tracing::warn!(upstream = %key.0, target = %key.1, error = why, "target is unhealthy");
+                    warn_unhealthy(&key, &check, why.as_deref().unwrap_or_default());
                 }
             }
             health.set_check_error(why);
         }
     }))
+}
+
+/// Says in the log which target gets no requests, what its check asked for
+/// and why that was not good: its visitors only see a 503.
+fn warn_unhealthy(key: &Key, check: &HealthCheck, why: &str) {
+    tracing::warn!(
+        upstream = %key.0,
+        target = %key.1,
+        check = %check.path,
+        error = why,
+        "target is unhealthy"
+    );
 }
 
 /// One check of `addr` on a connection of its own; an error says why it

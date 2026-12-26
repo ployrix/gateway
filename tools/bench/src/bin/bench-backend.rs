@@ -10,6 +10,8 @@
 //!   `/256k`        -> `200 OK`, 262,144-byte deterministic body
 //!   `/cached`      -> `200 OK`, 64-byte cacheable body (`Cache-Control: public, max-age=300`)
 //!   `/stream`      -> `200 OK`, 8 x 1,024-byte chunked streaming frames (8,192 B total)
+//!   `/json`        -> `200 OK`, about 5 KB of JSON, the same each time (`application/json`)
+//!   `/page`        -> `200 OK`, about 60 KB of HTML, the same each time (`text/html`)
 //!   `/ws`          -> `101 Switching Protocols` RFC 6455 WebSocket echo endpoint
 
 use base64::Engine;
@@ -29,6 +31,81 @@ static BODY_CACHED: &[u8] = b"ployrix-gateway-cacheable-benchmark-payload-v1-012
 static BODY_4K: [u8; 4096] = [b'a'; 4096];
 static BODY_256K: [u8; 262_144] = [b'b'; 262_144];
 static STREAM_CHUNK: [u8; 1024] = [b's'; 1024];
+
+/// Text as applications answer it, for the compression of answers: names,
+/// numbers and dates, the same in every run.
+struct Text {
+    json: Bytes,
+    page: Bytes,
+}
+
+static TEXT: std::sync::LazyLock<Text> = std::sync::LazyLock::new(|| {
+    const SYLLABLES: [&str; 32] = [
+        "an", "ber", "cor", "da", "el", "fin", "gor", "ha", "in", "jo", "ker", "lan", "mi", "nor",
+        "o", "pel", "qui", "ran", "sol", "ta", "ur", "ven", "wes", "xi", "yor", "zen", "le", "mar",
+        "ne", "ros", "sta", "tor",
+    ];
+    // xorshift64*: any spread will do, but always the same one.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |n: u64| {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) % n
+    };
+    let word = |below: &mut dyn FnMut(u64) -> u64| -> String {
+        (0..2 + below(3))
+            .map(|_| SYLLABLES[usize::try_from(below(32)).unwrap_or(0)])
+            .collect()
+    };
+    let mut row = |id: usize| {
+        let (first, last, town) = (word(&mut below), word(&mut below), word(&mut below));
+        let (day, month) = (1 + below(28), 1 + below(12));
+        let (total, items) = (below(900_000), 1 + below(40));
+        (id, first, last, town, day, month, total, items)
+    };
+    let mut json = String::from("{\"orders\":[");
+    let mut page = String::from(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Orders</title>\n<link rel=\"stylesheet\" href=\"/assets/app.css\">\n</head>\n<body>\n<table class=\"orders\">\n",
+    );
+    for id in 48_210.. {
+        let (id, first, last, town, day, month, total, items) = row(id);
+        if json.len() < 4_900 {
+            if !json.ends_with('[') {
+                json.push(',');
+            }
+            json += &format!(
+                "{{\"id\":{id},\"customer\":\"{first} {last}\",\"email\":\"{first}.{last}@example.com\",\"town\":\"{town}\",\"created\":\"2026-{month:02}-{day:02}T09:30:00Z\",\"items\":{items},\"total\":{}.{:02},\"paid\":{}}}",
+                total / 100,
+                total % 100,
+                items % 3 != 0,
+            );
+        }
+        page += &format!(
+            "  <tr class=\"order\" id=\"order-{id}\">\n    <td><a href=\"/orders/{id}\">{id}</a></td>\n    <td>{first} {last}</td>\n    <td>{town}</td>\n    <td><time datetime=\"2026-{month:02}-{day:02}\">{day}.{month}.2026</time></td>\n    <td class=\"number\">{items}</td>\n    <td class=\"number\">{}.{:02}</td>\n  </tr>\n",
+            total / 100,
+            total % 100,
+        );
+        if page.len() > 60_000 {
+            break;
+        }
+    }
+    json += "]}\n";
+    page += "</table>\n<script src=\"/assets/app.js\"></script>\n</body>\n</html>\n";
+    Text {
+        json: json.into(),
+        page: page.into(),
+    }
+});
+
+fn text(body: &Bytes, media_type: &'static str) -> hyper::Response<BenchBody> {
+    let mut r = hyper::Response::new(BenchBody::Fixed(Full::new(body.clone())));
+    r.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static(media_type),
+    );
+    r
+}
 
 enum BenchBody {
     Fixed(Full<Bytes>),
@@ -175,6 +252,8 @@ fn handle(req: hyper::Request<hyper::body::Incoming>) -> hyper::Response<BenchBo
             );
             r
         }
+        "/json" => text(&TEXT.json, "application/json"),
+        "/page" => text(&TEXT.page, "text/html; charset=utf-8"),
         "/stream" => hyper::Response::new(BenchBody::Stream { remaining: 8 }),
         _ => hyper::Response::new(BenchBody::Fixed(Full::new(Bytes::from_static(BODY_13B)))),
     }

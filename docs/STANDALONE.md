@@ -3,15 +3,15 @@
 Ployrix Gateway is a reverse proxy, TLS terminator, ACME client and PHP/static host in one static binary. Ployrix drives it through its admin API; it runs just as well on its own from a JSON file. The configuration reference is [CONFIGURATION.md](CONFIGURATION.md); containers can also be routed by their Docker labels ([DOCKER.md](DOCKER.md)).
 
 ## What you get
-- `ployrix-gateway-linux-x86_64` and `ployrix-gateway-linux-aarch64`: static musl binaries with the default features (`acme`, `post-quantum`, `hosting`, `compression`, `cache`, `geoip`, `api-gateway`, `mimalloc`) and the Docker label provider (`docker`; `scripts/release.sh --features` changes the list, BUILDINFO records it). Kubernetes, OpenTelemetry, HTTP/3 and the DNS propagation check are build options (sizes in BENCHMARKS.md and the ADRs).
+- `ployrix-gateway-linux-x86_64` and `ployrix-gateway-linux-aarch64`: static musl binaries with everything but Kubernetes and the AI gateway preview: the default features (`acme`, `post-quantum`, `hosting`, `compression`, `cache`, `geoip`, `api-gateway`, `mimalloc`) and Docker labels, HTTP/3, Brotli, Zstandard, OpenTelemetry and the DNS check (`scripts/features.sh`; `scripts/release.sh --features` changes the list, BUILDINFO records it). The Kubernetes controller is in the image `ghcr.io/ployrix/gateway:<version>-kubernetes`.
 - `ployrix-gateway-admin-linux-<arch>` (the web admin panel, embedded) and `ployrix-gateway-installer-linux-<arch>` (interactive and unattended installer), same build, same signature. The admin SBOM also lists the npm packages in the panel bundle.
 - A CycloneDX SBOM per binary, the systemd unit, `BUILDINFO` (commit, toolchain image digest, flags), `manifest.json` signed with Ed25519, and `SHA256SUMS`.
-- An image built `FROM scratch` and a Kubernetes manifest (`deploy/kubernetes/`). Build the image with Docker alone, from the gateway's source folder:
+- An image built `FROM scratch`, `ghcr.io/ployrix/gateway:<version>`, and a Kubernetes manifest (`deploy/kubernetes/`). To build the image yourself you need Docker alone; from the gateway's source folder:
   ```bash
-  docker build -f Dockerfile.source -t ployrix-gateway .                                  # defaults + docker
-  docker build -f Dockerfile.source --build-arg FEATURES=docker,kubernetes -t ployrix-gateway .
+  docker build -f Dockerfile.source -t ployrix-gateway .                                  # what a release has
+  docker build -f Dockerfile.source --build-arg FEATURES=release,kubernetes -t ployrix-gateway .
   ```
-  It uses the same pinned Rust image as the signed releases. `GATEWAY_FEATURES=docker,kubernetes scripts/build-image.sh` builds the same image through the same pinned toolchain (Docker only). Tagged releases publish binaries on GitHub Releases and a multi-architecture image on `ghcr.io` (`.github/workflows/release.yml`, see "Checking a release" below).
+  It uses the same pinned Rust image as the signed releases. `GATEWAY_FEATURES=release,kubernetes scripts/build-image.sh` builds the same image through the same pinned toolchain (Docker only). Tagged releases publish binaries on GitHub Releases and a multi-architecture image on `ghcr.io` (`.github/workflows/release.yml`, see "Checking a release" below).
 
 ## Checking a release
 Tagged releases (`.github/workflows/release.yml`) publish on GitHub Releases one Ed25519-signed release folder, made by `scripts/release.sh`: the static musl binaries for both architectures, a CycloneDX SBOM per binary (`<file>.cdx.json`: the crates each binary is built from for its target and features, with the checksums `Cargo.lock` pins; the admin SBOM adds the npm packages its panel bundle contains), the systemd unit, `install.sh` (the one-line installer: `scripts/install.sh` with the release public key and the release's version written into it by `scripts/stamp-install.sh`; a signed release whose script still has a placeholder, or names another version, is refused by `scripts/release.sh` and by the workflow), `BUILDINFO` (commit, toolchain image digest, features, platforms), `manifest.json` (`"product": "ployrix-gateway"`, every other file of the folder as an asset with URL and SHA-256: `<part>-linux-<arch>`, `sbom-<part>-linux-<arch>`, `install-script`, `systemd-unit` and `buildinfo`) with its signature `manifest.json.sig`, and `SHA256SUMS`; plus build provenance attestations and a multi-architecture image on `ghcr.io`. The signing key is the repository secret `GATEWAY_RELEASE_SIGNING_KEY` (Ed25519, PEM) and the public key installers pin is the repository variable `GATEWAY_RELEASE_PUBLIC_KEY`; the workflow refuses to release without either, or when they do not match. The release job keeps no dependency cache, and the key exists only as a 0600 file for the one step that signs.
@@ -79,19 +79,20 @@ cp ployrix-gateway.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now ployrix-gateway
 ```
 
-The unit runs the gateway as a dynamic user with only `CAP_NET_BIND_SERVICE`, a read-only system, a private state directory (`/var/lib/ployrix-gateway`: last known good document, ACME account and certificates) and a system call filter. `scripts/systemd-test.sh` runs it under real systemd: start, user and capabilities, traffic, reload, broken reload, restart with a broken file, drain on stop, and the `systemd-analyze security` score.
+The unit runs the gateway as a dynamic user with only `CAP_NET_BIND_SERVICE`, a read-only system, a private state directory (`/var/lib/ployrix-gateway`: last known good document, ACME account and certificates), a folder for the log of requests and a system call filter. `scripts/systemd-test.sh` runs it under real systemd: start, user and capabilities, traffic, reload, broken reload, restart with a broken file, drain on stop, and the `systemd-analyze security` score.
 
 - `systemctl reload ployrix-gateway` re-reads the file (SIGHUP). A file that does not validate is logged and the running document stays.
 - `systemctl restart` with a broken file still serves the last known good document from the state directory.
-- `systemctl stop` stops accepting, lets open requests finish for up to `--drain-seconds` (30 in the unit), then exits.
-- Sites under `/home` (static or PHP) need `ProtectHome=read-only` in a drop-in (`systemctl edit ployrix-gateway`).
+- `systemctl stop` stops accepting, lets open requests finish for up to `--drain-seconds` (30 in the unit), then exits. systemd waits 45 seconds for that: with a longer grace period, raise `TimeoutStopSec` too.
+- Sites under `/home` (static or PHP) need `ProtectHome=read-only` in a drop-in (`systemctl edit ployrix-gateway`). This is for a gateway without the panel: the panel and the terminal mode refuse folders under `/home`, whatever the unit says. There a site's files go under `/srv` or `/var/www`.
 - Admin token: see the comment at the top of the unit (a credential, never on the command line).
+- Requests are in `/var/log/ployrix-gateway/access.log` (at most about 600 MiB: a new file every 100 MiB, five full ones kept; `GATEWAY_ACCESS_LOG_MAX_MIB` and `GATEWAY_ACCESS_LOG_KEEP` in a drop-in say otherwise), what the gateway itself says is in the journal. Root and the gateway can read the file.
 
 ## Running in a container
 ```bash
 docker run -d --name gateway -p 80:80 -p 443:443 --cap-add NET_BIND_SERVICE \
   -v /etc/ployrix-gateway:/etc/ployrix-gateway:ro -v gateway-state:/var/lib/ployrix-gateway \
-  ployrix-gateway:<tag>
+  ghcr.io/ployrix/gateway:<version>
 ```
 The image holds only the binary and the public CA bundle (for ACME), and runs as 65532. With `--docker unix:///var/run/docker.sock`, add the socket's group (`--group-add $(stat -c %g /var/run/docker.sock)`, or `group_add` in Compose); a socket proxy (DOCKER.md) needs no group. Its default command reads `/etc/ployrix-gateway/gateway.json`. Send `docker kill -s HUP gateway` to reload. `docker stop -t 45` gives the drain time.
 

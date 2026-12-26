@@ -92,6 +92,10 @@ pub fn explain(snap: &Snapshot, q: &Question) -> Result<Value, String> {
                     return Some(json!({"listener": name, "protocol": "tcp",
                     "note": "TCP listeners pick routes by TLS server name, not by HTTP request"}));
                 }
+                ListenerProtocol::Udp => {
+                    return Some(json!({"listener": name, "protocol": "udp",
+                    "note": "a UDP listener has one route, for every datagram"}));
+                }
             };
             let route = t.router.find(&host, &method, path, query, &headers);
             Some(json!({

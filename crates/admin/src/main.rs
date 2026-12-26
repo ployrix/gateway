@@ -341,10 +341,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.role = Some(Role::parse(&r).ok_or_else(|| format!("unknown role {r}"))?);
             }
             "--yes" => o.yes = true,
-            "--password" => {
+            s if s.split('=').next() == Some("--password") => {
                 return Err("passwords are never given on the command line; a one-time link is printed instead".into());
             }
-            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            s if s.starts_with("--") => {
+                return Err(ployrix_gateway_admin::client::unknown_word(s, |option| {
+                    parse(&[option.to_owned()])
+                }));
+            }
             s => o.rest.push(s.to_owned()),
         }
     }
@@ -581,6 +585,7 @@ async fn serve(o: Opts) -> Result<(), String> {
         ployrix_gateway_admin::certs::prune_schedule(&imports.store, &imports.gateway).await
     });
     let listen = (!o.no_listen).then_some(o.listen);
+    let database = state.store.pool.clone();
     let r = web::server_on(state, listen, tls)
         .map_err(|e| match listen {
             Some(l) => format!("--listen {l}: {e}"),
@@ -588,9 +593,22 @@ async fn serve(o: Opts) -> Result<(), String> {
         })?
         .await
         .map_err(|e| e.to_string());
+    // Closed, not only dropped: SQLite then moves its log into the
+    // database, and what a stopped panel leaves is one whole file for
+    // whoever copies it. Something that still uses it does not keep the
+    // panel from stopping: the log is then taken in at the next start.
+    if tokio::time::timeout(CLOSE_WITHIN, database.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("the database was still in use when the panel stopped");
+    }
     drop(lock);
     r
 }
+
+/// How long the panel waits at its stop for its database to be closed.
+const CLOSE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn backup_cmd(o: Opts) -> Result<(), String> {
     let file = o.rest.get(2).map(PathBuf::from);
@@ -636,11 +654,25 @@ async fn backup_cmd(o: Opts) -> Result<(), String> {
             let f = file.ok_or("give the backup file")?;
             let (s, kept) = backup::restore(&o.data_dir, &f).await.map_err(e)?;
             println!(
-                "Restored {}: {} accounts, {} configuration versions. All sessions ended.\nThe previous database is kept as {}.\nStart the panel, sign in, and apply the configuration version you want from History.",
+                "Restored {}: {} accounts, {} configuration versions. All sessions ended.",
                 f.display(),
                 s.users,
-                s.config_versions,
-                kept.display()
+                s.config_versions
+            );
+            if kept.exists() {
+                println!("The previous database is kept as {}.", kept.display());
+            } else {
+                let before = backup::kept_names(&o.data_dir);
+                if !before.is_empty() {
+                    println!(
+                        "There was no database to replace. Restores have kept these in {}: {}.",
+                        o.data_dir.display(),
+                        before.join(", ")
+                    );
+                }
+            }
+            println!(
+                "Start the panel, sign in, and apply the configuration version you want from History."
             );
         }
         _ => return Err(USAGE.into()),
@@ -1202,6 +1234,7 @@ fn first_word(args: &[String]) -> Option<usize> {
 }
 
 fn main() -> ExitCode {
+    ployrix_gateway_config::cut_off::end_quietly();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Doctor has its own options and exit statuses (0/1/2/3 for CI) and
     // prints its report on stdout, so it is dispatched before the panel's
@@ -1231,8 +1264,25 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{USAGE}");
+        // `user --help` has the lines about it, as every other command.
+        let words: Vec<&str> = first_word(&args)
+            .map(|i| args[i..].iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        match words.first() {
+            Some(&("user" | "backup" | "node")) => {
+                println!("{}", ployrix_gateway_admin::cli::help_here(&words));
+            }
+            _ => println!("{USAGE}"),
+        }
         return ExitCode::SUCCESS;
+    }
+    // A word that is no command is what is wrong, whatever follows it.
+    let own = ["serve", "gateway", "user", "backup", "node"];
+    if let Some(i) = first_word(&args).filter(|i| !own.contains(&args[*i].as_str())) {
+        let words = args[i..].iter().take_while(|a| !a.starts_with('-'));
+        let json = args.iter().find(|a| *a == "--json");
+        let typed: Vec<String> = words.chain(json).cloned().collect();
+        return ExitCode::from(ployrix_gateway_admin::cli::main(&typed));
     }
     // Colours only for a person at a terminal (not the journal, files or
     // `docker logs`), and not with NO_COLOR set.
@@ -1321,6 +1371,25 @@ mod tests {
             "http://",
         ] {
             assert!(!names_this_machine(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_password_on_the_command_line_is_refused_and_not_repeated() {
+        for given in [&["--password", "s3cret"][..], &["--password=s3cret"]] {
+            let e = parse(&args(&[&["user", "add"], given].concat())).err();
+            let e = e.expect("refused");
+            assert!(e.contains("one-time link") && !e.contains("s3cret"), "{e}");
+        }
+        for (given, says) in [
+            ("--gateway-token=s3cret", "unknown option --gateway-token=…"),
+            ("--gateway-token-file=s3cret", "as in `--gateway-token-file"),
+            ("--no-web=s3cret", "--no-web takes no value"),
+            // The code of an invitation is not taken either way.
+            ("--invite=s3cret", "--invite-file"),
+        ] {
+            let e = parse(&args(&["serve", given])).err().expect(given);
+            assert!(e.contains(says) && !e.contains("s3cret"), "{e}");
         }
     }
 

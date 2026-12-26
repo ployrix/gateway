@@ -48,6 +48,7 @@ ployrix-gateway --config gateway.json --state-dir /var/lib/ployrix-gateway \
 | `GET /config` | token | The live configuration |
 | `PUT /config` | token | Replace the configuration |
 | `POST /explain` | token | Which route a request would take |
+| `POST /folder` | token | Whether the gateway can open a folder, and which start page is in it |
 | `POST /requests` | token | Requests answered since the last question ([Watch requests](/operate/observability/#watch-requests)) |
 | `GET /certificates` | token | Certificates served and their state |
 | `POST /cache/purge` | token | Purge the cache |

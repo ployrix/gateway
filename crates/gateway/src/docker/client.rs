@@ -85,15 +85,16 @@ pub fn endpoint(spec: &str, tls: &TlsFiles) -> Result<Endpoint, String> {
         }
         return Ok(Endpoint::Unix(p));
     }
+    let shown = ployrix_gateway_config::without_credentials(spec);
     let rest = spec
         .strip_prefix("tcp://")
-        .ok_or_else(|| format!("--docker {spec}: unix:///path or tcp://host:port"))?;
+        .ok_or_else(|| format!("--docker {shown}: unix:///path or tcp://host:port"))?;
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     let (host, port) = rest
         .rsplit_once(':')
         .and_then(|(h, p)| Some((h.trim_matches(['[', ']']), p.parse::<u16>().ok()?)))
-        .filter(|(h, p)| !h.is_empty() && *p != 0)
-        .ok_or_else(|| format!("--docker {spec}: tcp://host:port"))?;
+        .filter(|(h, p)| !h.is_empty() && *p != 0 && !h.contains('@'))
+        .ok_or_else(|| format!("--docker {shown}: tcp://host:port"))?;
     let tls = if tls.any() {
         Some(Arc::new(tls_config(tls)?))
     } else {
@@ -109,9 +110,10 @@ pub fn endpoint(spec: &str, tls: &TlsFiles) -> Result<Endpoint, String> {
 /// Parses `http://host:port` or `https://host:port` (a catalog's API);
 /// https needs the CA that signed the server's certificate.
 pub fn http_endpoint(spec: &str, ca: Option<PathBuf>) -> Result<Endpoint, String> {
+    let shown = ployrix_gateway_config::without_credentials(spec);
     let (rest, tls) = if let Some(r) = spec.strip_prefix("https://") {
         let files = TlsFiles {
-            ca: Some(ca.ok_or_else(|| format!("{spec}: https needs --catalog-tls-ca"))?),
+            ca: Some(ca.ok_or_else(|| format!("{shown}: https needs --catalog-tls-ca"))?),
             ..Default::default()
         };
         (r, Some(Arc::new(tls_config(&files)?)))
@@ -121,14 +123,14 @@ pub fn http_endpoint(spec: &str, ca: Option<PathBuf>) -> Result<Endpoint, String
         }
         (r, None)
     } else {
-        return Err(format!("{spec}: http://host:port or https://host:port"));
+        return Err(format!("{shown}: http://host:port or https://host:port"));
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     let (host, port) = rest
         .rsplit_once(':')
         .and_then(|(h, p)| Some((h.trim_matches(['[', ']']), p.parse::<u16>().ok()?)))
         .filter(|(h, p)| !h.is_empty() && *p != 0 && !h.contains(['/', '@', '?', '#']))
-        .ok_or_else(|| format!("{spec}: give the host and port, as in http://127.0.0.1:8500"))?;
+        .ok_or_else(|| format!("{shown}: give the host and port, as in http://127.0.0.1:8500"))?;
     Ok(Endpoint::Tcp {
         host: host.to_owned(),
         port,
@@ -657,6 +659,33 @@ mod tests {
                 .unwrap_err()
                 .contains("--docker-tls-ca")
         );
+    }
+
+    /// An address stands in the messages and in the log.
+    #[test]
+    fn an_address_with_a_password_is_refused_and_not_repeated() {
+        let none = TlsFiles::default();
+        for given in [
+            "tcp://me:s3cret@10.0.0.5:2375",
+            "tcp://me:s3cret@10.0.0.5",
+            "http://me:s3cret@10.0.0.5:2375",
+            "tcp://10.0.0.5:2375/?token=s3cret",
+        ] {
+            let e = endpoint(given, &none).expect_err(given);
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+        for given in [
+            "http://me:s3cret@10.0.0.5:8500",
+            "https://me:s3cret@10.0.0.5:8500",
+            "me:s3cret@10.0.0.5:8500",
+            "http://10.0.0.5:8500/?token=s3cret",
+            "10.0.0.5:8500?token=s3cret",
+        ] {
+            let e = http_endpoint(given, None).expect_err(given);
+            assert!(!e.contains("s3cret"), "{e}");
+        }
+        // In a socket's path it is a letter like others.
+        assert!(endpoint("unix:///run/a@b.sock", &none).is_ok());
     }
 
     #[test]

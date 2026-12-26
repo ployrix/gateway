@@ -185,7 +185,7 @@ const strings = (items: DocLike[], field: string): string[] => [...new Set(items
 export function referencesFor(doc: unknown, key: string | null, parentKey: string | null): { values: string[]; detail: string } | null {
   if (key === 'upstream' || key === 'fallback') return { values: strings(list(doc, 'upstreams'), 'id'), detail: 'upstream in this document' };
   if (parentKey === 'listeners') return { values: strings(list(doc, 'listeners'), 'name'), detail: 'listener in this document' };
-  if (key === 'tenant') return { values: [...new Set([...strings(list(doc, 'routes'), 'tenant'), ...strings(list(doc, 'upstreams'), 'tenant'), ...strings(list(doc, 'tcp_routes'), 'tenant')])], detail: 'tenant used in this document' };
+  if (key === 'tenant') return { values: [...new Set([...strings(list(doc, 'routes'), 'tenant'), ...strings(list(doc, 'upstreams'), 'tenant'), ...strings(list(doc, 'tcp_routes'), 'tenant'), ...strings(list(doc, 'udp_routes'), 'tenant')])], detail: 'tenant used in this document' };
   return null;
 }
 

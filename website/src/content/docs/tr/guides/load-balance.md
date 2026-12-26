@@ -29,8 +29,7 @@ curl -i http://10.0.0.6:8080/health
     "targets": [{"address": "10.0.0.5:8080"}, {"address": "10.0.0.6:8080"}],
     "balancing": "least_connections",
     "health_check": {"path": "/health", "interval_ms": 5000, "timeout_ms": 2000,
-                     "healthy_threshold": 1, "unhealthy_threshold": 2},
-    "passive_health": {"max_failures": 5, "ejection_seconds": 30}
+                     "healthy_threshold": 1, "unhealthy_threshold": 2}
   }],
   "routes": [{
     "id": "site", "tenant": "me", "listeners": ["web"], "hosts": ["example.com"],
@@ -43,7 +42,7 @@ Bu ne yapar:
 
 - İki target trafiği paylaşır. `least_connections` ile yeni bir istek, o anda en az isteği işleyen kopyaya gider. (Varsayılan `round_robin` ise sırayla dağıtır ve yavaş ya da hata veren kopyadan kaçınır.)
 - Gateway her 5 saniyede her kopyaya `GET /health` sorar ve en fazla 2 saniye bekler. Art arda 2 başarısızlıktan sonra kopya devreden çıkar. 1 başarıdan sonra geri döner.
-- Bunun yanında bir kopya art arda 5 gerçek isteği karşılayamazsa (örneğin bağlantı reddedilirse), sağlık kontrolü ne derse desin 30 saniye dışarıda bırakılır.
+- Bunun yanında, hiçbir ayar gerekmeden, art arda 5 gerçek isteği karşılayamayan bir kopya (örneğin bağlantı reddedilirse) sağlık kontrolü ne derse desin 30 saniye dışarıda bırakılır. Geriye kalan son kopya bu yolla asla dışarıda bırakılmaz.
 - Bir kopya daha güçlüyse target'ına `"weight": 2` ekleyin. O zaman yaklaşık iki kat istek alır.
 
 ## 3. Denetleyin ve uygulayın
@@ -53,7 +52,16 @@ ployrix-gateway --check-config gateway.json
 sudo systemctl reload ployrix-gateway
 ```
 
-(Panel ya da terminal modunda `ployrix-gateway config apply gateway.json` kullanın.)
+Bu, bir dosyayı okuyan gateway içindir (headless mod ya da `--config` ile kendiniz başlattığınız gateway). Panel ve terminal modunda böyle bir dosya yoktur ve `config apply` diğer siteleriniz dahil tüm yapılandırmayı değiştirir. Mevcut yapılandırmadan başlayın, bu rehberdeki parçaları ona ekleyin, sonra denetleyip uygulayın. Sunucunun kendisinde `sudo` kullanın; başka bir bilgisayardan komut bir API belirteci ister ([CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/)):
+
+```bash
+ployrix-gateway config export --output running.json
+# running.json dosyasını düzenleyin ve yukarıda gösterilen parçaları ekleyin
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "iki kopya"
+```
+
+`ployrix-gateway config history` önceki sürümleri listeler, `ployrix-gateway config rollback <sürüm> --yes` birini geri getirir.
 
 ## 4. Durumu görün
 
@@ -71,7 +79,7 @@ Kopyalardan birini durdurun ve birkaç istek gönderin:
 for i in $(seq 1 10); do curl -s -o /dev/null -w '%{http_code} ' -H 'Host: example.com' http://localhost/; done
 ```
 
-Başta, durdurulan kopyaya giden bir istek başarısız olabilir; gateway diğer kopyayı dener (gövdesiz bir istek başka bir target'ta bir kez daha denenir). Yaklaşık 10 saniye içinde sağlık kontrolü durdurulan kopyayı sağlıksız işaretler ve tüm istekler diğerine gider. Beklenen çıktı: on kez `200`.
+Başta gateway durdurulan kopyayı yine seçebilir. Ona bağlanamaz; hiçbir şey gönderilmediği için istek diğer kopyaya gider. Yaklaşık 10 saniye içinde sağlık kontrolü durdurulan kopyayı sağlıksız işaretler ve tüm istekler diğerine gider. Beklenen çıktı: on kez `200`.
 
 Durdurduğunuz kopyayı yeniden başlattığınızda, bir sonraki başarılı kontrolden sonra trafik almaya başlar.
 

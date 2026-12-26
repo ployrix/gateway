@@ -51,6 +51,19 @@ Vekil sunucudan geçen bir bağlantı iki dosya tanımlayıcısı tutar: istemci
 
 Son ikisi, bir sorundan şüphelenirseniz önceki motora dönmenin yollarıdır. Bir yapılandırmanın anlamını asla değiştirmezler. Üçü de açılışta bir kez okunur (servisin ortamında ayarlayıp yeniden başlatın).
 
+## İsteklerin günlüğü
+
+Her istek için bir satır yazmak biraz işlemci zamanı alır. Bunu çok sayıda küçük cevapta fark edersiniz, büyük cevaplarda pek etmezsiniz. Satırları tek bir iş parçacığı biçimlendirip yazar; isteklere hizmet veren iş parçacıkları onları yalnızca teslim eder. Bu yüzden hiçbir istek diski ya da günlüğü okuyanı beklemez.
+
+| İstediğiniz | Nasıl |
+|---|---|
+| İstekler bir dosyada olsun. Kurulu bir gateway'de böyledir: `/var/log/ployrix-gateway/access.log` | `--access-log-file <file>`. Bu durumda süreç günlüğünde istek satırı olmaz. |
+| İstekler süreç günlüğünde olsun. Gateway'i elle ya da bir kapsayıcıda başlattığınızda böyledir | Ayar gerekmez. |
+| İkisi birden | `--access-log-file <file>` ve ortamda `RUST_LOG=info`. Her istek iki kez yazılır. |
+| Hiçbiri | Ortamda `RUST_LOG=info,access=off`; `--access-log-file` verilmez. Kurulu bir gateway'de ayrıca arkası boş bir `GATEWAY_ACCESS_LOG_FILE=`. |
+
+Yalnızca çok küçük yanıtlar veren bir deneme makinesinde bu satırlar saniyedeki isteklerin %3'üne ve istek başına %4 ile %8 arası ek işlemci süresine mal oldu. [BENCHMARKS.md](https://github.com/ployrix/gateway/blob/main/docs/BENCHMARKS.md) dosyasındaki ölçümler, erişim günlüğünü açıkça belirtenler dışında, bu satırlar olmadan yapılmıştır. Bir satırda ne yazdığı [Günlükler, metrikler ve izleme](/tr/operate/observability/#erişim-günlüğü) sayfasındadır.
+
 ## Zaman aşımları ve sınırlar
 
 | Ayar | Varsayılan | İzin verilen | Anlamı | Yanlış ayarlanırsa |
@@ -70,7 +83,7 @@ Son ikisi, bir sorundan şüphelenirseniz önceki motora dönmenin yollarıdır.
 
 - `cache.memory_bytes` değerini içeriğinize göre boyutlandırın (varsayılan 64 MiB). Daha büyük bir küme için bir `disk` katmanı ekleyin.
 - `compress` varsayılan olarak kapalıdır. Sırları yansıtılan girdiyle karıştırmayan metin içerik için rota başına açın (BREACH).
-- Brotli ve Zstandard derleme özellikleridir (`brotli`, `zstd`). Varsayılan gzip'tir.
+- Brotli ve Zstandard yayınlanan programlarda vardır; ziyaretçi kabul ediyorsa onlar seçilir: geçerken sıkıştırılan cevaplarda Zstandard, sıkıştırılmış hâli saklananlarda Brotli. Kendi derlemenizde `brotli` ve `zstd` özellikleri gerekir, yoksa gzip kullanılır.
 
 Bkz. [Önbellek](/tr/configure/caching/) ve [Başlıklar, sıkıştırma ve hata sayfaları](/tr/configure/headers-errors/).
 

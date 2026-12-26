@@ -5,12 +5,12 @@ description: Bir API belirteci oluşturun, güvenle saklayın ve yalnızca sahib
 
 Komut satırının yönetim API'siyle konuşması için bir anahtara, yani bir API belirtecine ihtiyacı vardır. Bu rehberde panelde bir belirteç oluşturacak, onu yalnızca sizin okuyabildiğiniz bir dosyaya kaydedecek ve ilk komutlarınızı çalıştıracaksınız. Sonunda kendi bilgisayarınızdan ya da bir betikten `ployrix-gateway status` çalıştırabilir ve bir yapılandırma uygulayabilirsiniz.
 
-Panel kipinde kurulmuş bir gateway'e ve bir sahip ya da yönetici hesabına ihtiyacınız var. Terminal kipinde kurulmuş bir sunucuda belirteç gerekmez: `sudo ployrix-gateway ...` root'un soketini kullanır. Burada geçen kelimeler: [API belirteci ve kapsam](/tr/start/concepts/).
+Panel kipinde kurulmuş bir gateway'e ve bir sahip ya da yönetici hesabına ihtiyacınız var. Sunucunun kendisinde belirteç gerekmez: `sudo ployrix-gateway ...` panel ve terminal kipinde root'un soketini kullanır. Burada geçen kelimeler: [API belirteci ve kapsam](/tr/start/concepts/).
 
 ## 1. Belirteci oluşturun
 
 1. Panele giriş yapın.
-2. Security, sonra API tokens bölümünü açın.
+2. **Users and access**, sonra **API tokens** bölümünü açın.
 3. Bir belirteç oluşturun. Ne için olduğunu söyleyen bir ad verin (`ci-deploy`), gereken kapsamları seçin ve bir bitiş tarihi koyun.
 4. Belirteci kopyalayın. Yalnızca bir kez gösterilir.
 
@@ -51,10 +51,14 @@ export PLOYRIX_GATEWAY_URL=https://admin.example.com
 ```bash
 ployrix-gateway status
 ployrix-gateway route list
+ployrix-gateway config export --output gateway.json
+# gateway.json dosyasını düzenleyin
 ployrix-gateway config apply gateway.json --dry-run
 ployrix-gateway config apply gateway.json
 echo $?
 ```
+
+`config apply`, siteleriniz dahil tüm yapılandırmanın yerine dosyayı koyar; bu yüzden dışa aktardığınız dosyadan başlayın. `ployrix-gateway config history` önceki sürümleri listeler, `ployrix-gateway config rollback <sürüm> --yes` birini geri getirir.
 
 `--dry-run` farkı yazdırır ve hiçbir şeyi değiştirmez. Çıkış kodu bir betiğe ne olduğunu söyler. `0` başarı, `3` geçersiz yapılandırma, `4` çakışma (yapılandırmayı başkası önce değiştirdi), `6` eksik kapsamdır. Tüm kodlar [Komut satırı (CLI)](/tr/manage/cli/#çıkış-durumu) sayfasındadır.
 
@@ -62,7 +66,7 @@ Bu arada yapılan bir değişikliğin üzerine yazmamak için başladığınız 
 
 ## 4. İptal edin
 
-Bir belirteç kaybolduysa ya da sızdıysa panelde iptal edin (Security, API tokens). `ployrix-gateway security tokens` belirteçleri sahibi, kapsamları, bitiş tarihi ve son kullanımıyla listeler. `security posture` gibi bu komut da Users iznini gerektirir (belirteç için `users` kapsamı); yoksa komut `6` ile çıkar.
+Bir belirteç kaybolduysa ya da sızdıysa panelde iptal edin (**Users and access**, **API tokens**). `ployrix-gateway security tokens` belirteçleri sahibi, kapsamları, bitiş tarihi ve son kullanımıyla listeler. `security posture` gibi bu komut da Users iznini gerektirir (belirteç için `users` kapsamı); yoksa komut `6` ile çıkar.
 
 ## Çalışmazsa
 

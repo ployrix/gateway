@@ -602,11 +602,35 @@ pub(crate) trait ParkIo {
     fn sent(&self) -> Option<u64> {
         None
     }
+
+    /// The TCP socket, where all that is written here goes to it as it is:
+    /// the kernel may then send files itself.
+    fn plain(&self) -> Option<&TcpStream> {
+        None
+    }
 }
 
 impl ParkIo for TcpStream {
+    fn plain(&self) -> Option<&TcpStream> {
+        Some(self)
+    }
+
     fn poll_park(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.poll_read_ready(cx).map(|_| Ok(()))
+    }
+}
+
+impl<T: ParkIo + ?Sized> ParkIo for Box<T> {
+    fn poll_park(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        (**self).poll_park(cx)
+    }
+
+    fn sent(&self) -> Option<u64> {
+        (**self).sent()
+    }
+
+    fn plain(&self) -> Option<&TcpStream> {
+        (**self).plain()
     }
 }
 

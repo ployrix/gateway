@@ -200,7 +200,7 @@ lg() { # name proto path conns rps [extra env...]
 }
 for _ in $(seq 1 100); do
   docker run --rm --label "$label" --network "$run" ployrix-gateway-bench:dev \
-    /loadgen ctl:8000 bench.test / 1 1 0 2>/dev/null | grep -q '"errors":0' && break
+    /loadgen ctl:8000 bench.test / 1 1 0 2>/dev/null | grep '"errors":0' >/dev/null && break
   sleep 0.3
 done
 

@@ -40,6 +40,8 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_json = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "fs"] }
 hyper = { version = "1.13", default-features = false, features = ["http1", "http2", "server", "client"] }
+# hyper's own, for what its errors say.
+h2 = { version = "0.4", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server-auto", "server-graceful", "client-legacy", "http1", "http2"] }
 tower-service = "0.3"
 http = { version = "1", default-features = false, features = ["std"] }
@@ -82,6 +84,9 @@ zstd = { version = "0.14", default-features = false }
 httpdate = "1"
 httparse = "1.10"
 libc = { version = "0.2", default-features = false }
+# UDP listeners: a datagram with the address it was sent to, and an answer
+# from that address (`recvmsg`, `sendmsg`), without `unsafe` of our own.
+nix = { version = "0.31.4", default-features = false, features = ["net", "resource", "time", "uio"] }
 
 # OpenTelemetry trace export (feature `otel`): the SDK with traces only and
 # the OTLP/HTTP protobuf exporter, sent through the gateway's own hyper

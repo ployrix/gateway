@@ -16,11 +16,14 @@ fn tmp(tag: &str) -> PathBuf {
 
 // ------------------------------------------------- catalog tokens
 
+/// (An `https://` address without its CA is refused whoever asks.)
+const CA: &str = "/etc/ployrix-gateway/sources/ca.pem";
+
 fn consul(url: &str, token: Option<&str>) -> Sources {
     Sources::Consul(Catalog {
         url: url.into(),
         token_file: token.map(str::to_owned),
-        tls_ca: None,
+        tls_ca: Some(CA.into()),
     })
 }
 
@@ -52,7 +55,7 @@ fn the_panel_cannot_move_a_catalog_token_between_catalog_kinds() {
     let switched = Sources::Nomad(Catalog {
         url: "https://attacker.example:4646".into(),
         token_file: Some(token.into()),
-        tls_ca: None,
+        tls_ca: Some(CA.into()),
     });
     let r = switched.check_from_panel(&installed);
     assert!(

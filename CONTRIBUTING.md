@@ -44,6 +44,7 @@ and openssl:
 scripts/check-workflows.sh        # actions by commit id, images by digest, one Rust version, the signing job's rules
 scripts/test-check-workflows.sh   # ...and that each of those rules is really enforced
 scripts/test-check-release-ref.sh # a release commit must be on the default branch
+scripts/test-release-kind.sh      # which version becomes the latest release and the image's `latest`
 scripts/test-verify-release.sh    # what verify-release.sh accepts and refuses
 scripts/test-fuzz-script.sh       # fuzz.sh's exit status and target list
 ```
@@ -80,11 +81,15 @@ the same two steps are `scripts/release.sh --assemble-only` and
 records the time of signing as `released`; set `SOURCE_DATE_EPOCH` to fix
 it for a reproducible test.
 
-Only final versions (`vX.Y.Z`) and betas (`vX.Y.Z-beta.N`) are published
-as the latest GitHub release, the title still saying which it is. Every
-other tag (`-rc.N`, `-alpha`, `-dev`, any other suffix) is published as a
-pre-release with `--latest=false`; `scripts/check-workflows.sh` enforces
-this. The one-line installer
+The newest final version (`vX.Y.Z`) is published as the latest GitHub
+release, and as long as there is none the newest beta (`vX.Y.Z-beta.N`),
+the title still saying which it is. An older final version (a fix for an
+older line) does not take its place. Every other tag (a beta once there is
+a final version, `-rc.N`, `-alpha`, `-dev`, any other suffix) is published
+as a pre-release with `--latest=false`. `scripts/release-kind.sh` decides,
+also about the image's tags `latest` and `X.Y`, which a job that is run
+again never moves back; `scripts/check-workflows.sh` sees to it that the
+workflow asks it. The one-line installer
 (`releases/latest/download/install.sh`) and the update check of installed
 gateways read `releases/latest/`, which never resolves to a pre-release.
 Versions are compared as SemVer orders them, so a gateway on

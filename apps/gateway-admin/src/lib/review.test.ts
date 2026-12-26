@@ -30,6 +30,13 @@ describe('changeLines', () => {
     ]);
     expect(changeLines({ version: 1, routes: [] }, r({ type: 'redirect', to: 'https://x.test/f', status: 308 }))[0]?.detail).toBe('redirect to https://x.test/f (308)');
   });
+  it('does not say that a route stops at a redirect for some of its paths', () => {
+    const r = (more: object) => ({ version: 1, routes: [{ id: 'blog', hosts: ['a.test'], action: { type: 'forward', upstream: 'app' }, ...more }] });
+    const redirect = { to: 'https://{host}', permanent: true };
+    const some = { ...redirect, path: { type: 'replace_regex', regex: '^/blog/([0-9]+)/', with: '/posts/$1/' } };
+    expect(changeLines(r({}), r({ middlewares: { redirect: some } }))[0]?.detail).toBeUndefined();
+    expect(changeLines(r({}), r({ middlewares: { redirect } }))[0]?.detail).toBe('forward to app → redirect to https://{host} (301)');
+  });
   it('is empty when nothing differs or a side is not a document', () => {
     expect(changeLines(before, structuredClone(before))).toEqual([]);
     expect(changeLines(null, after)).toEqual([]);
@@ -41,6 +48,7 @@ describe('errorPlace', () => {
     expect(errorPlace('routes[1].hosts[0]', after)).toEqual({ label: 'Route new', field: 'hosts[0]', tab: 'routes' });
     expect(errorPlace('upstreams[0]', after)).toEqual({ label: 'Upstream api', field: '', tab: 'upstreams' });
     expect(errorPlace('tcp_routes[0].sni', after)).toEqual({ label: 'TCP route #1', field: 'sni', tab: 'tcp' });
+    expect(errorPlace('udp_routes[0].listeners[0]', { version: 1, udp_routes: [{ id: 'dns' }] })).toEqual({ label: 'UDP route dns', field: 'listeners[0]', tab: 'udp' });
   });
   it('points other paths at their setting, and an empty path at the document', () => {
     expect(errorPlace('limits.max_connections', after)).toEqual({ label: 'Setting limits', field: 'max_connections', tab: 'settings' });

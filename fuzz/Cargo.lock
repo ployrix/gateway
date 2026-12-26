@@ -829,6 +829,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -843,6 +852,19 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -967,6 +989,7 @@ dependencies = [
  "bcrypt",
  "bytes",
  "cap-std",
+ "h2",
  "h3",
  "h3-quinn",
  "http",
@@ -979,9 +1002,11 @@ dependencies = [
  "hyper-util",
  "instant-acme",
  "libc",
+ "nix",
  "ployrix-gateway-config",
  "prometheus-client",
  "quinn",
+ "rcgen",
  "ring",
  "rustix",
  "rustls",
@@ -1015,6 +1040,7 @@ dependencies = [
 name = "ployrix-gateway-fuzz"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "http",
  "http-body-util",

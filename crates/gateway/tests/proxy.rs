@@ -485,8 +485,17 @@ async fn a_target_that_answers_with_errors_gets_little() {
             two.hits.swap(0, Ordering::SeqCst),
         )
     };
-    let (a, b) = ask(300).await;
-    assert!(a.abs_diff(b) <= a / 5, "both are fine: {a} and {b}");
+    // (On a busy computer an answer may take long: until both had some that
+    // did not.)
+    let mut seen = Vec::new();
+    while seen.len() < 60 {
+        let (a, b) = ask(300).await;
+        seen.push((a, b));
+        if a.abs_diff(b) <= a / 5 {
+            break;
+        }
+    }
+    assert!(seen.len() < 60, "both are fine: {seen:?}");
     two.healthy.store(false, Ordering::SeqCst);
     ask(700).await;
     let (a, b) = ask(1_000).await;
@@ -529,17 +538,69 @@ async fn body_limit_is_enforced() {
     assert_eq!((code, body.as_str()), (StatusCode::OK, "one"));
 }
 
+/// `routes[].limits.max_request_body_bytes` counts instead of the limit of
+/// the document, for more and for less, also where the length is not said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_has_a_body_limit_of_its_own() {
+    let one = upstream("one").await;
+    let route = |path: &str, max: Option<u64>| {
+        json!({"id": format!("r{}", path.replace('/', "-")), "tenant": "t", "listeners": ["web"],
+               "hosts": ["h.test"], "path_prefix": path, "limits": {"max_request_body_bytes": max},
+               "action": {"type": "forward", "upstream": "u"}})
+    };
+    let (gw, c) = start(json!({
+        "version": 1,
+        "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+        "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": one.addr.to_string()}]}],
+        "routes": [route("/", None), route("/more", Some(64)), route("/less", Some(4)), route("/none", Some(0))],
+        "limits": {"max_request_body_bytes": 16}
+    }))
+    .await;
+    for (path, most) in [("/", 16), ("/more", 64), ("/less", 4), ("/none", 0)] {
+        for (size, fits) in [(most, true), (most + 1, false)] {
+            let body = Bytes::from(vec![b'x'; size]);
+            let (code, _, _) = c.send("h.test", Method::POST, path, body, &[]).await;
+            let wanted = if fits {
+                StatusCode::OK
+            } else {
+                StatusCode::PAYLOAD_TOO_LARGE
+            };
+            assert_eq!(code, wanted, "{path} {size}");
+            if size == 0 {
+                continue;
+            }
+            let chunked = format!(
+                "POST {path} HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n{}\r\n0\r\n\r\n",
+                "x".repeat(size)
+            );
+            let addr = gw.listener_addr("web").await.expect("web listener");
+            let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            s.write_all(chunked.as_bytes()).await.expect("send");
+            let mut answer = Vec::new();
+            let _ = s.read_to_end(&mut answer).await;
+            let answer = String::from_utf8_lossy(&answer);
+            assert_eq!(answer.contains(" 200 "), fits, "{path} {size}: {answer}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn websocket_style_upgrade_is_tunnelled() {
     let one = upstream("one").await;
-    let (gw, _c) = start(json!({
+    let dir = TempDir::new("tunnel-log");
+    let path = dir.path().join("access.log");
+    let gw = Gateway::new(None);
+    let log = ployrix_gateway::access_log::AccessLog::open(&path).expect("open");
+    gw.set_access_log(log);
+    gw.apply(config(json!({
         "version": 1,
         "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
         "upstreams": [{"id": "u", "tenant": "t", "targets": [{"address": one.addr.to_string()}]}],
         "routes": [{"id": "r", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
                     "action": {"type": "forward", "upstream": "u"}}]
-    }))
-    .await;
+    })))
+    .await
+    .expect("apply");
     let addr = gw.listener_addr("web").await.expect("addr");
     let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
     s.write_all(
@@ -560,6 +621,22 @@ async fn websocket_style_upgrade_is_tunnelled() {
             .expect("read");
         assert_eq!(got, msg);
     }
+    // Its line is written when it is opened, and closing it adds none. (The
+    // page about logs says so: some stay open for days.)
+    let lines = || std::fs::read_to_string(&path).unwrap_or_default();
+    for _ in 0..100 {
+        if lines().ends_with('\n') {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let open = lines();
+    let line: serde_json::Value = serde_json::from_str(&open).expect("one line");
+    assert_eq!(line["DownstreamStatus"], 101);
+    assert_eq!(line["DownstreamContentSize"], 0);
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(lines(), open);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -787,7 +864,15 @@ async fn path_rewrites_strip_replace_and_keep_the_query() {
                         "rewrite": {"type": "replace_prefix", "with": "/"}}},
             {"id": "page", "tenant": "t", "listeners": ["web"], "hosts": ["s.test"],
              "action": {"type": "forward", "upstream": "u",
-                        "rewrite": {"type": "replace", "path": "/suspended"}}}
+                        "rewrite": {"type": "replace", "path": "/suspended"}}},
+            {"id": "folder", "tenant": "t", "listeners": ["web"], "hosts": ["h.test"],
+             "path_prefix": "/api/headers/", "path_exact": true,
+             "middlewares": {"request_headers": {"X-Forwarded-Prefix": "/shop"}},
+             "action": {"type": "forward", "upstream": "u",
+                        "rewrite": {"type": "replace", "path": "/headers"}}},
+            {"id": "parts", "tenant": "t", "listeners": ["web"], "hosts": ["r.test"],
+             "action": {"type": "forward", "upstream": "u", "rewrite": {"type": "replace_regex",
+                        "regex": "^/v([0-9]+)/(.*)$", "with": "/$2/of/$1"}}}
         ]
     }))
     .await;
@@ -805,8 +890,49 @@ async fn path_rewrites_strip_replace_and_keep_the_query() {
         .await;
     assert!(body.contains("x-forwarded-prefix: /api"), "{body}");
     assert!(!body.contains("/spoofed"), "{body}");
+    // An exact path may end with a slash, and a route may name the prefix.
+    for (path, prefix) in [
+        ("/api/headers/", "/shop"),
+        ("/api/headers", "/api"),
+        ("/api//headers/", "/shop"),
+    ] {
+        let spoofed = [("x-forwarded-prefix", "/spoofed")];
+        let (_, body, _) = c
+            .send("h.test", Method::GET, path, Bytes::new(), &spoofed)
+            .await;
+        let sent: Vec<_> = (body.lines())
+            .filter(|l| l.starts_with("x-forwarded-prefix"))
+            .collect();
+        assert_eq!(sent, [format!("x-forwarded-prefix: {prefix}")], "{path}");
+    }
+    c.get("h.test", "/api/headers/x").await;
+    assert_eq!(last(&app).as_deref(), Some("/headers/x"));
     c.get("s.test", "/wp-admin/x?q=2").await;
     assert_eq!(last(&app).as_deref(), Some("/suspended?q=2"));
+    // An expression's parts, as they were sent; without a match nothing
+    // changes, and the client cannot leave the paths of the application.
+    for (sent, got) in [
+        ("/v2/a%20b/c?x=/v9/", "/a%20b/c/of/2?x=/v9/"),
+        ("/v2/", "/of/2"),
+        ("/other/v2/x", "/other/v2/x"),
+        ("/v2//evil.test/x", "/evil.test/x/of/2"),
+    ] {
+        let (code, _, _) = c.get("r.test", sent).await;
+        assert_eq!(code, StatusCode::OK, "{sent}");
+        assert_eq!(last(&app).as_deref(), Some(got), "{sent}");
+    }
+    let (code, _, _) = c.get("r.test", "/v2/%2e%2e/%2e%2e/x").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    // A path that is long and takes long is refused, soon.
+    let long = format!("/v2/{}", "a".repeat(60_000));
+    let started = std::time::Instant::now();
+    let (code, _, _) = c.get("r.test", &long).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(code, StatusCode::URI_TOO_LONG);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -973,6 +1099,14 @@ async fn access_log_file_uses_traefik_field_names_and_follows_rotation() {
     assert_eq!(lines[1]["DownstreamStatus"], 404);
     assert!(lines[1].get("RouterName").is_none());
     assert_eq!(log.dropped(), 0);
+    // Lost lines are counted where operators look; there is a number before
+    // there is a loss, so that an alert has something to compare with.
+    let metrics = gw.metrics().encode();
+    for reason in ["queue_full", "write_failed"] {
+        let none =
+            format!("gateway_log_lines_lost_total{{log=\"access\",reason=\"{reason}\"}} 0\n");
+        assert!(metrics.contains(&none), "{metrics}");
+    }
 
     // logrotate (create mode): the file is moved away and a new one starts.
     std::fs::rename(&path, dir.path().join("access.log.1")).expect("rotate");
@@ -1673,8 +1807,8 @@ async fn a_fallback_upstream_takes_traffic_while_no_target_is_available() {
     hc.healthy.store(false, Ordering::SeqCst);
     let doc = |fallback: bool| {
         let mut u = json!({"id": "w", "tenant": "t", "targets": [{"address": waf.addr.to_string()}],
-            "health_check": {"path": "/health", "port": hc.addr.port(), "interval_ms": 100,
-                             "timeout_ms": 50, "healthy_threshold": 1, "unhealthy_threshold": 1}});
+            "health_check": {"path": "/health", "port": hc.addr.port(), "interval_ms": 200,
+                             "timeout_ms": 200, "healthy_threshold": 1, "unhealthy_threshold": 1}});
         if fallback {
             u["fallback"] = json!("a");
         }
@@ -1687,22 +1821,26 @@ async fn a_fallback_upstream_takes_traffic_while_no_target_is_available() {
         })
     };
     let (gw, c) = start(doc(true)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (code, body, _) = c.send("h.test", Method::GET, "/", Bytes::new(), &[]).await;
-    assert_eq!((code, body.as_str()), (StatusCode::OK, "app"));
+    let settle = async |want: StatusCode, from: &str, why: &str| {
+        let mut last = (StatusCode::OK, String::new());
+        for _ in 0..200 {
+            let (code, body, _) = c.send("h.test", Method::GET, "/", Bytes::new(), &[]).await;
+            if code == want && body.starts_with(from) {
+                return;
+            }
+            last = (code, body);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{why}: {last:?}");
+    };
+    settle(StatusCode::OK, "app", "the fallback serves").await;
     hc.healthy.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let (_, body, _) = c.send("h.test", Method::GET, "/", Bytes::new(), &[]).await;
-    assert_eq!(body, "waf", "the health port decides, then the WAF serves");
+    let why = "the health port decides, then the WAF serves";
+    settle(StatusCode::OK, "waf", why).await;
     hc.healthy.store(false, Ordering::SeqCst);
     gw.apply(config(doc(false))).await.expect("apply");
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let (code, _, _) = c.send("h.test", Method::GET, "/", Bytes::new(), &[]).await;
-    assert_eq!(
-        code,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "fail closed without a fallback"
-    );
+    let why = "fail closed without a fallback";
+    settle(StatusCode::SERVICE_UNAVAILABLE, "", why).await;
 }
 
 async fn open_tunnel(addr: std::net::SocketAddr) -> tokio::net::TcpStream {

@@ -364,6 +364,26 @@ async fn redirect_loops_and_redirects_to_forbidden_addresses() {
     let f = out.iter().find(|f| f.id == "HTTP-002").expect("chain");
     assert_eq!(f.severity, Severity::Critical);
     assert!(f.evidence.contains("loop"), "{}", f.evidence);
+    assert!(f.title.contains("from http://"), "{}", f.title);
+
+    // Something in front ends HTTPS and asks the server by plain HTTP, which
+    // sends all that comes that way to HTTPS.
+    let to_https: Handler = Arc::new(|p| {
+        resp(
+            308,
+            &[("location", &format!("https://loop.test{}", p.uri.path()))],
+            "",
+        )
+    });
+    let hp = serve(None, to_https.clone(), Duration::ZERO).await;
+    let tls = server_tls(&cert.chain_pem, &cert.key_pem, false, true);
+    let ends = serve(Some(tls), to_https, Duration::ZERO).await;
+    let c = client(hp, ends, &cert.ca_pem);
+    let names = dns(&[("loop.test", &[&["127.0.0.1"]])]);
+    let out = crate::domain::check(&c, &names, "loop.test", now()).await;
+    let f = out.iter().find(|f| f.id == "HTTP-002").expect("chain");
+    assert_eq!(f.severity, Severity::Critical);
+    assert!(f.title.contains("to itself"), "{}", f.title);
 
     for target in [
         "http://169.254.169.254/latest/meta-data/",

@@ -18,6 +18,7 @@
 
   let viewing = $state<{ v: VersionInfo; text: string } | null>(null);
   let viewOpen = $state(false);
+  let asked = 0;
 
   async function rollback(v: VersionInfo) {
     const lost = draft.dirty ? ' Your unsaved edits in the draft are discarded.' : '';
@@ -33,12 +34,15 @@
     }
   }
   async function view(v: VersionInfo) {
+    // The version asked for last is shown, also when an earlier answer comes after it.
+    const my = ++asked;
     try {
       const r = await api.version(v.id);
+      if (my !== asked) return;
       viewing = { v, text: docText(r.document) };
       viewOpen = true;
     } catch (e) {
-      toast(errorMessage(e), 'error');
+      if (my === asked) toast(errorMessage(e), 'error');
     }
   }
   const diff = $derived.by(() => {

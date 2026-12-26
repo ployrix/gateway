@@ -38,7 +38,7 @@ Read the [finding catalogue](DOCTOR.md#checks) for precise thresholds. An `unkno
 
 ## HTTPS fails or a renewal appears stuck
 
-1. **Check the clock and renewal.** For `HOST-002`, verify the host's actual time service. For `ACME-001`, read the last challenge error. Check public DNS and port 80 for HTTP-01 or the DNS hook and published TXT record for DNS-01. Preserve the ACME account and storage.
+1. **Check the clock and renewal.** For `HOST-002`, verify the host's actual time service. For `ACME-001`, read the last challenge error. Check public DNS and port 80 for HTTP-01, port 443 (reached without a proxy that ends TLS) for TLS-ALPN-01, or the DNS hook and published TXT record for DNS-01. Preserve the ACME account and storage.
 2. **Check the files.** For `TLS-001`, `TLS-003`, `TLS-004` and `TLS-005`, verify the configured PEM paths, leaf followed by intermediates, matching key and restricted key permissions under the gateway service account. For `TLS-007`, the gateway retained the prior certificate. Restore a complete matching pair and check the reload result.
 3. **Compare the served identity.** `TLS-002` concerns the local expiry, while `TLS-102` concerns the served expiry. For `TLS-101` or `TLS-103`, verify hostname coverage and the chain at the actual TLS terminator, including any CDN. Repeat the domain check with verification enabled.
 4. **Check protocol negotiation.** For `TLS-104`, `TLS-105` and `TLS-106`, examine TLS versions, ALPN and the HTTP/3 advertisement at that terminator. Confirm HTTP/3 separately with a capable client. An advertisement alone cannot prove QUIC connectivity.
@@ -76,7 +76,7 @@ Read the [finding catalogue](DOCTOR.md#checks) for precise thresholds. An `unkno
 | What you see | What it means and what to do |
 |---|---|
 | A command exits 4, or the panel says the configuration changed | Someone applied a version after you read it. Read again (`config diff`, or reload the screen) and apply on top of the new version. |
-| A command exits 6, or a screen says the token may not read it | The token's scopes do not cover the action. Create a token with the scope it needs (`config_write`, `certificates`, …) under Security → API tokens. |
+| A command exits 6, or a screen says the token may not read it | The token's scopes do not cover the action. Create a token with the scope it needs (`config_write`, `certificates`, …) under Users and access → API tokens. |
 | `configuration rejected; the previous configuration stays live (…)` | The gateway refused the document (for example a listener that cannot bind). Nothing changed. Fix the reason it names and apply again. |
 | A node shows *its management certificate expires in N days* | Run `ployrix-gateway-admin node renew` on that node, or install `deploy/systemd/ployrix-gateway-node-renew.timer` so it renews weekly. |
 | *its management certificate expired* or *the node's certificate was revoked* | Renewal can no longer prove itself. Create a new invite on the panel and run `node enroll` on the node again. |
@@ -84,7 +84,7 @@ Read the [finding catalogue](DOCTOR.md#checks) for precise thresholds. An `unkno
 | `the answer is not proved by the invite …; nothing was written` | The address in `--panel` reached something that is not the panel that made the invite (a proxy in between, or the wrong host). Check the URL and `--panel-ca`. |
 | `node list` exits 5, a node shows an older version | It missed a push (unreachable, or it refused). `node sync` pushes the running version again; the node keeps serving its last good version meanwhile. |
 | A site upload is refused (`links are refused`, `absolute names are refused`, `encrypted`, `larger than … MiB`) | Static uploads accept only plain files and folders inside the archive. Rebuild the archive without links, absolute paths or encryption; split very large sites. |
-| `release … is served by the running configuration` | A served release cannot be deleted. Serve another release first (`site serve`), then delete. |
+| `release … is served by the running configuration` | A served release cannot be deleted. Serve another release first (`site serve`, which takes the route of the domain's other name along), then delete. |
 | The terminal stays garbled after `kill -9` | Run `reset`. Normal exits, errors and signals restore the terminal themselves. |
 
 ## Verify or roll back

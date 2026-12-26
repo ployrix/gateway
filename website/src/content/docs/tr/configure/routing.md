@@ -56,11 +56,11 @@ Tam bir ad joker karakterli bir adı yener, ikisi de `*` değerini yener. Bir ho
 | Alan | Varsayılan | Ne yapar |
 |---|---|---|
 | `path_prefix` | `/` | Bu rotanın kapsadığı önek. |
-| `path_exact` | `false` | `true`: path, `path_prefix` değerine eşit olmalıdır. Tam path'ler öneklerden önce denenir. |
+| `path_exact` | `false` | `true`: path, `path_prefix` değerine eşit olmalıdır; bu değer o zaman `/` ile bitebilir. Tam path'ler öneklerden önce denenir. |
 | `path_regex` | yok | Path'in ayrıca uyması gereken düzenli ifade, örneğin `^/users/[0-9]+$`. |
 | `priority` | `0` | Bir sayı. Aynı türden host için olan rotalar arasında yüksek olan kazanır. |
 | `methods` | hepsi | `["GET", "POST"]` gibi bir liste. Başka bir metoda sahip istek sonraki rotaya geçer. |
-| `headers` | yok | `{"name": "...", "value": "..."}` öğelerinden oluşan bir liste. İstek her birini tam olarak o değerle taşımalıdır. `{"name": "...", "regex": "..."}`, içinde düzenli ifadenin bulunduğu her değeri kabul eder, örneğin `(?i)bot`. |
+| `headers` | yok | `{"name": "...", "value": "..."}` öğelerinden oluşan bir liste. İstek her birini tam olarak o değerle taşımalıdır. `{"name": "...", "regex": "..."}`, içinde düzenli ifadenin bulunduğu her değeri kabul eder, örneğin `(?i)bot`. Birkaç satır hâlinde gelen bir başlık, satırlarından biri uyuyorsa uyar; `"joined": true` ile bütün satırlar, NGINX'in okuduğu gibi, aralarında `, ` olan tek bir değerdir. |
 | `query` | yok | `{"name": "...", "value": "..."}` öğelerinden oluşan bir liste. Adres her parametreyi tam olarak o değerle taşımalıdır: `v` = `2`, `/page?v=2` ile eşleşir. |
 
 Yapılandırmadaki bir path `/` ile başlamalı, `/` ile bitmemeli (`/` dışında) ve `?`, `#`, `%`, `\` ya da `.` ve `..` segmentleri içermemelidir. Buna uymayan bir path belgeyi geçersiz kılar.
@@ -85,7 +85,7 @@ Eşleşen rotalar arasından gateway şu sırayla seçer:
 
 - `^` ve `$` yazılmazsa path'in herhangi bir yerinde eşleşebilir. Başa yazılan `(?i)` büyük/küçük harf ayrımını kaldırır. `^/admin$`, `/admin/` ile eşleşmez: ikisi için `^/admin/?$` yazın.
 - İleri/geri bakış (`(?!…)`) ve geri başvuru desteklenmez. Çok büyük ifadeler reddedilir.
-- Sıralamada, başındaki düz metin kadar yakındır: `^/api/v[0-9]+/`, `/api` önekinden önce gelir; `\.php$` ise yalnızca `/` önekinden önce gelir. Bu yüzden `/private` için yazılan kural `/private/x.php` için de geçerlidir. İfade önce gelsin istiyorsanız `priority` verin.
+- Sıralamada, başındaki metin kadar yakındır (`(?i)` ile iki türlü yazılabilen harfler de sayılır): `^/api/v[0-9]+/`, `/api` önekinden önce gelir; `\.php$` ise yalnızca `/` önekinden önce gelir. Bu yüzden `/private` için yazılan kural `/private/x.php` için de geçerlidir. İfade önce gelsin istiyorsanız `priority` verin.
 
 ## Yeniden yazma
 
@@ -104,6 +104,15 @@ Arka uca gönderilen path'i bir `forward` eylemindeki `rewrite` ile değiştirin
 |---|---|---|
 | `replace_prefix` | `with` | Rotanın öneki `with` ile değiştirilir. Yukarıdaki rotayla `/api/users`, `/v1/users` olur. `"with": "/"` ile önek kaldırılır: `/api/users`, `/users` olur. |
 | `replace` | `path` | Her istek bu tek path'e gider, örneğin `/maintenance`. |
+| `replace_regex` | `regex`, `with` | İfadenin bulduğu yer `with` ile değiştirilir; `$1`, parantez içindeki ilk parçadır. |
+
+Bir ifadeyle `/api/v2/users`, arka uca `/users/v2` olarak gidebilir:
+
+```json
+{"type": "replace_regex", "regex": "^/api/v([0-9]+)/(.*)$", "with": "/$2/v$1"}
+```
+
+İfadenin bulunmadığı bir path olduğu gibi gider. Yalnızca ilk bulunan yer değiştirilir; path'in başını kastediyorsanız ifadeye `^` ile başlayın. Bir parçadan sonra rakam geliyorsa `${1}0` yazın.
 
 Kaldırılan önek arka uca `X-Forwarded-Prefix` başlığıyla gönderilir; böylece bir uygulama doğru bağlantılar oluşturabilir.
 

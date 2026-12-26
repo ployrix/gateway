@@ -40,7 +40,7 @@ Only on the server, never over HTTP. Stop the panel first:
 What happens:
 
 - The file is verified first. A damaged file changes nothing.
-- The current database is kept as `admin.db.before-restore-<time>`, so you can undo the restore.
+- The current database is kept as `admin.db.before-restore-<time>`, so you can undo the restore. If there is a file with the same name and `-wal` at its end, it belongs to it: put both back together.
 - Every session in the restored database is ended. Everybody signs in again.
 - The gateway keeps serving its last configuration. To go back to an earlier one, sign in and roll back (see [Update and roll back](/manage/updates/)).
 

@@ -19,7 +19,7 @@ The management CLI reads and changes the configuration over the management API w
 
 ## Create a token
 
-Under **Security → API tokens**, make a token with the scopes the job needs:
+Under **Users and access → API tokens**, make a token with the scopes the job needs:
 
 | Job | Scopes |
 |---|---|
@@ -35,11 +35,11 @@ Give the token to the CLI in a file (`--token-file`, mode 600 or 400) or in `$PL
 | Command | What it does | Exit |
 |---|---|---|
 | `config validate <file>` | The server validates; nothing changes. | 0 valid, 3 invalid |
-| `config diff <file>` | Running configuration against the file. | 0 same, 5 different |
+| `config diff <file>` | Running configuration against the file. | 0 same, 3 does not fit the schema, 5 different |
 | `config apply <file> [--base <v>] [--note <text>] [--dry-run]` | Validate, show changes, apply as a new version. | 0 applied, 3 invalid, 4 version moved |
 | `config export [--output <file>]` | The running document with sorted keys. | 0 |
 | `config history` | Versions: number, time, author, note. | 0 |
-| `config rollback <version> [--yes]` | Apply an earlier version again as a new one. | 0 |
+| `config rollback <version> [--yes]` | Apply an earlier version again as a new one. Without `--yes` it only shows the differences. | 0 |
 
 ## Workflow
 
@@ -49,12 +49,18 @@ Start from the running configuration:
 ployrix-gateway config export --output gateway.json
 ```
 
+The file becomes the whole configuration. One that leaves out what leads to the panel (its own routes, their upstream, their listener or their certificate) is refused with exit `3`, because nobody would reach the panel after it. The message names what is missing. `--without-panel` applies it all the same.
+
 On each pull request:
 
 ```bash
 ployrix-gateway config validate gateway.json
 ployrix-gateway config apply gateway.json --dry-run
 ```
+
+A token with `read` alone is enough for this. The dry run validates the file, shows the differences and exits `0`, and it says that the permissions of the real apply were not checked (`"permissions_checked": false` with `--json`). A change that the token of the apply may not make is refused after the merge, with exit `6`.
+
+Only the real apply finds out whether the gateway can run the file, for example whether the port of a new listener is free. Every dry run says so; with `--json` the list is `not_checked`.
 
 After merge, apply on the version the change was planned against:
 
@@ -107,13 +113,13 @@ The runner needs the `ployrix-gateway` binary and network access to the panel. A
 
 ## Secrets in the exported document
 
-An export made with a `config_write` token holds basic-auth hashes and request header values. Keep that repository private. An export with a `read` token shows them as `(redacted)`: do not apply that file back.
+An export made with a `config_write` token holds basic-auth hashes and request header values. Keep that repository private. An export with a `read` token shows them as `(redacted)`. `config validate` and `config apply` refuse a file with that word in the place of a hash or a header value, with exit `3`, because the word would be the value from then on. A `read` token cannot see these values: `config diff` lists them as `not compared`, so use a `config_write` token where a replaced secret must be noticed.
 
 ## If it does not work
 
 | Symptom | Likely cause |
 |---|---|
-| Exit `6` | The token lacks `config_write`, or is expired. |
+| Exit `6` | The token is expired, lacks `config_write`, or may not make this change: some are kept to owners. |
 | Exit `3` | The file is invalid. The output names the field. |
 | Exit `4` on every run | Someone changes the configuration in the panel too. Export again and merge. |
 | Exit `5` on the schedule | A change was made outside Git. Decide which one is right, then apply or update the file. |

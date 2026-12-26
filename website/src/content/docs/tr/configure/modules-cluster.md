@@ -55,7 +55,7 @@ Modül, gateway'in bir parçası için bir anahtardır. Kullanılabilen her iste
 | `advanced_auth` | `basic_auth`, `login_guard`. | Giriş koruması sayaçlarını. |
 | `service_discovery` | Ad olarak verilen target'lar, `--docker`, `--consul`, `--nomad`. `load_balancing` gerektirir. | Adların yeniden çözümlenmesini. |
 | `cluster` | Üst düzey `cluster`. | Diğer düğümlere sertifika dışa aktarımını. |
-| `observability` | `--access-log-file`, `--otlp-endpoint`. | `GET /metrics` `404` cevabı verir. |
+| `observability` | `--otlp-endpoint`. | `GET /metrics` `404` cevabı verir. İsteklerin günlüğü yazılmaya devam eder. |
 | `core_proxy`, `admin` | Her zaman. | Kapatılamazlar. |
 
 Her biri yolu adlandıran bir mesajla gelen kurallar:
@@ -75,6 +75,8 @@ Birden çok gateway aynı adlara hizmet verdiğinde, bir sertifika otoritesinin 
 | Alan | Varsayılan | Kural | Yanlış ayarlanırsa |
 |---|---|---|---|
 | `challenge_peers` | `[]` | Diğer düğümlerin HTTP listener adresleri (`ip:port`); en fazla 16, unicast, sıfır olmayan port, tekrar yok. | Bu listeyi kim ayarlıyorsa, düğümün hizmet verdiği her ad için otoriteye hangi makinelerin cevap verebileceğine o karar verir. Yalnızca kendi düğümlerinizi listeleyin. |
+
+Yalnızca HTTP-01 denetimleri iletilir. `tls-alpn-01` kullanan sertifikalar varken gateway `challenge_peers` ayarını reddeder; orada `http-01` ya da `dns-01` kullanın.
 
 Nasıl çalışır: bu düğümün bilmediği bir challenge sırayla eşlere sorulur (düz HTTP, her biri için 2 saniye, toplamda 10 saniye). Bir düğümün zaten ilettiği bir istek hiçbir zaman yeniden iletilmez. Bir cevap yalnızca tam olarak beklenen biçimdeyse sayılır. Bir düğüm aynı anda en fazla 32 bilinmeyen challenge sorar.
 

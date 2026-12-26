@@ -18,6 +18,7 @@ mod wire;
 
 use super::outbound::{Outbound, SecretFile};
 use crate::login_guard::{Outcome, Watch};
+use crate::seldom::Seldom;
 use ployrix_gateway_config::ConfigError;
 use ployrix_gateway_config::ldap::{Filter, LdapDirectory, LdapUrl, MAX_USER, Part, Value};
 use ployrix_gateway_config::ldap::{is_dn, user_dn_parts};
@@ -194,6 +195,11 @@ pub struct Directory {
     asking: Mutex<HashMap<Digest, watch::Receiver<Answer>>>,
     slots: tokio::sync::Semaphore,
     counters: Mutex<Counters>,
+    /// What the log hears of it.
+    told: Seldom,
+    /// Visitors can bring these about: they are not to use up what is said
+    /// of a directory that fails.
+    told_refused: Seldom,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -248,6 +254,8 @@ impl Directory {
             .map_err(|_| err("id", "the system has no random bytes".into()))?;
         Ok(Self {
             id: d.id.as_str().into(),
+            told: Seldom::default(),
+            told_refused: Seldom::default(),
             down: Mutex::new(vec![None; servers.len()]),
             servers,
             outbound: Outbound::without_http(d.ca_bundle.as_deref())
@@ -446,7 +454,9 @@ impl Directory {
                 Verdict::Refused
             }
             Err(e) => {
-                tracing::warn!(directory = %self.id, error = %e, "the LDAP directory could not be asked");
+                self.told.say(|not_logged| {
+                    tracing::warn!(directory = %self.id, error = %e, not_logged, "the LDAP directory could not be asked");
+                });
                 c.failures += 1;
                 c.last_error = Some(e);
                 Verdict::Unavailable
@@ -563,7 +573,9 @@ impl Directory {
                         ));
                     };
                     if !passes(&c.bind(&e.dn, password).await?)? {
-                        tracing::warn!(directory = %self.id, entry = %e.dn, "the password is right for the login but not for the entry user_filter finds; refused");
+                        self.told_refused.say(|not_logged| {
+                            tracing::warn!(directory = %self.id, entry = %e.dn, not_logged, "the password is right for the login but not for the entry user_filter finds; refused");
+                        });
                         return Ok(Said::Refused);
                     }
                     e
@@ -667,7 +679,9 @@ impl Directory {
         };
         let (found, end) = c.search(&q).await?;
         if found.len() > 1 || end.code == wire::SIZE_LIMIT_EXCEEDED {
-            tracing::warn!(directory = %self.id, "user_filter matches more than one entry; refused");
+            self.told_refused.say(|not_logged| {
+                tracing::warn!(directory = %self.id, not_logged, "user_filter matches more than one entry; refused");
+            });
             return Ok(None);
         }
         one((found, end))

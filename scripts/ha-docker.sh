@@ -241,7 +241,7 @@ not_in_sync() { [ "$(node_field "$1" in_sync)" != true ]; }
 for n in ctl n1 n2; do wait_for 20 "$n serves v1" serves "$n" v1; done
 for n in n1 n2; do wait_for 20 "$n in sync" in_sync "$n"; done
 [ "$(node_field n1 kind)" = '"remote"' ] || die "n1 is not listed as a remote node"
-nodes_json | grep -q -i token && die "the node list mentions a token"
+nodes_json | grep -i token >/dev/null && die "the node list mentions a token"
 pass "v1 runs on the controller's gateway and both nodes; traffic served by each"
 
 # ----- a node that is down while a version is applied ----------------------
@@ -469,7 +469,7 @@ cli config apply /ctl/s2.json --note "site two; n2 has no content folder" >/dev/
   || die "apply site two failed (the primary must take it)"
 wait_for 30 "ctl serves site two" shows ctl "site two"
 content_problem() { node_field n2 content | python3 -I -c 'import json,sys; c=json.load(sys.stdin) or {}; print(c.get("problem") or "")'; }
-has_problem() { content_problem | grep -q -- '--content-dir /srv/sites'; }
+has_problem() { content_problem | grep -- '--content-dir /srv/sites' >/dev/null; }
 wait_for 20 "the panel names the missing flag" has_problem
 printf '   n2 content problem: %s\n' "$(content_problem)"
 shows n2 "site one" || die "n2 changed site without a content folder: $(page n2)"
@@ -541,9 +541,9 @@ for c in "a|n1's certificate (the panel's CA, another node)|$work/n1/admin-tls.c
   [ "$rc" -ne 0 ] || die "node sync succeeded against an impostor with $what"
   err=$(node_field n2 error)
   [ "$(node_field n2 reachable)" = false ] || die "the panel took the impostor with $what as n2"
-  printf '%s' "$err" | grep -qi certificate || die "impostor with $what: the error does not name the certificate: $err"
+  printf '%s' "$err" | grep -i certificate >/dev/null || die "impostor with $what: the error does not name the certificate: $err"
   [ ! -e "$work/imp$tag/state/pushed.json" ] || die "the impostor with $what received a pushed version"
-  docker logs "$run-imp$tag" 2>&1 | grep -q "configuration applied" && die "the impostor with $what applied a configuration"
+  docker logs "$run-imp$tag" 2>&1 | grep "configuration applied" >/dev/null && die "the impostor with $what applied a configuration"
   printf '   %s: refused by the panel: %s\n' "$what" "$err"
   docker rm -f "$run-imp$tag" >/dev/null
 done
@@ -652,7 +652,7 @@ v=$(printf '%s' "$out" | version_of)
 [ -n "$v" ] && [ "$v" -lt "$seq_n2" ] || die "the second panel's version $v is not older than n2's sequence $seq_n2"
 sleep 2
 header_is n2 v1 || die "n2 took version $v of the second controller (sequence $seq_n2): $(served n2)"
-docker logs "$run-ctl2" 2>&1 | grep -q "older than the running one" || die "the second panel logged no sequence refusal"
+docker logs "$run-ctl2" 2>&1 | grep "older than the running one" >/dev/null || die "the second panel logged no sequence refusal"
 docker logs "$run-ctl2" 2>&1 | grep "older than the running one" | tail -1 | sed "s/$esc\[[0-9;]*m//g; s/^/   ctl2: /"
 pass "n2 (sequence $seq_n2) refused the second controller's version $v and serves ctl's version"
 # Keep writing until the copy's ids reach n2's sequence: another document
@@ -666,7 +666,7 @@ done
 [ "$v" -eq "$seq_n2" ] || die "the second panel's version $v skipped n2's sequence $seq_n2"
 sleep 2
 header_is n2 v1 || die "n2 took the second controller's document at its own sequence $v: $(served n2)"
-docker logs "$run-ctl2" 2>&1 | grep -q "already applied here with another document" \
+docker logs "$run-ctl2" 2>&1 | grep "already applied here with another document" >/dev/null \
   || die "the second panel logged no refusal at the equal sequence $v"
 docker logs "$run-ctl2" 2>&1 | grep "already applied here with another document" | tail -1 | sed "s/$esc\[[0-9;]*m//g; s/^/   ctl2: /"
 docker rm -f "$run-ctl2" >/dev/null

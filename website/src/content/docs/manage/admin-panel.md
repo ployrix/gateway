@@ -19,7 +19,7 @@ Then open `http://127.0.0.1:9443`, exactly so: keep port 9443 on your computer a
 
 ## First sign-in
 
-The installer creates the first owner from your answers. The owner has no second factor yet, so the panel asks you to enroll one at the first sign-in (see [Two-factor sign-in](#two-factor-sign-in-and-passkeys)).
+The installer creates the first owner from your answers, and its wizard sets up the second factor with you: keep the recovery codes it shows. After an installation without questions the panel asks you to enroll one at the first sign-in (see [Two-factor sign-in](#two-factor-sign-in-and-passkeys)).
 
 If you start the panel yourself and no account exists, it writes a one-time setup token to a file named `setup-token` in its data directory (default `/var/lib/ployrix-gateway-admin`, mode `0600`). Open the panel and create the first owner with that token.
 
@@ -32,10 +32,10 @@ If you start the panel yourself and no account exists, it writes a one-time setu
 | Live requests | Requests as they are answered, and why one was refused ([Watch requests](/operate/observability/#watch-requests)). |
 | Cache | Look at hit rates and purge. |
 | Doctor | Run checks and apply a reviewed fix ([Doctor](/operate/doctor/)). |
-| Configuration | Routes, upstreams, listeners, certificates, middleware sets, domains, application presets, the import assistant for other proxies, and the history of versions with compare and rollback. |
+| Routing, Changes | Routes, upstreams, listeners, certificates, middleware sets, domains, application presets, the import assistant for other proxies, and the history of versions with compare and rollback. |
 | Containers | See the containers the Docker provider reads and write labels for them. |
 | Static sites | Upload site releases and choose which one a route serves. |
-| Security | Accounts, API tokens, sessions, the audit log and the posture checks. |
+| Users and access | Accounts, API tokens, sessions, the audit log and the posture checks. |
 | Settings | Tabs: Email (SMTP), Alerts ([Alerts](/manage/alerts/)), Backups, Modules, System (updates and the country database) and My account. |
 | API Gateway | Consumers, analytics and identity providers (when the module is on). |
 | AI Gateway | Providers, models, pricing, budgets, usage and cost (preview: only in a build with the `ai-gateway` feature, so not in the beta builds). |
@@ -87,7 +87,7 @@ sudo ployrix-gateway-admin user reset-2fa <email> --data-dir /var/lib/ployrix-ga
 
 ## API tokens
 
-Create tokens in the panel under Security, API tokens. A token carries a subset of its owner's permissions, named by scope:
+Create tokens in the panel under **Users and access**, **API tokens**. A token carries a subset of its owner's permissions, named by scope:
 
 | Scope | Allows |
 |---|---|
@@ -133,7 +133,7 @@ More options exist for the WAF, static sites, folders the pickers may list, and 
 
 ## Security checks of the panel itself
 
-Security, Posture lists checks of the panel, for example `PNL-001` (is the panel served over HTTPS?), `ACC-001` (accounts without a second factor), `PNL-005` (applications answer at the panel's host name too), `TOK-001` (write tokens unused for 30 days), `TOK-002` (tokens about to expire) and `SGN-001` (many failed sign-ins). On the command line `ployrix-gateway security posture` prints them and exits `7` when one is critical. It needs the Users permission (the `users` scope for a token); without it the command exits `6`.
+**Users and access**, **Posture** lists checks of the panel, for example `PNL-001` (is the panel served over HTTPS?), `ACC-001` (accounts without a second factor), `PNL-005` (applications answer at the panel's host name too), `TOK-001` (write tokens unused for 30 days), `TOK-002` (tokens about to expire) and `SGN-001` (many failed sign-ins). On the command line `ployrix-gateway security posture` prints them and exits `7` when one is critical. It needs the Users permission (the `users` scope for a token); without it the command exits `6`.
 
 ## If it does not work
 

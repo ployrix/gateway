@@ -52,6 +52,8 @@ tracing-subscriber.workspace = true
 thiserror.workspace = true
 base64.workspace = true
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
+# Domain names as people type them (already in the tree through actix-web).
+idna = { version = "1.1", default-features = false, features = ["alloc", "compiled_data"] }
 getrandom = { version = "0.4", default-features = false, features = ["std"] }
 # SMTP (password-reset mail): Ployrix's client verifies against these roots.
 webpki-roots = "1"
@@ -81,6 +83,10 @@ libc.workspace = true
 # The effective user id, to check who owns an API token file (no unsafe
 # call). Already in the tree through the doctor crate and crossterm.
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The processor time of a test that must not take long.
+rustix = { version = "1.1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 ployrix-mmdb-test.workspace = true

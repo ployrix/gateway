@@ -33,6 +33,7 @@
     { id: 'acme', label: 'Managed (ACME)', href: '#/config/acme' },
     { id: 'listeners', label: 'Listeners', href: '#/config/listeners' },
     { id: 'tcp', label: 'TCP routes', href: '#/config/tcp' },
+    { id: 'udp', label: 'UDP routes', href: '#/config/udp' },
     { id: 'versions', label: 'History', href: '#/config/versions' },
     { id: 'settings', label: 'Settings', href: '#/config/settings' },
     { id: 'sets', label: 'Middleware sets', href: '#/config/sets' },
@@ -45,7 +46,8 @@
     certificates: { title: 'Certificates', description: 'Certificates loaded from files, chosen by host name.' },
     acme: { title: 'Certificates', description: 'Certificates the gateway requests and renews from an ACME authority.' },
     listeners: { title: 'Listeners', description: 'The addresses and ports the gateway accepts connections on.' },
-    tcp: { title: 'Listeners', description: 'TCP routes: connections passed on by SNI without HTTP.' },
+    tcp: { title: 'Listeners', description: 'TCP routes: connections passed on by TLS server name, without HTTP.' },
+    udp: { title: 'Listeners', description: 'UDP routes: datagrams passed on, and their answers back.' },
     versions: { title: 'History and rollback', description: 'Every applied version, who applied it and why. Roll back to any version that ran.' },
     settings: { title: 'Gateway settings', description: 'Limits, timeouts and other settings of the whole gateway.' },
     sets: { title: 'Gateway settings', description: 'Middleware sets: named groups of middlewares that routes share.' },
@@ -54,7 +56,7 @@
   const active = $derived(tabs.find((t) => t.id === router.sub)?.id ?? 'routes');
   const heading = $derived(TITLES[active] ?? TITLES.routes!);
   // The sidebar opens each section; only sections with more than one tab show a tab strip.
-  const FAMILIES = [['certificates', 'acme'], ['listeners', 'tcp'], ['settings', 'sets', 'json']];
+  const FAMILIES = [['certificates', 'acme'], ['listeners', 'tcp', 'udp'], ['settings', 'sets', 'json']];
   const family = $derived(tabs.filter((t) => FAMILIES.find((f) => f.includes(active))?.includes(t.id)));
 
   onMount(() => {
@@ -183,6 +185,7 @@
       {:else if active === 'certificates'}{#await import('./config/CertificatesTab.svelte')}{@render loading()}{:then m}<m.default {draft} {canWrite} />{:catch}{@render failed()}{/await}
       {:else if active === 'listeners'}{#await import('./config/ListenersTab.svelte')}{@render loading()}{:then m}<m.default {draft} {canWrite} />{:catch}{@render failed()}{/await}
       {:else if active === 'tcp'}{#await import('./config/TcpRoutesTab.svelte')}{@render loading()}{:then m}<m.default {draft} {canWrite} />{:catch}{@render failed()}{/await}
+      {:else if active === 'udp'}{#await import('./config/UdpRoutesTab.svelte')}{@render loading()}{:then m}<m.default {draft} {canWrite} />{:catch}{@render failed()}{/await}
       {:else if active === 'sets'}{#await import('./config/SetsTab.svelte')}{@render loading()}{:then m}<m.default {draft} {canWrite} />{:catch}{@render failed()}{/await}
       {:else if active === 'settings'}{#await import('./config/SettingsTab.svelte')}{@render loading()}{:then m}<m.default {draft} {canWrite} />{:catch}{@render failed()}{/await}
       {:else if active === 'versions'}{#await import('./config/VersionsTab.svelte')}{@render loading()}{:then m}<m.default {draft} {versions} {canWrite} />{:catch}{@render failed()}{/await}

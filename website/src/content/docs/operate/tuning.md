@@ -51,6 +51,19 @@ A proxied connection holds two file descriptors: the client's and, while a reque
 
 The last two are ways back to the earlier engine if you suspect a problem. They never change what a configuration means. All three are read once at start (set them in the service's environment and restart).
 
+## The log of requests
+
+A line for each request takes some processor time. You notice it with many small answers and hardly with large ones. One thread formats and writes the lines; the threads that serve requests only hand them over, so no request waits for a disk or for whoever reads the log.
+
+| You want | How |
+|---|---|
+| The requests in a file. An installed gateway has it: `/var/log/ployrix-gateway/access.log` | `--access-log-file <file>`. The process log then has no line per request. |
+| The requests in the process log. So it is when you start the gateway by hand or in a container | Nothing to set. |
+| Both | `--access-log-file <file>` and `RUST_LOG=info` in the environment. Each request is written twice. |
+| Neither | `RUST_LOG=info,access=off` in the environment, and no `--access-log-file`. On an installed gateway also `GATEWAY_ACCESS_LOG_FILE=`, with nothing behind it. |
+
+On a test machine that served nothing but very small answers, the lines cost 3 % of the requests per second and 4 to 8 % more processor time for each. The measurements in [BENCHMARKS.md](https://github.com/ployrix/gateway/blob/main/docs/BENCHMARKS.md) run without these lines, except where they name an access log. What a line says is in [Logs, metrics and tracing](/operate/observability/#access-log).
+
 ## Timeouts and limits
 
 | Setting | Default | Allowed | Meaning | If set badly |
@@ -70,7 +83,7 @@ The last two are ways back to the earlier engine if you suspect a problem. They 
 
 - Size `cache.memory_bytes` for your content (default 64 MiB). Add a `disk` tier for a larger set.
 - `compress` is off by default. Turn it on per route for text content that does not mix secrets with reflected input (BREACH).
-- Brotli and Zstandard are build features (`brotli`, `zstd`). gzip is the default.
+- Brotli and Zstandard are in the released programs and are preferred where the visitor takes them: Zstandard for answers compressed as they pass, Brotli for what is kept compressed. Your own build needs the features `brotli` and `zstd`; without them it uses gzip.
 
 See [Caching](/configure/caching/) and [Headers, compression and error pages](/configure/headers-errors/).
 

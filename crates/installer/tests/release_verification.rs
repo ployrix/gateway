@@ -86,6 +86,7 @@ fn installed(root: &Path, version: &str, public: &str) {
         extra_units: vec![plan::HOST_PATH_UNIT.into()],
         release_version_unknown: false,
         sites_dir_created: false,
+        kept_database: None,
     };
     let rec = h.path(plan::MANIFEST);
     std::fs::create_dir_all(rec.parent().expect("dir")).expect("dir");

@@ -25,3 +25,6 @@ Options:
 ## Consequences
 - A client that sends a sampled `traceparent` gets its requests recorded. The bounded queue limits what that costs; a deployment that must not accept outside sampling decisions should strip `traceparent` in front of the gateway (a header-stripping option can follow if needed).
 - Metrics and logs stay on Prometheus and the access log; only traces go to OTLP.
+
+## Revision (2026-12-24)
+The released programs and images have `otel`. Nothing is exported until `--otlp-endpoint` names a collector.

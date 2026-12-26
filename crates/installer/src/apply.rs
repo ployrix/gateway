@@ -2,13 +2,18 @@
 //! every change is journaled and undone in reverse order when a later step
 //! fails, so a failed install leaves the system as it was.
 
+use crate::checks::Place;
+use crate::manage::table::utc;
+use crate::panel_db::{DatabaseCopy, KeptDatabase, PanelFolder};
 use crate::plan::{self, Answers, Manifest, Mode, Owned, Tls};
-use crate::sys::{Host, sha256_hex, write_file};
+use crate::ports;
+use crate::sys::{Host, RunLock, sha256_hex, write_file};
 use ployrix_gateway_admin::accounts::Revoked;
+use ployrix_gateway_admin::earlier;
 use ployrix_gateway_admin::gateway::GatewayApi;
 use ployrix_gateway_admin::rbac::Role;
 use ployrix_gateway_admin::release;
-use ployrix_gateway_admin::store::Store;
+use ployrix_gateway_admin::store::{Result as StoreResult, Store};
 use ployrix_gateway_admin::web::mail;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -258,25 +263,18 @@ impl Health for Live {
     }
 }
 
+/// How long one question to the panel may take, with the way to it.
+const ASK: Duration = Duration::from_secs(5);
+
 #[cfg(unix)]
 async fn get_unix(socket: &str, path: &str) -> Result<http::StatusCode, String> {
-    use http_body_util::Empty;
-    let s = tokio::net::UnixStream::connect(socket)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s))
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::spawn(conn);
-    let req = http::Request::get(path)
-        .header("host", "localhost")
-        .body(Empty::<bytes::Bytes>::new())
-        .map_err(|e| e.to_string())?;
-    let r = tokio::time::timeout(Duration::from_secs(5), send.send_request(req))
-        .await
-        .map_err(|_| "no answer in 5 s".to_owned())?
-        .map_err(|e| e.to_string())?;
-    Ok(r.status())
+    ask(
+        tokio::net::UnixStream::connect(socket),
+        "localhost",
+        path,
+        ASK,
+    )
+    .await
 }
 
 #[cfg(not(unix))]
@@ -285,23 +283,37 @@ async fn get_unix(_: &str, _: &str) -> Result<http::StatusCode, String> {
 }
 
 async fn get(port: u16, path: &str) -> Result<http::StatusCode, String> {
+    let way = tokio::net::TcpStream::connect(("127.0.0.1", port));
+    ask(way, &format!("127.0.0.1:{port}"), path, ASK).await
+}
+
+/// `GET path` over the connection that `way` makes.
+async fn ask<S>(
+    way: impl Future<Output = std::io::Result<S>>,
+    host: &str,
+    path: &str,
+    within: Duration,
+) -> Result<http::StatusCode, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     use http_body_util::Empty;
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+    let answer = async {
+        let io = hyper_util::rt::TokioIo::new(way.await.map_err(|e| e.to_string())?);
+        let (mut send, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(conn);
+        let req = http::Request::get(path)
+            .header("host", host)
+            .body(Empty::<bytes::Bytes>::new())
+            .map_err(|e| e.to_string())?;
+        let r = send.send_request(req).await.map_err(|e| e.to_string())?;
+        Ok(r.status())
+    };
+    tokio::time::timeout(within, answer)
         .await
-        .map_err(|e| e.to_string())?;
-    let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::spawn(conn);
-    let req = http::Request::get(path)
-        .header("host", format!("127.0.0.1:{port}"))
-        .body(Empty::<bytes::Bytes>::new())
-        .map_err(|e| e.to_string())?;
-    let r = tokio::time::timeout(Duration::from_secs(5), send.send_request(req))
-        .await
-        .map_err(|_| "no answer in 5 s".to_owned())?
-        .map_err(|e| e.to_string())?;
-    Ok(r.status())
+        .unwrap_or_else(|_| Err(format!("no answer in {} s", within.as_secs_f64())))
 }
 
 /// A step's progress, shown by the interface (never contains secrets).
@@ -634,13 +646,15 @@ impl<'h> Tx<'h> {
         Ok((id("-u")?, id("-g")?))
     }
 
+    /// Has systemd read the units that were written; on failure it reads the
+    /// old ones again.
     pub fn daemon_reload(&mut self) -> Result<(), String> {
         if !self.host.live {
             return Ok(());
         }
-        self.host.must("systemctl", &["daemon-reload"])?;
+        // Noted first: one that fails may have read some of them.
         self.undo.push(Undo::DaemonReload);
-        Ok(())
+        self.host.must("systemctl", &["daemon-reload"]).map(drop)
     }
 
     /// Enables and starts a unit; on failure it is stopped and disabled.
@@ -660,9 +674,11 @@ impl<'h> Tx<'h> {
     }
 
     /// Undoes every journaled change, newest first; returns what could
-    /// not be undone.
+    /// not be undone. systemd reads its units again when all of them are as
+    /// they were: until then it goes on with the new ones.
     pub fn rollback(mut self) -> Vec<String> {
         let mut left = Vec::new();
+        let mut reload = false;
         while let Some(u) = self.undo.pop() {
             let r = match u {
                 Undo::Remove(p) => {
@@ -687,7 +703,12 @@ impl<'h> Tx<'h> {
                     .host
                     .must("systemctl", &["disable", "--now", &unit])
                     .map(drop),
-                Undo::DaemonReload => self.host.must("systemctl", &["daemon-reload"]).map(drop),
+                // At the end: the units were written before systemd read
+                // them, so they are not back yet.
+                Undo::DaemonReload => {
+                    reload = true;
+                    Ok(())
+                }
                 Undo::Top(p, was) => {
                     crate::own::set_top(&p, Some((was.uid, was.gid)), was.mode).map(drop)
                 }
@@ -695,6 +716,11 @@ impl<'h> Tx<'h> {
             if let Err(e) = r {
                 left.push(e);
             }
+        }
+        // systemd starts a service with the unit it read last, not with the
+        // one on disk.
+        if reload && let Err(e) = self.host.must("systemctl", &["daemon-reload"]) {
+            left.push(e);
         }
         left
     }
@@ -717,8 +743,9 @@ fn owned_whole(left: Vec<String>) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "not given to the service account, because it is a link, a special file or a file with more than one name (a hard link), which the installer never leaves there: {}. Look at how it got there; to start anew, run `{FRESH_FROM_RELEASE} --answers <file> …` in the release folder (it moves the kept data aside and deletes nothing)",
-            left.join(", ")
+            "not given to the service account, because it is a link, a special file or a file with more than one name (a hard link), which the installer never leaves there: {}. Look at how it got there; to start anew, run {}, which moves the kept data aside and deletes nothing",
+            left.join(", "),
+            fresh("--answers <file> …")
         ))
     }
 }
@@ -1323,6 +1350,50 @@ fn dropped_flags(old: &[u8], new: &[u8]) -> Vec<String> {
     out
 }
 
+/// The lines of the unit `new` about a setting, or a variable of the
+/// environment, that `old` does not have at all.
+fn missing_settings(new: &[u8], old: &[u8]) -> Vec<String> {
+    fn name(line: &str) -> &str {
+        line.split_inclusive('=').next().unwrap_or(line)
+    }
+    let old = String::from_utf8_lossy(old);
+    let has = |line: &str| match line.strip_prefix("Environment=") {
+        // (Several variables can share a line.)
+        Some(variable) => old
+            .lines()
+            .any(|l| l.starts_with("Environment=") && l.contains(name(variable))),
+        None => old.lines().any(|l| l.starts_with(name(line))),
+    };
+    String::from_utf8_lossy(new)
+        .lines()
+        .filter(|l| l.starts_with(|c: char| c.is_ascii_uppercase()) && !has(l))
+        .map(|l| l.trim_end_matches([' ', '\\']).to_owned())
+        .collect()
+}
+
+/// For a unit an upgrade must not touch because somebody changed it, what
+/// to tell them: a site may need what they wrote, and a newer program still
+/// knows it.
+fn left_by_hand(host: &Host, path: &str, new: &[u8]) -> Option<String> {
+    let old = host.read(path).ok()?;
+    if old == new || installer_wrote(host, path, &old) {
+        return None;
+    }
+    let mut missing = dropped_flags(new, &old);
+    missing.extend(missing_settings(new, &old));
+    let missing = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Settings of this release's that yours has not: {}.",
+            missing.join(", ")
+        )
+    };
+    Some(format!(
+        "{path} was changed after installing, and a site may need what was changed, so it is left as it is.{missing} `ployrix-gateway-installer repair` writes this release's and keeps yours as {path}.bak; options of your own are safe in a drop-in ({path}.d/*.conf)"
+    ))
+}
+
 fn installer_wrote(host: &Host, path: &str, content: &[u8]) -> bool {
     let sha = sha256_hex(content);
     let mine = |o: &Owned| o.path == path && o.sha256 == sha;
@@ -1473,10 +1544,25 @@ pub enum Kept {
 pub const FRESH_FROM_RELEASE: &str =
     "sudo ./ployrix-gateway-installer-linux-$(uname -m) install --fresh";
 
+/// The one line that installs. It gives what follows `-s --` to the
+/// installer it has downloaded and verified (`scripts/install.sh`), so it
+/// works on a server that has neither a release folder nor a copy of the
+/// installer.
+pub const ONE_LINE: &str = "curl -fsSL https://get.ployrix.com/gateway | sudo sh";
+
+/// `install --fresh` with `rest` as a person types it: with the one line,
+/// which is how most servers were installed, and from a release folder.
+fn fresh(rest: &str) -> String {
+    format!(
+        "`{ONE_LINE} -s -- install --fresh {rest}` (in a release folder: `{FRESH_FROM_RELEASE} {rest}`)"
+    )
+}
+
 /// Why `path` stands in the way of a new installation, and what works.
 fn not_reusable(path: &str, why: &str) -> String {
     format!(
-        "{path} exists and is not reused: {why}. To start anew, run `{FRESH_FROM_RELEASE} --answers <file> …` in the release folder: it moves {} aside to <folder>.old-<time> and deletes nothing. Or move {path} away yourself",
+        "{path} exists and is not reused: {why}. To start anew, run {}: it moves {} aside to <folder>.old-<time> and deletes nothing. Or move {path} away yourself",
+        fresh("--answers <file> …"),
         plan::FRESH_ASIDE.join(", ")
     )
 }
@@ -1541,6 +1627,10 @@ pub struct KeptAccounts {
     /// How the kept panel is reached (panel mode): a reuse serves it
     /// exactly so, whatever the answers' exposure keys would have been.
     pub exposure: Option<plan::Exposure>,
+    /// Where the kept configuration listens: the exposure's ports are those
+    /// of the installation, and it may have been moved since. Empty when
+    /// the gateway never had one.
+    pub listens: Vec<Place>,
 }
 
 impl KeptAccounts {
@@ -1582,12 +1672,24 @@ struct KeptPlan {
     /// How the panel whose data is reused was reached (panel mode), as the
     /// uninstall recorded it ([`plan::Leftovers::exposure`]).
     exposure: Option<plan::Exposure>,
+    /// Where the kept configuration listens ([`KeptAccounts::listens`]);
+    /// headless mode writes a new one.
+    listens: Vec<Place>,
     /// Said before anything changes.
     notes: Vec<String>,
     /// What the install did to and with the kept folders, in the order it
     /// did it (given to root alone, checked, read), said as its first
     /// steps. Empty for the summary, which changes nothing.
     steps: Vec<String>,
+}
+
+impl KeptAccounts {
+    /// Why an installation with `a` is refused: it asks for another way to
+    /// the panel than the kept one was served by.
+    pub fn refuses(&self, a: &Answers) -> Option<String> {
+        let e = self.exposure.as_ref().filter(|e| !e.matches(a))?;
+        Some(exposure_differs(e, a))
+    }
 }
 
 /// Whether `install` (without `--fresh`) will try to reuse the panel's data
@@ -1641,17 +1743,19 @@ pub fn not_a_kept_owner(kept: &KeptAccounts, email: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "WARNING: the answers name the administrator {email}, which is NOT an owner of the kept accounts ({}). No account is made for it: after this reuse it cannot sign in. Sign in with a kept owner, or start anew with that owner: `{FRESH_FROM_RELEASE} --answers <file> --admin-password-file <file|->` in the release folder",
-        kept.describe()
+        "WARNING: the answers name the administrator {email}, which is NOT an owner of the kept accounts ({}). No account is made for it: after this reuse it cannot sign in. Sign in with a kept owner, or start anew with that owner: {}",
+        kept.describe(),
+        fresh("--answers <file> --admin-password-file <file>")
     ))
 }
 
 /// The refusal of a reuse that was given an owner's credentials.
 fn owner_given(accounts: Option<&KeptAccounts>) -> String {
     format!(
-        "{} holds the accounts of an earlier installation ({}), so the administrator password (and second factor) given would not be used. Either keep those accounts: run the same command with --keep-accounts and sign in with a kept owner (their sessions and API tokens are ended unless you add --keep-sessions); or start anew with the owner given: `{FRESH_FROM_RELEASE} --answers <file> --admin-password-file <file|->` in the release folder, which moves {} aside to <folder>.old-<time> and deletes nothing",
+        "{} holds the accounts of an earlier installation ({}), so the administrator password (and second factor) given would not be used. Either keep those accounts: run the same command with --keep-accounts and sign in with a kept owner (their sessions and API tokens are ended unless you add --keep-sessions); or start anew with the owner given: {}, which moves {} aside to <folder>.old-<time> and deletes nothing",
         plan::ADMIN_DATA_DIR,
         accounts.map_or_else(|| "accounts".to_owned(), KeptAccounts::describe),
+        fresh("--answers <file> --admin-password-file <file>"),
         plan::FRESH_ASIDE.join(", ")
     )
 }
@@ -1843,8 +1947,9 @@ fn kept_ids(
         Some(_) => {}
         None if user_id(host, account).is_none() => {
             let note = format!(
-                "note: the account {account} was deleted after the uninstall and is made again with its earlier user id {}, which no account has now. If another account had that id in between, it could have changed what it owned; if unsure, start anew with `{FRESH_FROM_RELEASE} --answers <file> …`",
-                ids.uid
+                "note: the account {account} was deleted after the uninstall and is made again with its earlier user id {}, which no account has now. If another account had that id in between, it could have changed what it owned; if unsure, start anew with {}",
+                ids.uid,
+                fresh("--answers <file> …")
             );
             if !notes.contains(&note) {
                 notes.push(note);
@@ -2014,7 +2119,16 @@ async fn plan_kept(
         out.geoip = true;
     }
     // What the gateway serves when it starts on the kept state.
-    let mut names_tls = out.state && last_known_good(host)?.is_some_and(|d| names_panel_tls(&d));
+    let starts_with = if out.state {
+        last_known_good(host)?
+    } else {
+        None
+    };
+    let mut names_tls = starts_with.as_ref().is_some_and(names_panel_tls);
+    out.listens = starts_with
+        .as_ref()
+        .map(ports::listeners)
+        .unwrap_or_default();
     let pushed = pushed_sequence(host)?;
     let Some(md) = there(plan::ADMIN_DATA_DIR) else {
         if let Some(seq) = pushed {
@@ -2104,12 +2218,20 @@ async fn plan_kept(
             s.pool.close().await;
             judged?
         };
-    names_tls |= current.as_deref().is_some_and(|d| {
-        serde_json::from_str::<serde_json::Value>(d).is_ok_and(|v| names_panel_tls(&v))
-    });
+    // What is sent to it then: the same, as a rule.
+    let current = current.and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok());
+    if let Some(doc) = &current {
+        names_tls |= names_panel_tls(doc);
+        for place in ports::listeners(doc) {
+            if !out.listens.contains(&place) {
+                out.listens.push(place);
+            }
+        }
+    }
     panel_tls(host, a, earlier, names_tls, &mut out)?;
     out.accounts = Some(KeptAccounts {
         exposure: out.exposure.clone(),
+        listens: out.listens.clone(),
         ..acc
     });
     out.admin = true;
@@ -2355,18 +2477,17 @@ const MAX_GIVEN_PEM: u64 = 1024 * 1024;
 /// read by everybody: so nothing is copied that is not what it is said to
 /// be (a link to another file of root's, or a file that holds the key too).
 fn given_certificate(cert: &str, key: &str) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), String> {
-    let has = |b: &[u8], what: &str| b.windows(what.len()).any(|w| w == what.as_bytes());
     let mut c = given_file(cert)?;
-    if !has(&c, "-----BEGIN CERTIFICATE-----") {
+    if !has_text(&c, "-----BEGIN CERTIFICATE-----") {
         return Err(format!("{cert} holds no certificate in PEM form"));
     }
-    if has(&c, "PRIVATE KEY-----") {
+    if has_text(&c, PRIVATE_KEY) {
         return Err(format!(
             "{cert} holds a private key too; its copy can be read by every user of this server: give a file with the certificates alone"
         ));
     }
     let k = given_file(key)?;
-    if !has(&k, "PRIVATE KEY-----") {
+    if !has_text(&k, PRIVATE_KEY) {
         return Err(format!("{key} holds no private key in PEM form"));
     }
     Ok((std::mem::take(&mut *c), k))
@@ -2471,9 +2592,10 @@ fn panel_tls(
         Ok(files) => out.panel_tls = files,
         Err(why) if needed => {
             return Err(format!(
-                "the kept configuration serves the panel with the certificate {} and key {}, and they cannot be reused: {why}. Give the panel's certificate in the answers (\"tls\": {{\"type\": \"files\", \"cert\": \"/path/cert.pem\", \"key\": \"/path/key.pem\"}}), or start anew with `{FRESH_FROM_RELEASE} --answers <file> …` in the release folder (it moves {} aside and deletes nothing)",
+                "the kept configuration serves the panel with the certificate {} and key {}, and they cannot be reused: {why}. Give the panel's certificate in the answers (\"tls\": {{\"type\": \"files\", \"cert\": \"/path/cert.pem\", \"key\": \"/path/key.pem\"}}), or start anew with {}, which moves {} aside and deletes nothing",
                 plan::PANEL_CERT,
                 plan::PANEL_KEY,
+                fresh("--answers <file> …"),
                 plan::FRESH_ASIDE.join(", ")
             ));
         }
@@ -2754,6 +2876,7 @@ pub async fn install_with<H: Health>(
     if a.mode == Mode::Platform {
         return Err("a gateway managed by Ployrix is installed by the Ployrix agent: add the server in the Ployrix dashboard (Servers → Add) and run the command it shows".into());
     }
+    let _one = host.lock("install")?;
     if read_manifest(host)?.is_some() {
         return Err(
             "Ployrix Gateway is installed already; use upgrade, repair or uninstall".into(),
@@ -2853,11 +2976,12 @@ fn names_admin_data(host: &Host, earlier: Option<&plan::Leftovers>) -> bool {
 /// kept panel data was served with.
 fn exposure_differs(kept: &plan::Exposure, a: &Answers) -> String {
     format!(
-        "{} holds the panel data of an installation reached at {}, and the answers ask for {}. The kept data belongs with how its panel was reached (the address, the gateway's route to the panel's socket, the certificate and the session cookie), so it is served only that way. Either reinstall with matching answers: give these keys as they are, or leave them out of the answers file to take the kept values: {}; or start anew with the new answers: `{FRESH_FROM_RELEASE} --answers <file> --admin-password-file <file|->` in the release folder, which moves {} aside to <folder>.old-<time> and deletes nothing. The installer has no command that changes how an installed panel is reached",
+        "{} holds the panel data of an installation reached at {}, and the answers ask for {}. The kept data belongs with how its panel was reached (the address, the gateway's route to the panel's socket, the certificate and the session cookie), so it is served only that way. Either reinstall with matching answers: give these keys as they are, or leave them out of the answers file to take the kept values: {}; or start anew with the new answers: {}, which moves {} aside to <folder>.old-<time> and deletes nothing. The installer has no command that changes how an installed panel is reached",
         plan::ADMIN_DATA_DIR,
         kept.describe(),
         plan::Exposure::of(a).describe(),
         serde_json::to_string(&kept.json()).unwrap_or_default(),
+        fresh("--answers <file> --admin-password-file <file>"),
         plan::FRESH_ASIDE.join(", ")
     )
 }
@@ -2894,6 +3018,16 @@ async fn prepare(
     {
         return Err(owner_given(kept.accounts.as_ref()));
     }
+    // The gateway starts with the kept configuration: without a port of it
+    // it would not, and everything would have to be undone.
+    if !kept.listens.is_empty() {
+        let anew = format!(
+            "start anew: {}, which moves {} aside to <folder>.old-<time> and deletes nothing",
+            fresh("--answers <file> …"),
+            plan::FRESH_ASIDE.join(", ")
+        );
+        ports::free_for_the_kept(host, &ports::in_use(a, &kept.listens), &anew)?;
+    }
     for s in &kept.steps {
         progress(s);
     }
@@ -2923,7 +3057,7 @@ async fn prepare(
                 ));
             }
             Verdict::Unavailable(why) => progress(&format!(
-                "The breached-password check is unavailable ({why}); the password was judged on the local rules"
+                "WARNING: the breached-password check is unavailable ({why}); the password was judged on the local rules"
             )),
             Verdict::Clean | Verdict::Off => {}
         }
@@ -3222,12 +3356,14 @@ async fn steps<H: Health>(
         }
     }
     progress("Starting the gateway");
-    // systemd makes the gateway's state folder (`StateDirectory=`) when it
-    // starts the unit: one this install made goes again on failure, or a
-    // retry would find a state folder no record names.
-    let state = host.path(plan::STATE_DIR);
-    if std::fs::symlink_metadata(&state).is_err() {
-        tx.undo.push(Undo::RemoveTree(state));
+    // systemd makes the gateway's state folder (`StateDirectory=`) and its
+    // log's when it starts the unit: what this install made goes again on
+    // failure, or a retry would find a state folder no record names.
+    for dir in [plan::STATE_DIR, plan::LOG_DIR] {
+        let dir = host.path(dir);
+        if std::fs::symlink_metadata(&dir).is_err() {
+            tx.undo.push(Undo::RemoveTree(dir));
+        }
     }
     tx.start("ployrix-gateway.service")?;
     let api = gateway_api(host)?;
@@ -3333,6 +3469,9 @@ async fn steps<H: Health>(
         } else {
             Vec::new()
         },
+        kept_database: (kept.admin)
+            .then(|| kept_of_another(host, release.version.as_deref()))
+            .flatten(),
     };
     // Accounts an earlier installation created and a plain uninstall
     // kept stay this installation's to remove.
@@ -3409,9 +3548,9 @@ async fn revoke_terminal_tokens(s: &Store) -> Result<usize, String> {
 }
 
 /// Replaces the binaries with a newer bundle's; restarts and checks the
-/// services, and puts the old binaries back if they do not come up. The
-/// bundle is verified as `trust` demands, and refused if it is older than
-/// what is installed, before any file is replaced.
+/// services, and puts the old binaries and the panel's database back if they
+/// do not come up. The bundle is verified as `trust` demands, and refused if
+/// it is older than what is installed, before any file is replaced.
 pub async fn upgrade<H: Health>(
     host: &Host,
     bundle: &Path,
@@ -3426,8 +3565,21 @@ pub async fn upgrade<H: Health>(
 
 /// [`upgrade`], answering what the operator should know afterwards (an
 /// admin unit with changes of theirs rewritten: where the earlier file is
-/// kept and which of its options the new one has not).
+/// kept and which of its options the new one has not; the panel's database
+/// kept for going back).
 pub async fn upgrade_noting<H: Health>(
+    host: &Host,
+    bundle: &Path,
+    trust: &Trust,
+    health: &H,
+    progress: Progress<'_>,
+) -> Result<Vec<String>, String> {
+    let _one = lock_installed(host, "upgrade")?;
+    upgrade_locked(host, bundle, trust, health, progress).await
+}
+
+/// [`upgrade_noting`] for a run that has the lock ([`Host::lock`]).
+pub(crate) async fn upgrade_locked<H: Health>(
     host: &Host,
     bundle: &Path,
     trust: &Trust,
@@ -3438,7 +3590,12 @@ pub async fn upgrade_noting<H: Health>(
     let mut m = read_manifest(host)?.ok_or_else(|| not_installed(host))?;
     let a = m.answers.clone();
     let release = load(bundle, trust, a.mode.has_api(), &mut *progress)?;
-    refuse_downgrade(&m, &release, trust).map_err(|e| format!("{e}\nNothing was installed."))?;
+    let mut way = database_way(host, &m, &release, trust, &mut *progress)
+        .await
+        .map_err(|e| format!("{e}\nNothing was installed."))?;
+    // Not undone with the upgrade, so said also when that fails.
+    let key_moved = key_out_of_certificate(host, &mut m, &mut *progress);
+    notes.extend(key_moved.clone());
     // A gateway that serves its stored configuration now must serve one
     // after the upgrade too: its `/healthz` also answers when the new
     // program could not load that document and started with nothing.
@@ -3462,8 +3619,38 @@ pub async fn upgrade_noting<H: Health>(
     } else {
         0
     };
+    if host.live {
+        goes_to_its_end(&mut *progress);
+    }
+    // Before any new program is in place: a newer panel changes its
+    // database as soon as it starts, and the older one refuses it from then
+    // on.
+    let panel = host.live && a.mode.has_api();
+    let database = if panel {
+        match copy_database(host, &way, &mut *progress) {
+            Ok(copy) => copy,
+            Err(e) => {
+                let mut said = format!("{e}\nNothing was installed.");
+                for down in
+                    start_again(host, &m, &[UNIT_ADMIN_NAME], false, health, &mut *progress).await
+                {
+                    said.push_str(&format!("\n{down}"));
+                }
+                if let Some(n) = key_moved {
+                    said.push_str(&format!("\n{n}"));
+                }
+                return Err(said);
+            }
+        }
+    } else {
+        None
+    };
     let mut tx = Tx::new(host);
+    let mut panel_ran = false;
     let r = async {
+        if way.kept_first {
+            way.exchange(host, database.as_ref(), &mut *progress).await?;
+        }
         progress("Installing the new binaries");
         tx.write(plan::BIN_GATEWAY, &release.gateway, 0o755)?;
         if let Some(b) = &release.admin {
@@ -3495,20 +3682,48 @@ pub async fn upgrade_noting<H: Health>(
         if let Some(b) = helper {
             tx.write(plan::BIN_INSTALLER, b, 0o755)?;
         }
+        // The gateway's service as this release writes it. Put back with
+        // the binaries if the upgrade fails.
+        progress("Rewriting the gateway's service");
+        let unit = plan::gateway_unit(&a);
+        if let Some(n) = left_by_hand(host, plan::UNIT_GATEWAY, unit.as_bytes()) {
+            progress(&n);
+            notes.push(n);
+        } else {
+            tx.write(plan::UNIT_GATEWAY, unit.as_bytes(), 0o644)?;
+        }
         // The admin service as this release writes it: an earlier panel
         // installation gains root's socket (`sudo ployrix-gateway manage`
-        // without a token). Put back with the binaries if the upgrade fails.
+        // without a token).
         if a.mode.has_api() {
             progress("Rewriting the admin panel's service");
-            if let Some(n) =
-                tx.write_keeping(plan::UNIT_ADMIN, plan::admin_unit(&a).as_bytes(), 0o644)?
-            {
-                progress(&n);
-                notes.push(n);
+            let mut units = vec![(plan::UNIT_ADMIN, plan::admin_unit(&a))];
+            // The panel's updates run in this one: how it ends matters to
+            // the panel. (`repair` makes one that is missing.)
+            if host.exists(plan::UNIT_HOST_SERVICE) {
+                units.push((plan::UNIT_HOST_SERVICE, plan::host_service_unit()));
             }
-            tx.daemon_reload()?;
+            for (path, unit) in units {
+                if let Some(n) = tx.write_keeping(path, unit.as_bytes(), 0o644)? {
+                    progress(&n);
+                    notes.push(n);
+                }
+            }
         }
-        restart_and_check(host, &m, health, progress).await?;
+        tx.daemon_reload()?;
+        if !way.kept_first {
+            way.exchange(host, database.as_ref(), &mut *progress).await?;
+        }
+        // The gateway with all its checks first: an upgrade refused here
+        // never starts the new panel.
+        if host.live {
+            for unit in m.units.iter().filter(|u| *u != UNIT_ADMIN_NAME) {
+                progress(&format!("Restarting {unit}"));
+                restart(host, unit)?;
+            }
+            progress("Checking the gateway's health");
+            health.gateway(&gateway_api(host)?).await?;
+        }
         if served_stored {
             health
                 .gateway_configured(&gateway_api(host)?, TRIES)
@@ -3540,11 +3755,22 @@ pub async fn upgrade_noting<H: Health>(
                 ));
             }
         }
+        if panel {
+            progress(&format!("Restarting {UNIT_ADMIN_NAME}"));
+            panel_ran = true;
+            host.must("systemctl", &["restart", UNIT_ADMIN_NAME])?;
+            progress("Checking the admin panel's health");
+            api_health(health, host, &a).await?;
+            way.still_has_the_kept_one(host).await?;
+        }
         Ok::<(), String>(())
     }
     .await;
     match r {
         Ok(()) => {
+            if panel {
+                m.kept_database = way.to_record(database.as_ref(), m.kept_database.take());
+            }
             for o in &tx.owned {
                 m.files.retain(|f| f.path != o.path);
                 m.files.push(o.clone());
@@ -3554,27 +3780,1224 @@ pub async fn upgrade_noting<H: Health>(
             // that was just replaced.
             m.release_version_unknown = release.version.is_none();
             m.release_version = release.version.clone();
-            let text = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
-            write_file(&host.path(plan::MANIFEST), &text, 0o644).map_err(|e| e.to_string())?;
+            // Before the copies get their names: the record says what a copy
+            // is for, whichever name it has.
+            write_manifest(host, &m)?;
+            if database.is_some() || way.put_in {
+                progress("Putting the copies of the admin panel's database in order");
+                notes.extend(way.stands(database.as_ref(), m.kept_database.as_deref()));
+            }
             Ok(notes)
         }
         Err(e) => {
+            progress("The upgrade failed: everything is put back as it was before");
+            // In the order [`DatabaseWay::kept_first`] says.
+            let changed = database.is_some() || way.put_in;
+            let mut database_back = (changed && !way.kept_first)
+                .then(|| way.undo(host, database.as_ref(), &mut *progress));
+            progress("Putting the previous programs and services back");
             let left = tx.rollback();
-            if host.live && a.mode.has_api() {
-                // The rollback reloads before it puts the old unit back.
-                let _ = host.run("systemctl", &["daemon-reload"]);
+            for _ in 0..UNDOS {
+                let done = database_back.as_ref();
+                if !changed || !way.undo_again(host, database.as_ref(), done).await {
+                    break;
+                }
+                database_back = Some(way.undo(host, database.as_ref(), &mut *progress));
             }
-            let _ = restart_and_check(host, &m, health, &mut |_| {}).await;
-            Err(format!(
+            let mut said = format!(
                 "{e}\nThe previous binaries were restored{}.",
                 if left.is_empty() {
                     String::new()
                 } else {
                     format!(" except: {}", left.join("; "))
                 }
-            ))
+            );
+            match &database_back {
+                Some(Err(e)) => said.push_str(&format!("\n{e}")),
+                _ if panel && database.is_none() => {
+                    said.push_str(&format!("\n{}", no_database()));
+                }
+                Some(Ok(())) if panel_ran => said.push_str("\nWhat was changed in the admin panel while the new release was checked is gone from it with the database; the gateway keeps what was applied to it. If the panel's next change is refused (\"a second controller\"), apply it again."),
+                _ => {}
+            }
+            if let Some(n) = key_moved {
+                said.push_str(&format!("\n{n}"));
+            }
+            if host.live {
+                let mut units: Vec<&str> = m.units.iter().map(String::as_str).collect();
+                // Stopped above, so started whatever the record names.
+                if a.mode.has_api() && !units.contains(&UNIT_ADMIN_NAME) {
+                    units.push(UNIT_ADMIN_NAME);
+                }
+                for down in
+                    start_again(host, &m, &units, served_stored, health, &mut *progress).await
+                {
+                    said.push_str(&format!("\n{down}"));
+                }
+            }
+            if let Some(copy) = &database
+                && let Some(n) = way.undone(host, &m, copy, database_back.as_ref()).await
+            {
+                said.push_str(&format!("\n{n}"));
+            }
+            Err(said)
         }
     }
+}
+
+/// The admin panel's service.
+const UNIT_ADMIN_NAME: &str = "ployrix-gateway-admin.service";
+
+/// How a release is installed by its own installer, in its folder.
+const UPGRADE_FROM_RELEASE: &str = "sudo ./ployrix-gateway-installer-linux-$(uname -m) upgrade";
+
+/// Makes this the one run that changes the installation ([`Host::lock`]).
+/// `None`: there is no folder of records, so none that could be changed.
+pub fn lock_installed(host: &Host, run: &str) -> Result<Option<RunLock>, String> {
+    host.exists(plan::CONFIG_DIR)
+        .then(|| host.lock(run))
+        .transpose()
+}
+
+/// From here on no signal ends the run ([`crate::sys::outlive_signals`]),
+/// and it says so: half-way, the server may have a program or a service that
+/// does not start.
+pub(crate) fn goes_to_its_end(progress: Progress<'_>) {
+    progress(match crate::sys::outlive_signals() {
+        Ok(()) => {
+            "From here on Ctrl-C does not stop this run: it ends by itself, or puts everything back"
+        }
+        Err(_) => "Do not stop this run from here on: it ends by itself, or puts everything back",
+    });
+}
+
+/// Writes the installation record.
+fn write_manifest(host: &Host, m: &Manifest) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
+    write_file(&host.path(plan::MANIFEST), &text, 0o644).map_err(|e| e.to_string())
+}
+
+/// What an upgrade does with the panel's database, decided before anything
+/// is changed.
+#[derive(Default)]
+struct DatabaseWay {
+    /// The panel's data folder, if there is one.
+    folder: Option<PanelFolder>,
+    /// The release installed now, if the record names it.
+    from: Option<String>,
+    /// The release on its way in, if its folder names it.
+    to: Option<String>,
+    /// The database kept of that release, to put in the place of the one in
+    /// use.
+    kept: Option<KeptDatabase>,
+    /// This run put that one in.
+    put_in: bool,
+    /// The kept one goes in before the programs, and out after them: the
+    /// installed panel is the newer one, which opens it too. A database
+    /// changes places only while the newer of the two panels is installed,
+    /// so every state a cut can leave is one that starts. The older panel
+    /// with the newer database would not.
+    kept_first: bool,
+    /// The panel's program is not the one the record names: a run that was
+    /// cut off replaced it, and it may have changed the database.
+    replaced: bool,
+    /// The database in use is the one to go back to the installed release
+    /// with: that one's panel left it as it is.
+    its_own: bool,
+    /// The release that the name of its copy says. `None`: it is not that
+    /// one's, or an earlier copy has the name.
+    copy_of: Option<String>,
+    /// A copy that an earlier run left has nothing that the database in use
+    /// lacks. It has the name of one nobody can name, and goes when the
+    /// upgrade stands.
+    spare: bool,
+    /// The panel's program in place before the upgrade (its SHA-256), and
+    /// the steps of the database in use then, if they could be read.
+    panel: String,
+    steps: Option<Vec<earlier::Step>>,
+}
+
+/// How the panel's database gets to the release `release`, and whether it
+/// can. A refusal comes before anything is changed, not after a minute as
+/// a panel that does not start.
+async fn database_way(
+    host: &Host,
+    m: &Manifest,
+    release: &Release,
+    trust: &Trust,
+    progress: Progress<'_>,
+) -> Result<DatabaseWay, String> {
+    let folder = if host.live && m.answers.mode.has_api() {
+        PanelFolder::open(&host.path(plan::ADMIN_DATA_DIR))?
+    } else {
+        None
+    };
+    let to = known_version(release.version.as_deref()).map(str::to_owned);
+    refuse_downgrade(m, release, trust).map_err(|e| {
+        let kept = |f: &PanelFolder| f.last_of(to.as_deref()?);
+        match folder.as_ref().and_then(kept) {
+            Some(k) => format!("{e}\n{}", offer(&k)),
+            None => e,
+        }
+    })?;
+    let installed = host.read(plan::BIN_ADMIN).unwrap_or_default();
+    let mut way = DatabaseWay {
+        replaced: panel_replaced(host, m),
+        panel: sha256_hex(&installed),
+        from: known_version(recorded_release(m)).map(str::to_owned),
+        to,
+        ..DatabaseWay::default()
+    };
+    let Some(f) = folder else {
+        return Ok(way);
+    };
+    if f.recover(way.from.as_deref())? {
+        progress(PUT_BACK_AFTER_A_CUT);
+    }
+    f.tidy()?;
+    way.steps = steps_in_use(host, &f).await;
+    let left = way
+        .look_at_what_was_left(host, &f, &installed, progress)
+        .await?;
+    f.make_way(way.copy_of.as_deref())?;
+    let to = way.to.clone();
+    let program = release.admin.as_deref().unwrap_or_default();
+    let named = to.as_deref().unwrap_or("in this folder");
+    // What cannot be told is not refused: the panel's start shows it.
+    let fits = way
+        .steps
+        .as_ref()
+        .is_none_or(|s| earlier::opens(program, s));
+    let cause = format!(
+        "the admin panel of release {named} does not open the database in use: a newer release changed it"
+    );
+    // Of the installed release only one that a run left is asked about.
+    // Another one is older than the database in use, which was that one's
+    // too: nobody was cut off then.
+    let same = way.same_release();
+    let kept = match &left {
+        _ if !same => to.as_deref().and_then(|v| f.last_of(v)),
+        Some((k, _)) => Some(k.clone()),
+        None => None,
+    };
+    match kept {
+        Some(k) if trust.allow_downgrade => {
+            let version =
+                |v: &Option<String>| v.as_deref().and_then(|v| release::Version::parse(v).ok());
+            // Cut off after this was done: the kept one is in use already,
+            // with what was changed since then.
+            let done = fits
+                && (is_put_back(host, &f, &k).await
+                    || installed == program
+                        && if same {
+                            matches!(left, Some((_, Ok(true))))
+                        } else {
+                            way.replaced && version(&to) < version(&way.from)
+                        });
+            if !done {
+                let steps = steps_in(host, &f, [&k.db, &k.log], true)
+                    .await
+                    .map_err(|e| {
+                        let own = release::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+                        format!(
+                            "the admin panel's database kept of release {named} cannot be used: {e}{}",
+                            if version(&to) > own {
+                                format!("\nRun this in the folder of release {named}: `{UPGRADE_FROM_RELEASE} --allow-downgrade`")
+                            } else {
+                                String::new()
+                            }
+                        )
+                    })?;
+                if !earlier::opens(program, &steps) {
+                    return Err(format!(
+                        "the admin panel of release {named} does not open the database kept of it ({}): a newer release changed it",
+                        k.db.display()
+                    ));
+                }
+                progress(&format!(
+                    "The admin panel's database kept of release {named} is put in {}. {}",
+                    if f.has_database()? {
+                        "the place of the one in use, which is kept in turn"
+                    } else {
+                        "its place, where none is now"
+                    },
+                    as_it_was(&k)
+                ));
+                way.kept_first = earlier::opens(&installed, &steps);
+                way.kept = Some(k);
+            }
+        }
+        Some(k) if !fits => return Err(format!("{cause}.\n{}", offer(&k))),
+        Some(k) if same => {
+            if !left.map_or(Ok(true), |(_, all_of_it)| all_of_it)? {
+                return Err(which_counts(&k, &offer(&k)));
+            }
+        }
+        Some(k) => progress(&format!(
+            "The admin panel goes on with the database in use. The one kept of release {named}, as it was on {} UTC, goes when this upgrade stands; --allow-downgrade puts it back instead",
+            utc(k.made)
+        )),
+        None if !fits => {
+            let mut said = format!(
+                "{cause}, and no copy is kept of the one that release had. Stay on the installed release, or begin with a backup made before: \"Going back without a kept database\" in docs/admin/INSTALLER.md"
+            );
+            for line in kept_databases(host, m, true) {
+                said.push_str(&format!("\n{line}"));
+            }
+            return Err(said);
+        }
+        // After an upgrade that was cut off the panel went on with the same
+        // database, so nothing is only in the copy. After going back it may
+        // be another one.
+        None => {
+            if let Some((k, all_of_it)) = left
+                && !all_of_it?
+            {
+                let back = way_to(host, m, k.release.as_deref().unwrap_or_default());
+                return Err(which_counts(
+                    &k,
+                    &format!("{back} puts it back. {}", as_it_was(&k)),
+                ));
+            }
+        }
+    }
+    way.folder = Some(f);
+    Ok(way)
+}
+
+/// Whether the panel's program is another one than the record names.
+fn panel_replaced(host: &Host, m: &Manifest) -> bool {
+    m.files
+        .iter()
+        .find(|f| f.path == plan::BIN_ADMIN)
+        .is_some_and(|f| host.read(&f.path).is_ok_and(|b| sha256_hex(&b) != f.sha256))
+}
+
+/// The release the record names as installed (older records: the version of
+/// the installer); `None`: it says that nobody knows it.
+fn recorded_release(m: &Manifest) -> Option<&str> {
+    (!m.release_version_unknown)
+        .then(|| m.release_version.as_deref().unwrap_or(&m.installer_version))
+}
+
+/// `v`, if it is a release's version: only those are in the names of copies.
+fn known_version(v: Option<&str>) -> Option<&str> {
+    v.filter(|v| release::Version::parse(v).is_ok())
+}
+
+/// Said when a run ends what an earlier one was cut off in.
+const PUT_BACK_AFTER_A_CUT: &str = "An earlier run was cut off while it changed the admin panel's database: the one of before is in its place again";
+
+/// What a copy that has the name an upgrade gave it says about that one.
+const NOT_ENDED: &str = "An earlier upgrade was cut off, or could not put everything back";
+
+/// Said when an upgrade that did not end well left the database `k` and the
+/// one in use lacks something that is in it: which of the two counts is not
+/// for this program to say. `back`: how that one is put back.
+fn which_counts(k: &KeptDatabase, back: &str) -> String {
+    format!(
+        "{NOT_ENDED}. It left a copy of the admin panel's database, and the one in use does not have all that is in it. {back}\nTo go on with the database in use instead, {}",
+        elsewhere(k)
+    )
+}
+
+/// How a run goes on without the database `k`, which nobody loses.
+fn elsewhere(k: &KeptDatabase) -> String {
+    format!(
+        "keep that copy elsewhere (sudo mv {} {} /root/) and run this again",
+        k.db.display(),
+        k.log.display()
+    )
+}
+
+/// The command that brings the release `v` in, with the database kept of
+/// it. A newer release's own installer has to: an older one does not know
+/// the form of that database.
+fn way_to(host: &Host, m: &Manifest, v: &str) -> String {
+    let newer = |v: &str| {
+        let installed = recorded_release(m).and_then(|i| release::Version::parse(i).ok());
+        installed.is_some_and(|i| release::Version::parse(v).is_ok_and(|v| v > i))
+    };
+    if newer(v) {
+        format!("in the folder of release {v}, `{UPGRADE_FROM_RELEASE} --allow-downgrade`")
+    } else {
+        format!(
+            "`sudo {} upgrade --bundle <folder of release {v}> --allow-downgrade`",
+            installer_name(host)
+        )
+    }
+}
+
+/// That going back is possible, and what it costs.
+fn offer(k: &KeptDatabase) -> String {
+    format!(
+        "The admin panel's database of that release is kept: with --allow-downgrade it is put back. {}",
+        as_it_was(k)
+    )
+}
+
+/// What a kept database lacks.
+fn as_it_was(k: &KeptDatabase) -> String {
+    format!(
+        "It is as it was on {} UTC: what was changed in the panel since then (accounts, passwords, second factors, API tokens, settings, history) is not in it, and everybody signs in again. An account or API token removed since then is valid again. The gateway keeps the configuration it serves",
+        utc(k.made)
+    )
+}
+
+/// Said when there is no database where the installation has it.
+fn no_database() -> String {
+    format!(
+        "The admin panel has no database in {}. If it has another folder (by a drop-in), its database there is not copied and not put back: after an upgrade that is undone, the previous panel may refuse it.",
+        plan::ADMIN_DATA_DIR
+    )
+}
+
+/// The steps that brought a database of the panel's folder to its form
+/// ([`earlier::opens`] says which panel opens it); of one that is to be
+/// used again (`again`) only when it can be.
+async fn steps_in(
+    host: &Host,
+    folder: &PanelFolder,
+    [db, log]: [&Path; 2],
+    again: bool,
+) -> Result<Vec<earlier::Step>, String> {
+    let work = Work::new(host)?;
+    let owners = folder.owners()?;
+    let files = files(db, log, &owners);
+    let steps = if again {
+        earlier::usable(&files, &work.0).await
+    } else {
+        earlier::steps(&files, &work.0).await
+    };
+    steps.map_err(|e| e.to_string())
+}
+
+/// The steps of the database in use; `None`: there is none, or they could
+/// not be read.
+async fn steps_in_use(host: &Host, folder: &PanelFolder) -> Option<Vec<earlier::Step>> {
+    let [db, log] = folder.in_use();
+    if !folder.has_database().unwrap_or_default() {
+        return None;
+    }
+    steps_in(host, folder, [&db, &log], false).await.ok()
+}
+
+fn files<'a>(db: &'a Path, log: &'a Path, owners: &'a [u32]) -> earlier::Files<'a> {
+    earlier::Files { db, log, owners }
+}
+
+/// What `by` says about the kept database `k` and the one in use.
+async fn compare<T>(
+    host: &Host,
+    folder: &PanelFolder,
+    k: &KeptDatabase,
+    by: impl AsyncFnOnce(&earlier::Files<'_>, &earlier::Files<'_>, &Path) -> StoreResult<T>,
+) -> Result<T, String> {
+    let work = Work::new(host)?;
+    let owners = folder.owners()?;
+    let [db, log] = folder.in_use();
+    let (then, now) = (files(&k.db, &k.log, &owners), files(&db, &log, &owners));
+    by(&then, &now, &work.0).await.map_err(|e| e.to_string())
+}
+
+/// Whether the database in use is the kept one `k`, put back by this run or
+/// by one that was cut off after that. No also when it cannot be told.
+async fn is_put_back(host: &Host, folder: &PanelFolder, k: &KeptDatabase) -> bool {
+    compare(host, folder, k, earlier::put_back).await == Ok(true)
+}
+
+/// Whether the database in use has all that is in `k`, which an earlier run
+/// left. When that cannot be told, neither is given up for the other: the
+/// reason is said, and nothing is done.
+async fn has_all_of(host: &Host, folder: &PanelFolder, k: &KeptDatabase) -> Result<bool, String> {
+    if !folder.has_database()? {
+        return Ok(false);
+    }
+    let compared = compare(host, folder, k, earlier::went_on).await;
+    compared.map(|told| told == Some(true)).map_err(|e| {
+        format!(
+            "{NOT_ENDED}. It left a copy of the admin panel's database, and that and the one in use could not be compared: {e}. Put that right (when the disk is full, make room) and run this again.\nTo go on with the database in use without that, {}",
+            elsewhere(k)
+        )
+    })
+}
+
+/// How often an undo puts the panel's database back when another program
+/// leaves another one in its place each time.
+const UNDOS: u32 = 5;
+
+/// How often the database of a panel that runs is looked at before it is
+/// said to be another one: what is read while the panel writes may not be
+/// whole.
+const LOOKS: u32 = 4;
+const LOOK_AGAIN: Duration = Duration::from_millis(500);
+
+/// How long a program that has the panel's database open gets to end.
+const OTHERS: u32 = 12;
+const OTHERS_AGAIN: Duration = Duration::from_millis(250);
+
+/// Waits for a command of root's that has the panel's database open
+/// (`ployrix-gateway-admin backup create`, maybe from a timer), but not for
+/// long: when it ends while the database is replaced, it may take the log
+/// of the other one with it. That would be noticed, and the database put in
+/// its place once more.
+fn let_others_end(folder: &PanelFolder, progress: Progress<'_>) {
+    for n in 0..OTHERS {
+        let Some(who) = folder.open_in() else { return };
+        if n == 0 {
+            progress(&format!(
+                "Waiting for {who}, which has the admin panel's database open"
+            ));
+        }
+        std::thread::sleep(OTHERS_AGAIN);
+    }
+}
+
+/// A folder of root's alone for a copy of the panel's database; it goes
+/// with this. On the disk that has the database, not in memory as
+/// [`scratch`]: it can be large.
+struct Work(PathBuf);
+
+impl Work {
+    fn new(host: &Host) -> Result<Self, String> {
+        crate::requests::fresh_dir(host.path(plan::HOST_STATE_DIR).join("database")).map(Self)
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A copy that a run left of the installed release's database, and whether
+/// the one in use has all that is in it.
+type LeftCopy = (KeptDatabase, Result<bool, String>);
+
+impl DatabaseWay {
+    /// Whether the release on its way in is the installed one.
+    fn same_release(&self) -> bool {
+        self.from.is_some() && self.from == self.to
+    }
+
+    /// Finds out what the database in use is, and what is to be done about
+    /// the copies that earlier runs left. Answers the one of the installed
+    /// release's database, if that is still needed. No copy is given up
+    /// before an upgrade stands.
+    async fn look_at_what_was_left(
+        &mut self,
+        host: &Host,
+        folder: &PanelFolder,
+        installed: &[u8],
+        progress: Progress<'_>,
+    ) -> Result<Option<LeftCopy>, String> {
+        let mut say = |k: Option<KeptDatabase>| {
+            if let Some(k) = k {
+                progress(&format!(
+                    "{NOT_ENDED}: the copy it made of the admin panel's database is kept as {}",
+                    k.db.display()
+                ));
+            }
+        };
+        // One more, of a second run that was cut off: nobody can say which
+        // release opens it. This run may need its place.
+        if let Some(k) = folder.left_of(None) {
+            if !has_all_of(host, folder, &k).await? {
+                return Err(which_counts(
+                    &k,
+                    "It is not known which release opens that copy, so no command puts it back.",
+                ));
+            }
+            if folder.kept(None).is_some() {
+                return Err(format!(
+                    "several runs that were cut off each left a copy of the admin panel's database, and this one would need the place of the last: {}",
+                    elsewhere(&k)
+                ));
+            }
+            folder.keep(&k, None)?;
+            self.spare = true;
+            say(folder.kept(None));
+        }
+        let left = match self.from.as_deref().and_then(|v| folder.left_of(Some(v))) {
+            Some(k) => {
+                let all_of_it = has_all_of(host, folder, &k).await;
+                Some((k, all_of_it))
+            }
+            None => None,
+        };
+        // Another one: a backup of an older release that was restored, or
+        // what a newer program made of it before a cut. One that cannot be
+        // read is taken for the installed panel's.
+        let of_installed = !self.replaced
+            && self
+                .steps
+                .as_ref()
+                .is_none_or(|s| earlier::leaves(installed, s));
+        self.its_own = of_installed && matches!(left, None | Some((_, Ok(true))));
+        if !self.its_own {
+            say(left.as_ref().map(|(k, _)| k.clone()));
+            return Ok(left);
+        }
+        // The panel went on with the database after an early cut: that one is
+        // the later, with all that is in the copy.
+        if let Some((k, _)) = &left {
+            if folder.kept(None).is_none() {
+                folder.keep(k, None)?;
+                self.spare = true;
+                say(folder.kept(None));
+            } else {
+                say(Some(k.clone()));
+                return Ok(None);
+            }
+        }
+        self.copy_of = self.from.clone();
+        Ok(None)
+    }
+
+    /// Puts the database kept of the release in the place of the one in use,
+    /// of which `copy` was made (`None`: there is none); nothing to do when
+    /// none is taken.
+    async fn exchange(
+        &mut self,
+        host: &Host,
+        copy: Option<&DatabaseCopy>,
+        progress: Progress<'_>,
+    ) -> Result<(), String> {
+        let (Some(k), Some(folder)) = (&self.kept, &self.folder) else {
+            return Ok(());
+        };
+        progress("Putting the admin panel's kept database in place");
+        let work = Work::new(host)?;
+        let owners = folder.owners()?;
+        let ready = earlier::ready_again(
+            &files(&k.db, &k.log, &owners),
+            &work.0,
+            // Not known: the panel's next changes may be refused as older
+            // until its numbers have passed the gateway's.
+            pushed_sequence(host).unwrap_or_default(),
+            self.to.as_deref().unwrap_or_default(),
+            &serde_json::json!({ "from": self.from, "database_of": utc(k.made) }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        // Stopped for the copy already; something may have started it since.
+        host.must("systemctl", &["stop", UNIT_ADMIN_NAME])?;
+        let_others_end(folder, progress);
+        folder.exchange(&ready.path, copy)?;
+        self.put_in = true;
+        Ok(())
+    }
+
+    /// An error when the panel that runs now does not have the kept database
+    /// that was put in its place: the kept one goes when the upgrade stands.
+    async fn still_has_the_kept_one(&self, host: &Host) -> Result<(), String> {
+        let (Some(k), Some(folder), true) = (&self.kept, &self.folder, self.put_in) else {
+            return Ok(());
+        };
+        let mut r = Ok(false);
+        for n in 0..LOOKS {
+            if n > 0 {
+                tokio::time::sleep(LOOK_AGAIN).await;
+            }
+            r = compare(host, folder, k, earlier::put_back).await;
+            if r == Ok(true) {
+                return Ok(());
+            }
+        }
+        Err(match r {
+            Ok(_) => "the admin panel does not have the kept database that was put in its place: another program had that open meanwhile, a `ployrix-gateway-admin backup …` command for example, maybe from a timer. Let it end and run this again".to_owned(),
+            Err(e) => format!("whether the admin panel has the kept database that was put in its place could not be seen: {e}"),
+        })
+    }
+
+    /// Puts the panel's database back as it was before an upgrade that is
+    /// undone; `copy` is `None` when there was none. An error says where the
+    /// copy is and how to put it back.
+    fn undo(
+        &self,
+        host: &Host,
+        copy: Option<&DatabaseCopy>,
+        progress: Progress<'_>,
+    ) -> Result<(), String> {
+        let Some(folder) = &self.folder else {
+            return Ok(());
+        };
+        progress("Putting the admin panel's database back");
+        // A database is never replaced under a panel that has it open.
+        let stopped = host.must("systemctl", &["stop", UNIT_ADMIN_NAME]);
+        let_others_end(folder, progress);
+        let Some(copy) = copy else {
+            return stopped.and_then(|_| folder.take_out()).map_err(|e| {
+                format!("The kept database that was put in the admin panel's folder was NOT taken out again ({e}).")
+            });
+        };
+        stopped
+            .and_then(|_| folder.put_back(copy))
+            .map_err(|e| {
+                let left = folder.left(copy);
+                let mut s = format!("The admin panel's database was NOT put back ({e}), so the previous panel may refuse to start.");
+                if !left.is_empty() {
+                    s.push_str(&format!(
+                        " Its copy from before the upgrade is kept: {}. To put it back, stop the panel (systemctl stop {UNIT_ADMIN_NAME}), remove admin.db, admin.db-wal and admin.db-shm beside it, give each copy its name without .{}, and start the panel.",
+                        left.join(", "),
+                        copy.ending()
+                    ));
+                }
+                s
+            })
+    }
+
+    /// Whether the database of before is to be put in its place now that
+    /// the programs are back: for the first time, or once more (`done` says
+    /// how that went), when a command of root's came in between and it is
+    /// another one now. Not under a program that does not open it: then the
+    /// previous one could not be put back.
+    async fn undo_again(
+        &self,
+        host: &Host,
+        copy: Option<&DatabaseCopy>,
+        done: Option<&Result<(), String>>,
+    ) -> bool {
+        let Some(folder) = &self.folder else {
+            return false;
+        };
+        let panel = host.read(plan::BIN_ADMIN).unwrap_or_default();
+        let opens = |steps: Option<Vec<earlier::Step>>| {
+            steps.is_none_or(|steps| earlier::opens(&panel, &steps))
+        };
+        match (done, copy) {
+            _ if !opens(self.steps.clone()) => false,
+            (None, _) => true,
+            (Some(Err(_)), _) => false,
+            (Some(Ok(())), Some(copy)) => {
+                folder.made(copy).is_some() && self.is_back(host, folder, copy).await != Ok(true)
+            }
+            (Some(Ok(())), None) => !opens(steps_in_use(host, folder).await),
+        }
+    }
+
+    /// Whether the panel has its database of before again: its program opens
+    /// the one in use, and all that is in `copy` is in that.
+    async fn is_back(
+        &self,
+        host: &Host,
+        folder: &PanelFolder,
+        copy: &DatabaseCopy,
+    ) -> Result<bool, String> {
+        if !folder.has_database()? {
+            return Ok(false);
+        }
+        let panel = host.read(plan::BIN_ADMIN).unwrap_or_default();
+        let [db, log] = folder.in_use();
+        let steps = steps_in(host, folder, [&db, &log], false).await?;
+        if !earlier::opens(&panel, &steps) {
+            return Ok(false);
+        }
+        // Without room for a second one the copy itself was put in place.
+        let Some(k) = folder.made(copy) else {
+            return Ok(true);
+        };
+        // Nothing can be missing of one that nobody ever used.
+        let told = compare(host, folder, &k, earlier::went_on).await?;
+        Ok(told != Some(false))
+    }
+
+    /// The end of an undo: the copy goes when the previous program is in its
+    /// place and has the database of before again (`back` says how putting
+    /// that back went). Otherwise it stays, and where it is and what to do is
+    /// answered. That the panel does not come up for another reason (its port
+    /// is taken) does not keep it: every try would leave one more.
+    async fn undone(
+        &self,
+        host: &Host,
+        m: &Manifest,
+        copy: &DatabaseCopy,
+        back: Option<&Result<(), String>>,
+    ) -> Option<String> {
+        let folder = self.folder.as_ref()?;
+        if matches!(back, Some(Err(_))) {
+            // Said with the reason.
+            return None;
+        }
+        let panel = host.read(plan::BIN_ADMIN).unwrap_or_default();
+        let previous = sha256_hex(&panel) == self.panel;
+        let looks = if previous { LOOKS } else { 0 };
+        let mut why = String::new();
+        for n in 0..looks {
+            if n > 0 {
+                tokio::time::sleep(LOOK_AGAIN).await;
+            }
+            why = match self.is_back(host, folder, copy).await {
+                Ok(true) => {
+                    return folder.discard(copy).err().map(|e| {
+                        format!("The copy of the admin panel's database could not be removed: {e}")
+                    });
+                }
+                Ok(false) => String::new(),
+                Err(e) => format!(" ({e})"),
+            };
+        }
+        let left = folder.left(copy).join(", ");
+        if left.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{} The admin panel's database from before the upgrade is kept: {left}. {}",
+            match back {
+                _ if previous => format!(
+                    "It is not sure that the previous admin panel has all that was in its database{why}."
+                ),
+                Some(_) =>
+                    "The admin panel's previous program is not in its place, and the one that is changes the database when it starts.".to_owned(),
+                None =>
+                    "The admin panel's previous program is not in its place, and the one that is does not open that one's database, so it was not put back.".to_owned(),
+            },
+            match copy.release.as_deref() {
+                Some(v) => format!("{} puts it back.", way_to(host, m, v)),
+                None => "Run the upgrade again.".to_owned(),
+            }
+        ))
+    }
+
+    /// The copy to go back to the release before with, when the upgrade
+    /// stands: `copy` of this run, or the one an earlier run left when the
+    /// panel may have changed the database since then.
+    fn to_go_back(&self, copy: Option<&DatabaseCopy>) -> Option<KeptDatabase> {
+        let (folder, from) = (self.folder.as_ref()?, self.from.as_deref()?);
+        if self.same_release() {
+            return None;
+        }
+        if self.its_own {
+            return folder.left_of(copy?.release.as_deref());
+        }
+        // One that has its name already is the last of that release's too
+        // when the panel's program was replaced since.
+        let kept = || self.replaced.then(|| folder.kept(Some(from))).flatten();
+        folder.left_of(Some(from)).or_else(kept)
+    }
+
+    /// The release that the record names as the one to go back to, when the
+    /// upgrade stands; `now`: the one it names until then.
+    fn to_record(&self, copy: Option<&DatabaseCopy>, now: Option<String>) -> Option<String> {
+        if self.same_release() {
+            return now;
+        }
+        self.to_go_back(copy).and(self.from.clone())
+    }
+
+    /// The upgrade stands: puts the copies in order and answers what to say
+    /// about them. `copy` is the database as it was before, `recorded` the
+    /// release that the record names as the one to go back to.
+    fn stands(&self, copy: Option<&DatabaseCopy>, recorded: Option<&str>) -> Vec<String> {
+        let Some(folder) = &self.folder else {
+            return Vec::new();
+        };
+        let mut notes = Vec::new();
+        match self.put_in_order(folder, copy, recorded) {
+            Ok(kept) => notes.extend(kept.iter().map(|k| {
+                format!(
+                    "the admin panel's database {} is kept as {} ({}); the next upgrade {} it",
+                    match &k.release {
+                        Some(v) => format!("of release {v}, for going back to it,"),
+                        None => "that was in use until now".to_owned(),
+                    },
+                    k.db.display(),
+                    room(k.size),
+                    if k.release.is_some() {
+                        "replaces"
+                    } else {
+                        "removes"
+                    },
+                )
+            })),
+            Err(e) => notes.push(format!(
+                "the copies of the admin panel's database could not be put in order ({e}); `ployrix-gateway-installer status` names them"
+            )),
+        }
+        if copy.is_some() && recorded.is_none() && !self.same_release() {
+            notes.push(match self.from.as_deref() {
+                Some(v) if !self.replaced => format!(
+                    "no database of the admin panel is kept for going back to release {v}: the one in use was not that release's"
+                ),
+                _ => "no database of the admin panel is kept for going back: it is not known which release used it last".to_owned(),
+            });
+        }
+        notes
+    }
+
+    /// Gives the copy to go back with the name it is kept by, and removes
+    /// every one that nobody needs any more. Answers those this run keeps.
+    fn put_in_order(
+        &self,
+        folder: &PanelFolder,
+        copy: Option<&DatabaseCopy>,
+        recorded: Option<&str>,
+    ) -> Result<Vec<KeptDatabase>, String> {
+        let same = self.same_release();
+        let mut kept = Vec::new();
+        let mine = copy.and_then(|c| folder.left_of(c.release.as_deref()));
+        // The same release once more: the one of before stays, and gets its
+        // name if the run that made it did not come to that.
+        let back = if same {
+            recorded.and_then(|v| folder.last_of(v))
+        } else {
+            self.to_go_back(copy)
+        };
+        let of = if same { recorded } else { self.from.as_deref() };
+        if let Some(k) = &back {
+            folder.keep(k, of)?;
+            kept.extend(folder.kept(of).filter(|_| !same));
+        }
+        // Whatever it is, one that was taken out of use does not go without
+        // a word.
+        let unnamed = self.kept.is_some() && !(self.its_own && !same);
+        if let Some(k) = mine.filter(|_| unnamed) {
+            folder.keep(&k, None)?;
+            kept.extend(folder.kept(None));
+        }
+        for k in folder.copies()? {
+            // The same release once more is no reason to give up what is
+            // kept of another, or what was in use before.
+            let needless = match k.release.as_deref() {
+                _ if !same => true,
+                None => k.left || self.spare,
+                of => of == self.from.as_deref(),
+            };
+            if needless && kept.iter().all(|kept| kept.db != k.db) {
+                folder.remove(&k)?;
+            }
+        }
+        Ok(kept)
+    }
+}
+
+/// `bytes` as the disk they need.
+fn room(bytes: u64) -> String {
+    match bytes {
+        b if b < 1 << 20 => format!("{} KiB", b.div_ceil(1 << 10)),
+        b => format!("{} MiB", b.div_ceil(1 << 20)),
+    }
+}
+
+/// Stops the panel and copies its database aside: only while nothing has
+/// it open is the copy whole. `None`: there is no database, which is said.
+fn copy_database(
+    host: &Host,
+    way: &DatabaseWay,
+    progress: Progress<'_>,
+) -> Result<Option<DatabaseCopy>, String> {
+    progress("Stopping the admin panel and keeping a copy of its database");
+    let copy = |f: &PanelFolder| f.copy(way.copy_of.as_deref());
+    let made = host
+        .must("systemctl", &["stop", UNIT_ADMIN_NAME])
+        .and_then(|_| way.folder.as_ref().map_or(Ok(None), copy))
+        .map_err(|e| {
+            let mut s =
+                format!("the admin panel's database could not be copied before the upgrade: {e}");
+            if !host.exists(plan::UNIT_ADMIN) {
+                s.push_str(&format!(
+                    "\nIts service is missing ({}): `sudo {} repair` writes it again; then upgrade",
+                    plan::UNIT_ADMIN,
+                    installer_name(host)
+                ));
+            }
+            s
+        })?;
+    if made.is_none() {
+        progress(&no_database());
+    }
+    Ok(made)
+}
+
+/// What `status` says about the panel's databases that are kept.
+pub fn database_status(host: &Host, m: &Manifest) -> Vec<String> {
+    match host.changed_by() {
+        // Its copy is not one that was left.
+        Some(who) => vec![format!(
+            "Another run of the installer is changing this server now ({who})."
+        )],
+        None => kept_databases(host, m, true),
+    }
+}
+
+/// What the panel's databases that earlier runs kept are for, a line each.
+/// `all`: also the one of the release before, which is there as it should
+/// be.
+fn kept_databases(host: &Host, m: &Manifest, all: bool) -> Vec<String> {
+    let back = |v: &str| way_to(host, m, v);
+    let of_before = |k: Option<&KeptDatabase>, v: &str| {
+        format!(
+            "The admin panel's database of release {v} is kept for going back to it{}: {}",
+            k.map_or_else(String::new, |k| format!(
+                " (as it was on {} UTC, {}, {})",
+                utc(k.made),
+                room(k.size),
+                k.db.display()
+            )),
+            back(v)
+        )
+    };
+    if !m.answers.mode.has_api() {
+        return Vec::new();
+    }
+    let folder = PanelFolder::open(&host.path(plan::ADMIN_DATA_DIR));
+    let (Ok(Some(f)), before) = (folder, m.kept_database.as_deref()) else {
+        // Only root sees what is in the folder.
+        return m
+            .kept_database
+            .iter()
+            .filter(|_| all)
+            .map(|v| of_before(None, v))
+            .collect();
+    };
+    let installed = recorded_release(m);
+    let missing = if f.has_database().unwrap_or(true) {
+        None
+    } else {
+        f.to_recover(installed)
+    };
+    let to_go_back = before.and_then(|v| f.last_of(v));
+    let mut said = Vec::new();
+    for k in f.copies().unwrap_or_default() {
+        let at = k.db.display();
+        said.push(match k.release.as_deref() {
+            _ if missing.as_ref() == Some(&k) => format!(
+                "An upgrade was cut off while it was undone, and the admin panel has no database. `sudo {} repair` puts {at} in its place",
+                installer_name(host)
+            ),
+            Some(v) if to_go_back.as_ref() == Some(&k) => {
+                if !all {
+                    continue;
+                }
+                of_before(Some(&k), v)
+            }
+            // A run that comes to its end leaves none as it made it.
+            Some(v) if k.left && installed == Some(v) => format!(
+                "{NOT_ENDED}. The admin panel's database of release {v} from before it is kept as {at}. Run the upgrade again; to go back instead: {}",
+                back(v)
+            ),
+            None if k.left => format!(
+                "{NOT_ENDED}. The admin panel's database from before it is kept as {at}. Run the upgrade again"
+            ),
+            v => format!(
+                "A database of the admin panel ({}) is kept as {at} (as it was on {} UTC); the next upgrade that stands removes it",
+                v.map_or_else(|| "of a release nobody recorded".to_owned(), |v| format!("of release {v}")),
+                utc(k.made)
+            ),
+        });
+    }
+    said
+}
+
+/// The release whose database is kept in the folder that a reuse goes on
+/// with, beside that of `installed`: the record that named it went with the
+/// installation before.
+fn kept_of_another(host: &Host, installed: Option<&str>) -> Option<String> {
+    let folder = PanelFolder::open(&host.path(plan::ADMIN_DATA_DIR)).ok()??;
+    let of_another = |k: &KeptDatabase| k.release.is_some() && k.release.as_deref() != installed;
+    let copies = folder.copies().ok()?.into_iter().filter(of_another);
+    copies.max_by_key(|k| k.made)?.release
+}
+
+/// The installed copy of the installer, as a command.
+fn installer_name(host: &Host) -> &'static str {
+    if host.exists(plan::BIN_INSTALLER) {
+        "ployrix-gateway-installer"
+    } else {
+        "./ployrix-gateway-installer-linux-$(uname -m)"
+    }
+}
+
+/// What `status` says about a key in the panel's certificate file: an
+/// update that an earlier release carried out leaves it there. Only to
+/// root, who can read the key's own file too.
+pub fn key_status(host: &Host) -> Option<String> {
+    let (held, has_key) = key_in_certificate(host)?;
+    has_key.then(|| match without_the_key(&held) {
+        Ok(_) => format!(
+            "WARNING: {} holds the panel's private key too, where every account of this server can read it. `sudo {} repair` takes it out",
+            plan::PANEL_CERT,
+            installer_name(host)
+        ),
+        Err(e) => key_left(&e),
+    })
+}
+
+/// The panel's certificate file, if it holds a private key, and whether
+/// the key's own file has one.
+fn key_in_certificate(host: &Host) -> Option<(Zeroizing<Vec<u8>>, bool)> {
+    let with_key = |path: &str| {
+        let (dir, name) = path.rsplit_once('/').unwrap_or((plan::TLS_DIR, path));
+        let pem = read_no_links(host, dir, name, MAX_GIVEN_PEM).ok()?;
+        Some(Zeroizing::new(pem)).filter(|p| has_text(p, PRIVATE_KEY))
+    };
+    // Without one none was given, or it is not as an installer writes it.
+    Some((
+        with_key(plan::PANEL_CERT)?,
+        with_key(plan::PANEL_KEY).is_some(),
+    ))
+}
+
+/// An earlier installer copied the file it was given as the panel's
+/// certificate as it was. One that held the key as well gave it to every
+/// account of the server: the copy is readable by all. Writes the
+/// certificate alone and answers what is said about it, at once: the next
+/// run finds nothing to say. What cannot be done is said too; it keeps
+/// nothing else from being done.
+fn key_out_of_certificate(host: &Host, m: &mut Manifest, progress: Progress<'_>) -> Option<String> {
+    let path = plan::PANEL_CERT;
+    let (held, has_key) = key_in_certificate(host)?;
+    let written = without_the_key(&held).and_then(|certificate| {
+        if !has_key {
+            // Taken out, it would be nowhere.
+            return Err(format!("{} holds no key", plan::PANEL_KEY));
+        }
+        std::fs::symlink_metadata(host.path(path))
+            .and_then(|was| {
+                let (mode, owner) = mode_and_owner(&was);
+                crate::sys::write_owned(&host.path(path), &certificate, mode, owner)
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(certificate)
+    });
+    let said = match written {
+        Ok(certificate) => {
+            // Still the installer's own file, unless the operator changed
+            // it; also when this run fails: an uninstall would keep it.
+            let as_recorded = sha256_hex(&held);
+            m.files
+                .iter_mut()
+                .filter(|o| o.path == path && o.sha256 == as_recorded)
+                .for_each(|o| o.sha256 = sha256_hex(&certificate));
+            let _ = write_manifest(host, m);
+            format!(
+                "{path} held the panel's private key too, where every account of this server could read it. It holds the certificate alone now; have the certificate issued anew, with a new key"
+            )
+        }
+        Err(e) => key_left(&e),
+    };
+    progress(&said);
+    Some(said)
+}
+
+/// What is said of a key that cannot be taken out, for the reason `why`.
+fn key_left(why: &str) -> String {
+    format!(
+        "WARNING: {} holds a private key, which every account of this server can read. It was left as it is ({why}): leave the certificate alone in it, keep the key in {}, and have the certificate issued anew, with a new key",
+        plan::PANEL_CERT,
+        plan::PANEL_KEY
+    )
+}
+
+const PRIVATE_KEY: &str = "PRIVATE KEY-----";
+
+fn has_text(b: &[u8], what: &str) -> bool {
+    b.windows(what.len()).any(|w| w == what.as_bytes())
+}
+
+/// The panel's certificate file as it is without the key in it, or why that
+/// cannot be had. What it answers holds no key: that is looked at, not
+/// taken for granted.
+fn without_the_key(held: &[u8]) -> Result<Vec<u8>, String> {
+    let certificate = certificates_alone(held);
+    if certificate.is_empty() {
+        return Err("it holds no certificate".into());
+    }
+    if has_text(&certificate, PRIVATE_KEY) {
+        return Err("the key stands inside a certificate".into());
+    }
+    Ok(certificate)
+}
+
+/// The certificates of a PEM file, in their order, without anything else.
+/// Their marks count wherever they stand: files joined without a line break
+/// between them have two in one line.
+fn certificates_alone(pem: &[u8]) -> Vec<u8> {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let find = |b: &[u8], mark: &[u8]| b.windows(mark.len()).position(|w| w == mark);
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(from) = find(rest, BEGIN) {
+        rest = &rest[from..];
+        let Some(to) = find(rest, END) else { break };
+        let (certificate, after) = rest.split_at(to + END.len());
+        for line in certificate.split(|b| *b == b'\n') {
+            out.extend_from_slice(line.trim_ascii());
+            out.push(b'\n');
+        }
+        rest = after;
+    }
+    out
+}
+
+/// The mode of a file, and its user and group.
+#[cfg(unix)]
+fn mode_and_owner(m: &std::fs::Metadata) -> (u32, Option<(u32, u32)>) {
+    use std::os::unix::fs::MetadataExt;
+    (m.mode() & 0o7777, Some((m.uid(), m.gid())))
+}
+#[cfg(not(unix))]
+fn mode_and_owner(_: &std::fs::Metadata) -> (u32, Option<(u32, u32)>) {
+    (0o644, None)
+}
+
+/// Starts `units` again after an upgrade that failed and asks for their
+/// health; `configured`: the gateway served its stored configuration before,
+/// so it must do so again. Answers what did not come up, each with the
+/// command that shows why: one that stays down does not keep the other from
+/// being started.
+async fn start_again<H: Health>(
+    host: &Host,
+    m: &Manifest,
+    units: &[&str],
+    configured: bool,
+    health: &H,
+    progress: Progress<'_>,
+) -> Vec<String> {
+    let restarted: Vec<_> = units
+        .iter()
+        .map(|unit| {
+            progress(&format!("Starting {unit} again"));
+            // A new program that crashed again and again has used up the
+            // starts systemd allows in a row; the old one gets its own.
+            let _ = host.run("systemctl", &["reset-failed", unit]);
+            (*unit, host.must("systemctl", &["restart", unit]).map(drop))
+        })
+        .collect();
+    let mut down = Vec::new();
+    for (unit, restarted) in restarted {
+        progress(&format!("Checking {unit}"));
+        let (what, up) = if unit == UNIT_ADMIN_NAME {
+            let up = match restarted {
+                Ok(()) => api_health(health, host, &m.answers).await,
+                e => e,
+            };
+            ("admin panel", up)
+        } else {
+            let up = async {
+                restarted?;
+                let api = gateway_api(host)?;
+                health.gateway(&api).await?;
+                if configured {
+                    health.gateway_configured(&api, TRIES).await.map_err(|e| {
+                        format!(
+                            "it answers, but without the configuration it served before ({e}), so no site is served"
+                        )
+                    })?;
+                }
+                Ok(())
+            };
+            ("gateway", up.await)
+        };
+        if let Err(e) = up {
+            down.push(format!(
+                "The previous {what} did not come up again: {e}. Its log says why: journalctl -u {}",
+                unit.trim_end_matches(".service")
+            ));
+        }
+    }
+    down
 }
 
 /// How often the gateway is asked before an upgrade whether it serves a
@@ -3628,6 +5051,14 @@ fn left_out_refusal(left: &LeftOut) -> String {
     s
 }
 
+/// Restarts `unit`. systemd starts a service five times in ten seconds and
+/// then no more, whether it crashed or somebody asked for each start, and
+/// one it refuses to start is down. So the count begins anew each time.
+pub(crate) fn restart(host: &Host, unit: &str) -> Result<(), String> {
+    let _ = host.run("systemctl", &["reset-failed", unit]);
+    host.must("systemctl", &["restart", unit]).map(drop)
+}
+
 async fn restart_and_check<H: Health>(
     host: &Host,
     m: &Manifest,
@@ -3639,7 +5070,7 @@ async fn restart_and_check<H: Health>(
     }
     for unit in &m.units {
         progress(&format!("Restarting {unit}"));
-        host.must("systemctl", &["restart", unit])?;
+        restart(host, unit)?;
     }
     progress("Checking health");
     health.gateway(&gateway_api(host)?).await?;
@@ -3656,7 +5087,9 @@ pub async fn repair<H: Health>(
     health: &H,
     progress: Progress<'_>,
 ) -> Result<Vec<String>, String> {
+    let _one = lock_installed(host, "repair")?;
     let m = read_manifest(host)?.ok_or_else(|| not_installed(host))?;
+    only_its_own(host, &m)?;
     repair_record(host, m, health, progress).await
 }
 
@@ -3670,7 +5103,9 @@ pub async fn set_site_uploads<H: Health>(
     health: &H,
     progress: Progress<'_>,
 ) -> Result<Vec<String>, String> {
+    let _one = lock_installed(host, "site-uploads")?;
     let mut m = read_manifest(host)?.ok_or_else(|| not_installed(host))?;
+    only_its_own(host, &m)?;
     if !m.answers.mode.has_api() {
         return Err(
             "static site uploads are for installations with the management API (panel or terminal mode)".into(),
@@ -3706,6 +5141,7 @@ async fn repair_record<H: Health>(
         return Err(p);
     }
     let mut notes = Vec::new();
+    notes.extend(key_out_of_certificate(host, &mut m, &mut *progress));
     let mut tx = Tx::new(host);
     progress("Checking service accounts");
     tx.user(plan::USER_GATEWAY)?;
@@ -3731,13 +5167,26 @@ async fn repair_record<H: Health>(
         // account is revoked (root's socket, on in both modes, needs none).
         let legacy = host.exists(plan::LEGACY_TERMINAL_ACCESS);
         if host.live {
+            // A run that ends here would leave the panel stopped.
+            let _ = crate::sys::outlive_signals();
             // The store is the running process's; it is restarted below.
-            host.must("systemctl", &["stop", "ployrix-gateway-admin.service"])?;
+            host.must("systemctl", &["stop", UNIT_ADMIN_NAME])?;
         }
         let revoked = async {
-            let s = Store::open(&host.path(plan::ADMIN_DATA_DIR))
-                .await
-                .map_err(|e| e.to_string())?;
+            let data = host.path(plan::ADMIN_DATA_DIR);
+            if let Some(f) = PanelFolder::open(&data)?
+                && f.recover(known_version(recorded_release(&m)))?
+            {
+                notes.push(PUT_BACK_AFTER_A_CUT.into());
+            }
+            let s = Store::open(&data).await.map_err(|e| {
+                // Which of the kept ones can be used, and how.
+                let kept = kept_databases(host, &m, true);
+                std::iter::once(e.to_string())
+                    .chain(kept)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
             let n = revoke_terminal_tokens(&s).await;
             s.pool.close().await;
             n
@@ -3766,7 +5215,7 @@ async fn repair_record<H: Health>(
             Err(e) => {
                 if host.live {
                     // Not left stopped: the panel's own state is unchanged.
-                    let _ = host.run("systemctl", &["start", "ployrix-gateway-admin.service"]);
+                    let _ = host.run("systemctl", &["start", UNIT_ADMIN_NAME]);
                 }
                 return Err(e);
             }
@@ -3825,9 +5274,81 @@ async fn repair_record<H: Health>(
         m.files.retain(|f| f.path != o.path);
         m.files.push(o.clone());
     }
-    let text = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
-    write_file(&host.path(plan::MANIFEST), &text, 0o644).map_err(|e| e.to_string())?;
+    write_manifest(host, &m)?;
+    discard_needless(host, &m).await;
+    notes.extend(kept_databases(host, &m, false));
     Ok(notes)
+}
+
+/// Removes the copies of the panel's database that runs which were cut off
+/// left, when the installed panel has all that is in them: nobody goes back
+/// to them then. What cannot be told, and what fails, leaves them there, and
+/// the notes name them.
+async fn discard_needless(host: &Host, m: &Manifest) {
+    if !m.answers.mode.has_api() || panel_replaced(host, m) {
+        return;
+    }
+    let Ok(Some(f)) = PanelFolder::open(&host.path(plan::ADMIN_DATA_DIR)) else {
+        return;
+    };
+    let installed = known_version(recorded_release(m));
+    for k in [f.left_of(None), f.left_of(installed)]
+        .into_iter()
+        .flatten()
+    {
+        if has_all_of(host, &f, &k).await == Ok(true) {
+            let _ = f.remove(&k);
+        }
+    }
+}
+
+/// `repair` writes the services as its own release has them and opens the
+/// panel's database with it, which brings that up to date: another release's
+/// would leave a panel that does not start. So only the installed release's
+/// own installer does it: the version the record names, or the program that
+/// is installed (an upgrade that was cut off may have replaced it before
+/// the record). Not even that one does while the panel in place is an older
+/// one, as after going back was cut off.
+fn only_its_own(host: &Host, m: &Manifest) -> Result<(), String> {
+    let own = env!("CARGO_PKG_VERSION");
+    let installer = || {
+        host.read(plan::BIN_INSTALLER)
+            .is_ok_and(|i| this_program().is_ok_and(|p| p == i))
+    };
+    let Some(installed) = recorded_release(m).filter(|v| *v != own && !installer()) else {
+        return opens_what_this_leaves(host, m);
+    };
+    Err(format!(
+        "release {installed} is installed, and this is the installer of release {own}: it would write that one's services and database in its own way. Run `sudo {}`{}, or `upgrade` to go to {own}.\nNothing was changed.",
+        format_args!("{} repair", installer_name(host)),
+        if host.exists(plan::BIN_INSTALLER) {
+            String::new()
+        } else {
+            format!(" in the folder of release {installed}")
+        }
+    ))
+}
+
+/// Refuses when the panel's program in place does not open a database that
+/// has the form of this release.
+fn opens_what_this_leaves(host: &Host, m: &Manifest) -> Result<(), String> {
+    // Without a program no panel is kept from starting.
+    let Ok(panel) = host.read(plan::BIN_ADMIN) else {
+        return Ok(());
+    };
+    if !m.answers.mode.has_api() || earlier::opens(&panel, &earlier::own_steps()) {
+        return Ok(());
+    }
+    let own = env!("CARGO_PKG_VERSION");
+    let installed = recorded_release(m).unwrap_or(own);
+    Err(format!(
+        "the admin panel's program in place is of a release before {own}: a run that went back was cut off. This would bring the panel's database to a form that program does not open. {}, or to stay on {installed} {}.\nNothing was changed.",
+        match m.kept_database.as_deref() {
+            Some(v) => format!("To end it run {}", way_to(host, m, v)),
+            None => "To end it run the same command again".to_owned(),
+        },
+        way_to(host, m, installed)
+    ))
 }
 
 /// Why a command that needs an installation refuses: there is no
@@ -3889,7 +5410,8 @@ pub fn status_not_installed(host: &Host) -> String {
         ));
     }
     s.push_str(&format!(
-        " To continue, run `install` again (the wizard, or `install --answers <file>`): it reuses the kept data and gives it back to the services. To start anew instead: `{FRESH_FROM_RELEASE} --answers <file> …` in the release folder (it moves the kept data aside and deletes nothing)."
+        " To continue, run `install` again (the wizard, or `install --answers <file>`): it reuses the kept data and gives it back to the services. To start anew instead: {}, which moves the kept data aside and deletes nothing.",
+        fresh("--answers <file> …")
     ));
     s
 }
@@ -3927,9 +5449,12 @@ fn root_only(_: &std::fs::Metadata, _: (u32, u32)) -> bool {
 /// service accounts only go with `purge`. A plain uninstall records what it kept ([`plan::LEFTOVERS`]),
 /// so `purge` later, with no installation left, removes exactly that.
 pub fn uninstall(host: &Host, purge: bool, progress: Progress<'_>) -> Result<Vec<String>, String> {
+    let mut one = lock_installed(host, "uninstall")?;
     let Some(m) = read_manifest(host)? else {
         if purge {
-            return purge_leftovers(host, progress);
+            let notes = purge_leftovers(host, progress)?;
+            one.iter_mut().for_each(RunLock::with_its_folder);
+            return Ok(notes);
         }
         return Err(not_installed(host));
     };
@@ -3982,11 +5507,13 @@ pub fn uninstall(host: &Host, purge: bool, progress: Progress<'_>) -> Result<Vec
         dirs.push(plan::SITES_DIR);
     }
     if purge {
+        dirs.push(plan::LOG_DIR);
         remove_dirs(host, &dirs, progress, &mut notes);
         if host.live {
             remove_users(host, &m.users_created, &m.user_ids, &mut notes);
         }
     } else {
+        kept.log_dir = host.exists(plan::LOG_DIR);
         kept.dirs = dirs
             .iter()
             .filter(|d| host.exists(d))
@@ -4018,7 +5545,7 @@ pub fn uninstall(host: &Host, purge: bool, progress: Progress<'_>) -> Result<Vec
             }
         }
         notes.push(format!(
-            "kept {} (accounts, history, certificates{}){}; a new `install` from the release folder reuses them (`{FRESH_FROM_RELEASE}` starts anew instead); to remove them too, run `{PURGE_FROM_RELEASE}` in the release folder (uninstall removed the installed copy of the installer)",
+            "kept {} (accounts, history, certificates{}){}{}; a new install reuses them: `{ONE_LINE}`, or `install` from a release folder. {} starts anew instead. To remove them too: `{ONE_LINE} -s -- uninstall --purge`, or `{PURGE_FROM_RELEASE}` in a release folder (no copy of the installer is left on this server)",
             if kept.dirs.is_empty() {
                 format!("{} and {}", plan::ADMIN_DATA_DIR, plan::STATE_DIR)
             } else {
@@ -4029,11 +5556,17 @@ pub fn uninstall(host: &Host, purge: bool, progress: Progress<'_>) -> Result<Vec
             } else {
                 ""
             },
+            if kept.log_dir {
+                format!(", {} (the log of requests)", plan::LOG_DIR)
+            } else {
+                String::new()
+            },
             if kept.users.is_empty() {
                 String::new()
             } else {
                 format!(" and the accounts {}", kept.users.join(", "))
-            }
+            },
+            fresh("--answers <file> …")
         ));
     }
     if host.live {
@@ -4047,13 +5580,13 @@ pub fn uninstall(host: &Host, purge: bool, progress: Progress<'_>) -> Result<Vec
             .map_err(|e| format!("{}: {e}", plan::LEFTOVERS))?;
     } else {
         let _ = std::fs::remove_file(host.path(plan::LEFTOVERS));
-        let _ = std::fs::remove_dir(host.path(plan::CONFIG_DIR));
+        one.iter_mut().for_each(RunLock::with_its_folder);
     }
     Ok(notes)
 }
 
-/// How a purge after a plain uninstall is run: the installed copy
-/// ([`plan::BIN_INSTALLER`]) is gone by then, so from the release folder.
+/// How a purge after a plain uninstall is run from a release folder: the
+/// installed copy ([`plan::BIN_INSTALLER`]) is gone by then.
 pub const PURGE_FROM_RELEASE: &str =
     "sudo ./ployrix-gateway-installer-linux-$(uname -m) uninstall --purge";
 
@@ -4100,14 +5633,16 @@ fn purge_leftovers(host: &Host, progress: Progress<'_>) -> Result<Vec<String>, S
         }
     }
     let _ = std::fs::remove_dir(host.path(plan::TLS_DIR));
-    let dirs: Vec<&str> = l.dirs.iter().map(String::as_str).collect();
+    let mut dirs: Vec<&str> = l.dirs.iter().map(String::as_str).collect();
+    if l.log_dir {
+        dirs.push(plan::LOG_DIR);
+    }
     remove_dirs(host, &dirs, progress, &mut notes);
     if host.live {
         remove_users(host, &l.users, &l.user_ids, &mut notes);
     }
     std::fs::remove_file(host.path(plan::LEFTOVERS))
         .map_err(|e| format!("{}: {e}", plan::LEFTOVERS))?;
-    let _ = std::fs::remove_dir(host.path(plan::CONFIG_DIR));
     Ok(notes)
 }
 
@@ -4737,6 +6272,7 @@ mod account_tests {
             release_version_unknown: false,
             sites_dir_created: false,
             user_ids: BTreeMap::from([(plan::USER_GATEWAY.into(), 990)]),
+            kept_database: None,
         };
         write_file(
             &h.path(plan::MANIFEST),
@@ -5243,6 +6779,20 @@ mod account_tests {
         assert!(e.contains("does not route to it"), "{e}");
         assert!(ROUTE_CAP <= Duration::from_secs(35), "{ROUTE_CAP:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The way to a program that has the panel's port but takes nobody in
+    /// ends after minutes only, once enough others wait there. A question
+    /// about the panel's health ends in its time all the same.
+    #[tokio::test]
+    async fn a_port_that_takes_nobody_in_does_not_hold_a_question() {
+        let way = std::future::pending::<std::io::Result<tokio::net::TcpStream>>();
+        let asked = ask(way, "localhost", "/", Duration::from_millis(50));
+        let e = tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .expect("it ends in its time")
+            .expect_err("nobody answers");
+        assert_eq!(e, "no answer in 0.05 s");
     }
 
     /// Copies of a kept database are made in root's folder of this run;

@@ -15,7 +15,7 @@ For a step-by-step setup of a token, see [Use the CLI with an API token](/guides
 | `ployrix-gateway-admin` | The panel (`serve`), commands that run on the panel's host, and the management client. |
 | `ployrix-gateway-installer` | Install, upgrade, repair, uninstall and the terminal UI. |
 
-`ployrix-gateway <word> ...` runs the sibling program for these words. `setup`, `manage`, `update` and `uninstall` go to the installer. `status`, `config`, `route`, `upstream`, `topology`, `domain`, `app`, `middleware`, `container`, `certificate`, `site`, `cache`, `rollout`, `migrate`, `node`, `security`, `settings`, `diagnostics`, `traffic`, `doctor`, `backup` and `user` go to the admin program. Every program prints its usage with `--help`.
+`ployrix-gateway <word> ...` runs the sibling program for these words. `setup`, `manage`, `update` and `uninstall` go to the installer. `status`, `config`, `route`, `upstream`, `topology`, `domain`, `app`, `middleware`, `container`, `certificate`, `site`, `cache`, `rollout`, `migrate`, `node`, `security`, `settings`, `diagnostics`, `traffic`, `alert`, `doctor`, `backup` and `user` go to the admin program. Every program prints its usage with `--help`. `ployrix-gateway commands` lists every command, and `ployrix-gateway <word> --help` shows the lines about one.
 
 ## Connect
 
@@ -28,7 +28,7 @@ The management commands talk to the management API (the panel's, or root's socke
 | `--ca-file <file>` | A private certificate authority for the panel's certificate. | none |
 | `--json` | Machine-readable output. | text |
 
-The token is never taken from an argument, because arguments show up in process lists. On a server installed in terminal mode, `sudo ployrix-gateway route list` needs no token: it uses root's socket.
+The token is never taken from an argument, because arguments show up in process lists. On the gateway's own server `sudo ployrix-gateway route list` needs no token: it uses root's socket.
 
 ```bash
 export PLOYRIX_GATEWAY_TOKEN_FILE=~/.config/ployrix/gateway.token   # mode 600
@@ -46,8 +46,8 @@ ployrix-gateway status
 | Retries and mirroring | `ployrix-gateway route retries site --attempts 3 --statuses 502,503` |
 | Upstreams | `ployrix-gateway upstream list` |
 | Topology | `ployrix-gateway topology` |
-| Domains | `ployrix-gateway domain add example.com --target 127.0.0.1:8080 --tenant me` |
-| Applications | `ployrix-gateway app setup site wordpress` |
+| Domains | `ployrix-gateway domain add example.com --target 10.0.0.5:8080 --agree-tos` |
+| Applications | `ployrix-gateway app setup domain-example-com wordpress --root /var/www/wp --fpm unix:/run/php/php-fpm.sock` |
 | Middleware sets | `ployrix-gateway middleware list` |
 | Certificates | `ployrix-gateway certificate list` |
 | Static sites | `ployrix-gateway site list` |
@@ -58,25 +58,25 @@ ployrix-gateway status
 | Traffic | `ployrix-gateway traffic routes` |
 | Live requests | `ployrix-gateway traffic requests --refused` |
 | Nodes | `ployrix-gateway node list` |
-| Import | `ployrix-gateway migrate nginx nginx.conf --dry-run` |
+| Import | `ployrix-gateway migrate nginx sites.conf --dry-run` |
 | Security | `ployrix-gateway security posture` |
 | Settings | `ployrix-gateway settings show` |
 
 Some groups have more subcommands:
 
-- `config`: `validate <file>`, `diff <file>`, `apply <file> [--dry-run] [--note <text>] [--base <version>]`, `export [--output <file>]`, `history` (with each version's state: applied, refused or not applied), `show <version>`, `rollback <version> [--yes]`, `remove-unavailable [--dry-run] [--yes]` (after an upgrade to a build without the AI gateway: lists, then removes, the parts this build cannot serve, so edits work again; each `ai` route stays and answers 503, delete it yourself if its requests should go to another route).
+- `config`: `validate <file>`, `diff <file>`, `apply <file> [--dry-run] [--note <text>] [--base <version>]`, `export [--output <file>]`, `history` (with each version's state: applied, refused or not applied), `show <version>`, `rollback <version> [--yes]`, `remove-unavailable [--dry-run] [--yes]` (after an upgrade to a build without the AI gateway: lists, then removes, the parts this build cannot serve, so edits work again; the token needs `config_write`, and `settings` too when the module's switch is one of them; each `ai` route stays and answers 503, delete it yourself if its requests should go to another route).
 - `route`: `list`, `show`, `put <route> <file>`, `delete <route> --yes`, `explain <host> <path>`.
 - `certificate`: `list`, `import`, `renew <name>`, `prune`.
 - `site`: `list`, `upload`, `serve`, `delete`.
-- `domain`: `add <name> (--upstream <id> | --target <host:port>) [--canonical www|apex|none] [--no-https] [--status 301|302|307|308] [--tenant <t>] [--dry-run]`. With HTTPS (the default) the configuration needs an `https` listener on port 443 and an `acme` section first; without them it stops with `no HTTPS listener; add one (port 443) first`, then `certificates are not set up: configure ACME (Certificates) first`. A panel installed without a panel host name has neither. An `acme` certificate entry that already lists the domain is reused (a missing name is added to it). With an API token, a `--target` on this machine and the `acme` section are owner-only: an owner's token needs the `settings` scope (and `certificates` for HTTPS) besides `config_write`. Without `certificates` the command stops with `this needs the Certificates permission` (and `config apply` of the `acme` section with ``changing `acme` needs the Certificates permission``); without `settings` it gets the owner message, `... only an owner may ...` followed by ``This API token belongs to an owner but lacks the `settings` scope: an owner's token acts as the owner only with `settings`; use one that has it, or sign in``. A repeat prints `nothing to change` and records no version; `--dry-run` runs the real run's checks, permissions included. See [Redirect www and HTTP](/guides/redirects/#with-the-command-line).
+- `domain`: `add <name> (--target <address> | --upstream <id> | --redirect-to <url> [--keep path|query|none]) [--canonical www|apex|none] [--no-https] [--status 301|302|307|308] [--tenant <t>] [--dry-run] [--agree-tos [--email <address>] [--staging]]`. A target is `10.0.0.5:8080`, `app:3000`, only a port for the gateway's own machine, or a folder with the site's files; `--redirect-to` sends the domain's visitors to another website instead, each page to the same page there (`--keep none`: all of them to its first page). The first domain with HTTPS turns automatic certificates on and needs `--agree-tos`, which accepts Let's Encrypt's terms of service. With an API token that, and a target on this machine, are owner-only: an owner's token needs the `settings` scope (and `certificates` for HTTPS) besides `config_write`. See [Redirect www and HTTP](/guides/redirects/#with-the-panel-or-the-command-line). `remove <name> [--dry-run] [--yes]` takes away what `add` or a wizard made for a domain. It shows what goes and asks first; in a script add `--yes`. See [Take a site away](/guides/add-second-site/#take-a-site-away).
 - `cache`: `purge`, `stats`.
 - `backup`: `create`, `list`, `verify`, `restore` (see [Backup and restore](/manage/backup/)).
 
-Commands that change something print the difference first. Add `--dry-run` to apply nothing. The full table is in [CLI.md](https://github.com/ployrix/gateway/blob/main/docs/admin/CLI.md).
+Commands that change something print the difference first. Add `--dry-run` to apply nothing; a command that has no dry run refuses the option and does nothing. The full table is in [CLI.md](https://github.com/ployrix/gateway/blob/main/docs/admin/CLI.md).
 
 ## Which token scope a command needs
 
-A token carries scopes: `read`, `config_write`, `certificates`, `users`, `settings`, `backups`, `audit` and `requests`. A command that needs a scope the token does not have exits with `6` and says so. `security posture` and `security tokens` need the `users` permission (Administrator or Owner, or a token with the `users` scope); without it they exit `6`. Changes that only the owner may make (for example turning a module on or off) need a token that belongs to an owner and carries the `settings` scope. Tokens are created in the panel under Security, API tokens. They cannot be created on the terminal's root socket.
+A token carries scopes: `read`, `config_write`, `certificates`, `users`, `settings`, `backups`, `audit` and `requests`. A command that needs a scope the token does not have exits with `6` and says so. `security posture` and `security tokens` need the `users` permission (Administrator or Owner, or a token with the `users` scope); without it they exit `6`. Changes that only the owner may make (for example turning a module on or off) need a token that belongs to an owner and carries the `settings` scope. Tokens are created in the panel under **Users and access**, **API tokens**. They cannot be created on the terminal's root socket.
 
 ## Exit status
 

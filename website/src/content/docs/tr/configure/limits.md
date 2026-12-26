@@ -92,7 +92,7 @@ Bunları üst düzey `limits` nesnesi altında ayarlayın. Tüm gateway'e uygula
 | `idle_connection_timeout_ms` | `75000` | Boşta duran bir istemci bağlantısı bu süreden sonra kapatılır. Öndeki yük dengeleyicinin boşta bekleme süresinden (çoğunlukla 60 sn) uzun tutun. | Bağlantı kapanır. |
 | `max_request_head_bytes` | yok: HTTP/1 için yaklaşık 417.000 bayt | En büyük istek satırı artı başlıklar (8.192 ile 1.048.576 arası). | `431` |
 
-Yüklemeler için `max_request_body_bytes` değerini artırırsanız yalnızca yükleme route'u değil, her route daha büyük gövdeleri kabul eder. Değeri yalnızca en büyük yüklemenizin gerektirdiği kadar artırmayı tercih edin.
+Bir route'un kendi sınırı olabilir: yükleme route'una yazılan `"limits": {"max_request_body_bytes": 1073741824}` yalnızca o route'un 1 GiB'a kadar gövde almasını sağlar. Bu değer buradaki sınırdan büyük ya da küçük olabilir; buradaki sınır diğer bütün route'lar için geçerlidir.
 
 ## Koruma profilleri
 

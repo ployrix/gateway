@@ -64,8 +64,14 @@ mod real {
     /// in its place cannot hold the apply), and read only when the
     /// descriptor is a regular file. `O_NONBLOCK` is left set: it
     /// changes nothing for reads of a regular file, and nothing else
-    /// is read.
+    /// is read. Storage that does not answer is not waited for longer than
+    /// [`crate::waiting::PATIENCE`].
     fn read_database(path: &Path) -> Result<Vec<u8>, String> {
+        crate::waiting::within(path, read_database_here)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+    }
+
+    fn read_database_here(path: &Path) -> Result<Vec<u8>, String> {
         let shown = path.display();
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);

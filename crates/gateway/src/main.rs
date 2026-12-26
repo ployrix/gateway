@@ -4,13 +4,16 @@
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use ployrix_gateway::Gateway;
+use ployrix_gateway::access_log::AccessLog;
 use ployrix_gateway::admin::{self, AdminToken};
 use ployrix_gateway::config::GatewayConfig;
 use ployrix_gateway::control::ApplyError;
+use ployrix_gateway::{Gateway, process_log};
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -18,13 +21,24 @@ const USAGE: &str = "\
 ployrix-gateway --proxy <from>=<to> [--proxy ...] [--email <addr>]
 ployrix-gateway [options]
 
+Installed on a server (docs/admin/CLI.md):
+  setup                      install it here as a service, with or without its panel
+  manage                     sites, certificates and all the rest, in this terminal
+  domain add <name> --target <address>, status, certificate list, ...
+                             the same as commands; `commands` lists them all
+  update                     curl -fsSL https://get.ployrix.com/gateway | sudo sh
+                             brings the latest release and checks it before it runs
+  uninstall
+
 Quick start (no configuration file):
-  --proxy <from>=<to>[,<to>]  serve <from> from <to>; repeat for more sites
+  --proxy <from>=<to>[,<to>]  serve <from> from <to>, an application or a folder;
+                             repeat for more sites
                              example.com=127.0.0.1:8080   HTTPS with a certificate from
                                                           Let's Encrypt, port 80 redirects
                              http://app.lan=10.0.0.5:80   plain HTTP
                              :8080=3000                   every name on port 8080 -> 127.0.0.1:3000
                              api.example.com=10.0.0.5:80,10.0.0.6:80   two backends share it
+                             www.example.com=/srv/www     the files of a folder
   --email <addr>             contact address for the certificate authority
   --acme-staging             Let's Encrypt's staging CA (untrusted certificates, for trials)
   --acme-ca <url>            another ACME directory; --acme-ca-bundle <pem> trusts a private one
@@ -78,6 +92,12 @@ Options:
   --log-format <text|json>   default text; RUST_LOG sets the filter (default info)
   --access-log-file <file>   one JSON object per request, Traefik's field names
   --access-log-query         keep query strings in that file (they can hold secrets)
+  --access-log-max-mib <n>   begin a new file once it has this many MiB; the full one becomes
+                             <file>.1, the one before it <file>.2 (default 0: never)
+  --access-log-keep <n>      so many full files are kept (default 5)
+                             The file and the two numbers can come from the environment
+                             instead: GATEWAY_ACCESS_LOG_FILE, GATEWAY_ACCESS_LOG_MAX_MIB,
+                             GATEWAY_ACCESS_LOG_KEEP (an installed gateway has them there)
   --node-id <name>           this node's name in /status (several nodes)
   --content-dir <dir>        releases the panel copies to this node (absolute; the same
                              path as the panel's --sites-dir); static and PHP roots in it
@@ -90,12 +110,86 @@ Options:
   --otlp-service-name <name> service.name of the spans (default ployrix-gateway)
   --otlp-headers-file <file> `Name: value` lines sent to the collector (credentials)
   --kubernetes-controller <name>
-                             serve the cluster's Gateway API objects for GatewayClasses
-                             with this controllerName (needs --state-dir; --config is
+                             serve the cluster's Gateway API objects and Ingresses for
+                             GatewayClasses and IngressClasses of this controller (needs --state-dir; --config is
                              then only the template for limits, resolver, cache, ACME)
   --kubernetes-bind <ip>     address Gateway listeners bind (default 0.0.0.0)
-  --kubernetes-no-status     do not write status to Gateway API objects
+  --kubernetes-address <ip or host>
+                             where visitors reach the gateway, for the status of Gateways
+                             and Ingresses; may be repeated (default: the addresses of its
+                             LoadBalancer Service)
+  --kubernetes-no-status     do not write status to Gateway API objects and Ingresses
   --version";
+
+/// What to say to a word that is no option: what was probably meant.
+fn unknown(word: &str) -> String {
+    let all = "--help lists every option";
+    // The value of `--option=value` can be a password or a token.
+    let (word, value) = match word.split_once('=') {
+        Some((option, _)) if word.starts_with('-') => (option, "=…"),
+        _ => (word, ""),
+    };
+    let shown = ployrix_gateway_config::without_credentials(word);
+    if !word.starts_with('-') {
+        if word.contains('=') {
+            return format!("'{shown}' needs --proxy before it to be a site; {all}");
+        }
+        if Path::new(word)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            return format!("'{word}' needs --config before it to be the configuration; {all}");
+        }
+    }
+    // (It names one of the panel's and one of a command, too.)
+    let options = USAGE
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|w| w.starts_with("--") && !["--sites-dir", "--target"].contains(w));
+    let nearest = options
+        .chain(ployrix_gateway::subcommand::commands())
+        .map(|known| match known.strip_prefix(word) {
+            // What was meant goes on where the word ends.
+            Some(rest) if !rest.is_empty() => (1, known),
+            _ => (steps_between(word, known), known),
+        })
+        .min();
+    // `--option <value>`, as the usage writes one that takes a value.
+    let takes_one = |known: &str| {
+        (USAGE.match_indices(known)).any(|(i, _)| USAGE[i + known.len()..].starts_with(" <"))
+    };
+    match nearest {
+        Some((0, known)) if !value.is_empty() && !takes_one(known) => {
+            format!("'{known}{value}': {known} takes no value; {all}")
+        }
+        Some((0, known)) if !value.is_empty() => {
+            format!(
+                "'{known}{value}': the value is a word of its own, as in `{known} <value>`; {all}"
+            )
+        }
+        // (A third of the letters wrong is another word.)
+        Some((steps, known)) if steps <= word.trim_start_matches('-').len() / 3 => {
+            format!("unknown option '{shown}{value}': did you mean {known}? ({all})")
+        }
+        _ => format!("unknown option '{shown}{value}'; {all}"),
+    }
+}
+
+/// How many letters have to be put in, left out or changed to make `a` of
+/// `b`.
+fn steps_between(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut above_left = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let changed = above_left + usize::from(ca != *cb);
+            above_left = row[j + 1];
+            row[j + 1] = changed.min(row[j] + 1).min(above_left + 1);
+        }
+    }
+    row[b.len()]
+}
 
 #[derive(Debug, Clone, Copy)]
 enum CatalogKind {
@@ -118,6 +212,9 @@ struct Args {
     json_logs: bool,
     access_log: Option<PathBuf>,
     access_log_query: bool,
+    /// 0: the file grows until somebody moves it.
+    access_log_max_mib: Option<u32>,
+    access_log_keep: Option<u32>,
     node_id: Option<String>,
     content_dir: Option<PathBuf>,
     content_php: bool,
@@ -128,6 +225,7 @@ struct Args {
     kubernetes: Option<String>,
     kubernetes_bind: std::net::IpAddr,
     kubernetes_status: bool,
+    kubernetes_addresses: Vec<String>,
     proxies: Vec<String>,
     email: Option<String>,
     acme_ca: Option<String>,
@@ -150,6 +248,44 @@ struct Args {
     catalog_allow_loopback: bool,
 }
 
+/// 1 TiB: more is a mistake.
+const MAX_LOG_MIB: u32 = 1024 * 1024;
+/// Each is looked for when a new file begins.
+const MAX_LOG_FILES: u32 = 1000;
+
+fn number_to(max: u32, flag: &str, value: &str) -> Result<u32, String> {
+    let number = value.parse().ok().filter(|n| *n <= max);
+    number.ok_or_else(|| format!("{flag}: a number from 0 to {max}"))
+}
+
+/// The file of the requests and its numbers from the environment, where the
+/// unit of an installed gateway has them: a release from before these options
+/// has to start with that unit too, and would end at one it does not know.
+/// The numbers are for this file, not for one that a flag names. An empty
+/// variable is as good as none, so a drop-in can take one back.
+fn access_log_from_environment(a: &mut Args) -> Result<(), String> {
+    let variable = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let number = |name, max| {
+        variable(name)
+            .map(|v| number_to(max, name, &v.to_string_lossy()))
+            .transpose()
+    };
+    if a.access_log.is_some() {
+        return Ok(());
+    }
+    let Some(file) = variable("GATEWAY_ACCESS_LOG_FILE") else {
+        return Ok(());
+    };
+    a.access_log = Some(file.into());
+    let max_mib = number("GATEWAY_ACCESS_LOG_MAX_MIB", MAX_LOG_MIB)?;
+    let keep = number("GATEWAY_ACCESS_LOG_KEEP", MAX_LOG_FILES)?;
+    a.access_log_max_mib = a.access_log_max_mib.or(max_mib);
+    if a.access_log_max_mib.is_some() {
+        a.access_log_keep = a.access_log_keep.or(keep);
+    }
+    Ok(())
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         config: None,
@@ -164,6 +300,8 @@ fn parse_args() -> Result<Args, String> {
         json_logs: false,
         access_log: None,
         access_log_query: false,
+        access_log_max_mib: None,
+        access_log_keep: None,
         node_id: None,
         content_dir: None,
         content_php: false,
@@ -174,6 +312,7 @@ fn parse_args() -> Result<Args, String> {
         kubernetes: None,
         kubernetes_bind: std::net::IpAddr::from([0, 0, 0, 0]),
         kubernetes_status: true,
+        kubernetes_addresses: Vec::new(),
         proxies: Vec::new(),
         email: None,
         acme_ca: None,
@@ -217,6 +356,12 @@ fn parse_args() -> Result<Args, String> {
             "--content-php" => a.content_php = true,
             "--access-log-file" => a.access_log = Some(value()?.into()),
             "--access-log-query" => a.access_log_query = true,
+            "--access-log-max-mib" => {
+                a.access_log_max_mib = Some(number_to(MAX_LOG_MIB, &flag, &value()?)?);
+            }
+            "--access-log-keep" => {
+                a.access_log_keep = Some(number_to(MAX_LOG_FILES, &flag, &value()?)?);
+            }
             "--admin" => {
                 let v = value()?;
                 a.admin = if v == "off" {
@@ -264,6 +409,7 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("--kubernetes-bind: {e}"))?
             }
+            "--kubernetes-address" => a.kubernetes_addresses.push(value()?),
             "--kubernetes-no-status" => a.kubernetes_status = false,
             "--proxy" => a.proxies.push(value()?),
             "--email" => a.email = Some(value()?),
@@ -336,17 +482,18 @@ fn parse_args() -> Result<Args, String> {
                 "text" => a.json_logs = false,
                 other => return Err(format!("--log-format: unknown format '{other}'")),
             },
-            "--version" => {
+            "-V" | "--version" | "version" => {
                 println!("ployrix-gateway {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            "-h" | "--help" => {
+            "-h" | "--help" | "help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
             }
-            other => return Err(format!("unknown option '{other}'\n\n{USAGE}")),
+            other => return Err(unknown(other)),
         }
     }
+    access_log_from_environment(&mut a)?;
     let docker_only = [
         (a.docker_network.is_some(), "--docker-network"),
         (!a.docker_constraints.is_empty(), "--docker-constraint"),
@@ -442,6 +589,18 @@ fn parse_args() -> Result<Args, String> {
             state_dir: "/".into(),
         })?;
     }
+    if a.access_log.is_none() {
+        let file_only = [
+            (a.access_log_max_mib.is_some(), "--access-log-max-mib"),
+            (a.access_log_keep.is_some(), "--access-log-keep"),
+        ];
+        if let Some((_, flag)) = file_only.iter().find(|(set, _)| *set) {
+            return Err(format!("{flag} goes with --access-log-file"));
+        }
+    }
+    if a.access_log_keep.is_some() && a.access_log_max_mib.is_none() {
+        return Err("--access-log-keep goes with --access-log-max-mib".into());
+    }
     if a.otlp_endpoint.is_some() && !cfg!(feature = "otel") {
         return Err("--otlp-endpoint: this build has no trace export (feature `otel`)".into());
     }
@@ -481,23 +640,48 @@ fn log_colours(terminal: bool, no_color: Option<std::ffi::OsString>) -> bool {
 }
 
 fn init_logs(json: bool, access_log_file: bool) {
-    use std::io::IsTerminal;
+    use process_log::Format;
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(default_log_filter(access_log_file)));
-    let b = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(log_colours(
-            std::io::stdout().is_terminal(),
-            std::env::var_os("NO_COLOR"),
-        ))
-        .with_writer(|| ployrix_gateway_config::log_line::OneLine(std::io::stdout()))
-        .with_target(true);
-    if json {
-        b.json().flatten_event(true).init();
+    let format = if json {
+        Format::Json
     } else {
-        b.init();
+        Format::Text {
+            colours: log_colours(
+                std::io::stdout().is_terminal(),
+                std::env::var_os("NO_COLOR"),
+            ),
+        }
+    };
+    process_log::init(format, filter);
+    // A panic ends a release build on the spot; what was logged before it is
+    // what explains it.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        // (A debug build may go on after it, so the logs do too.)
+        let limit = Duration::from_secs(1);
+        if let Some(log) = ACCESS_LOG.get() {
+            log.wait_written(limit);
+        }
+        process_log::wait_written(limit);
+    }));
+}
+
+/// The file the requests are written to.
+static ACCESS_LOG: OnceLock<Arc<AccessLog>> = OnceLock::new();
+
+/// Writes the logs to their end: their writers go with the process. First the
+/// one of the requests, as the other says what is missing from it. Each gets
+/// `limit` at most, for a disk or a reader may take nothing.
+fn finish_logs(limit: Duration) {
+    if let Some(log) = ACCESS_LOG.get()
+        && !log.finish(limit)
+    {
+        tracing::warn!(path = %log.path().display(), "the access log cannot be finished in time; its last lines are missing");
     }
+    process_log::finish(limit);
 }
 
 /// What `--check-config` checks: the document as the gateway would read it
@@ -513,7 +697,7 @@ fn check_config(path: &PathBuf) -> Result<String, String> {
     Ok(format!(
         "{} listeners, {} routes, {} upstreams, {} certificates",
         cfg.listeners.len(),
-        cfg.routes.len() + cfg.tcp_routes.len(),
+        cfg.routes.len() + cfg.tcp_routes.len() + cfg.udp_routes.len(),
         cfg.upstreams.len(),
         cfg.certificates.len()
     ))
@@ -585,7 +769,7 @@ fn raise_open_files() {
             return;
         }
     }
-    tracing::info!(from = soft, to = soft, "limit on open files left as it is");
+    tracing::debug!(limit = soft, "limit on open files left as it is");
 }
 
 /// Without the `hosting` feature the limit cannot be raised (nothing in
@@ -752,7 +936,27 @@ fn probe(
     }
 }
 
+/// What the program says when it is started by hand without anything.
+const WELCOME: &str = "\
+Ployrix Gateway
+
+Try it, nothing is installed:
+  ployrix-gateway --proxy :8080=3000                     what runs on port 3000, on port 8080
+  ployrix-gateway --proxy example.com=127.0.0.1:3000     with HTTPS from Let's Encrypt
+  ployrix-gateway --proxy example.com=/srv/www           the files of a folder
+
+Install it on this server, with its panel:
+  ployrix-gateway setup
+
+Installed already:
+  ployrix-gateway manage                                 in this terminal
+  ployrix-gateway domain add example.com --target 3000
+  ployrix-gateway status
+
+`ployrix-gateway --help` lists every option, `ployrix-gateway commands` every command.";
+
 fn main() -> ExitCode {
+    ployrix_gateway_config::cut_off::end_quietly();
     // `ployrix-gateway setup|config|status|…`: handed to the installer or
     // admin binary next to this one, before any proxy option parsing.
     {
@@ -761,6 +965,13 @@ fn main() -> ExitCode {
         // started for it.
         if raw.first().is_some_and(|a| a == "--healthcheck") {
             return healthcheck(&raw[1..]);
+        }
+        // Nothing at all, typed into a terminal, asks what there is. (A
+        // service without options still starts and waits for its sites.)
+        let by_hand = || std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if raw.is_empty() && by_hand() {
+            println!("{WELCOME}");
+            return ExitCode::SUCCESS;
         }
         if let Some(h) = ployrix_gateway::subcommand::handoff(&raw) {
             return ployrix_gateway::subcommand::run(&h);
@@ -814,6 +1025,13 @@ fn main() -> ExitCode {
     #[cfg(not(feature = "docker"))]
     let docker: DockerEndpoint = None;
     init_logs(args.json_logs, args.access_log.is_some());
+    let code = serve(args, quick, docker);
+    finish_logs(Duration::from_secs(3));
+    code
+}
+
+/// Serves until a signal or an error ends it.
+fn serve(args: Args, quick: Option<GatewayConfig>, docker: DockerEndpoint) -> ExitCode {
     raise_open_files();
     if let Some(cfg) = &quick {
         log_quick(&args, cfg);
@@ -827,17 +1045,33 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rt.block_on(run(args, quick, docker)) {
+    let code = match rt.block_on(run(args, quick, docker)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e}");
             ExitCode::FAILURE
         }
+    };
+    // Without a runtime the controller would panic; it ends with the process.
+    #[cfg(feature = "kubernetes")]
+    if kubernetes::STILL_BUSY.load(std::sync::atomic::Ordering::Acquire) {
+        std::mem::forget(rt);
+        return code;
     }
+    // (Dropped, it would wait for its threads without an end, and one may be
+    // held by storage that does not answer.)
+    rt.shutdown_timeout(LAST_WORK);
+    code
 }
 
+/// How long work on other threads has to end when the gateway does. (After
+/// the grace period of 30 seconds come at worst: one for the connections, two
+/// for traces, this, and three for each log. The services wait 45.)
+const LAST_WORK: Duration = Duration::from_secs(4);
+
 /// Modules the flags make this process run: a document may not disable
-/// them while the flags are given.
+/// them while the flags are given. The access log is not among them: it is
+/// written whatever a document switches off.
 fn register_process_modules(gw: &Gateway, args: &Args) {
     use ployrix_gateway::config::ModuleId;
     if args.admin.is_some() {
@@ -845,9 +1079,6 @@ fn register_process_modules(gw: &Gateway, args: &Args) {
     }
     if args.admin_socket.is_some() {
         gw.add_process_user(ModuleId::Admin, "--admin-socket");
-    }
-    if args.access_log.is_some() {
-        gw.add_process_user(ModuleId::Observability, "--access-log-file");
     }
     if args.otlp_endpoint.is_some() {
         gw.add_process_user(ModuleId::Observability, "--otlp-endpoint");
@@ -970,12 +1201,14 @@ fn quick_config(args: &Args, state_dir: PathBuf) -> Result<GatewayConfig, String
     };
     let doc = quick::document(&opts)?;
     if args.print_config {
+        quick::folders(&opts, false)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
         );
         std::process::exit(0);
     }
+    quick::ready(&opts)?;
     GatewayConfig::from_json(doc.to_string().as_bytes()).map_err(|e| e.to_string())
 }
 
@@ -987,7 +1220,18 @@ fn log_quick(args: &Args, cfg: &GatewayConfig) {
         .iter()
         .filter_map(|p| quick::parse_site(p).ok())
     {
-        tracing::info!(site = %s.url(), to = %s.targets.join(", "), "serving");
+        tracing::info!(site = %s.url(), to = %s.to, "serving");
+        if let quick::To::Folder(folder) = &s.to {
+            let has = |file: &str| Path::new(folder).join(file).exists();
+            if !has("index.html") {
+                let php = if has("index.php") {
+                    ". There is an index.php, but PHP is not run here: that takes PHP-FPM and a configuration file with a `php` action (docs/CONFIGURATION.md)"
+                } else {
+                    ""
+                };
+                tracing::warn!(site = %s.url(), "there is no index.html in {folder}: / answers 404{php}");
+            }
+        }
         if s.scheme == quick::Scheme::Http && args.bind.is_unspecified() {
             tracing::warn!(site = %s.url(), "plain HTTP on every address of this machine; --bind 127.0.0.1 keeps it local");
         }
@@ -1100,10 +1344,20 @@ async fn run(
         return Err("--content-php needs --content-dir".into());
     }
     register_process_modules(&gw, &args);
+    process_log::count_lost(gw.metrics());
     if let Some(p) = &args.access_log {
-        let log = ployrix_gateway::access_log::AccessLog::open_with(p, args.access_log_query)
+        let options = ployrix_gateway::access_log::Options {
+            query: args.access_log_query,
+            turn_over: args.access_log_max_mib.filter(|mib| *mib > 0).map(|mib| {
+                ployrix_gateway::access_log::TurnOver {
+                    max_bytes: u64::from(mib) * 1024 * 1024,
+                    keep: args.access_log_keep.unwrap_or(5),
+                }
+            }),
+        };
+        let log = AccessLog::open_with(p, options)
             .map_err(|e| format!("cannot open the access log {}: {e}", p.display()))?;
-        gw.set_access_log(log);
+        gw.set_access_log(ACCESS_LOG.get_or_init(|| log).clone());
     }
     #[cfg(feature = "otel")]
     let traces = match &args.otlp_endpoint {
@@ -1260,6 +1514,20 @@ async fn run(
         tracing::info!("no configuration yet; waiting for the cluster");
     } else {
         tracing::info!("no configuration yet; waiting for PUT /config on the admin API");
+        if token.is_none() {
+            tracing::warn!(
+                "nobody can send one: PUT /config needs --admin-token-file. To serve a site at once: ployrix-gateway --proxy <your domain>=127.0.0.1:8080 (--help shows every way)"
+            );
+        }
+    }
+
+    if !args.proxies.is_empty() {
+        let sites = args
+            .proxies
+            .iter()
+            .filter_map(|p| ployrix_gateway::quick::parse_site(p).ok())
+            .collect();
+        tokio::spawn(ployrix_gateway::quick::tell_of_absent(sites));
     }
 
     // Before the admin API listens: from its first request on, a pushed
@@ -1271,15 +1539,18 @@ async fn run(
         );
     } else if args.kubernetes.is_some() {
         gw.set_config_owner(
-            "the configuration comes from the Kubernetes cluster (--kubernetes-controller); change its Gateway API resources instead"
+            "the configuration comes from the Kubernetes cluster (--kubernetes-controller); change its Gateway API resources and Ingresses instead"
                 .into(),
         );
     }
 
     if let Some(addr) = args.admin {
-        let admin_listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("admin API cannot bind {addr}: {e}"))?;
+        let admin_listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+            let why = ployrix_gateway::control::why_not_bound(&e, addr);
+            format!(
+                "admin API cannot bind {addr}: {e}{why}; --admin takes another address, or off together with --admin-socket"
+            )
+        })?;
         // The bound address: `--admin 127.0.0.1:0` picks a free port.
         let addr = admin_listener.local_addr().unwrap_or(addr);
         tracing::info!(address = %addr, token = token.is_some(), mtls = admin_tls.is_some(), "admin API listening");
@@ -1329,23 +1600,19 @@ async fn run(
         _ => None,
     };
 
+    // (Ends with this function, before the runtime does.)
     #[cfg(feature = "kubernetes")]
-    if let (Some(name), Some(template), Some(state_dir)) =
-        (args.kubernetes.clone(), template, args.state_dir.clone())
-    {
-        kubernetes::start(
-            gw.clone(),
-            name,
-            args.kubernetes_bind,
-            template,
-            state_dir,
-            args.kubernetes_status,
-            args.admin
-                .ok_or("--kubernetes needs the TCP admin API (--admin <addr>)")?
-                .port(),
-        )
-        .await?;
-    }
+    let _controller = match (args.kubernetes.clone(), template, args.state_dir.clone()) {
+        (Some(name), Some(template), Some(state_dir)) => {
+            let admin = args
+                .admin
+                .ok_or("--kubernetes needs the TCP admin API (--admin <addr>)")?;
+            let controller =
+                kubernetes::start(gw.clone(), &args, name, template, state_dir, admin.port());
+            Some(controller.await?)
+        }
+        _ => None,
+    };
     #[cfg(not(feature = "kubernetes"))]
     let _ = template;
 
@@ -1416,6 +1683,11 @@ async fn run(
     } else {
         tracing::warn!("grace period over; closing remaining connections");
     }
+    // (Also when none is left: one that has just gone may have a request
+    // that does not know it yet.)
+    if !gw.close_connections(Duration::from_secs(1)).await {
+        tracing::warn!("a connection cannot be ended; its requests may be missing from the log");
+    }
     // Flushing waits for the exporter's thread, which needs this runtime.
     #[cfg(feature = "otel")]
     if let Some(t) = traces {
@@ -1429,32 +1701,91 @@ mod kubernetes {
     use ployrix_gateway::Gateway;
     use ployrix_gateway::config::GatewayConfig;
     use ployrix_gateway::kubernetes::{self as k8s, ControllerSettings, Options};
-    use std::net::IpAddr;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
 
     /// Pause before the controller is started again.
     const RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// How long the end of the process waits for the controller, which may be
+    /// translating a large cluster.
+    const STOP: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// The controller did not end in time, and is not to lose the runtime.
+    pub static STILL_BUSY: AtomicBool = AtomicBool::new(false);
+
+    /// The running controller; it ends when this is dropped.
+    pub struct Controller {
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        ended: std::sync::mpsc::Receiver<()>,
+        wait: std::time::Duration,
+    }
+
+    impl Drop for Controller {
+        fn drop(&mut self) {
+            drop(self.stop.take());
+            // (An error also when the thread has ended.)
+            if self.ended.recv_timeout(self.wait) == Err(RecvTimeoutError::Timeout) {
+                STILL_BUSY.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Runs `work` on a thread of its own with the timers and tasks of this
+    /// runtime. Each round of the controller takes much memory for a moment.
+    /// On the threads of the runtime it would be another one each time, and
+    /// every one of them keeps some of it.
+    fn on_its_own_thread(
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<Controller, String> {
+        let runtime = tokio::runtime::Handle::current();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (end, ended) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("kubernetes".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = work => {}
+                        _ = stopped => {}
+                    }
+                });
+                drop(end);
+            })
+            .map_err(|e| format!("Kubernetes: cannot start a thread: {e}"))?;
+        Ok(Controller {
+            stop: Some(stop),
+            ended,
+            wait: STOP,
+        })
+    }
 
     /// Connects to the cluster and runs the controller in the background.
     /// A cluster that cannot be read (no answer, no Gateway API CRDs, a
     /// listing refused) is logged and tried again.
     pub async fn start(
         gw: Arc<Gateway>,
+        args: &super::Args,
         controller_name: String,
-        bind: IpAddr,
         template: GatewayConfig,
         state_dir: PathBuf,
-        write_status: bool,
         admin_port: u16,
-    ) -> Result<(), String> {
+    ) -> Result<Controller, String> {
+        let addresses = (args.kubernetes_addresses.iter())
+            .map(|a| a.parse())
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("--kubernetes-address: {e}"))?;
         let client = k8s::client()
             .await
             .map_err(|e| format!("Kubernetes: {e}"))?;
+        // What the pod in deploy/kubernetes has, when it cannot be read.
+        let memory = ployrix_gateway::memory::limit().unwrap_or(512 << 20);
         let settings = ControllerSettings {
             options: Options {
                 controller_name,
-                bind,
+                bind: args.kubernetes_bind,
                 template,
                 reserved_ports: [admin_port].into(),
                 // The pod's own addresses (downward API): an endpoint
@@ -1465,14 +1796,59 @@ mod kubernetes {
                     .split(',')
                     .filter_map(|s| s.trim().parse().ok())
                     .collect(),
+                memory,
             },
             state_dir,
-            write_status,
+            write_status: args.kubernetes_status,
+            addresses,
             start_limit: k8s::START_LIMIT,
             look_again: k8s::LOOK_AGAIN,
         };
-        tokio::spawn(k8s::serve(client, settings, gw, RETRY));
-        Ok(())
+        on_its_own_thread(async move { k8s::serve(client, settings, gw, RETRY).await })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_controller_has_a_thread_and_ends_when_it_is_dropped() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let controller = on_its_own_thread(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let here = std::thread::current();
+                    let _ = tx.send(here.name().map(str::to_owned));
+                }
+            })
+            .expect("thread");
+            for _ in 0..3 {
+                assert_eq!(rx.recv().await.flatten().as_deref(), Some("kubernetes"));
+            }
+            drop(controller);
+            // Its end is awaited, so nothing is sent any more.
+            while rx.try_recv().is_ok() {}
+            assert!(rx.recv().await.is_none());
+            assert!(!STILL_BUSY.load(Ordering::Acquire));
+
+            // One that is busy for longer is left alone, and that is known.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (go, goes) = std::sync::mpsc::channel::<()>();
+            let mut controller = on_its_own_thread(async move {
+                let _ = tx.send(());
+                let _ = tokio::task::block_in_place(|| goes.recv());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let _ = tx.send(());
+            })
+            .expect("thread");
+            controller.wait = Duration::from_millis(50);
+            assert!(rx.recv().await.is_some());
+            drop(controller);
+            assert!(STILL_BUSY.load(Ordering::Acquire));
+            drop(go);
+            assert!(rx.recv().await.is_none());
+        }
     }
 }
 
@@ -1604,7 +1980,57 @@ mod tests {
 
 #[cfg(test)]
 mod log_tests {
-    use super::log_colours;
+    use super::{init_logs, log_colours};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Set for the process that plays a gateway about to panic.
+    const PLAY: &str = "PLOYRIX_TEST_PANIC_AFTER_LINES";
+
+    /// This test program once more, as a process that logs so many lines and
+    /// panics. As in a release build, that is its end.
+    fn panicking(lines: &str) -> Command {
+        let mut program = Command::new(std::env::current_exe().expect("this program"));
+        program
+            .args([
+                "--exact",
+                "log_tests::what_was_logged_before_a_panic_is_written",
+            ])
+            .arg("--nocapture")
+            .env(PLAY, lines)
+            .env_remove("RUST_LOG")
+            .stderr(Stdio::null());
+        program
+    }
+
+    #[test]
+    fn what_was_logged_before_a_panic_is_written() {
+        if let Some(lines) = std::env::var(PLAY).ok().and_then(|n| n.parse().ok()) {
+            init_logs(false, false);
+            for n in 0_u32..lines {
+                tracing::info!("line {n}.");
+            }
+            let _ = std::panic::catch_unwind(|| panic!("the end"));
+            std::process::abort();
+        }
+        let out = panicking("5000").output().expect("run");
+        assert!(!out.status.success());
+        let log = String::from_utf8_lossy(&out.stdout);
+        for n in [0, 2500, 4999] {
+            assert!(log.contains(&format!("line {n}.\n")), "no line {n}");
+        }
+
+        // Nobody reads: the end does not wait for that.
+        let started = Instant::now();
+        let mut unread = panicking("5000")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run");
+        while unread.try_wait().expect("wait").is_none() {
+            assert!(started.elapsed() < Duration::from_secs(20), "it hangs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn logs_have_colour_only_on_a_terminal_without_no_color() {

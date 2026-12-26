@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{Notify, Semaphore};
 
 /// A resolver whose answers the test changes, like Docker's DNS when a
 /// container is replaced. It answers full socket addresses, so a name can
@@ -154,6 +155,51 @@ async fn an_unresolvable_name_is_reported_and_admitted_once_it_resolves() {
     dns.set("late", &[app.addr]);
     assert!(gw.refresh_targets().await);
     assert_eq!(c.get("h.test", "/").await.1, "app");
+}
+
+/// A certificate that is renewed while the names are looked up stays: the
+/// new addresses are put to use with what is in use by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_addresses_do_not_bring_an_old_certificate_back() {
+    let (one, two) = (upstream("one").await, upstream("two").await);
+    let dns = Dns::default();
+    dns.set("app", &[one.addr]);
+    let (asked, go_on) = (Arc::new(Notify::new()), Arc::new(Semaphore::new(1)));
+    let lookup = {
+        let (dns, asked, go_on) = (dns.lookup(), asked.clone(), go_on.clone());
+        Lookup::new(move |host, port| {
+            let (answer, asked, go_on) = (dns.call(host, port), asked.clone(), go_on.clone());
+            Box::pin(async move {
+                asked.notify_one();
+                go_on.acquire().await.expect("open").forget();
+                answer.await
+            })
+        })
+    };
+    let dir = TempDir::new("names-certificate");
+    let old = self_signed(dir.path(), "site", &["h.test"]);
+    let mut value = doc("app:80", 60_000);
+    value["listeners"][0]["protocol"] = json!("https");
+    value["certificates"] = json!([{"name": "site", "hosts": ["h.test"], "cert_path": old.cert_path, "key_path": old.key_path}]);
+    let gw = Gateway::with_lookup(None, lookup);
+    gw.apply(config(value)).await.expect("apply");
+    let addr = gw.listener_addr("web").await.expect("listener");
+    asked.notified().await;
+
+    dns.set("app", &[two.addr]);
+    let refresh = tokio::spawn({
+        let gw = gw.clone();
+        async move { gw.refresh_targets().await }
+    });
+    asked.notified().await;
+    let new = self_signed(dir.path(), "site", &["h.test"]);
+    assert!(gw.check_certificate_files().await, "renewed meanwhile");
+    go_on.add_permits(1);
+    assert!(refresh.await.expect("task"), "a new address");
+
+    let (mut c, shown) = tls_conn(addr, &tls_connector(&[&old, &new]), "h.test").await;
+    assert_eq!(tls_get(&mut c, "h.test", "/").await.1, "two");
+    assert!(shown == new.der, "the old certificate is back");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

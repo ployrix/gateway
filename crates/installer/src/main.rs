@@ -2,10 +2,12 @@
 //! installation of a standalone Ployrix Gateway, and upgrade, repair,
 //! uninstall and status of one.
 
+use ployrix_gateway_config::without_credentials;
 use ployrix_gateway_installer::apply::{self, Live, Secrets};
 use ployrix_gateway_installer::plan::{self, Answers, Mode};
+use ployrix_gateway_installer::ports;
 use ployrix_gateway_installer::sys::Host;
-use ployrix_gateway_installer::{checks, tui};
+use ployrix_gateway_installer::{checks, reach, tui};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -45,7 +47,9 @@ USAGE:
                                                 on Docker labels (the gateway joins the docker group)
   ployrix-gateway-installer apply-request       carry out the admin panel's pending host request
                                                 (run by ployrix-gateway-host.service)
-  ployrix-gateway-installer check               system checks only
+  ployrix-gateway-installer check [--answers <file.json>]
+                                                system checks only; with an answers file for
+                                                the ports it names
 
 OPTIONS:
   --bundle <dir>    where the release binaries are [the installer's directory]
@@ -53,7 +57,9 @@ OPTIONS:
                     for an installer built without a release key (a developer build); an
                     official installer always verifies and refuses this option
   --allow-downgrade upgrade: accept a release older than the installed one, or one
-                    whose version is unknown
+                    whose version is unknown. Going back to the release before also
+                    puts the admin panel's database back as that release left it:
+                    what was changed in the panel since then is not in it
   --accept-left-out upgrade: keep a release that lacks a module the stored configuration
                     uses (the AI gateway preview), or that refuses parts of it for safety
                     (trusted_proxies that trust nearly every peer). Those parts stop being
@@ -91,7 +97,7 @@ struct Args {
     json: Option<String>,
 }
 
-fn parse() -> Result<Args, String> {
+fn parse(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
         cmd: String::new(),
         answers: None,
@@ -113,7 +119,7 @@ fn parse() -> Result<Args, String> {
         on: false,
         json: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.iter().cloned();
     while let Some(x) = it.next() {
         let mut val = |n: &str| it.next().ok_or_else(|| format!("{n} needs a value"));
         match x.as_str() {
@@ -138,14 +144,22 @@ fn parse() -> Result<Args, String> {
             "--off" => a.off = true,
             "--on" => a.on = true,
             "--json" => a.json = Some(val(&x)?),
-            "--password" | "--admin-password" | "--smtp-password" => {
+            s if matches!(
+                s.split('=').next(),
+                Some("--password" | "--admin-password" | "--smtp-password")
+            ) =>
+            {
                 return Err("secrets are never given as arguments: use --admin-password-file / --smtp-password-file (or - for standard input)".into());
             }
             "-h" | "--help" => a.cmd = "help".into(),
             "-V" | "--version" => a.cmd = "version".into(),
-            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if s.starts_with('-') => {
+                return Err(ployrix_gateway_admin::client::unknown_word(s, |option| {
+                    parse(&[option.to_owned()])
+                }));
+            }
             s if a.cmd.is_empty() => a.cmd = s.to_owned(),
-            s => return Err(format!("unexpected argument {s}")),
+            s => return Err(format!("unexpected argument {}", without_credentials(s))),
         }
     }
     Ok(a)
@@ -190,6 +204,20 @@ fn secret(source: &str) -> Result<Zeroizing<String>, String> {
     Ok(trimmed)
 }
 
+/// The answers in the file at `path`, as an installation takes them.
+fn answers(host: &Host, path: &Path, kept: apply::Kept) -> Result<Answers, String> {
+    let named = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let json = std::fs::read(path).map_err(|e| named(&e))?;
+    let a = apply::answers_for(host, &json, kept).map_err(|e| named(&e))?;
+    for key in a.unknown_keys(&serde_json::from_slice(&json).unwrap_or_default()) {
+        eprintln!(
+            "… {}: there is no key {key:?}, and it is ignored",
+            path.display()
+        );
+    }
+    Ok(a)
+}
+
 fn host(args: &Args) -> Host {
     match &args.root {
         Some(r) => Host {
@@ -208,6 +236,24 @@ fn bundle(args: &Args) -> PathBuf {
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."))
     })
+}
+
+/// The folder of the release to upgrade to. No release lies beside the
+/// installed program (`ployrix-gateway update` runs that one), so it says
+/// what brings one.
+fn release_folder(args: &Args, host: &Host) -> Result<PathBuf, String> {
+    let dir = bundle(args);
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let installed = host.path(plan::BIN_INSTALLER);
+    let is_installed = real(&dir).is_some() && real(&dir) == installed.parent().and_then(real);
+    let manifest = dir.join(ployrix_gateway_admin::release::MANIFEST);
+    if args.bundle.is_none() && is_installed && !manifest.exists() {
+        return Err(format!(
+            "there is no release beside the installed programs. `{}` downloads the latest one, checks its signature and updates this server; with a release folder: --bundle <folder>. Nothing was changed.",
+            apply::ONE_LINE
+        ));
+    }
+    Ok(dir)
 }
 
 fn print_checks(list: &[checks::Check]) {
@@ -248,7 +294,11 @@ fn run(args: Args) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let mut log = |s: &str| println!("… {s}");
+    let mut log = |s: &str| {
+        use std::io::Write as _;
+        // A run that goes on when its terminal is closed has nobody to tell.
+        let _ = writeln!(std::io::stdout(), "… {s}");
+    };
     let trust = || apply::Trust::of_this_build(args.allow_unsigned, args.allow_downgrade);
     // Said before anything is begun: half of an upgrade, or of an
     // uninstall, would otherwise be done before the first refusal.
@@ -280,13 +330,71 @@ fn run(args: Args) -> Result<(), String> {
             Ok(())
         }
         "check" => {
-            let a = Answers::default();
+            // The ports of the installation that is meant: with its answers
+            // those they name, or those of the data it would keep, as
+            // `install` looks at them; else the usual ones.
             let mut list = checks::system(&host);
-            list.extend(checks::ports(&host, &a.ports()));
-            list.extend(checks::firewall(&host, &a.public_ports()));
+            let mut kept = None;
+            // Not where kept data could not be read: it says itself which
+            // ports it needs, and the answers may name others.
+            let mut ports_known = true;
+            let a = match &args.answers {
+                Some(path) => {
+                    let reusing = !args.fresh && apply::reuses_kept_admin_data(&host)?;
+                    let how = match args.fresh {
+                        true => apply::Kept::Fresh,
+                        false => apply::Kept::Reuse,
+                    };
+                    let a = answers(&host, path, how)?;
+                    let say = |name: &str, level, detail: String| checks::Check {
+                        name: name.into(),
+                        level,
+                        detail,
+                    };
+                    let root = !host.live || checks::effective_uid().is_none_or(|u| u == 0);
+                    let mut wrong = Vec::new();
+                    if reusing && !root {
+                        ports_known = false;
+                        list.push(say(
+                            "Kept data",
+                            checks::Level::Warn,
+                            "the panel's data of an earlier installation is here, and only root can read it: run the check with sudo to look at it and at its ports".into(),
+                        ));
+                    } else if reusing {
+                        match rt.block_on(apply::kept_accounts(&host, &a)) {
+                            Ok(k) => {
+                                wrong.extend(k.as_ref().and_then(|k| k.refuses(&a)));
+                                kept = k;
+                            }
+                            Err(why) => {
+                                ports_known = false;
+                                wrong.push(why);
+                            }
+                        }
+                    }
+                    // As the installation judges them: whether they fit the
+                    // kept data comes first.
+                    if wrong.is_empty() {
+                        wrong = a.problems();
+                    }
+                    let fails = wrong.into_iter();
+                    list.extend(fails.map(|why| say("Answers", checks::Level::Fail, why)));
+                    a
+                }
+                None => Answers::default(),
+            };
+            let mut taken = false;
+            if ports_known {
+                let listens = kept.as_ref().map_or(&[][..], |k| &k.listens);
+                let on_ports = checks::places(&host, &ports::in_use(&a, listens));
+                taken = checks::blocking(&on_ports);
+                list.extend(on_ports);
+                let (tcp, udp) = (ports::public(&a, listens), ports::public_udp(listens));
+                list.extend(checks::firewall(&host, &tcp, &udp));
+            }
             print_checks(&list);
             if checks::blocking(&list) {
-                Err("the system is not ready".into())
+                Err(ports::not_ready(&host, taken, kept.is_some()))
             } else {
                 Ok(())
             }
@@ -313,12 +421,7 @@ fn run(args: Args) -> Result<(), String> {
             let reusing = !args.fresh
                 && apply::reuses_kept_admin_data(&host)
                     .map_err(|e| format!("{e}\nNothing was changed."))?;
-            let a: Answers = apply::answers_for(
-                &host,
-                &std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
-                reinstall,
-            )
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            let a = answers(&host, path, reinstall)?;
             let trust = trust()?;
             let mut s = Secrets::default();
             // Kept panel data keeps its accounts: no password is needed.
@@ -338,7 +441,15 @@ fn run(args: Args) -> Result<(), String> {
                 // Other answers are refused by the install, with the values.
                 .filter(|e| e.matches(&a))
             {
-                println!("… The kept panel is served as it was: {}", e.describe());
+                println!("… The kept panel is served as it was: {}", e.reached());
+            }
+            // Where a kept configuration listens now, not where the gateway
+            // was put on its first day.
+            let listens = kept.as_ref().map_or(&[][..], |k| &k.listens);
+            let in_use = ports::in_use(&a, listens);
+            let public = (ports::public(&a, listens), ports::public_udp(listens));
+            if kept.is_some() {
+                println!("… Ports, as they were kept: {}", ports::list(&in_use));
             }
             if let Some(k) = kept.as_ref().filter(|k| k.nodes > 0) {
                 println!(
@@ -368,13 +479,16 @@ fn run(args: Args) -> Result<(), String> {
             // a breach service, when no folder could be accepted.
             trust.usable()?;
             let mut list = checks::system(&host);
+            let mut taken = false;
             if host.live {
-                list.extend(checks::ports(&host, &a.ports()));
+                let on_ports = checks::places(&host, &in_use);
+                taken = checks::blocking(&on_ports);
+                list.extend(on_ports);
             }
             list.extend(checks::ca_store(&host, a.uses_acme()));
             print_checks(&list);
             if host.live && checks::blocking(&list) {
-                return Err("the system is not ready (see the checks above)".into());
+                return Err(ports::not_ready(&host, taken, kept.is_some()));
             }
             let m = rt.block_on(apply::install_with(
                 &host,
@@ -409,19 +523,30 @@ fn run(args: Args) -> Result<(), String> {
                     a.admin_email
                 );
             }
+            if a.mode == Mode::Panel && a.panel_host.is_none() {
+                println!(
+                    "From your own computer, open a tunnel first and leave it open: {}",
+                    reach::tunnel(a.panel_port, reach::login().as_deref())
+                );
+            }
             if a.mode.has_api() {
                 println!(
                     "Manage it on this server with `sudo ployrix-gateway manage` (or the `ployrix-gateway` commands), through root's socket {}; no token is stored.",
                     plan::ROOT_SOCKET
                 );
             }
-            print_checks(&checks::firewall(&host, &a.public_ports()));
+            if kept.is_none() {
+                for line in ports::afterwards(&a) {
+                    println!("{line}");
+                }
+            }
+            print_checks(&checks::firewall(&host, &public.0, &public.1));
             Ok(())
         }
         "upgrade" => {
             let notes = rt.block_on(apply::upgrade_noting(
                 &host,
-                &bundle(&args),
+                &release_folder(&args, &host)?,
                 &apply::Trust {
                     accept_left_out: args.accept_left_out,
                     ..trust()?
@@ -436,6 +561,9 @@ fn run(args: Args) -> Result<(), String> {
             Ok(())
         }
         "update-source" => {
+            let _one = changes(&args)
+                .then(|| apply::lock_installed(&host, "update-source"))
+                .transpose()?;
             let mut m = apply::read_manifest(&host)?.ok_or_else(|| apply::not_installed(&host))?;
             if !m.answers.mode.has_api() {
                 return Err(
@@ -515,9 +643,8 @@ fn run(args: Args) -> Result<(), String> {
             )?;
             let sources: ployrix_gateway_admin::host::Sources =
                 serde_json::from_str(&raw).map_err(|e| format!("--json: {e}"))?;
-            let mut step = |s: &str| println!("{s}");
             let done = rt.block_on(ployrix_gateway_installer::requests::set_sources(
-                &host, &sources, false, &Live, &mut step,
+                &host, &sources, false, &Live, &mut log,
             ))?;
             println!("{done}");
             Ok(())
@@ -574,19 +701,27 @@ fn run(args: Args) -> Result<(), String> {
                 ),
                 Mode::Headless | Mode::Platform => {}
             }
+            let kept = apply::database_status(&host, &m);
+            for line in apply::key_status(&host).iter().chain(&kept) {
+                println!("{line}");
+            }
             Ok(())
         }
-        other => Err(format!("unknown command {other}\n\n{USAGE}")),
+        other => Err(format!(
+            "unknown command {}\n\n{USAGE}",
+            without_credentials(other)
+        )),
     }
 }
 
 fn main() -> ExitCode {
+    ployrix_gateway_config::cut_off::end_quietly();
     // The management center has its own options (and no password ones).
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("manage") {
         return ExitCode::from(ployrix_gateway_installer::manage::main(&raw[1..]));
     }
-    let args = match parse() {
+    let args = match parse(&raw) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}");

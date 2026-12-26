@@ -123,3 +123,18 @@ fn the_management_screen_ends_with_its_terminal() {
     ]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `… | head` closes the pipe when it has its lines. That is no failure to
+/// speak of.
+#[test]
+fn output_that_nobody_reads_any_more_ends_quietly() {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let done = Command::new(env!("CARGO_BIN_EXE_ployrix-gateway-installer"))
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .expect("start");
+    assert_eq!(done.status.code(), Some(141), "{done:?}");
+    assert!(done.stderr.is_empty(), "{done:?}");
+}

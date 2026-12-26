@@ -90,7 +90,7 @@
     if (uses.models.length || uses.routes.length) {
       await confirmAction({
         title: `Model ${m.name} is in use`,
-        message: [uses.models.length ? `Models ${uses.models.join(', ')} fall back to it.` : '', uses.routes.length ? `Routes ${uses.routes.join(', ')} list it (Configuration → Routes).` : ''].filter(Boolean).join(' ') + ' Remove those references first.',
+        message: [uses.models.length ? `Models ${uses.models.join(', ')} fall back to it.` : '', uses.routes.length ? `Routes ${uses.routes.join(', ')} list it (see Routes).` : ''].filter(Boolean).join(' ') + ' Remove those references first.',
         confirmLabel: 'OK',
       });
       return;

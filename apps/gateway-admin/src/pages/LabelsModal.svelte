@@ -24,19 +24,29 @@
   let built = $state.raw<BuiltLabels | null>(null);
   let problem = $state('');
   let busy = $state(false);
+  let asked = 0;
+
+  // The labels to copy are those of the fields as they are: a change takes the shown ones away,
+  // and those still on their way are dropped.
+  function changed() {
+    asked++;
+    built = null;
+    problem = '';
+    busy = false;
+  }
 
   async function build(e: SubmitEvent) {
     e.preventDefault();
-    built = null;
+    changed();
     const p = port.trim();
     if (p && !/^\d{1,5}$/.test(p)) {
       problem = 'The port is a number from 1 to 65535.';
       return;
     }
+    const my = asked;
     busy = true;
-    problem = '';
     try {
-      built = await api.containerLabels({
+      const labels = await api.containerLabels({
         hosts: splitList(hosts),
         port: p ? Number(p) : undefined,
         path: path.trim() || undefined,
@@ -46,10 +56,11 @@
         compress,
         cache,
       });
+      if (my === asked) built = labels;
     } catch (err) {
-      problem = errorMessage(err);
+      if (my === asked) problem = errorMessage(err);
     } finally {
-      busy = false;
+      if (my === asked) busy = false;
     }
   }
 
@@ -59,7 +70,7 @@
 </script>
 
 <Modal bind:open title="Labels for {container.name}" description="The gateway routes a container that carries these labels. Nothing changes here: add them to the service and recreate it (docker compose up -d) when you choose.">
-  <form class="flex flex-col gap-3.5" onsubmit={build} novalidate>
+  <form class="flex flex-col gap-3.5" onsubmit={build} oninput={changed} novalidate>
     <Field id="lab-hosts" label="Host names" hint="Separated by commas, for example shop.example.com, www.shop.example.com."><input id="lab-hosts" class="input mono" bind:value={hosts} autocomplete="off" spellcheck="false" autocapitalize="off" /></Field>
     <Field id="lab-port" label="Port" hint={container.ports.length === 1 ? `Optional: the container exposes only ${container.ports[0]}.` : 'The container port that serves HTTP.'}><input id="lab-port" class="input mono" bind:value={port} inputmode="numeric" autocomplete="off" /></Field>
     <Field id="lab-path" label="Path prefix (optional)" hint="Only requests under it, for example /api."><input id="lab-path" class="input mono" bind:value={path} autocomplete="off" spellcheck="false" /></Field>

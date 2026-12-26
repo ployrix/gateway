@@ -1152,6 +1152,130 @@ pub fn served_roots(doc: &serde_json::Value) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Points `route` at the folder of a release. A static action keeps its other
+/// settings. Any other goes, and with it what only an application's answers
+/// can have: that is named in the answer. What protects the route stays, and
+/// the gateway's rules say so where files cannot have it.
+///
+/// A route that sends its visitors away is refused: a redirect answers before
+/// any file. The other name of a domain has the site's files behind its
+/// redirect, though, and may have the new ones: the old release could never be
+/// deleted otherwise.
+pub fn serve_on(route: &mut serde_json::Value, root: &str) -> Result<Vec<&'static str>, String> {
+    use serde_json::{Value, json};
+    let has_files = route["action"]["type"] == "static";
+    if !has_files && let Some((to, _)) = crate::topology::away(route) {
+        return Err(format!(
+            "redirects to {}; serve the release on the route it redirects to, or take the redirect off first",
+            crate::client::sanitize(to)
+        ));
+    }
+    let was_set = |v: Option<Value>| v.is_some_and(|v| !v.is_null());
+    let mut gone = Vec::new();
+    if !has_files && let Some(route) = route.as_object_mut() {
+        route.insert("action".into(), json!({"type": "static"}));
+        for name in ["retry", "mirror"] {
+            if was_set(route.remove(name)) {
+                gone.push(name);
+            }
+        }
+        let middlewares = route.get_mut("middlewares").and_then(Value::as_object_mut);
+        if let Some(mw) = middlewares
+            && was_set(mw.remove("cache"))
+        {
+            gone.push("cache");
+            // What is not there cannot be switched off either.
+            if let Some(off) = mw.get_mut("disabled").and_then(Value::as_array_mut) {
+                off.retain(|name| name != "cache");
+                if off.is_empty() {
+                    mw.remove("disabled");
+                }
+            }
+        }
+    }
+    route["action"]["root"] = json!(root);
+    Ok(gone)
+}
+
+/// What [`serve_release`] did besides.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Along {
+    /// Settings taken off the route ([`serve_on`]).
+    pub taken_off: Vec<&'static str>,
+    /// The other routes that have the release now.
+    pub routes: Vec<String>,
+}
+
+impl Along {
+    /// What to say of it, and of the route `id` in the document as it is now.
+    pub fn said(&self, doc: &serde_json::Value, id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.taken_off.is_empty() {
+            out.push(format!(
+                "taken off the route, as only an application can have it: {}",
+                self.taken_off.join(", ")
+            ));
+        }
+        for other in &self.routes {
+            out.push(format!(
+                "route {other}, which redirects to it, has the release too"
+            ));
+        }
+        let mut routes = doc["routes"].as_array().into_iter().flatten();
+        let route = routes.find(|r| r["id"] == id);
+        if let Some((to, _)) = route.and_then(crate::topology::away) {
+            out.push(format!(
+                "nobody gets these files there: its redirect to {} answers first",
+                crate::client::sanitize(to)
+            ));
+        }
+        out
+    }
+}
+
+/// [`serve_on`] for the route `id` of a document, and for the other names of
+/// its site: the routes that redirect to one of its hosts and have files
+/// behind that, whichever folder they are in. The old release could never be
+/// deleted otherwise. (The web panel does the same: `serveRelease`.)
+pub fn serve_release(doc: &mut serde_json::Value, id: &str, root: &str) -> Result<Along, String> {
+    let name = crate::client::sanitize(id);
+    let route = || doc["routes"].as_array()?.iter().find(|r| r["id"] == id);
+    let main = route().cloned().ok_or_else(|| format!("no route {name}"))?;
+    let mut along = Along::default();
+    for r in doc["routes"].as_array_mut().into_iter().flatten() {
+        if r["id"] == id {
+            along.taken_off = serve_on(r, root).map_err(|why| format!("route {name} {why}"))?;
+        } else if r["action"]["type"] == "static"
+            && r["action"]["root"] != root
+            && is_other_name(r, &main)
+        {
+            r["action"]["root"] = serde_json::json!(root);
+            along
+                .routes
+                .extend(r["id"].as_str().map(crate::client::sanitize));
+        }
+    }
+    Ok(along)
+}
+
+/// Whether `route` has files behind a redirect to the site of the route
+/// `main`, of the same tenant: to one of its hosts, or with the same folder.
+pub(crate) fn is_other_name(route: &serde_json::Value, main: &serde_json::Value) -> bool {
+    let Some((to, _)) = crate::topology::away(route) else {
+        return false;
+    };
+    let host = to.split_once("://").map_or(to, |(_, rest)| rest);
+    let host = match host.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => host,
+    };
+    let root = &route["action"]["root"];
+    let mut hosts = main["hosts"].as_array().into_iter().flatten();
+    root.is_string()
+        && route["tenant"] == main["tenant"]
+        && (*root == main["action"]["root"] || hosts.any(|h| h == host))
+}
+
 /// Unpacks `archive` into `<dir>/<site>/.staging-<id>`, then renames it to
 /// `releases/<id>` with its record.
 fn unpack_release(dir: &Path, site: &str, archive: &Path, by: &str) -> Result<Release, SiteError> {
@@ -1891,6 +2015,85 @@ impl<R: Read> Read for Crc32Reader<R> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Nobody would get files that stand behind a redirect. Only a route that
+    /// has some there already, as the other name of a domain, may change them.
+    #[test]
+    fn a_release_behind_a_redirect_takes_the_place_of_another_only() {
+        use serde_json::json;
+        let of = |action: serde_json::Value| {
+            json!({"id": "r", "action": action,
+                   "middlewares": {"redirect": {"to": "https://new.test"}, "compress": true}})
+        };
+        let mut other = of(json!({"type": "static", "root": "/srv/a", "fallback": "/i.html"}));
+        assert_eq!(serve_on(&mut other, "/srv/b"), Ok(vec![]));
+        assert_eq!(
+            other,
+            of(json!({"type": "static", "root": "/srv/b", "fallback": "/i.html"}))
+        );
+        for action in [
+            json!({"type": "respond", "status": 404}),
+            json!({"type": "forward", "upstream": "app"}),
+            json!(null),
+        ] {
+            let mut route = of(action);
+            let before = route.clone();
+            let why = serve_on(&mut route, "/srv/b").unwrap_err();
+            assert!(why.contains("redirects to https://new.test"), "{why}");
+            assert_eq!(route, before);
+        }
+    }
+
+    /// What protects a route is never taken off to make files possible.
+    #[test]
+    fn a_release_keeps_what_protects_its_route() {
+        use serde_json::json;
+        let mut protected = json!({
+            "id": "r", "action": {"type": "forward", "upstream": "app"},
+            "waf": {"mode": "detect"}, "retry": {"attempts": 2}, "mirror": null,
+            "middlewares": {
+                "basic_auth": [{"username": "u", "hash": "h"}], "ip_allowlist": ["10.0.0.0/8"],
+                "api_key": {}, "cache": {"preset": "static"},
+                "disabled": ["ip_allowlist", "cache"]}});
+        assert_eq!(
+            serve_on(&mut protected, "/srv/x"),
+            Ok(vec!["retry", "cache"])
+        );
+        assert_eq!(
+            protected,
+            json!({
+                "id": "r", "action": {"type": "static", "root": "/srv/x"},
+                "waf": {"mode": "detect"},
+                "middlewares": {
+                    "basic_auth": [{"username": "u", "hash": "h"}],
+                    "ip_allowlist": ["10.0.0.0/8"], "api_key": {},
+                    "disabled": ["ip_allowlist"]}})
+        );
+        // The rules refuse by name what files cannot have.
+        let of = |more: serde_json::Value| {
+            let mut route = json!({"id": "r", "tenant": "t", "listeners": ["web"],
+                "hosts": ["r.test"], "action": {"type": "forward", "upstream": "app"}});
+            for (k, v) in more.as_object().expect("fields") {
+                route[k] = v.clone();
+            }
+            serve_on(&mut route, "/srv/x").expect("served");
+            let doc = json!({"version": 1,
+                "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+                "waf": {"address": "127.0.0.1:9000", "health_port": 9001},
+                "routes": [route]});
+            let cfg: ployrix_gateway_config::GatewayConfig =
+                serde_json::from_value(doc).expect("document");
+            cfg.validate().map_err(|e| e.to_string())
+        };
+        let why = of(json!({"waf": {"mode": "detect"}})).expect_err("waf");
+        assert!(
+            why.contains("only forward routes can go through the WAF"),
+            "{why}"
+        );
+        let why = of(json!({"middlewares": {"api_key": {}}})).expect_err("sign-in");
+        assert!(why.contains("API authentication needs a forward"), "{why}");
+        assert_eq!(of(json!({"retry": {"attempts": 2}})), Ok(()));
+    }
 
     /// A ustar entry (regular file `0`, folder `5`, symlink `2`, …).
     pub fn tar_entry(out: &mut Vec<u8>, name: &str, kind: u8, data: &[u8]) {

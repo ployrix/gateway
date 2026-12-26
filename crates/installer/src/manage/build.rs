@@ -4,6 +4,7 @@
 //! document; the API validates every result before anything is offered to
 //! apply. Nothing here talks to the network or the terminal.
 
+use super::sanitize_all;
 use ployrix_gateway_admin::client::sanitize;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -64,19 +65,16 @@ pub fn segment(s: &str) -> String {
 // ---------------------------------------------------------------------------
 // Containers: label-free routing and the label builder.
 
-/// Fields of "route a container" (the domain engine with the container's
-/// address as a new target).
-pub const CONTAINER_ROUTE_FIELDS: [&str; 6] = [
-    "Domain",
-    "Canonical name: www, apex or none",
-    "HTTPS: yes or no",
-    "Redirect status: 301, 302, 307 or 308",
-    "Container port",
-    "Network (the container's address on it), or name (its container name)",
-];
+/// The answers to which name a domain is served at.
+pub const CANONICAL: [&str; 4] = ["auto", "www", "apex", "none"];
 
-/// Choices of a container route form, field by field.
-pub fn container_route_choices(c: &Value) -> Vec<Vec<String>> {
+/// The questions of "route a container" besides those about a domain.
+pub const CONTAINER_PORT: &str = "Container port";
+pub const CONTAINER_NETWORK: &str =
+    "Network (the container's address on it), or name (its container name)";
+
+/// The ports of a container, and the networks it has an address on.
+pub fn container_places(c: &Value) -> (Vec<String>, Vec<String>) {
     let ports: Vec<String> = arr(&c["ports"])
         .filter_map(Value::as_u64)
         .map(|p| p.to_string())
@@ -89,14 +87,7 @@ pub fn container_route_choices(c: &Value) -> Vec<Vec<String>> {
         .map(|(n, _)| n.clone())
         .collect();
     networks.push("name".into());
-    vec![
-        Vec::new(),
-        ["www", "apex", "none"].map(String::from).to_vec(),
-        ["yes", "no"].map(String::from).to_vec(),
-        ["308", "301", "302", "307"].map(String::from).to_vec(),
-        ports,
-        networks,
-    ]
+    (ports, networks)
 }
 
 /// The upstream target for a container, as the panel offers them
@@ -135,101 +126,13 @@ pub fn container_target(c: &Value, network: &str, port: &str) -> Result<String, 
 /// The `POST /domains/plan` request routing a domain to a container: the
 /// same request as the domain wizard with a new target.
 pub fn container_domain_request(c: &Value, fields: &Fields) -> Result<Value, String> {
-    let target = container_target(c, get(fields, 5), get(fields, 4))?;
-    let wizard: Vec<(&'static str, String)> = vec![
-        ("", get(fields, 0).to_owned()),
-        ("", get(fields, 1).to_owned()),
-        ("", get(fields, 2).to_owned()),
-        ("", get(fields, 3).to_owned()),
-        ("", String::new()),
-        ("", target),
-    ];
-    let r = super::domain_request(&wizard)?;
-    if r["domain"].as_str().is_none_or(str::is_empty) {
-        return Err("give the domain, such as shop.example.com".into());
-    }
-    Ok(r)
-}
-
-/// The domain engine's plan (`POST /domains/plan`) turned into a redirect:
-/// its routes for the domain (`domain-<name>`, `-to-https`, `-alias`)
-/// become one route answering every name of the domain, on plain HTTP and
-/// (with HTTPS) on HTTPS, with `action`, a single hop to the URL. The
-/// listeners, the conflict checks and the certificate stay the engine's;
-/// the stand-in upstream it made for a configuration without one is taken
-/// away. Returns the document and what it does, in plain words.
-pub fn domain_as_redirect(
-    planned: &Value,
-    request: &Value,
-    action: Value,
-    stand_in: bool,
-    plan_notes: &[String],
-) -> Result<(Value, Vec<String>), String> {
-    if !planned.is_object() {
-        return Err("the domain plan returned no configuration".into());
-    }
-    let given = request["domain"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let apex = given.strip_prefix("www.").unwrap_or(&given).to_owned();
-    let (canonical, alias) = match request["canonical"].as_str() {
-        Some("www") => (format!("www.{apex}"), Some(apex.clone())),
-        Some("none") => (given.clone(), None),
-        _ => (apex.clone(), Some(format!("www.{apex}"))),
-    };
-    let base = format!("domain-{}", canonical.replace('.', "-"));
-    let mut doc = planned.clone();
-    let routes = doc["routes"]
-        .as_array_mut()
-        .ok_or("the planned configuration has no routes")?;
-    let at = routes
-        .iter()
-        .position(|r| r["id"] == base.as_str())
-        .ok_or_else(|| format!("the plan made no route {base}"))?;
-    let tenant = routes[at]["tenant"].clone();
-    let https = request["https"] == true;
-    let listeners: Vec<Value> = arr(&planned["listeners"])
-        .filter(|l| l["protocol"] == "http" || (https && l["protocol"] == "https"))
-        .filter_map(|l| l["name"].as_str().map(|n| json!(n)))
-        .collect();
-    let mut hosts = vec![json!(canonical)];
-    hosts.extend(alias.iter().map(|a| json!(a)));
-    let to = action["to"].as_str().unwrap_or_default().to_owned();
-    let status = action["status"].as_u64().unwrap_or(302);
-    let keep = action["keep_query"] == true;
-    routes[at] = json!({"id": base, "tenant": tenant, "listeners": listeners,
-                        "hosts": hosts, "action": action});
-    let extra = [format!("{base}-to-https"), format!("{base}-alias")];
-    routes.retain(|r| !extra.iter().any(|x| r["id"] == x.as_str()));
-    if stand_in && let Some(ups) = doc["upstreams"].as_array_mut() {
-        ups.retain(|u| u["id"] != base.as_str());
-    }
-    let names: Vec<String> = std::iter::once(canonical).chain(alias).collect();
-    let scheme = if https { "http(s)" } else { "http" };
-    let mut notes = vec![format!(
-        "{} → {} ({status}, one hop; {})",
-        names
-            .iter()
-            .map(|n| format!("{scheme}://{n}/…"))
-            .collect::<Vec<_>>()
-            .join(" and "),
-        sanitize(&to),
-        if keep {
-            "the query string is appended"
-        } else {
-            "the path and query are not kept"
-        }
-    )];
-    notes.extend(
-        plan_notes
-            .iter()
-            .filter(|n| n.starts_with("certificate"))
-            .cloned(),
-    );
-    Ok((doc, notes))
+    let (network, port) = (CONTAINER_NETWORK, CONTAINER_PORT);
+    let target = container_target(
+        c,
+        super::answer(fields, network),
+        super::answer(fields, port),
+    )?;
+    super::domain_leading_to(fields, ("target", &target))
 }
 
 /// The forward route a domain plan made for `domain` (or its `www.` name):
@@ -337,7 +240,7 @@ pub fn labels_view(answer: &Value) -> Vec<String> {
         out.push(format!(
             "  {}={}",
             sanitize(k),
-            sanitize(v.as_str().unwrap_or_default())
+            sanitize_all(v.as_str().unwrap_or_default())
         ));
     }
     out.push(String::new());
@@ -347,7 +250,7 @@ pub fn labels_view(answer: &Value) -> Vec<String> {
             .as_str()
             .unwrap_or_default()
             .lines()
-            .map(sanitize),
+            .map(sanitize_all),
     );
     out.push(String::new());
     out.push("── docker run: add to the command ──".into());
@@ -356,7 +259,7 @@ pub fn labels_view(answer: &Value) -> Vec<String> {
             .as_str()
             .unwrap_or_default()
             .lines()
-            .map(sanitize),
+            .map(sanitize_all),
     );
     out.push(String::new());
     out.push("Nothing changed on the container: add the labels to the service and".into());
@@ -434,20 +337,64 @@ pub fn headers_text(m: &Value) -> String {
         .join(" | ")
 }
 
-/// A header map from `Name: value | Name: value`.
+/// A header map from `Name: value | Name: value`. The names are those the
+/// configuration takes; a `+` in front adds a value beside the
+/// application's own. A name that is there twice is refused, as only one
+/// of the two could be kept.
 pub fn parse_headers(x: &str) -> Result<Map<String, Value>, String> {
+    let of_a_name = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`~".contains(&b);
     let mut out = Map::new();
     for part in x.split('|').map(str::trim).filter(|p| !p.is_empty()) {
         let Some((name, value)) = part.split_once(':') else {
             return Err(format!("header {}: write Name: value", sanitize(part)));
         };
         let name = name.trim();
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        let bare = ployrix_gateway_config::ruled_header(name);
+        if bare.is_empty() || !bare.bytes().all(of_a_name) {
             return Err(format!("{} is not a header name", sanitize(name)));
+        }
+        if out.keys().any(|had| had.eq_ignore_ascii_case(name)) {
+            let both = if name == bare {
+                format!("write +{name} for the second one, and both are sent")
+            } else {
+                "write both values behind one name, with a comma between them".into()
+            };
+            return Err(format!(
+                "header {name} is there twice; leave one out, or {both}"
+            ));
         }
         out.insert(name.to_owned(), Value::String(value.trim().to_owned()));
     }
     Ok(out)
+}
+
+/// The headers typed into `field`, or `None` while it still holds those it
+/// `showed`: what was not changed stays as it is, also what this field
+/// could not write.
+fn typed_headers(field: &str, showed: &Value) -> Result<Option<Map<String, Value>>, String> {
+    if field == headers_text(showed).trim() {
+        return Ok(None);
+    }
+    let mut showed = showed.as_object().into_iter().flatten();
+    let odd = showed.find(|(name, value)| {
+        name.contains('|') || value.as_str().is_some_and(|v| v.contains('|'))
+    });
+    if let Some((name, _)) = odd.filter(|_| !field.is_empty()) {
+        return Err(format!(
+            "header {} has a | in it, which this field would read as the next header; change the headers in the advanced editor (E)",
+            sanitize(name)
+        ));
+    }
+    parse_headers(field).map(Some)
+}
+
+/// A route's request headers as they are shown: the names, each with
+/// [`KEPT`] for its value, which may be a credential.
+fn kept_headers(headers: &Value) -> Value {
+    (headers.as_object().into_iter().flatten())
+        .map(|(name, _)| (name.clone(), json!(KEPT)))
+        .collect::<Map<_, _>>()
+        .into()
 }
 
 /// `connect, timeout=2000, 502` from a retry policy.
@@ -668,6 +615,53 @@ pub fn apply_action(route: &mut Value, fields: &Fields, new: bool) -> Result<(),
     Ok(())
 }
 
+/// Refuses what was typed into a field this route does not use: left out
+/// without a word, it would look as if it had been taken. What the form
+/// `showed` may stay, such as the upstream of a route that becomes a folder.
+pub fn refuse_unused(showed: &Fields, fields: &Fields) -> Result<(), String> {
+    let typed = |at: usize| {
+        let value = get(fields, at);
+        !value.is_empty() && value != get(showed, at)
+    };
+    let action = match get(fields, rf::ACTION).to_ascii_lowercase() {
+        k if k.is_empty() => "forward".to_owned(),
+        k => k,
+    };
+    let uses: &[usize] = match action.as_str() {
+        "forward" => &[rf::UPSTREAM],
+        "static" | "php" => &[rf::ROOT],
+        "redirect_https" | "respond" => &[rf::STATUS],
+        "redirect" => &[rf::TO, rf::STATUS, rf::KEEP_QUERY],
+        _ => &[],
+    };
+    for (at, what, needs) in [
+        (rf::UPSTREAM, "an upstream", "forward"),
+        (rf::ROOT, "a document root", "static"),
+        (
+            rf::STATUS,
+            "a status",
+            "redirect_https, redirect or respond",
+        ),
+        (rf::TO, "a redirect address", "redirect"),
+        (rf::KEEP_QUERY, "keeping the query string", "redirect"),
+    ] {
+        if uses.contains(&at)
+            || !typed(at)
+            || at == rf::KEEP_QUERY && !yes_no(get(fields, at), "keep the query", false)?
+        {
+            continue;
+        }
+        return Err(format!(
+            "{what} needs the action {needs}, and this route's is {}: change it, or empty the field (Ctrl-U)",
+            sanitize(&action)
+        ));
+    }
+    if get(fields, rf::MIRROR).is_empty() && typed(rf::MIRROR_PERCENT) {
+        return Err("a mirror share needs its mirror upstream".into());
+    }
+    Ok(())
+}
+
 /// Applies the retry, mirror, rate limit, WAF and response header fields;
 /// what the fields do not name in each policy is kept.
 pub fn apply_route_policies(route: &mut Value, fields: &Fields) -> Result<(), String> {
@@ -681,12 +675,15 @@ pub fn apply_route_policies(route: &mut Value, fields: &Fields) -> Result<(), St
         remove_key(route, "retry");
     } else {
         let n: u32 = number(attempts, "retry attempts")?;
-        if !route.get("retry").is_some_and(Value::is_object) {
+        let mut showed = String::new();
+        if route.get("retry").is_some_and(Value::is_object) {
+            showed = retry_on_text(&route["retry"]);
+        } else {
             route["retry"] = json!({});
         }
         let r = &mut route["retry"];
         r["attempts"] = json!(n);
-        if !on.is_empty() {
+        if on != showed {
             let mut statuses = Vec::new();
             let (mut connect, mut timeout, mut per_try) = (false, false, None);
             for t in csv_list(on) {
@@ -707,9 +704,22 @@ pub fn apply_route_policies(route: &mut Value, fields: &Fields) -> Result<(), St
                     })?);
                 }
             }
-            r["on_connect_failure"] = json!(connect);
-            r["on_timeout"] = json!(timeout);
-            r["statuses"] = json!(statuses);
+            // The limit goes with its condition: without it the gateway would
+            // still end every slow answer there. (One that stood there
+            // without the condition was not shown, and stays.)
+            if !timeout && r["on_timeout"] == true {
+                remove_key(r, "per_try_timeout_ms");
+            }
+            if on.is_empty() {
+                // As on a new route: the gateway's own conditions.
+                for k in ["on_connect_failure", "on_timeout", "statuses"] {
+                    remove_key(r, k);
+                }
+            } else {
+                r["on_connect_failure"] = json!(connect);
+                r["on_timeout"] = json!(timeout);
+                r["statuses"] = json!(statuses);
+            }
             if let Some(ms) = per_try {
                 r["per_try_timeout_ms"] = json!(ms);
             }
@@ -768,13 +778,20 @@ pub fn apply_route_policies(route: &mut Value, fields: &Fields) -> Result<(), St
         other => return Err(format!("WAF {}: off, detect or block", sanitize(other))),
     }
     // Response headers.
-    let headers = parse_headers(get(fields, rf::HEADERS))?;
-    if headers.is_empty() {
-        remove_middleware(route, "response_headers");
-    } else {
-        middlewares_mut(route).insert("response_headers".into(), Value::Object(headers));
+    let showed = &route["middlewares"]["response_headers"];
+    if let Some(headers) = typed_headers(get(fields, rf::HEADERS), showed)? {
+        set_headers(route, "response_headers", headers);
     }
     Ok(())
+}
+
+/// The route's headers of `key`, or none of them where `headers` is empty.
+fn set_headers(route: &mut Value, key: &str, headers: Map<String, Value>) {
+    if headers.is_empty() {
+        remove_middleware(route, key);
+    } else {
+        middlewares_mut(route).insert(key.into(), Value::Object(headers));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -804,8 +821,19 @@ pub const BALANCING: [&str; 4] = [
     "strict_round_robin",
 ];
 
-/// Form values for upstream `id` of `doc`, or for a new one (tenant taken
-/// from the first upstream or route).
+/// The tenant a new item starts with: that of the first upstream or route
+/// there is, but never the panel's own (`system`), whose upstreams no other
+/// route may use.
+pub fn first_tenant(doc: &Value) -> &str {
+    arr(&doc["upstreams"])
+        .chain(arr(&doc["routes"]))
+        .filter_map(|x| x["tenant"].as_str())
+        .find(|t| *t != "system")
+        .unwrap_or("default")
+}
+
+/// Form values for upstream `id` of `doc`, or for a new one (see
+/// [`first_tenant`]).
 pub fn upstream_form(doc: &Value, id: Option<&str>) -> Option<Vec<(&'static str, String)>> {
     let values: [String; 12] = match id {
         Some(id) => {
@@ -862,27 +890,20 @@ pub fn upstream_form(doc: &Value, id: Option<&str>) -> Option<Vec<(&'static str,
                 hc["expect_body"].as_str().unwrap_or_default().to_owned(),
             ]
         }
-        None => {
-            let tenant = arr(&doc["upstreams"])
-                .chain(arr(&doc["routes"]))
-                .find_map(|x| x["tenant"].as_str())
-                .unwrap_or_default()
-                .to_owned();
-            [
-                String::new(),
-                tenant,
-                String::new(),
-                "round_robin".into(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ]
-        }
+        None => [
+            String::new(),
+            first_tenant(doc).to_owned(),
+            String::new(),
+            "round_robin".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
     };
     Some(UPSTREAM_FIELDS.iter().copied().zip(values).collect())
 }
@@ -904,12 +925,10 @@ pub fn upstream_users(doc: &Value, id: &str) -> Vec<String> {
             out.push(format!("route {rid} (forward_auth)"));
         }
     }
-    for r in arr(&doc["tcp_routes"]) {
-        if r["upstream"] == id {
-            out.push(format!(
-                "tcp route {}",
-                sanitize(r["id"].as_str().unwrap_or("?"))
-            ));
+    for (section, kind) in [("tcp_routes", "tcp"), ("udp_routes", "udp")] {
+        for r in arr(&doc[section]).filter(|r| r["upstream"] == id) {
+            let rid = sanitize(r["id"].as_str().unwrap_or("?"));
+            out.push(format!("{kind} route {rid}"));
         }
     }
     for u in arr(&doc["upstreams"]) {
@@ -941,7 +960,10 @@ pub fn upstream_users(doc: &Value, id: &str) -> Vec<String> {
         }
     }
     for (k, v) in doc.as_object().into_iter().flatten() {
-        if !matches!(k.as_str(), "routes" | "tcp_routes" | "upstreams") {
+        if !matches!(
+            k.as_str(),
+            "routes" | "tcp_routes" | "udp_routes" | "upstreams"
+        ) {
             walk(&sanitize(k), v, id, &mut out);
         }
     }
@@ -967,6 +989,7 @@ pub fn with_upstream(
     if id.is_empty() {
         return Err("the upstream needs an ID".into());
     }
+    let showed = upstream_form(doc, original).unwrap_or_default();
     if let Some(o) = original
         && o != id
     {
@@ -1052,6 +1075,10 @@ pub fn with_upstream(
     }
     let path = get(fields, 4);
     if path.is_empty() {
+        let typed = |i: &usize| !get(fields, *i).is_empty() && get(fields, *i) != get(&showed, *i);
+        if [5, 6, 7, 10, 11].iter().any(typed) {
+            return Err("a health check needs its path, such as /".into());
+        }
         remove_key(&mut u, "health_check");
     } else {
         if !u.get("health_check").is_some_and(Value::is_object) {
@@ -1302,15 +1329,7 @@ pub fn middleware_values(doc: &Value, id: &str, kind: MwKind) -> Result<Vec<Stri
             vec![n(&rl["average"]), n(&rl["burst"]), n(&rl["period_seconds"])]
         }
         MwKind::ResponseHeaders => vec![headers_text(&m["response_headers"])],
-        MwKind::RequestHeaders => vec![
-            m["request_headers"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(k, _)| format!("{k}: {KEPT}"))
-                .collect::<Vec<_>>()
-                .join(" | "),
-        ],
+        MwKind::RequestHeaders => vec![headers_text(&kept_headers(&m["request_headers"]))],
         MwKind::Redirect => {
             let rd = &m["redirect"];
             let status = match (rd["status"].as_u64(), rd["permanent"].as_bool()) {
@@ -1375,16 +1394,16 @@ pub fn with_middleware(
             m.insert("rate_limit".into(), rl);
         }
         MwKind::ResponseHeaders => {
-            let h = parse_headers(get(fields, 0))?;
-            if h.is_empty() {
-                remove_middleware(route, "response_headers");
-            } else {
-                middlewares_mut(route).insert("response_headers".into(), Value::Object(h));
+            let showed = &route["middlewares"]["response_headers"];
+            if let Some(h) = typed_headers(get(fields, 0), showed)? {
+                set_headers(route, "response_headers", h);
             }
         }
         MwKind::RequestHeaders => {
             let old = route["middlewares"]["request_headers"].clone();
-            let mut h = parse_headers(get(fields, 0))?;
+            let Some(mut h) = typed_headers(get(fields, 0), &kept_headers(&old))? else {
+                return Ok(new);
+            };
             for (k, v) in &mut h {
                 if v == KEPT {
                     *v = old
@@ -1393,11 +1412,7 @@ pub fn with_middleware(
                         .ok_or_else(|| format!("{} has no value to keep; type one", sanitize(k)))?;
                 }
             }
-            if h.is_empty() {
-                remove_middleware(route, "request_headers");
-            } else {
-                middlewares_mut(route).insert("request_headers".into(), Value::Object(h));
-            }
+            set_headers(route, "request_headers", h);
         }
         MwKind::Redirect => {
             let to = get(fields, 0);
@@ -1408,10 +1423,16 @@ pub fn with_middleware(
                 "" => 308,
                 s => number(s, "the status")?,
             };
-            middlewares_mut(route).insert(
-                "redirect".into(),
-                json!({"to": to, "permanent": matches!(status, 301 | 308), "status": status}),
-            );
+            let m = middlewares_mut(route);
+            let mut r = m
+                .get("redirect")
+                .filter(|r| r.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            r["to"] = json!(to);
+            r["permanent"] = json!(matches!(status, 301 | 308));
+            r["status"] = json!(status);
+            m.insert("redirect".into(), r);
         }
         MwKind::BasicAuth => {
             let user = get(fields, 0);
@@ -1613,8 +1634,9 @@ pub fn with_scope_value(doc: &Value, scope: &Scope, edited: Value) -> Result<Val
 /// What stands in a file for a value the API redacts for readers.
 pub const REDACTED: &str = "(redacted)";
 
-/// A copy safe to write to a file or an editor: basic-auth hashes and
-/// request header values (upstream credentials) replaced, as the API does
+/// A copy safe to write to a file or an editor: the hashes of basic-auth
+/// passwords and API keys, request header values (upstream credentials) and
+/// the queries of list addresses (keys to a list) replaced, as the API does
 /// for readers without `config_write` (`admin::guard::redact`).
 pub fn redacted(v: &Value) -> Value {
     let mut v = v.clone();
@@ -1622,15 +1644,56 @@ pub fn redacted(v: &Value) -> Value {
     v
 }
 
+/// Puts back the list addresses that were shown without their query. More
+/// than one may look the same then: they come back while all of them are
+/// there, else nobody can say which one is meant.
+fn restore_addresses(
+    list: &mut [Value],
+    original: Option<&Value>,
+    path: &str,
+) -> Result<(), String> {
+    use ployrix_gateway_config::blocklist::shown;
+    let short: Vec<(usize, String)> = (list.iter().enumerate())
+        .filter_map(|(i, x)| Some((i, x.as_str()?.to_owned())))
+        .filter(|(_, x)| x.ends_with("?…"))
+        .collect();
+    let mut whole = Vec::new();
+    for (i, x) in &short {
+        // (One that is written out has its own line.)
+        let meant: Vec<&Value> = (original.into_iter().flat_map(arr))
+            .filter(|o| o.as_str().is_some_and(|o| shown(o) == x.as_str()))
+            .filter(|o| !list.contains(o))
+            .collect();
+        let alike: Vec<usize> = (short.iter().filter(|(_, y)| y == x))
+            .map(|(j, _)| *j)
+            .collect();
+        let nth = alike.iter().position(|j| j == i);
+        match nth.and_then(|n| meant.get(n)) {
+            Some(address) if meant.len() == alike.len() => whole.push((*i, (*address).clone())),
+            _ => {
+                return Err(format!(
+                    "{path}/{i}: {} is an address without its key, and the running configuration does not say which one it was; type the whole address",
+                    sanitize(x)
+                ));
+            }
+        }
+    }
+    for (i, address) in whole {
+        list[i] = address;
+    }
+    Ok(())
+}
+
 /// `edited` with every redacted value put back from `original` at the
-/// same place. Only the places the API redacts are restored (a `hash`, and
-/// the values of `request_headers`, matched by header name); `(redacted)`
-/// anywhere else is kept as typed. List items are matched by `id`, else
-/// `username`, else `name`, never by position. A redacted value with
-/// nothing to take back from (a new user or header) is refused: type the
-/// real value. So is a kept request header on a route whose target changed
-/// (another action or upstream, or an upstream with other targets): the
-/// credential would go somewhere new, so it must be typed again.
+/// same place. Only the places the API redacts are restored (a `hash`, the
+/// values of `request_headers`, matched by header name, and list addresses,
+/// see [`restore_addresses`]); `(redacted)` anywhere else is kept as typed.
+/// List items are matched by `id`, else `username`, else `name`, never by
+/// position. A redacted value with nothing to take back from (a new user or
+/// header) is refused: type the real value. So is a kept request header on a
+/// route whose target changed (another action or upstream, or an upstream
+/// with other targets): the credential would go somewhere new, so it must be
+/// typed again.
 pub fn restore_redacted(edited: &Value, original: &Value) -> Result<Value, String> {
     struct Ctx<'a> {
         /// Upstreams whose targets differ from the original's.
@@ -1702,6 +1765,9 @@ pub fn restore_redacted(edited: &Value, original: &Value) -> Result<Value, Strin
                 Ok(())
             }
             Value::Array(a) => {
+                if key == Some("sources") {
+                    restore_addresses(a, o, path)?;
+                }
                 for (i, v) in a.iter_mut().enumerate() {
                     let from = identity(v).and_then(|(k, id)| {
                         o.and_then(Value::as_array)
@@ -1840,6 +1906,22 @@ pub struct MigrateInput {
     pub source: String,
     pub file: PathBuf,
     pub tenant: Option<String>,
+    /// Automatic certificates for the sites with HTTPS, where they are not
+    /// set up yet.
+    pub acme: Option<Value>,
+}
+
+/// The answers to [`super::ACME_FIELDS`], as the plans take them: none
+/// without a yes. An answer that is neither yes nor no is refused, not taken
+/// for a no that the user did not give.
+pub fn acme_answer(fields: &Fields) -> Result<Option<Value>, String> {
+    let [agree, email] = super::ACME_FIELDS;
+    let agreed = yes_no(
+        super::answer(fields, agree),
+        "agree to Let's Encrypt's terms",
+        false,
+    )?;
+    Ok(agreed.then(|| json!({"agree_to_terms": true, "email": super::answer(fields, email)})))
 }
 
 pub fn migrate_input(fields: &Fields) -> Result<MigrateInput, String> {
@@ -1851,6 +1933,7 @@ pub fn migrate_input(fields: &Fields) -> Result<MigrateInput, String> {
         source,
         file: absolute(get(fields, 1), "the configuration file")?,
         tenant: Some(get(fields, 2).to_owned()).filter(|t| !t.is_empty()),
+        acme: acme_answer(fields)?,
     })
 }
 
@@ -2051,17 +2134,27 @@ mod tests {
         assert!(container_target(&c, "name", "x").is_err());
         let odd = json!({"name": "bad name", "networks": {}});
         assert!(container_target(&odd, "name", "80").is_err());
-        let ch = container_route_choices(&c);
-        assert_eq!(ch[4], vec!["80", "9000"]);
-        assert!(ch[5].contains(&"shop_default".to_owned()) && !ch[5].contains(&"none".to_owned()));
-        assert_eq!(ch[5].last().unwrap(), "name");
+        let (ports, networks) = container_places(&c);
+        assert_eq!(ports, ["80", "9000"]);
+        assert!(networks.iter().any(|n| n == "shop_default"));
+        assert!(networks.iter().all(|n| n != "none"));
+        assert_eq!(networks.last().unwrap(), "name");
     }
 
     #[test]
     fn routing_a_container_asks_the_domain_engine_with_a_new_target() {
+        use super::super::df;
+        const ROUTE: [&str; 6] = [
+            df::DOMAIN,
+            df::CANONICAL,
+            df::HTTPS,
+            df::STATUS,
+            CONTAINER_PORT,
+            CONTAINER_NETWORK,
+        ];
         let c = container();
         let f = fields(
-            &CONTAINER_ROUTE_FIELDS,
+            &ROUTE,
             &["shop.example", "www", "yes", "308", "80", "shop_default"],
         );
         let r = container_domain_request(&c, &f).unwrap();
@@ -2070,10 +2163,7 @@ mod tests {
             json!({"domain": "shop.example", "canonical": "www", "https": true,
                    "redirect_status": 308, "target": "172.20.0.5:80"})
         );
-        let f = fields(
-            &CONTAINER_ROUTE_FIELDS,
-            &["", "www", "yes", "308", "80", "name"],
-        );
+        let f = fields(&ROUTE, &["", "www", "yes", "308", "80", "name"]);
         assert!(container_domain_request(&c, &f).is_err());
         let doc = json!({"routes": [
             {"id": "r1", "hosts": ["www.shop.example"], "action": {"type": "forward", "upstream": "u"}},
@@ -2122,6 +2212,14 @@ mod tests {
         assert!(view.contains(&"  ployrix.gateway.enable=true".to_owned()));
         assert!(view.iter().any(|l| l.contains("labels:")));
         assert!(view.iter().all(|l| !l.contains('\u{1b}')), "sanitized");
+        // Copied, a rule that was cut would name another host at its end.
+        let hosts: Vec<String> = (0..200).map(|i| format!("s{i}.shop.example")).collect();
+        let long = format!("ployrix.gateway.http.hosts={}", hosts.join(","));
+        let view = labels_view(&json!({
+            "labels": {"ployrix.gateway.http.hosts": hosts.join(",")},
+            "compose": format!("labels:\n  - \"{long}\""),
+            "docker_run": format!("--label '{long}'")}));
+        assert_eq!(view.iter().filter(|l| l.contains(&long)).count(), 3);
         let ch = label_choices(Some(&container()));
         assert_eq!(ch[1], vec!["80", "9000"]);
         assert!(label_choices(None)[1].is_empty());
@@ -2214,25 +2312,35 @@ mod tests {
         assert!(status_choices("forward").is_empty());
     }
 
-    /// The domain engine of the panel, then the wizard's redirect.
-    fn planned_redirect(doc: &Value, values: [&str; 8]) -> (Value, Vec<String>) {
-        let fields: Vec<(&'static str, String)> = super::super::DOMAIN_FIELDS
+    /// The questions about a domain as the tests below answer them.
+    const DOMAIN_FIELDS: [&str; 8] = {
+        use super::super::df;
+        [
+            df::DOMAIN,
+            df::CANONICAL,
+            df::HTTPS,
+            df::STATUS,
+            df::UPSTREAM,
+            df::TARGET,
+            df::REDIRECT,
+            df::KEEP,
+        ]
+    };
+
+    /// What the domain engine of the panel makes of the wizard's answers.
+    fn planned(doc: &Value, values: [&str; 8]) -> (Value, Vec<String>) {
+        let fields: Vec<(&'static str, String)> = DOMAIN_FIELDS
             .iter()
             .copied()
             .zip(values.map(String::from))
             .collect();
-        let (request, action, stand_in) = super::super::domain_redirect(&fields, doc)
-            .unwrap()
-            .expect("a redirect");
-        let req: ployrix_gateway_admin::domains::Request =
-            serde_json::from_value(request.clone()).expect("the engine reads the request");
-        let plan = ployrix_gateway_admin::domains::plan(doc, &req).expect("plan");
-        let notes: Vec<String> = plan.notes.clone();
-        let (new, notes) =
-            domain_as_redirect(&plan.document, &request, action, stand_in, &notes).unwrap();
+        let request = super::super::domain_request(&fields).expect("a request");
+        let request = serde_json::from_value(request).expect("the engine reads the request");
+        let plan = ployrix_gateway_admin::domains::plan(doc, &request).expect("plan");
+        let new = plan.document;
         ployrix_gateway_config::GatewayConfig::from_json(new.to_string().as_bytes())
             .unwrap_or_else(|e| panic!("{e}\n{new:#}"));
-        (new, notes)
+        (new, plan.notes)
     }
 
     fn domain_doc() -> Value {
@@ -2253,7 +2361,7 @@ mod tests {
     #[test]
     fn the_domain_wizard_redirects_every_name_of_a_domain_in_one_hop() {
         let doc = domain_doc();
-        let (new, notes) = planned_redirect(
+        let (new, notes) = planned(
             &doc,
             [
                 "old.example",
@@ -2263,7 +2371,7 @@ mod tests {
                 "app",
                 "",
                 "https://new.example/welcome",
-                "yes",
+                "query",
             ],
         );
         let routes: Vec<&Value> = arr(&new["routes"]).collect();
@@ -2285,10 +2393,14 @@ mod tests {
             json!({"type": "redirect", "to": "https://new.example/welcome", "status": 301, "keep_query": true})
         );
         assert_eq!(r["tenant"], "t");
-        // The upstream that existed is untouched; the certificate covers both names.
+        // The upstream that existed is untouched; both names have certificates.
         assert_eq!(new["upstreams"], doc["upstreams"]);
-        let cert = &new["acme"]["certificates"][0];
-        assert_eq!(cert["hosts"], json!(["www.old.example", "old.example"]));
+        let certs = new["acme"]["certificates"].as_array().unwrap();
+        let hosts: Vec<&Value> = certs.iter().map(|c| &c["hosts"]).collect();
+        assert_eq!(
+            hosts,
+            [&json!(["www.old.example"]), &json!(["old.example"])]
+        );
         assert!(
             notes[0].contains("http(s)://www.old.example/… and http(s)://old.example/… → https://new.example/welcome (301"),
             "{notes:?}"
@@ -2298,14 +2410,14 @@ mod tests {
             "{notes:?}"
         );
 
-        // Plain HTTP, one name, no upstream in the configuration: the
-        // stand-in upstream the plan needed is gone again.
+        // Plain HTTP, one name, no upstream in the configuration: none is
+        // needed.
         let mut bare = domain_doc();
         bare["upstreams"] = json!([]);
         bare["listeners"] = json!([{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}]);
         bare.as_object_mut().unwrap().remove("acme");
         bare["routes"][0]["action"] = json!({"type": "respond", "status": 404});
-        let (new, notes) = planned_redirect(
+        let (new, notes) = planned(
             &bare,
             [
                 "go.example",
@@ -2327,31 +2439,31 @@ mod tests {
         assert_eq!(r["action"]["status"], 308, "the wizard's status field");
         assert!(r["action"].get("keep_query").is_none());
         assert!(
-            notes[0].contains("the path and query are not kept"),
+            notes[0].contains("path and query are not kept"),
             "{notes:?}"
         );
 
         // Refusals before anything is asked.
         let f = |to: &str, target: &str| -> Vec<(&'static str, String)> {
-            super::super::DOMAIN_FIELDS
+            DOMAIN_FIELDS
                 .iter()
                 .copied()
-                .zip(["a.example", "www", "yes", "308", "app", target, to, "no"].map(String::from))
+                .zip(
+                    ["a.example", "www", "yes", "308", "app", target, to, "path"].map(String::from),
+                )
                 .collect()
         };
+        let ask = |to, target| super::super::domain_request(&f(to, target));
+        let plain = ask("", "").unwrap();
+        assert_eq!(plain["upstream"], "app", "no URL: a plain domain");
+        assert!(plain.get("redirect_to").is_none());
         assert!(
-            super::super::domain_redirect(&f("", ""), &doc)
-                .unwrap()
-                .is_none(),
-            "no URL: a plain domain"
-        );
-        assert!(
-            super::super::domain_redirect(&f("https://x.example", "10.0.0.1:80"), &doc)
+            ask("https://x.example", "10.0.0.1:80")
                 .unwrap_err()
                 .contains("not both")
         );
         assert!(
-            super::super::domain_redirect(&f("javascript:alert(1)", ""), &doc)
+            ask("javascript:alert(1)", "")
                 .unwrap_err()
                 .contains("https://")
         );
@@ -2494,6 +2606,229 @@ mod tests {
         assert_eq!(r["action"]["root"], "/var/www/q");
     }
 
+    #[test]
+    fn a_route_with_an_added_header_can_still_be_edited() {
+        let mut doc = route_doc();
+        doc["routes"][0]["middlewares"]["response_headers"] = json!({
+            "+Content-Security-Policy": "default-src 'self'", "X_Old": "1", "X-Two": "a | b: c"});
+        let mut f = route_fields(&doc, "site");
+        f[1].1 = "b.example".into();
+        let new = super::super::with_route(&doc, Some("site"), &f).unwrap();
+        assert_eq!(new["routes"][0]["hosts"], json!(["b.example"]));
+        assert_eq!(
+            new["routes"][0]["middlewares"]["response_headers"],
+            doc["routes"][0]["middlewares"]["response_headers"]
+        );
+        // This field would read the value with a | as two headers.
+        f[rf::HEADERS].1.push_str(" | X-New: 2");
+        let e = super::super::with_route(&doc, Some("site"), &f).unwrap_err();
+        assert!(e.contains("X-Two") && e.contains("editor"), "{e}");
+        remove_key(
+            &mut doc["routes"][0]["middlewares"]["response_headers"],
+            "X-Two",
+        );
+        let mut f = route_fields(&doc, "site");
+        f[rf::HEADERS].1.push_str(" | X-New: 2");
+        let new = super::super::with_route(&doc, Some("site"), &f).unwrap();
+        assert_eq!(
+            new["routes"][0]["middlewares"]["response_headers"],
+            json!({"+Content-Security-Policy": "default-src 'self'", "X_Old": "1", "X-New": "2"})
+        );
+    }
+
+    #[test]
+    fn header_names_are_those_the_configuration_takes() {
+        for name in ["X-A", "+X-A", "X_Old", "x.y~z", "!#$%&'*+-.^_`~"] {
+            let h = parse_headers(&format!("{name}: 1")).unwrap();
+            assert_eq!(h.get(name), Some(&json!("1")), "{name}");
+        }
+        for name in ["", "+", "X A", "X(a)", "X\u{e9}", "\"X\""] {
+            assert!(parse_headers(&format!("{name}: 1")).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_header_typed_twice_is_refused_and_not_dropped() {
+        let doc = route_doc();
+        let typed = |kind: MwKind, t: &str| {
+            with_middleware(
+                &doc,
+                "site",
+                kind,
+                &[(kind.fields()[0], t.to_owned())],
+                None,
+            )
+        };
+        let (first, second) = ("</a.css>; rel=preload", "</b.js>; rel=preload");
+        let e = typed(
+            MwKind::ResponseHeaders,
+            &format!("Link: {first} | link: {second}"),
+        )
+        .unwrap_err();
+        assert!(e.contains("link is there twice"), "{e}");
+        // What it says to do keeps both.
+        assert!(e.contains("+link"), "{e}");
+        let new = typed(
+            MwKind::ResponseHeaders,
+            &format!("Link: {first} | +link: {second}"),
+        )
+        .unwrap();
+        assert_eq!(
+            new["routes"][0]["middlewares"]["response_headers"],
+            json!({"Link": first, "+link": second})
+        );
+        // One that is added twice has no such way out, and no value is
+        // repeated: it may be a credential.
+        let e = typed(MwKind::RequestHeaders, "+X-Key: s3cret | +x-key: s4cret").unwrap_err();
+        assert!(e.contains("+x-key is there twice"), "{e}");
+        assert!(!e.contains("++") && !e.contains("cret"), "{e}");
+    }
+
+    #[test]
+    fn a_retry_timeout_taken_out_of_the_form_is_gone() {
+        let mut doc = route_doc();
+        doc["routes"][0]["retry"] =
+            json!({"attempts": 2, "on_timeout": true, "per_try_timeout_ms": 2000});
+        let mut f = route_fields(&doc, "site");
+        assert_eq!(f[rf::RETRY_ON].1, "connect, timeout=2000");
+        f[rf::RETRY_ON].1 = "connect".into();
+        let new = super::super::with_route(&doc, Some("site"), &f).unwrap();
+        let retry = &new["routes"][0]["retry"];
+        assert!(retry.get("per_try_timeout_ms").is_none(), "{retry}");
+        // One that stood there without the condition is not shown, and stays.
+        remove_key(&mut doc["routes"][0]["retry"], "on_timeout");
+        let mut f = route_fields(&doc, "site");
+        f[rf::RETRY_ON].1 = "connect, 503".into();
+        let new = super::super::with_route(&doc, Some("site"), &f).unwrap();
+        assert_eq!(new["routes"][0]["retry"]["per_try_timeout_ms"], 2000);
+    }
+
+    #[test]
+    fn emptied_retry_conditions_are_those_of_a_new_route() {
+        let mut doc = route_doc();
+        doc["routes"][0]["retry"] = json!({"attempts": 3, "backoff_ms": 50, "statuses": [503],
+            "on_connect_failure": false, "on_timeout": true, "per_try_timeout_ms": 2000});
+        let mut f = route_fields(&doc, "site");
+        // Unchanged: as it was, to the letter.
+        let new = super::super::with_route(&doc, Some("site"), &f).unwrap();
+        assert_eq!(new["routes"][0]["retry"], doc["routes"][0]["retry"]);
+        f[rf::RETRY_ON].1.clear();
+        let new = super::super::with_route(&doc, Some("site"), &f).unwrap();
+        assert_eq!(
+            new["routes"][0]["retry"],
+            json!({"attempts": 3, "backoff_ms": 50})
+        );
+        assert_eq!(route_fields(&new, "site")[rf::RETRY_ON].1, "connect");
+    }
+
+    #[test]
+    fn a_redirect_url_on_a_new_route_is_not_dropped_without_a_word() {
+        let doc = route_doc();
+        let mut f = super::super::route_form(&doc, None).unwrap();
+        f[0].1 = "go".into();
+        f[1].1 = "go.example".into();
+        f[rf::TO].1 = "https://new.example/".into();
+        let e = super::super::with_route(&doc, None, &f).unwrap_err();
+        assert!(e.contains("redirect"), "{e}");
+        f[rf::ACTION].1 = "redirect".into();
+        let new = super::super::with_route(&doc, None, &f).unwrap();
+        assert_eq!(new["routes"][2]["action"]["to"], "https://new.example/");
+    }
+
+    #[test]
+    fn what_the_action_does_not_use_is_refused_only_when_it_was_typed() {
+        let doc = route_doc();
+        for (at, typed) in [
+            (rf::ROOT, "/srv/www"),
+            (rf::STATUS, "404"),
+            (rf::TO, "https://new.example/"),
+            (rf::KEEP_QUERY, "yes"),
+            (rf::MIRROR_PERCENT, "10"),
+        ] {
+            let mut f = route_fields(&doc, "site");
+            f[at].1 = typed.into();
+            assert!(
+                super::super::with_route(&doc, Some("site"), &f).is_err(),
+                "{typed} on a route that forwards"
+            );
+        }
+        let mut f = route_fields(&doc, "php");
+        f[rf::UPSTREAM].1 = "app".into();
+        assert!(super::super::with_route(&doc, Some("php"), &f).is_err());
+        // What the form showed before the action was changed may stay.
+        let mut f = route_fields(&doc, "site");
+        f[rf::ACTION].1 = "static".into();
+        f[rf::ROOT].1 = "/srv/www".into();
+        assert_eq!(f[rf::UPSTREAM].1, "app");
+        let new = super::super::with_route(&doc, Some("site"), &f).unwrap();
+        assert_eq!(
+            new["routes"][0]["action"],
+            json!({"type": "static", "root": "/srv/www"})
+        );
+        let mut f = route_fields(&new, "site");
+        f[rf::ACTION].1 = "respond".into();
+        f[rf::STATUS].1 = "410".into();
+        let new = super::super::with_route(&new, Some("site"), &f).unwrap();
+        assert_eq!(
+            new["routes"][0]["action"],
+            json!({"type": "respond", "status": 410})
+        );
+        // A new route may leave the upstream it was offered.
+        let mut f = super::super::route_form(&doc, None).unwrap();
+        f[0].1 = "files".into();
+        f[rf::ACTION].1 = "static".into();
+        f[rf::ROOT].1 = "/srv/www".into();
+        assert!(super::super::with_route(&doc, None, &f).is_ok());
+        f[rf::UPSTREAM].1 = "shadow".into();
+        assert!(super::super::with_route(&doc, None, &f).is_err());
+        // A mirror goes with its share.
+        let mut mirrored = doc.clone();
+        mirrored["routes"][0]["mirror"] = json!({"upstream": "shadow", "percent": 10});
+        let mut f = route_fields(&mirrored, "site");
+        f[rf::MIRROR].1.clear();
+        let new = super::super::with_route(&mirrored, Some("site"), &f).unwrap();
+        assert!(new["routes"][0].get("mirror").is_none());
+    }
+
+    #[test]
+    fn new_routes_and_upstreams_do_not_start_as_the_panels_own() {
+        // What the installer writes for a panel with a host name.
+        let mut doc = json!({
+            "listeners": [
+                {"name": "web", "address": "0.0.0.0:80", "protocol": "http"},
+                {"name": "websecure", "address": "0.0.0.0:443", "protocol": "https"},
+                {"name": "db", "address": "0.0.0.0:5432", "protocol": "tcp"}],
+            "upstreams": [{"id": "ployrix-admin-panel", "tenant": "system",
+                           "targets": [{"address": "unix:/run/ployrix-gateway-admin/panel.sock"}]}],
+            "routes": [{"id": "ployrix-admin-panel-https", "tenant": "system", "listeners": ["web"],
+                        "hosts": ["admin.example.com"], "action": {"type": "redirect_https"}}]});
+        let route = super::super::route_form(&doc, None).unwrap();
+        let upstream = upstream_form(&doc, None).unwrap();
+        for (label, value) in route.iter().chain(&upstream) {
+            assert!(
+                value != "system" && value != "ployrix-admin-panel",
+                "{label}: {value}"
+            );
+        }
+        assert_eq!((&*route[4].1, &*upstream[1].1), ("default", "default"));
+        assert_eq!(route[5].1, "web, websecure", "where a site can be asked");
+        // The first site there is gives the starting values.
+        doc["upstreams"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "app", "tenant": "t", "targets": [{"address": "10.0.0.1:80"}]}));
+        doc["routes"].as_array_mut().unwrap().push(
+            json!({"id": "site", "tenant": "t", "listeners": ["websecure"], "hosts": ["a.example"],
+                   "action": {"type": "forward", "upstream": "app"}}),
+        );
+        let route = super::super::route_form(&doc, None).unwrap();
+        assert_eq!(
+            [&*route[3].1, &*route[4].1, &*route[5].1],
+            ["app", "t", "websecure"]
+        );
+        assert_eq!(upstream_form(&doc, None).unwrap()[1].1, "t");
+    }
+
     fn upstream_doc() -> Value {
         json!({
             "upstreams": [
@@ -2623,6 +2958,31 @@ mod tests {
         n[3].1.clear();
         n[2].1 = "10.1.1.1:80 heavy".into();
         assert!(with_upstream(&doc, None, &n).is_err());
+    }
+
+    #[test]
+    fn health_check_settings_without_a_path_are_not_dropped() {
+        let doc = upstream_doc();
+        for (at, typed) in [(5, "1000"), (6, "500"), (7, "1/2"), (10, "200"), (11, "ok")] {
+            let mut f = upstream_form(&doc, None).unwrap();
+            f[0].1 = "new".into();
+            f[1].1 = "t".into();
+            f[2].1 = "10.0.0.7:80".into();
+            f[at].1 = typed.into();
+            let e = with_upstream(&doc, None, &f).unwrap_err();
+            assert!(e.contains("path"), "{e}");
+            f[4].1 = "/".into();
+            assert!(with_upstream(&doc, None, &f).is_ok());
+        }
+        // Without its path a check that was there is taken away, with what
+        // the form showed of it.
+        let mut f = upstream_form(&doc, Some("app")).unwrap();
+        assert_eq!((&*f[4].1, &*f[5].1), ("/h", "1000"));
+        f[4].1.clear();
+        let new = with_upstream(&doc, Some("app"), &f).unwrap();
+        assert!(new["upstreams"][0].get("health_check").is_none());
+        f[5].1 = "2000".into();
+        assert!(with_upstream(&doc, Some("app"), &f).is_err());
     }
 
     #[test]
@@ -2771,6 +3131,56 @@ mod tests {
     }
 
     #[test]
+    fn a_redirect_keeps_its_path_change_when_only_the_status_is_edited() {
+        let mut doc = route_doc();
+        let path = json!({"type": "replace_prefix", "with": "/new"});
+        doc["routes"][0]["middlewares"]["redirect"] =
+            json!({"to": "https://new.example", "status": 302, "path": path});
+        let mut values = middleware_values(&doc, "site", MwKind::Redirect).unwrap();
+        values[1] = "308".into();
+        let f: Vec<_> = (MwKind::Redirect.fields().iter().copied())
+            .zip(values)
+            .collect();
+        let new = with_middleware(&doc, "site", MwKind::Redirect, &f, None).unwrap();
+        let redirect = &new["routes"][0]["middlewares"]["redirect"];
+        assert_eq!(redirect["status"], 308);
+        assert_eq!(redirect["path"], path, "what the form does not show");
+    }
+
+    #[test]
+    fn the_header_forms_leave_what_was_not_changed() {
+        let mut doc = route_doc();
+        doc["routes"][0]["middlewares"]["response_headers"] =
+            json!({"+Vary": "Origin", "X-Two": "a | b"});
+        doc["routes"][0]["middlewares"]["request_headers"] =
+            json!({"+X_Forwarded": "s3cret", "X|Odd": "s3cret"});
+        for kind in [MwKind::ResponseHeaders, MwKind::RequestHeaders] {
+            let shown = middleware_values(&doc, "site", kind).unwrap();
+            assert!(kind == MwKind::ResponseHeaders || !shown[0].contains("s3cret"));
+            let f = vec![(kind.fields()[0], shown[0].clone())];
+            let new = with_middleware(&doc, "site", kind, &f, None).unwrap();
+            assert_eq!(new, doc, "nothing was changed");
+            // With another header beside them they cannot be written here.
+            let f = vec![(kind.fields()[0], format!("{} | X-New: 1", shown[0]))];
+            let e = with_middleware(&doc, "site", kind, &f, None).unwrap_err();
+            assert!(e.contains("editor") && !e.contains("s3cret"), "{e}");
+        }
+        remove_key(
+            &mut doc["routes"][0]["middlewares"]["request_headers"],
+            "X|Odd",
+        );
+        let f = vec![(
+            MwKind::RequestHeaders.fields()[0],
+            format!("+X_Forwarded: {KEPT} | X-New: 1"),
+        )];
+        let new = with_middleware(&doc, "site", MwKind::RequestHeaders, &f, None).unwrap();
+        assert_eq!(
+            new["routes"][0]["middlewares"]["request_headers"],
+            json!({"+X_Forwarded": "s3cret", "X-New": "1"})
+        );
+    }
+
+    #[test]
     fn scopes_open_and_replace_their_part() {
         let doc = route_doc();
         let r = scope_value(&doc, &Scope::Route("site".into())).unwrap();
@@ -2895,6 +3305,58 @@ mod tests {
     }
 
     #[test]
+    fn a_list_address_with_a_key_comes_back_from_an_export() {
+        let doc = json!({"blocklist": {
+            "sources": ["https://lists.example/bad?key=k3y", "spamhaus-drop", "/etc/bad.txt"]}});
+        let out = redacted(&doc);
+        assert!(!out.to_string().contains("k3y"));
+        assert_eq!(restore_redacted(&out, &doc).unwrap(), doc);
+        // In another order, and beside a new one.
+        let mut e = out.clone();
+        e["blocklist"]["sources"] = json!([
+            "https://new.example/bad?key=typed",
+            "spamhaus-drop",
+            "https://lists.example/bad?\u{2026}"
+        ]);
+        assert_eq!(
+            restore_redacted(&e, &doc).unwrap()["blocklist"]["sources"],
+            json!([
+                "https://new.example/bad?key=typed",
+                "spamhaus-drop",
+                "https://lists.example/bad?key=k3y"
+            ])
+        );
+    }
+
+    #[test]
+    fn a_shortened_list_address_never_stands_for_the_wrong_one() {
+        let (a, b) = (
+            "https://lists.example/get?list=a&key=k3y",
+            "https://lists.example/get?list=b&key=k3y",
+        );
+        let doc = json!({"blocklist": {"sources": [a, b, "spamhaus-drop"]}});
+        let out = redacted(&doc);
+        assert_eq!(restore_redacted(&out, &doc).unwrap(), doc, "both are there");
+        let short = out["blocklist"]["sources"][0].clone();
+        assert_eq!(short, out["blocklist"]["sources"][1]);
+        let with = |sources: Value| {
+            restore_redacted(&json!({"blocklist": {"sources": sources}}), &doc)
+                .map(|d| d["blocklist"]["sources"].clone())
+        };
+        // One was taken out, and nobody knows which.
+        let e = with(json!(["spamhaus-drop", short])).unwrap_err();
+        assert!(e.contains("/blocklist/sources/1"), "{e}");
+        assert!(!e.contains("k3y"), "{e}");
+        // Written out, the one leaves the other.
+        assert_eq!(with(json!([short, a])).unwrap(), json!([b, a]));
+        // One line more than there are addresses.
+        assert!(with(json!([short, short, short])).is_err());
+        // Nothing here looks like it.
+        let e = with(json!(["https://other.example/get?\u{2026}"])).unwrap_err();
+        assert!(e.contains("/blocklist/sources/0"), "{e}");
+    }
+
+    #[test]
     fn a_kept_credential_never_follows_a_new_target() {
         let doc = json!({
             "upstreams": [{"id": "app", "targets": [{"address": "10.0.0.1:80"}]},
@@ -3001,7 +3463,8 @@ mod tests {
             MigrateInput {
                 source: "nginx".into(),
                 file: "/etc/nginx/nginx.conf".into(),
-                tenant: None
+                tenant: None,
+                acme: None,
             }
         );
         assert!(migrate_input(&fields(&MIGRATE_FIELDS, &["haproxy", "/x", ""])).is_err());
@@ -3015,6 +3478,25 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("auth_basic") && lines[1].contains("server a"));
         assert!(report_lines(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn an_unclear_answer_about_the_terms_does_not_import_without_them() {
+        let [agree, email] = super::super::ACME_FIELDS;
+        let mut f = fields(&MIGRATE_FIELDS, &["nginx", "/etc/nginx/nginx.conf", ""]);
+        f.extend([
+            (agree, "yes".to_owned()),
+            (email, "a@shop.example".to_owned()),
+        ]);
+        assert_eq!(
+            migrate_input(&f).unwrap().acme,
+            Some(json!({"agree_to_terms": true, "email": "a@shop.example"}))
+        );
+        f[3].1 = "no".into();
+        assert_eq!(migrate_input(&f).unwrap().acme, None);
+        f[3].1 = "agree".into();
+        let e = migrate_input(&f).unwrap_err();
+        assert!(e.contains("yes or no"), "{e}");
     }
 
     #[test]

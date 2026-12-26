@@ -17,6 +17,7 @@ bytes = "1"
 ployrix-gateway-config = { path = "../crates/config" }
 serde_json = "1"
 http = "1"
+base64 = "0.22"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -147,6 +148,20 @@ bench = false
 [[bin]]
 name = "ldap"
 path = "fuzz_targets/ldap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_rewrite"
+path = "fuzz_targets/path_rewrite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grpc_web"
+path = "fuzz_targets/grpc_web.rs"
 test = false
 doc = false
 bench = false

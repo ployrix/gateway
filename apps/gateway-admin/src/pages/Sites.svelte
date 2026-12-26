@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import CopyButton from '../components/CopyButton.svelte';
   import DataTable from '../components/DataTable.svelte';
   import ErrorBanner from '../components/ErrorBanner.svelte';
   import Field from '../components/Field.svelte';
@@ -10,11 +11,12 @@
   import { api, errorMessage } from '../lib/api';
   import { confirmAction, toast } from '../lib/dialogs.svelte';
   import { ConfigDraft } from '../lib/draft.svelte';
+  import { routeRedirect } from '../lib/forms';
   import { relative } from '../lib/format';
-  import { str } from '../lib/gwconfig';
+  import { str, strs, type Item } from '../lib/gwconfig';
   import { Loader } from '../lib/loader.svelte';
   import { session } from '../lib/session.svelte';
-  import { ARCHIVE_TYPES, bytes, routesOfSite, serveRelease, shortDigest, siteFolder, siteNameProblem, staticRoutes, type SiteList, type SiteRelease } from '../lib/sites';
+  import { ARCHIVE_TYPES, bytes, routesFor, routesOfSite, serveRelease, shortDigest, siteFolder, siteNameProblem, type SiteList, type SiteRelease } from '../lib/sites';
   import type { Column } from '../lib/table';
 
   // Static sites uploaded as archives. A release never changes once unpacked; a static route
@@ -26,6 +28,7 @@
     void draft.load();
   });
   const canWrite = $derived(session.can('config_write'));
+  const TURN_ON = 'sudo ployrix-gateway-installer site-uploads --on';
 
   let uploadOpen = $state(false);
   let siteName = $state('');
@@ -44,16 +47,23 @@
     uploadOpen = true;
   }
 
+  /** While the field names an archive, the browser says nothing when the same one, made anew, is chosen again. */
+  function forget(e: Event & { currentTarget: HTMLInputElement }) {
+    e.currentTarget.value = '';
+    file = null;
+  }
+
   async function upload(e: SubmitEvent) {
     e.preventDefault();
     tried = true;
     if (nameProblem || fileProblem || !file) return;
     busy = true;
     error = '';
+    const site = siteName;
     try {
-      const r = await api.siteUpload(siteName, file);
+      const r = await api.siteUpload(site, file);
       uploadOpen = false;
-      toast(`Release ${r.id} of ${siteName}: ${r.files} files, ${bytes(r.bytes)}${r.skipped ? `, ${r.skipped} hidden entries left out` : ''}.`);
+      toast(`Release ${r.id} of ${site}: ${r.files} files, ${bytes(r.bytes)}${r.skipped ? `, ${r.skipped} hidden entries left out` : ''}.`);
       await found.run();
     } catch (err) {
       error = errorMessage(err);
@@ -67,13 +77,14 @@
   let serving = $state<{ site: string; release: SiteRelease } | null>(null);
   let routeId = $state('');
   let serveError = $state('');
-  const choices = $derived(staticRoutes(draft.doc));
+  const choices = $derived(serving ? routesFor(draft.doc, siteFolder(serving.release)) : []);
+  /** Where a route sends every request before its files are asked for; ''. */
+  const away = (r: Item | undefined) => str(routeRedirect(r ?? {}) ?? {}, 'to');
 
   function openServe(site: string, release: SiteRelease) {
     serving = { site, release };
     serveError = '';
-    const mine = routesOfSite(draft.doc, siteFolder(release));
-    routeId = str(mine[0] ?? choices[0] ?? {}, 'id');
+    routeId = str(routesOfSite(draft.doc, siteFolder(release))[0] ?? choices[0] ?? {}, 'id');
     serveOpen = true;
   }
 
@@ -82,8 +93,11 @@
     if (!serving || !draft.doc || routeId === '') return;
     busy = true;
     serveError = '';
-    draft.setDoc(serveRelease(draft.doc, routeId, serving.release.root));
-    const v = await draft.apply(`serve ${serving.site} release ${serving.release.id} on route ${routeId}`);
+    const { site, release } = serving;
+    const route = routeId;
+    const to = away(choices.find((r) => str(r, 'id') === route));
+    draft.setDoc(serveRelease(draft.doc, route, release.root));
+    const v = await draft.apply(`serve ${site} release ${release.id} on route ${route}`);
     busy = false;
     if (v === null) {
       serveError = draft.conflict ? 'The configuration changed meanwhile. Reload the page and try again.' : draft.applyError;
@@ -91,7 +105,7 @@
       return;
     }
     serveOpen = false;
-    toast(`Route ${routeId} serves ${serving.site} ${serving.release.id} (version ${v}). Roll back under Configuration → Versions.`);
+    toast(`Route ${route} ${to ? 'has' : 'serves'} ${site} ${release.id} (version ${v})${to ? `, and still redirects to ${to}` : ''}. Go back under History and rollback.`);
     await found.run();
   }
 
@@ -135,7 +149,10 @@
 {:else if !found.data}
   <PageState kind="loading" />
 {:else if !found.data.enabled}
-  <PageState kind="empty" title="Site uploads are off" message="Start the panel with --sites-dir and a folder of its own (for example /srv/ployrix-sites) that the gateway's account can read. Releases are unpacked there and served only as static files, never run." />
+  <PageState kind="empty" title="Site uploads are off" message="To turn them on, run on the server:">
+    <div class="mt-2 flex flex-wrap items-center justify-center gap-2"><code class="mono rounded-md border border-line bg-sunken px-2 py-1">{TURN_ON}</code><CopyButton text={TURN_ON} what="Command copied" /></div>
+    <p class="mt-3 max-w-prose text-[13.5px] text-muted">Uploads are unpacked in a folder of their own and served only as static files, never run. A panel set up without the installer takes <span class="mono">--sites-dir</span> and a folder that the gateway can read.</p>
+  </PageState>
 {:else}
   <div class="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm">
     <span class="text-muted">{found.data.sites.length} {found.data.sites.length === 1 ? 'site' : 'sites'}{found.data.limits ? ` · archives up to ${bytes(found.data.limits.archive_bytes)}, ${found.data.limits.releases} releases per site` : ''}</span>
@@ -183,7 +200,7 @@
       <input id="site-name" class="input mono" bind:value={siteName} autocomplete="off" aria-invalid={tried && !!nameProblem} />
     </Field>
     <Field id="site-file" label="Archive" error={tried ? fileProblem : undefined} hint="A .tar.gz, .tar or .zip of the built site. One top-level folder (dist/) is unpacked as the site itself.">
-      <input id="site-file" class="input" type="file" accept={ARCHIVE_TYPES} onchange={(e) => (file = (e.currentTarget as HTMLInputElement).files?.[0] ?? null)} aria-invalid={tried && !!fileProblem} />
+      <input id="site-file" class="input" type="file" accept={ARCHIVE_TYPES} onclick={forget} onchange={(e) => (file = (e.currentTarget as HTMLInputElement).files?.[0] ?? null)} aria-invalid={tried && !!fileProblem} />
     </Field>
     <ErrorBanner message={error} />
     <div class="flex justify-end gap-2">
@@ -196,11 +213,11 @@
 <Modal bind:open={serveOpen} title="Serve release {serving?.release.id ?? ''}" description="The route's root becomes this release and the configuration is applied as a new version.">
   <form class="flex flex-col gap-3.5" onsubmit={serve} novalidate>
     {#if choices.length === 0}
-      <p class="text-sm text-muted">No static route yet. Add one under Configuration → Routes with the action "Static files"; any root will do, then serve the release on it here.</p>
+      <p class="text-sm text-muted">No static route yet. Add one under Routes with the action "Static files"; any root will do, then serve the release on it here.</p>
     {:else}
       <Field id="serve-route" label="Route">
         <select id="serve-route" class="input mono" bind:value={routeId}>
-          {#each choices as r (str(r, 'id'))}<option value={str(r, 'id')}>{str(r, 'id')} · {(Array.isArray(r.hosts) ? r.hosts : []).join(', ')}</option>{/each}
+          {#each choices as r (str(r, 'id'))}<option value={str(r, 'id')}>{str(r, 'id')} · {strs(r, 'hosts').join(', ')}{away(r) ? ` · only redirects to ${away(r)}` : ''}</option>{/each}
         </select>
       </Field>
     {/if}

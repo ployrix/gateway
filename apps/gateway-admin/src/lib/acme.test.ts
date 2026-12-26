@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { acmeCertToForm, acmeToForm, directoryChoice, dnsSummary, emailProblem, emailToMailto, formToAcme, formToAcmeCert, LETSENCRYPT, LETSENCRYPT_STAGING, mailtoToEmail, validateAcme, validateAcmeCert } from './acme';
+import { acmeCertToForm, acmeToForm, directoryChoice, dnsServerProblem, dnsSummary, emailProblem, emailToMailto, formToAcme, formToAcmeCert, LETSENCRYPT, LETSENCRYPT_STAGING, mailtoToEmail, validateAcme, validateAcmeCert } from './acme';
+import type { Item } from './gwconfig';
 
 const acme = { directory_url: LETSENCRYPT, agree_to_terms: true, contact: ['mailto:ops@example.com'], storage_dir: '/var/lib/gw/acme', renew_before_days: 20, dns_provider: { provider: 'cloudflare', api_token_file: '/etc/cf', zone: 'example.com', propagation_seconds: 20, propagation_check: { resolvers: ['1.1.1.1:53'], nameserver_port: 53, future: 1 } }, certificates: [{ name: 'main', hosts: ['example.com'] }], extra: true };
 
@@ -94,6 +95,26 @@ describe('validateAcme', () => {
     f.provider.api_url = 'http://127.0.0.1:9000';
     expect(validateAcme(f).api_url).toBeUndefined();
   });
+  it('knows an own name server and acme-dns', () => {
+    const f = ok();
+    f.provider = { ...f.provider, kind: 'rfc2136', server: '', api_url: 'left over' };
+    expect(validateAcme(f).server).toMatch(/Required/);
+    for (const s of ['ns1.example.com', 'ns1.example.com:5353', '192.0.2.1', '192.0.2.1:54', '2001:db8::1', '[2001:db8::1]:54']) expect([s, dnsServerProblem(s)]).toEqual([s, null]);
+    for (const s of ['ns1:0', 'ns1:x', 'ns1:', 'a b', 'https://ns1.example.com', '1.2.3', '[2001:db8::1', 'x:1:2']) expect([s, dnsServerProblem(s)]).not.toEqual([s, null]);
+    f.provider.server = ' ns1.example.com ';
+    expect(validateAcme(f).api_url).toBeUndefined();
+    const own = formToAcme(acme, f).dns_provider as Item;
+    expect(own).toMatchObject({ provider: 'rfc2136', server: 'ns1.example.com' });
+    expect('api_url' in own).toBe(false);
+    f.provider = { ...f.provider, kind: 'acme_dns', api_url: '', zone: 'example.com' };
+    expect(validateAcme(f).api_url).toMatch(/Required/);
+    f.provider.api_url = 'https://auth.example.org';
+    expect(validateAcme(f).api_url).toBeUndefined();
+    const dns = formToAcme(acme, f).dns_provider as Item;
+    expect(dns).toMatchObject({ provider: 'acme_dns', api_url: 'https://auth.example.org' });
+    expect('server' in dns || 'zone' in dns).toBe(false);
+    expect(dnsSummary({ dns_provider: dns })).toMatch(/acme-dns/);
+  });
   it('checks the propagation check lists', () => {
     const f = ok();
     f.provider_check = { enabled: true, resolvers: 'dns.google:53', nameservers: '', port: '0' };
@@ -111,7 +132,7 @@ describe('validateAcme', () => {
 });
 
 describe('managed certificates', () => {
-  const ctx = { otherNames: ['a'], fileNames: ['f'], fileHosts: ['file.com'], otherHosts: ['other.com'], dnsConfigured: false, hasHttpListener: true };
+  const ctx = { otherNames: ['a'], fileNames: ['f'], fileHosts: ['file.com'], otherHosts: ['other.com'], dnsConfigured: false, hasHttpListener: true, hasTlsListener: true, hasPeers: false };
   const form = (o = {}) => ({ name: 'n', hosts: ['x.com'], challenge: 'http-01' as const, ...o });
   it('accepts a valid certificate', () => {
     expect(validateAcmeCert(form(), ctx)).toEqual({ name: undefined });
@@ -133,16 +154,25 @@ describe('managed certificates', () => {
   it('needs the matching infrastructure', () => {
     expect(validateAcmeCert(form({ challenge: 'dns-01' }), ctx).challenge).toMatch(/provider or hook/);
     expect(validateAcmeCert(form(), { ...ctx, hasHttpListener: false }).challenge).toMatch(/http listener/);
+    const tls = form({ challenge: 'tls-alpn-01' });
+    expect(validateAcmeCert(tls, { ...ctx, hasHttpListener: false }).challenge).toBeUndefined();
+    expect(validateAcmeCert(tls, { ...ctx, hasTlsListener: false }).challenge).toMatch(/https listener/);
+    expect(validateAcmeCert(tls, { ...ctx, hasPeers: true }).challenge).toMatch(/several nodes/);
+    expect(validateAcmeCert({ ...tls, hosts: ['*.x.com'] }, ctx).hosts).toMatch(/dns-01/);
   });
   it('converts forms and keeps unknown fields', () => {
     const item = { name: 'n', hosts: ['x.com'], challenge: 'dns-01', future: 1 };
     expect(acmeCertToForm(item)).toEqual({ name: 'n', hosts: ['x.com'], challenge: 'dns-01' });
     expect(formToAcmeCert(item, { name: 'n', hosts: ['y.com'], challenge: 'http-01' })).toEqual({ name: 'n', hosts: ['y.com'], challenge: 'http-01', future: 1 });
     expect(acmeCertToForm(null).challenge).toBe('http-01');
+    expect(acmeCertToForm(null, 'tls-alpn-01').challenge).toBe('tls-alpn-01');
+    // One that is there keeps its own, also the one it does not name.
+    expect(acmeCertToForm({ name: 'n', challenge: 'tls-alpn-01' }).challenge).toBe('tls-alpn-01');
+    expect(acmeCertToForm({ name: 'n' }, 'tls-alpn-01').challenge).toBe('http-01');
   });
   it('summarises DNS', () => {
     expect(dnsSummary(acme)).toBe('Provider Cloudflare');
     expect(dnsSummary({ dns_hook: { endpoint: 'https://h' } })).toBe('Hook https://h');
-    expect(dnsSummary({})).toMatch(/http-01 only/);
+    expect(dnsSummary({})).toMatch(/no wildcards/);
   });
 });

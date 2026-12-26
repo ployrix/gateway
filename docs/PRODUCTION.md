@@ -11,7 +11,7 @@ release is called production-ready. Status as of 2026-12-12, branch
 | Proxy, TLS, routing, load balancing, health checks, retries, limits | `cargo test --workspace` (gateway, config, kubernetes, admin, installer); failure injection over real sockets; six fuzz targets ([IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)) |
 | Stability under load | 30 min soak, 64 connections, reload every 20 s: 143.7 M requests, 0 errors, memory flat 5.1–8.8 MiB ([BENCHMARKS.md](BENCHMARKS.md)) |
 | Reload safety | invalid documents never interrupt traffic (`invalid_configurations_never_interrupt_traffic`); restart with a broken file serves the last known good document (`scripts/systemd-test.sh`) |
-| ACME | HTTP-01 and DNS-01 (hook, and the Cloudflare and Hostinger APIs against fakes) against Pebble, with wildcards, renewal, failed orders and concurrent orders (`tests/acme_pebble.rs`); the nine provider APIs against fakes; HTTP-01 issue, reuse, renewal and recovery against Let's Encrypt **staging** on a public test server (2026-12-16). TLS-ALPN-01 is not implemented. |
+| ACME | HTTP-01 and DNS-01 (hook, and the Cloudflare and Hostinger APIs against fakes) against Pebble, with wildcards, renewal, failed orders and concurrent orders (`tests/acme_pebble.rs`); the other provider APIs and acme-dns against fakes; `rfc2136` against a real PowerDNS (`scripts/rfc2136-e2e.sh`); HTTP-01 issue, reuse, renewal and recovery against Let's Encrypt **staging** on a public test server (2026-12-16); TLS-ALPN-01 against Pebble, on an `https` listener without port 80 and on a `tcp` listener. |
 | systemd unit | real systemd 255: dynamic user, `CAP_NET_BIND_SERVICE` only, system call filter, reload, drain (`scripts/systemd-test.sh`) |
 | Installer | real systemd, arm64 and amd64 (emulated): install, health, socket permissions, no secret in units or logs, panel crash leaves traffic alone, backup and restore, refused reinstall, upgrade, repair, failed install rolled back, uninstall (`scripts/installer-e2e.sh`, 15 checks each) |
 | Unix socket upstreams | HTTP/1.1 and h2c targets `unix:/path` with balancing, health checks, metrics (`tests/unix_upstream.rs`); the panel's public route uses one, so only the gateway can vouch for a client address |
@@ -25,7 +25,7 @@ These cannot be proven on a laptop; they are the first things to run on
 the server you provide, in this order:
 
 1. Install from a signed release folder with the installer; check the panel through an SSH tunnel.
-2. Let's Encrypt production issuance (staging HTTP-01 issue, renewal and recovery are done, see above). TLS-ALPN-01 is not offered by the gateway.
+2. Let's Encrypt production issuance (staging HTTP-01 issue, renewal and recovery are done, see above). TLS-ALPN-01 has been tried only against Pebble.
 3. DNS-01 with a real provider account and a wildcard certificate against Let's Encrypt staging (for example Hostinger, one of the supported providers; needs a temporary token).
 4. SMTP delivery of password-reset and security mails through a real mail server.
 5. Passkeys from a real device (the tests use a software authenticator; the local browser has none).
@@ -43,7 +43,7 @@ the server you provide, in this order:
 - Backups: automatic in the panel, or `ployrix-gateway-admin backup create` (sealed); keep the key file apart from the backups ([admin/BACKUP.md](admin/BACKUP.md)).
 - Upgrades: from the panel's System page once an update source (release URL and key) is set (`ployrix-gateway-installer update-source`), or by hand: run the new release's installer with `upgrade` (it verifies the folder's signature and hashes first and refuses an older release). Either way, if the new version is not healthy, the previous binaries are restored and restarted.
 - Alerts: set up mail or a webhook in the panel (Settings, Alerts) and send a test; watch one site from outside too, the panel cannot report its own death ([admin/MANAGE.md](admin/MANAGE.md#alerts)).
-- Watch: `/metrics` (Prometheus), the access log, `journalctl -u ployrix-gateway -u ployrix-gateway-admin`, certificate expiry in the panel.
+- Watch: `/metrics` (Prometheus), the access log (`/var/log/ployrix-gateway/access.log`), `journalctl -u ployrix-gateway -u ployrix-gateway-admin`, certificate expiry in the panel.
 
 ## Hardening checklist
 

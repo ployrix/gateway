@@ -16,6 +16,7 @@
 //! about).
 
 use super::outbound::{OutRequest, Outbound, SecretFile, Target, client_basic, form};
+use crate::seldom::Seldom;
 use http::header::{self, HeaderValue};
 use ployrix_gateway_config::ConfigError;
 use ployrix_gateway_config::api_gateway::{ClientAuth, IntrospectionProvider};
@@ -74,6 +75,8 @@ pub struct Introspector {
     inactive: Mutex<HashMap<[u8; 32], Instant>>,
     slots: tokio::sync::Semaphore,
     counters: Mutex<Counters>,
+    /// What the log hears of it.
+    told: Seldom,
 }
 
 /// What `/api-gateway/providers` reports per introspection provider.
@@ -115,6 +118,7 @@ impl Introspector {
             inactive: Mutex::default(),
             slots: tokio::sync::Semaphore::new(MAX_CONCURRENT),
             counters: Mutex::default(),
+            told: Seldom::default(),
         })
     }
 
@@ -198,7 +202,9 @@ impl Introspector {
                 a
             }
             Err(e) => {
-                tracing::warn!(provider = %self.id, error = %e, "token introspection failed");
+                self.told.say(|not_logged| {
+                    tracing::warn!(provider = %self.id, error = %e, not_logged, "token introspection failed");
+                });
                 c.failures += 1;
                 c.last_error = Some(e);
                 return Verdict::Unavailable;

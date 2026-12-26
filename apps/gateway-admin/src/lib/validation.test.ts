@@ -7,13 +7,13 @@ import {
   hostsProblem,
   idProblem,
   pathPrefixProblem,
+  samePorts,
   socketProblem,
   splitList,
   uniqueIdProblem,
   validateCertificate,
   validateListener,
   validateRoute,
-  validateSite,
   validateUpstream,
   type RouteForm,
 } from './validation';
@@ -102,6 +102,8 @@ describe('route form', () => {
   });
   it('checks references', () => {
     expect(validateRoute(route({ listeners: ['nope'] }), rctx).listeners).toMatch(/nope/);
+    // The whole path may end with a slash, a prefix may not.
+    for (const [path, exact, ok] of [['/x/', true, true], ['/x/', false, false], ['/x//', true, false], ['/', true, true]] as const) expect(!validateRoute(route({ path_prefix: path }), { ...rctx, exact }).path_prefix, `${path} ${exact}`).toBe(ok);
     expect(validateRoute(route({ upstream: 'nope' }), rctx).upstream).toMatch(/nope/);
   });
   it('checks action-specific fields', () => {
@@ -225,24 +227,12 @@ describe('certificate form', () => {
 describe('listener form', () => {
   it('checks name, address and protocol', () => {
     expect(hasErrors(validateListener({ name: 'web', address: '0.0.0.0:80', protocol: 'http' }, { otherNames: [], otherAddresses: [] }))).toBe(false);
-    const e = validateListener({ name: 'web', address: '0.0.0.0:80', protocol: 'udp' }, { otherNames: ['web'], otherAddresses: ['0.0.0.0:80'] });
+    const e = validateListener({ name: 'web', address: '0.0.0.0:80', protocol: 'sctp' }, { otherNames: ['web'], otherAddresses: ['0.0.0.0:80'] });
     expect(Object.keys(e).sort()).toEqual(['address', 'name', 'protocol']);
-  });
-});
-
-describe('site form', () => {
-  const ctx = { listeners: ['web'], usedHosts: ['taken.com'] };
-  const ok = { domains: ['a.com'], targets: ['10.0.0.1:80'], listeners: ['web'], tenant: 't' };
-  it('is clean when valid', () => {
-    expect(hasErrors(validateSite(ok, ctx))).toBe(false);
-  });
-  it('finds problems', () => {
-    expect(validateSite({ ...ok, domains: ['taken.com'] }, ctx).domains).toMatch(/already has a route/);
-    expect(validateSite({ ...ok, domains: ['*'] }, ctx).domains).toBeDefined();
-    expect(validateSite({ ...ok, targets: [] }, ctx).targets).toBeDefined();
-    expect(validateSite({ ...ok, targets: ['x'] }, ctx).targets).toMatch(/^x:/);
-    expect(validateSite({ ...ok, targets: ['a:1', 'a:1'] }, ctx).targets).toMatch(/twice/);
-    expect(validateSite({ ...ok, listeners: [] }, ctx).listeners).toBeDefined();
-    expect(validateSite({ ...ok, tenant: '' }, ctx).tenant).toBeDefined();
+    expect(validateListener({ name: 'dns', address: '0.0.0.0:53', protocol: 'udp' }, { otherNames: [], otherAddresses: [] })).toEqual({});
+    expect(samePorts('udp', { protocol: 'tcp' })).toBe(false);
+    expect(samePorts('tcp', { protocol: 'udp' })).toBe(false);
+    expect(samePorts('udp', { protocol: 'https', http3: {} })).toBe(true);
+    expect(samePorts('https', { protocol: 'http' })).toBe(true);
   });
 });

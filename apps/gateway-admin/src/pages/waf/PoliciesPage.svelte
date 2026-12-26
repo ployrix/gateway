@@ -59,7 +59,7 @@
 
   <DataTable label="WAF policies" {rows} columns={cols} key={(r) => r.route} text={(r) => `${r.route} ${r.tenant} ${r.hosts.join(' ')} ${r.policy?.mode ?? ''}`} searchPlaceholder="Search routes…"
     loading={store.policies.loading && !store.policies.data} error={store.policies.data ? '' : store.policies.message} onretry={() => store.policies.run()}
-    empty={{ icon: 'security', title: 'No routes yet', text: 'The WAF protects HTTP routes. Add a route under Configuration, then choose its mode here.' }}>
+    empty={{ icon: 'security', title: 'No routes yet', text: 'The WAF protects HTTP routes. Add one under Routes, then choose its mode here.' }}>
     {#snippet cell(r, c)}
       {#if c.id === 'route'}
         <span class="mono block font-medium text-fg">{r.route}</span>

@@ -4,7 +4,7 @@ import type { ConsumerList, ConsumerPatch, IssueBody, IssuedKey, KeyPatch, NewCo
 import type { RequestsAnswer, RequestsQuestion } from './requests';
 import type { TrafficSample } from './traffic';
 import type { AnalyticsReport } from './apianalytics';
-import type { DomainPlan, DomainRequest } from './domains';
+import type { ConfigPlan, DomainPlan, DomainRequest, NewAcme } from './domains';
 import type { PresetRequest } from './presets';
 import type { MiddlewareSet, SetList } from './middlewareSets';
 import type { BuiltLabels, Discovery, LabelRequest } from './containers';
@@ -238,13 +238,13 @@ export const api = {
   configPipeline: (route: unknown) => post<PipelineCheck>('/config/pipeline', route),
   /** The running document with a domain added by the server's wizard engine; nothing is applied. */
   domainPlan: (r: DomainRequest) => post<DomainPlan>('/domains/plan', r),
-  presetPlan: (r: PresetRequest) => post<DomainPlan>('/presets/plan', r),
+  presetPlan: (r: PresetRequest) => post<ConfigPlan>('/presets/plan', r),
   middlewareSets: () => get<SetList>('/middleware-sets'),
   middlewareSetSave: (name: string, description: string, middlewares: Record<string, unknown>) =>
     request<MiddlewareSet>('PUT', `/middleware-sets/${encodeURIComponent(name)}`, { description, middlewares }),
   middlewareSetDelete: (name: string) => request<void>('DELETE', `/middleware-sets/${encodeURIComponent(name)}`),
   /** The running document with the set written into `routes`; nothing is applied. */
-  middlewareSetPlan: (name: string, routes: string[]) => post<DomainPlan>(`/middleware-sets/${encodeURIComponent(name)}/plan`, { routes }),
+  middlewareSetPlan: (name: string, routes: string[]) => post<ConfigPlan>(`/middleware-sets/${encodeURIComponent(name)}/plan`, { routes }),
   /** The panel's own security posture (accounts, tokens, sign-ins, how it is reached). */
   posture: () => get<Posture>('/security/posture'),
   /** The running document with an upstream's target weights set for a canary share; nothing is applied. */
@@ -258,7 +258,7 @@ export const api = {
   nodeRemove: (name: string) => request<void>('DELETE', `/nodes/${encodeURIComponent(name)}`),
   /** Another proxy's configuration as gateway routes, with what was not converted; nothing is applied. */
   migratePlan: (r: MigrateRequest) => post<MigratePlan>('/migrate/plan', r),
-  rolloutPlan: (r: RolloutRequest) => post<DomainPlan & { share: number }>('/rollouts/plan', r),
+  rolloutPlan: (r: RolloutRequest) => post<ConfigPlan & { share: number }>('/rollouts/plan', r),
   /** Which route each listener gives a request, answered by the gateway's live routers. Read-only. */
   inspect: (q: InspectQuestion) => post<InspectAnswer>('/inspect', q),
   containers: () => get<Discovery>('/containers'),
@@ -439,7 +439,7 @@ export interface InspectRoute {
 }
 export interface InspectListener {
   listener: string;
-  protocol: 'http' | 'https' | 'tcp';
+  protocol: 'http' | 'https' | 'tcp' | 'udp';
   route?: string | null;
   tenant?: string | null;
   acme_challenge?: boolean;
@@ -484,6 +484,8 @@ export interface MigrateRequest {
   source: MigrateSource;
   text: string;
   tenant?: string;
+  /** Turns automatic certificates on, for the sites with HTTPS. */
+  acme?: NewAcme;
 }
 
 export interface NotConverted {
@@ -494,7 +496,7 @@ export interface NotConverted {
   harmless: boolean;
 }
 
-export interface MigratePlan extends DomainPlan {
+export interface MigratePlan extends ConfigPlan {
   report: { routes: number; upstreams: number; not_converted: NotConverted[] };
 }
 

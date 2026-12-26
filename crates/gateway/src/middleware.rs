@@ -66,15 +66,18 @@ struct Redirect {
 }
 
 impl Redirect {
-    fn new(r: &ployrix_gateway_config::OriginRedirect, prefix: &str) -> Self {
+    fn new(r: &ployrix_gateway_config::OriginRedirect, prefix: &str) -> Result<Self, String> {
         let (before, after) = match r.to.split_once(ployrix_gateway_config::REQUESTED_HOST) {
             Some((before, after)) => (before, Some(after.into())),
             None => (r.to.as_str(), None),
         };
-        Self {
+        Ok(Self {
             before: before.into(),
             after_host: after,
-            path: (r.path.as_ref()).map(|p| crate::router::Rewrite::new(p, prefix)),
+            path: (r.path.as_ref())
+                .map(|p| crate::router::Rewrite::new(p, prefix))
+                .transpose()
+                .map_err(|e| format!("redirect: {e}"))?,
             // Validation allows only these four.
             code: match r.code() {
                 301 => StatusCode::MOVED_PERMANENTLY,
@@ -82,25 +85,35 @@ impl Redirect {
                 308 => StatusCode::PERMANENT_REDIRECT,
                 _ => StatusCode::FOUND,
             },
-        }
+        })
+    }
+
+    /// Whether requests for `path` are sent on. Where an expression is to
+    /// change the path, those it is in: another would be sent to where it
+    /// is already.
+    fn is_for(&self, path: &str) -> bool {
+        self.path.as_ref().is_none_or(|p| p.changes(path))
     }
 
     /// `host`: the one the request asks for, normalized. The path of the
     /// answer always starts with `/`, so nothing of it is read as a host.
-    fn answer(&self, uri: &http::Uri, host: &str) -> Option<HeaderValue> {
+    fn answer(&self, uri: &http::Uri, host: &str) -> Result<HeaderValue, StatusCode> {
         let mut to = self.before.to_string();
         if let Some(after) = &self.after_host {
             if host.is_empty() {
-                return None;
+                return Err(StatusCode::BAD_REQUEST);
             }
             to.push_str(host);
             to.push_str(after);
         }
         match &self.path {
-            Some(p) => to.push_str(&p.apply(uri.path(), uri.query())),
+            Some(p) => {
+                let path = p.apply(uri.path(), uri.query());
+                to.push_str(&path.map_err(crate::router::NoPath::status)?);
+            }
             None => to.push_str(uri.path_and_query().map_or("/", |pq| pq.as_str())),
         }
-        HeaderValue::try_from(to).ok()
+        HeaderValue::try_from(to).map_err(|_| StatusCode::BAD_REQUEST)
     }
 }
 
@@ -257,7 +270,9 @@ impl CompiledMiddlewares {
                 .rate_limit
                 .filter(|r| r.key.is_ip())
                 .map(|r| Arc::new(RateLimiter::of(&r))),
-            redirect: (m.redirect.as_ref()).map(|r| Box::new(Redirect::new(r, &of.path_prefix))),
+            redirect: (m.redirect.as_ref())
+                .map(|r| Redirect::new(r, &of.path_prefix).map(Box::new))
+                .transpose()?,
             auth: (!m.basic_auth.is_empty()).then(|| BasicAuth::new(&m.basic_auth)),
             request_headers: headers(&m.request_headers)?,
             response_headers: headers(&m.response_headers)?,
@@ -436,14 +451,17 @@ impl CompiledMiddlewares {
 
     fn check_redirect<B>(&self, req: &Request<B>, host: &str) -> Option<Response<Body>> {
         let rule = self.redirect.as_ref()?;
+        if !rule.is_for(req.uri().path()) {
+            return None;
+        }
         Some(match rule.answer(req.uri(), host) {
-            Some(loc) => {
+            Ok(loc) => {
                 let mut r = Response::new(empty());
                 *r.status_mut() = rule.code;
                 r.headers_mut().insert(header::LOCATION, loc);
                 r
             }
-            None => status(StatusCode::BAD_REQUEST),
+            Err(code) => status(code),
         })
     }
 
@@ -1260,8 +1278,13 @@ mod tests {
         let go = |to: &str, path: serde_json::Value, uri: &str, host: &str| {
             let r = serde_json::json!({"to": to, "path": path});
             let r = serde_json::from_value(r).expect("a redirect");
-            let to = Redirect::new(&r, "/old").answer(&uri.parse().expect("uri"), host);
-            to.map(|v| v.to_str().expect("text").to_owned())
+            let rule = Redirect::new(&r, "/old").expect("compiles");
+            let uri: http::Uri = uri.parse().expect("uri");
+            if !rule.is_for(uri.path()) {
+                return None;
+            }
+            let to = rule.answer(&uri, host).ok()?;
+            Some(to.to_str().expect("text").to_owned())
         };
         let same = serde_json::Value::Null;
         let page = serde_json::json!({"type": "replace", "path": "/new"});
@@ -1318,6 +1341,22 @@ mod tests {
             assert_eq!(got.as_deref(), Some(want), "{to} {path} {uri}");
         }
         assert_eq!(go("https://{host}", same, "/", ""), None);
+        // An expression sends on the paths it is in, and no other: the new
+        // one would be sent to itself again and again.
+        let blog = serde_json::json!({
+            "type": "replace_regex", "regex": "^/blog/([0-9]+)/(.*)$", "with": "/posts/$2",
+        });
+        assert_eq!(
+            go(
+                "https://{host}",
+                blog.clone(),
+                "/blog/7/a%20b?x=1",
+                "a.test"
+            )
+            .as_deref(),
+            Some("https://a.test/posts/a%20b?x=1")
+        );
+        assert_eq!(go("https://{host}", blog, "/posts/a", "a.test"), None);
     }
 
     #[test]

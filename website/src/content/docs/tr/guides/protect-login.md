@@ -48,13 +48,13 @@ ployrix-gateway --check-config gateway.json
 sudo systemctl reload ployrix-gateway
 ```
 
-Bu, bir dosyayı okuyan gateway içindir (headless mod ya da `--config` ile kendiniz başlattığınız gateway). Panel ve terminal modunda böyle bir dosya yoktur ve `config apply` tüm yapılandırmayı, panelin kendi route'ları dahil, değiştirir. Mevcut yapılandırmadan başlayın, bu rehberdeki parçaları ona ekleyin, sonra denetleyip uygulayın. Terminal modunda `sudo` kullanın; panel modunda komut bir API belirteci ister ([CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/)):
+Bu, bir dosyayı okuyan gateway içindir (headless mod ya da `--config` ile kendiniz başlattığınız gateway). Panel ve terminal modunda böyle bir dosya yoktur ve `config apply` tüm yapılandırmayı, panelin kendi route'ları dahil, değiştirir. Mevcut yapılandırmadan başlayın, bu rehberdeki parçaları ona ekleyin, sonra denetleyip uygulayın. Sunucunun kendisinde `sudo` kullanın; başka bir bilgisayardan komut bir API belirteci ister ([CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/)):
 
 ```bash
-ployrix-gateway config export --output gateway.json
-# gateway.json dosyasını düzenleyin ve yukarıda gösterilen parçaları ekleyin
-ployrix-gateway config validate gateway.json
-ployrix-gateway config apply gateway.json --note "ne değiştirdiğiniz"
+ployrix-gateway config export --output running.json
+# running.json dosyasını düzenleyin ve yukarıda gösterilen parçaları ekleyin
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "ne değiştirdiğiniz"
 ```
 
 ## 3. Çalıştığını görün

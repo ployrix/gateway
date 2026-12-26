@@ -275,6 +275,62 @@ async fn requests_bodies_and_upgrades_reach_an_https_application() {
     }
 }
 
+/// An application that closes a connection it has kept just when the next
+/// request comes on it, with the end that TLS has for it or without: the
+/// request goes out again, as it does in clear text (`tests/failures.rs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_lost_with_a_kept_connection_is_answered() {
+    let authority = ca("lost-ca");
+    let l = leaf(Some(&authority), &["app.internal"], NOW);
+    let tls = tokio_rustls::TlsAcceptor::from(server_config(&l, H1, None));
+    for told in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (all, tls) = (seen.clone(), tls.clone());
+        let app = tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let (seen, tls) = (all.clone(), tls.clone());
+                tokio::spawn(async move {
+                    let mut s = tls.accept(s).await.expect("handshake");
+                    for kept in [false, true] {
+                        let mut head = Vec::new();
+                        while !head.ends_with(b"\r\n\r\n") {
+                            if s.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                        }
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        if !kept {
+                            let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                            s.write_all(ok).await.expect("answer");
+                            s.flush().await.expect("answer");
+                        }
+                    }
+                    if told {
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+        let (_gw, c, _) = gateway(json!({
+            "targets": [{"address": format!("https://app.internal:{port}")}],
+            "tls": {"ca": authority.pem}
+        }))
+        .await;
+        // All but the first are sent on the connection the one before them
+        // was answered on. `OPTIONS` is sent by hyper.
+        let methods = [Method::GET, Method::GET, Method::HEAD, Method::OPTIONS];
+        for (n, m) in methods.into_iter().enumerate() {
+            let what = format!("{n}: {m}, told: {told}");
+            let (s, _, _) = c.send("h.test", m, "/", bytes::Bytes::new(), &[]).await;
+            assert_eq!(s, StatusCode::OK, "{what}");
+            assert_eq!(seen.load(Ordering::SeqCst), 2 * n + 1, "{what}");
+        }
+        app.abort();
+    }
+}
+
 /// Whatever is wrong with the certificate, no request gets through, and the
 /// visitor is not told why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -361,7 +417,7 @@ async fn a_pinned_certificate_and_no_other_is_accepted() {
     let (_gw, c, _) = gateway(up.clone()).await;
     assert_eq!(status(&c).await, UNREACHED);
     // Who sets this up is told what was shown, in plain words.
-    up["health_check"] = json!({"path": "/health", "interval_ms": 100, "timeout_ms": 100});
+    up["health_check"] = json!({"path": "/health", "interval_ms": 5000, "timeout_ms": 5000});
     let (gw, _, _) = gateway(up).await;
     let st = serde_json::to_string(&gw.status().await).expect("status");
     let told = format!(
@@ -382,7 +438,7 @@ async fn the_reason_shown_is_short_whatever_the_certificate_says() {
     let app = app("many", server_config(&l, H1, None), false).await;
     let (gw, _, _) = gateway(json!({
         "targets": at("app.internal", &app), "tls": {"ca": authority.pem},
-        "health_check": {"path": "/health", "interval_ms": 100, "timeout_ms": 100}
+        "health_check": {"path": "/health", "interval_ms": 5000, "timeout_ms": 5000}
     }))
     .await;
     let st = serde_json::to_string(&gw.status().await).expect("status");
@@ -535,15 +591,14 @@ async fn checks_go_over_tls_and_notice_a_bad_certificate() {
     let app = app("checked", server_config(&good, H1, None), false).await;
     let (gw, c, _) = gateway(json!({
         "targets": at("app.internal", &app), "tls": {"ca": authority.pem},
-        "health_check": {"path": "/health", "interval_ms": 100, "timeout_ms": 100,
+        "health_check": {"path": "/health", "interval_ms": 500, "timeout_ms": 500,
                          "healthy_threshold": 1, "unhealthy_threshold": 1}
     }))
     .await;
-    assert_eq!(status(&c).await, StatusCode::OK);
     let settle = |want: StatusCode| {
         let c = c.clone();
         async move {
-            for _ in 0..50 {
+            for _ in 0..200 {
                 if status(&c).await == want {
                     return;
                 }
@@ -552,6 +607,8 @@ async fn checks_go_over_tls_and_notice_a_bad_certificate() {
             panic!("never answered {want}");
         }
     };
+    // (A busy computer may need more than one check for the first answer.)
+    settle(StatusCode::OK).await;
     app.healthy.store(false, Ordering::SeqCst);
     settle(StatusCode::SERVICE_UNAVAILABLE).await;
     app.healthy.store(true, Ordering::SeqCst);

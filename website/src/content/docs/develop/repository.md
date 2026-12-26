@@ -8,7 +8,7 @@ The repository is one Cargo workspace with a few extra folders. This page is a m
 ```text
 crates/config/        ployrix-gateway-config: the JSON schema and validation
 crates/gateway/       ployrix-gateway: the data plane, control path, admin API and binary
-crates/kubernetes/    the Kubernetes Gateway API controller
+crates/kubernetes/    the Kubernetes controller (Gateway API, Ingress)
 crates/admin/         ployrix-gateway-admin: the panel, management API and CLI client
 crates/doctor/        read-only diagnostics, run by `ployrix-gateway-admin doctor`
 crates/installer/     ployrix-gateway-installer: interactive and unattended installer, terminal UI

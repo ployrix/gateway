@@ -5,19 +5,20 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
-const CONTROLLER: &str = "ployrix.dev/gateway";
+pub(crate) const CONTROLLER: &str = "ployrix.dev/gateway";
 
-fn options() -> Options {
+pub(crate) fn options() -> Options {
     Options {
         controller_name: CONTROLLER.into(),
         bind: "0.0.0.0".parse().unwrap(),
         template: serde_json::from_value(json!({ "version": gc::SCHEMA_VERSION })).unwrap(),
         reserved_ports: [9901].into(),
         own_ips: vec!["10.0.9.9".parse().unwrap()],
+        memory: 16 << 30,
     }
 }
 
-fn obj<S: serde::de::DeserializeOwned>(
+pub(crate) fn obj<S: serde::de::DeserializeOwned>(
     ns: &str,
     name: &str,
     created: &str,
@@ -34,7 +35,7 @@ fn obj<S: serde::de::DeserializeOwned>(
     }
 }
 
-fn service(ns: &str, name: &str, port: u16, ips: &[&str]) -> (Service, EndpointSlice) {
+pub(crate) fn service(ns: &str, name: &str, port: u16, ips: &[&str]) -> (Service, EndpointSlice) {
     (
         Service {
             namespace: ns.into(),
@@ -57,7 +58,7 @@ fn service(ns: &str, name: &str, port: u16, ips: &[&str]) -> (Service, EndpointS
 
 /// A class, a Gateway `infra/gw` with HTTP on 80 (all namespaces) and
 /// HTTPS on 443 for `*.example.com`, and Service `web` in `team-a`.
-fn cluster() -> Cluster {
+pub(crate) fn cluster() -> Cluster {
     let mut c = Cluster::default();
     c.classes.push(obj(
         "",
@@ -99,7 +100,7 @@ fn cluster() -> Cluster {
     c
 }
 
-fn http_route(
+pub(crate) fn http_route(
     ns: &str,
     name: &str,
     created: &str,
@@ -108,7 +109,7 @@ fn http_route(
     obj(ns, name, created, spec)
 }
 
-fn simple(hosts: &[&str], backend: &str) -> serde_json::Value {
+pub(crate) fn simple(hosts: &[&str], backend: &str) -> serde_json::Value {
     json!({
         "parentRefs": [{ "name": "gw", "namespace": "infra" }],
         "hostnames": hosts,
@@ -116,7 +117,7 @@ fn simple(hosts: &[&str], backend: &str) -> serde_json::Value {
     })
 }
 
-fn accepted(t: &Translation, kind: RouteKind, ns: &str, name: &str) -> (bool, String) {
+pub(crate) fn accepted(t: &Translation, kind: RouteKind, ns: &str, name: &str) -> (bool, String) {
     let parents = &t.status.routes[&(kind, ns.to_owned(), name.to_owned())];
     let c = parents[0]
         .conditions
@@ -136,7 +137,18 @@ fn resolved(t: &Translation, kind: RouteKind, ns: &str, name: &str) -> (bool, &'
     (c.status, c.reason)
 }
 
-fn valid(t: &Translation) {
+/// Whether a route is only there to answer an error.
+pub(crate) fn is_closed(r: &gc::Route) -> bool {
+    matches!(
+        r.action,
+        gc::RouteAction::Respond {
+            status: 500 | 503,
+            ..
+        }
+    )
+}
+
+pub(crate) fn valid(t: &Translation) {
     if let Err(e) = t.config.validate() {
         panic!(
             "{e:?}\n{}",
@@ -145,7 +157,7 @@ fn valid(t: &Translation) {
     }
 }
 
-fn gateway_status(t: &Translation) -> &GatewayStatus {
+pub(crate) fn gateway_status(t: &Translation) -> &GatewayStatus {
     &t.status.gateways[&("infra".to_owned(), "gw".to_owned())]
 }
 
@@ -465,7 +477,7 @@ fn matches_filters_and_rewrites_are_translated() {
         vec![gc::HeaderMatch {
             name: "x-version".into(),
             value: "2".into(),
-            regex: None
+            ..Default::default()
         }]
     );
     assert_eq!(
@@ -643,8 +655,8 @@ fn header_expressions_match_the_whole_value_and_the_first_of_a_name_counts() {
         .collect();
     let want = vec![gc::HeaderMatch {
         name: "user-agent".into(),
-        value: String::new(),
         regex: Some("^(?:curl/.*|wget)$".into()),
+        ..Default::default()
     }];
     assert!(
         !found.is_empty() && found.iter().all(|h| *h == want),
@@ -716,10 +728,11 @@ fn unsupported_features_refuse_the_whole_route() {
         ));
         let t = translate(&c, &options());
         valid(&t);
-        assert!(
-            t.config.routes.is_empty(),
-            "{what}: nothing of the route is kept"
-        );
+        // Nothing of the route is served, and its places are closed: they
+        // are not to be reached through another route of the host.
+        assert!(t.config.upstreams.is_empty(), "{what}");
+        assert!(!t.config.routes.is_empty(), "{what}");
+        assert!(t.config.routes.iter().all(is_closed), "{what}");
         assert!(t.config.upstreams.is_empty(), "{what}");
         let (ok, why) = accepted(&t, RouteKind::Http, "team-a", "bad");
         assert!(!ok, "{what}");
@@ -1512,7 +1525,7 @@ fn reserved_and_surplus_ports_are_refused_per_listener() {
 }
 
 /// What the statuses of `t` say each has, as the controller reads it back.
-fn remember(c: &mut Cluster, t: &Translation) {
+pub(crate) fn remember(c: &mut Cluster, t: &Translation) {
     let said = |list: &[Condition]| {
         let c = list.iter().find(|c| c.kind == SERVES)?;
         Some(c.message.clone())
@@ -1528,6 +1541,10 @@ fn remember(c: &mut Cluster, t: &Translation) {
             }
         }
     }
+    for ((ns, name), st) in &t.status.ingresses {
+        let of = (RouteKind::Ingress.kind(), ns.clone(), name.clone());
+        c.serving.routes.insert(of, st.has.clone());
+    }
     for ((kind, ns, name), parents) in &t.status.routes {
         let said = parents.iter().filter_map(|p| said(&p.conditions));
         let hosts = said.flat_map(|m| listed_hosts(&m).collect::<Vec<_>>());
@@ -1537,7 +1554,7 @@ fn remember(c: &mut Cluster, t: &Translation) {
 }
 
 /// Which namespaces serve `host`.
-fn owners(t: &Translation, host: &str) -> BTreeSet<String> {
+pub(crate) fn owners(t: &Translation, host: &str) -> BTreeSet<String> {
     let has = |r: &&gc::Route| r.hosts.iter().any(|h| h == host) && !only_names(r);
     let of = |r: &gc::Route| r.tenant.clone();
     t.config.routes.iter().filter(has).map(of).collect()
@@ -1549,7 +1566,7 @@ fn only_names(r: &gc::Route) -> bool {
 }
 
 /// The hosts of `ns` that wait to be served.
-fn waiting(t: &Translation, ns: &str) -> Vec<String> {
+pub(crate) fn waiting(t: &Translation, ns: &str) -> Vec<String> {
     let of = |r: &&gc::Route| only_names(r) && r.tenant == ns;
     let hosts = t.config.routes.iter().filter(of).flat_map(|r| &r.hosts);
     hosts.cloned().collect()
@@ -1728,6 +1745,7 @@ fn two_for_one_port(kind: RouteKind) -> Cluster {
             RouteKind::Grpc => c.grpc_routes.push(obj(ns, "r", since, spec)),
             RouteKind::Tls => c.tls_routes.push(obj(ns, "r", since, spec)),
             RouteKind::Tcp => c.tcp_routes.push(obj(ns, "r", since, spec)),
+            RouteKind::Ingress => unreachable!("has no parents"),
         }
     }
     c
@@ -1745,7 +1763,7 @@ fn on_port(t: &Translation) -> BTreeSet<String> {
 
 #[test]
 fn an_older_route_changed_later_takes_no_port_without_a_name() {
-    use RouteKind::*;
+    use RouteKind::{Grpc, Http, Ingress, Tcp, Tls};
     for kind in [Http, Grpc, Tls, Tcp] {
         let mut c = two_for_one_port(kind);
         let t = translate(&c, &options());
@@ -1758,6 +1776,7 @@ fn an_older_route_changed_later_takes_no_port_without_a_name() {
                 Grpc => &mut c.grpc_routes[i].spec.parent_refs,
                 Tls => &mut c.tls_routes[i].spec.parent_refs,
                 Tcp => &mut c.tcp_routes[i].spec.parent_refs,
+                Ingress => unreachable!("has no parents"),
             };
             parents[0].section_name = Some(to.into());
         };
@@ -2346,7 +2365,8 @@ fn a_certificate_gets_only_names_it_is_valid_for() {
         ("infra".to_owned(), "tls".to_owned()),
         "b.example.com".to_owned(),
     );
-    assert!(t.told.len() == 1 && t.told[0] == told, "{:?}", t.told);
+    let one = [(told.0.clone(), vec![told.1.clone()])].into();
+    assert_eq!(t.told, one);
     let left_out = LeftOut {
         hosts: BTreeSet::from([told]),
         ..Default::default()
@@ -2367,7 +2387,8 @@ fn a_certificate_gets_only_names_it_is_valid_for() {
         .collect();
     let t = translate(&c, &options());
     valid(&t);
-    assert!(t.told.len() > most, "{}", t.told.len());
+    let names: usize = t.told.values().map(Vec::len).sum();
+    assert!(names > most, "{names}");
     for h in [
         "h0-0.example.com".to_owned(),
         format!("h{}-15.example.com", most / 16),
@@ -2548,7 +2569,8 @@ fn an_older_gateway_changed_later_takes_nothing_that_is_served() {
     valid(&t);
     assert_eq!(served(&t), [true, true]);
     assert_eq!(cert(&t), Some("/state/own.crt".into()));
-    assert_eq!(t.config.listeners.len(), MAX_PORTS);
+    // (One port waits for the certificate of `b.test`.)
+    assert_eq!(t.config.listeners.len(), MAX_PORTS - 1);
     // It stays so; what the others are told settles.
     remember(&mut c, &t);
     let second = translate(&c, &options());
@@ -2934,7 +2956,7 @@ fn a_service_whose_tls_policy_cannot_be_followed_is_never_reached_without_tls() 
     ));
     let t = translate(&c, &options());
     valid(&t);
-    assert!(t.config.upstreams.is_empty() && t.config.routes.is_empty());
+    assert!(t.config.upstreams.is_empty() && t.config.routes.iter().all(is_closed));
 }
 
 #[test]
@@ -3097,7 +3119,7 @@ fn a_namespace_has_its_own_part_of_the_memory_for_expressions() {
             }),
         )
     };
-    for i in 0..70 {
+    for i in 0..80 {
         c.http_routes.push(regex(
             "team-a",
             &format!("big{i:02}"),
@@ -3130,12 +3152,28 @@ fn a_namespace_has_its_own_part_of_the_memory_for_expressions() {
         .expect("regex")
         .memory();
     let limit = gc::path_regex::MAX_TABLES / 8;
-    assert!(70 * one > limit, "the test needs larger expressions: {one}");
     assert!(
-        used <= limit && used + 2 * one > limit,
-        "{used} of {limit}, {one} each"
+        80 * one > limit / 8 * 9,
+        "the test needs larger expressions: {one}"
     );
-    assert!(!accepted(&t, RouteKind::Http, "team-a", "big69").0);
+    // An eighth more is for the places of routes that are refused.
+    let served = t.config.routes.iter().filter(|r| !is_closed(r));
+    let served = served.filter(|r| r.tenant == "team-a").count() * one;
+    assert!(
+        served <= limit && served + 2 * one > limit,
+        "{served} of {limit}, {one} each"
+    );
+    assert!(used <= limit / 8 * 9, "{used} of {limit}");
+    // Without room for its expression a place is closed by its beginning.
+    let last = t
+        .config
+        .routes
+        .iter()
+        .find(|r| r.hosts == ["a79.example.com"]);
+    let last = last.expect("closed");
+    assert!(is_closed(last));
+    assert_eq!(last.path_regex.as_deref(), Some("^/79/"));
+    assert!(!accepted(&t, RouteKind::Http, "team-a", "big79").0);
 }
 
 /// A small table can take long to build: what one namespace writes counts
@@ -3176,15 +3214,15 @@ fn expressions_that_take_long_have_a_limit_of_their_own() {
     let later = "2026-03-01T00:00:00Z";
     c.http_routes
         .push(route("team-b", "usual", later, usual(800)));
-    let started = std::time::Instant::now();
     let t = translate(&c, &options());
-    let took = started.elapsed();
     valid(&t);
     assert!(accepted(&t, RouteKind::Http, "team-b", "usual").0);
-    let why = |name: &str| accepted(&t, RouteKind::Http, "team-a", name).1;
-    assert!(why("slow7").contains("not looked at"), "{}", why("slow7"));
-    // 4,096 of these take half a minute in a debug build.
-    assert!(took.as_secs() < 20, "{took:?}");
+    // Not even all of the first route's: less than an eighth of them. (4,096
+    // take half a minute in a debug build.)
+    for r in 0..8 {
+        let (_, why) = accepted(&t, RouteKind::Http, "team-a", &format!("slow{r}"));
+        assert!(why.contains("not looked at"), "slow{r}: {why}");
+    }
 }
 
 /// Expressions that are refused, or do not fit, cost as much to look at as
@@ -3364,5 +3402,221 @@ fn a_status_that_names_what_no_route_may_have_blocks_nobody() {
     let t = translate(&c, &options());
     valid(&t);
     assert_eq!(owners(&t, "app.test"), only("team-a"));
-    assert_eq!(waiting(&t, "team-b"), ["fine.test"]);
+    let closed: Vec<_> = t.config.routes.iter().filter(|r| is_closed(r)).collect();
+    assert!(!closed.is_empty() && closed.iter().all(|r| r.hosts == ["fine.test"]));
+}
+
+/// The manifest names the image released with this version.
+#[test]
+fn the_manifest_names_the_image_of_this_version() {
+    let manifest = include_str!("../../../deploy/kubernetes/ployrix-gateway.yaml");
+    let images: Vec<&str> = (manifest.lines())
+        .filter_map(|l| l.trim().strip_prefix("image: "))
+        .collect();
+    let want = concat!(
+        "ghcr.io/ployrix/gateway:",
+        env!("CARGO_PKG_VERSION"),
+        "-kubernetes"
+    );
+    assert_eq!(images, [want]);
+}
+
+/// The place of a route that is refused answers 500, as the Gateway API has
+/// it for what cannot be configured: it is not to be reached through another
+/// route of the host.
+#[test]
+fn the_places_of_refused_routes_are_closed() {
+    let unknown = json!([{ "type": "ExtensionRef",
+        "extensionRef": { "group": "example.test", "kind": "Auth", "name": "x" } }]);
+    let closed = |matches: serde_json::Value| {
+        let mut c = cluster();
+        let mut spec = simple(&["app.example.com"], "web");
+        c.http_routes.push(http_route(
+            "team-a",
+            "site",
+            "2026-02-01T00:00:00Z",
+            spec.clone(),
+        ));
+        spec["rules"][0]["filters"] = unknown.clone();
+        spec["rules"][0]["matches"] = matches;
+        c.http_routes
+            .push(http_route("team-a", "admin", "2026-02-02T00:00:00Z", spec));
+        let t = translate(&c, &options());
+        valid(&t);
+        assert!(accepted(&t, RouteKind::Http, "team-a", "site").0);
+        assert!(!accepted(&t, RouteKind::Http, "team-a", "admin").0);
+        let mut shut: Vec<String> = (t.config.routes.iter())
+            .filter(|r| is_closed(r) && r.listeners == ["p80"])
+            .map(|r| {
+                assert_eq!(r.hosts, ["app.example.com"]);
+                let path = r
+                    .path_regex
+                    .clone()
+                    .unwrap_or_else(|| r.path_prefix.clone());
+                format!("{path} {} {}", r.headers.len(), r.query.len())
+            })
+            .collect();
+        shut.sort();
+        shut
+    };
+    let path = |kind: &str, value: &str| json!({ "path": { "type": kind, "value": value } });
+    assert_eq!(
+        closed(json!([path("PathPrefix", "/admin")])),
+        ["/admin 0 0"]
+    );
+    // What cannot be read is closed by its beginning, the rest as it is.
+    assert_eq!(
+        closed(json!([
+            path("RegularExpression", "/adm(in"),
+            path("Exact", "/keys"),
+            path("Unknown", "/new"),
+        ])),
+        ["/keys 0 0", "^/adm 0 0", "^/new 0 0"]
+    );
+    // One that cannot be written down by what comes nearest.
+    let long = format!("/{}", "a".repeat(3_000));
+    assert_eq!(
+        closed(json!([
+            path("PathPrefix", "/caf\u{e9}"),
+            path("PathPrefix", "/old%20files"),
+            path("PathPrefix", "/a b.c"),
+            path("Exact", &long),
+            path("RegularExpression", "/(one|two)/.*"),
+        ])),
+        [
+            "^/a b\\.c 0 0".to_owned(),
+            format!("^/{} 0 0", "a".repeat(199)),
+            "^/caf\u{e9} 0 0".to_owned(),
+            "^/old 0 0".to_owned(),
+            "^(?:/(one|two)/.*)$ 0 0".to_owned(),
+        ]
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    let many = |n: usize| -> Vec<_> {
+        let one = |i| json!({ "name": format!("x-{i}"), "value": "1" });
+        (0..n).map(one).collect()
+    };
+    let under = |more: serde_json::Value| {
+        let mut m = path("PathPrefix", "/admin");
+        m.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        closed(json!([m]))
+    };
+    assert_eq!(under(json!({ "headers": many(9) })), ["/admin 8 0"]);
+    assert_eq!(under(json!({ "queryParams": many(9) })), ["/admin 0 8"]);
+    let value = "v".repeat(4_000);
+    assert_eq!(
+        under(json!({ "headers": [{ "name": "x-a", "value": value }] })),
+        ["/admin 1 0"]
+    );
+    // A header whose value cannot be read closes the place for requests that
+    // have it; with nothing left of the conditions the host stays open.
+    let header = json!([{ "name": "x-a", "type": "RegularExpression", "value": "(" },
+                        { "name": "x-b", "value": "1" }]);
+    assert_eq!(
+        closed(json!([{ "path": { "value": "/admin" }, "headers": header }])),
+        ["/admin 2 0"]
+    );
+    let odd = json!([{ "name": "x-a", "type": "RegularExpression", "value": "(" }]);
+    assert_eq!(closed(json!([{ "headers": odd }])), ["/ 1 0"]);
+    assert_eq!(closed(json!([{ "queryParams": odd }])), [""; 0]);
+    let own = json!([{ "name": "Upgrade", "value": "websocket" }]);
+    assert_eq!(closed(json!([{ "headers": own }])), [""; 0]);
+
+    // The same for gRPC.
+    let mut c = cluster();
+    let grpc = |filters: &serde_json::Value, matches: serde_json::Value| {
+        json!({
+            "parentRefs": [{ "name": "gw", "namespace": "infra" }],
+            "hostnames": ["rpc.example.com"],
+            "rules": [{ "matches": matches, "filters": filters,
+                        "backendRefs": [{ "name": "web", "port": 80 }] }]
+        })
+    };
+    let method = json!([{ "method": { "service": "shop.Admin", "method": "Drop" } },
+                        { "method": { "type": "RegularExpression", "service": "ops.(" } }]);
+    c.grpc_routes.push(obj(
+        "team-a",
+        "all",
+        "2026-02-01T00:00:00Z",
+        grpc(&json!([]), json!([])),
+    ));
+    c.grpc_routes.push(obj(
+        "team-a",
+        "admin",
+        "2026-02-02T00:00:00Z",
+        grpc(&unknown, method),
+    ));
+    let t = translate(&c, &options());
+    valid(&t);
+    let mut shut: Vec<String> = (t.config.routes.iter())
+        .filter(|r| is_closed(r) && r.listeners == ["p80"])
+        .map(|r| {
+            r.path_regex
+                .clone()
+                .unwrap_or_else(|| r.path_prefix.clone())
+        })
+        .collect();
+    shut.sort();
+    assert_eq!(shut, ["/shop.Admin/Drop", "^/ops"]);
+}
+
+/// When there is no room to close all places of a refused route, its hosts
+/// answer nothing else of the namespace.
+#[test]
+fn without_room_for_closed_places_the_host_is_shut() {
+    let mut c = cluster();
+    let (s, e) = service("team-b", "web", 80, &["10.0.0.9"]);
+    c.services.push(s);
+    c.endpoints.push(e);
+    let mut many = simple(&["app.example.com"], "web");
+    let matches = |from: usize, n: usize| -> serde_json::Value {
+        (from..from + n)
+            .map(|i| json!({ "path": { "value": format!("/p{i}") } }))
+            .collect()
+    };
+    let part = gc::bounds::MAX_ROUTES / 4;
+    // Full by half (two listeners).
+    many["rules"][0]["matches"] = matches(0, part / 2 - 10);
+    let route = |ns: &str, name: &str, at: &str, spec| http_route(ns, name, at, spec);
+    c.http_routes.push(route(
+        "team-a",
+        "many",
+        "2026-02-01T00:00:00Z",
+        many.clone(),
+    ));
+    let site = simple(&["shop.example.com"], "web");
+    c.http_routes.push(route(
+        "team-a",
+        "site",
+        "2026-02-02T00:00:00Z",
+        site.clone(),
+    ));
+    many["hostnames"] = json!(["shop.example.com"]);
+    many["rules"][0]["matches"] = matches(0, part / 8);
+    c.http_routes
+        .push(route("team-a", "more", "2026-02-03T00:00:00Z", many));
+    c.http_routes.push(route(
+        "team-b",
+        "web",
+        "2026-02-04T00:00:00Z",
+        simple(&["b.example.com"], "web"),
+    ));
+    let t = translate(&c, &options());
+    valid(&t);
+    assert!(!accepted(&t, RouteKind::Http, "team-a", "more").0);
+    let of = |host: &str| -> Vec<&gc::Route> {
+        let has = |r: &&gc::Route| r.hosts.iter().any(|h| h == host);
+        t.config.routes.iter().filter(has).collect()
+    };
+    let shop = of("shop.example.com");
+    assert_eq!(shop.len(), 1);
+    assert_eq!(shop[0].listeners.len(), 2, "on each listener");
+    assert!(shop.iter().all(|r| is_closed(r) && r.path_prefix == "/"));
+    assert!(of("app.example.com").iter().any(|r| !is_closed(r)));
+    assert!(of("b.example.com").iter().all(|r| !is_closed(r)));
 }

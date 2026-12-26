@@ -138,7 +138,8 @@ pub fn build(r: &Request) -> Result<Built, String> {
         .map(str::trim)
         .filter(|p| !p.is_empty() && *p != "/")
     {
-        if !p.starts_with('/') || p.contains(char::is_whitespace) || p.len() > 256 {
+        let unprintable = |c: char| c.is_whitespace() || c.is_control();
+        if !p.starts_with('/') || p.contains(unprintable) || p.len() > 256 {
             return Err("path: a prefix such as /api".into());
         }
         put("path", p.into());
@@ -173,20 +174,20 @@ pub fn build(r: &Request) -> Result<Built, String> {
         Cache::Static => put("cache", "static".into()),
         Cache::Wordpress => put("optimize", "wordpress".into()),
     }
-    // Values are checked above: no quotes, spaces or shell characters, but
-    // both forms quote anyway.
+    // Both forms are pasted. The other values hold no quotes or shell
+    // characters, but a path can, and somebody else may have chosen it.
+    // Compose puts a variable in the place of `$NAME`; `$$` is one $.
     let compose = std::iter::once("labels:".to_owned())
         .chain(l.iter().map(|(k, v)| {
-            format!(
-                "  - {}",
-                serde_json::to_string(&format!("{k}={v}")).unwrap_or_default()
-            )
+            let label = format!("{k}={}", v.replace('$', "$$"));
+            format!("  - {}", serde_json::to_string(&label).unwrap_or_default())
         }))
         .collect::<Vec<_>>()
         .join("\n");
+    // Between single quotes only their end is special to a shell.
     let docker_run = l
         .iter()
-        .map(|(k, v)| format!("--label '{k}={v}'"))
+        .map(|(k, v)| format!("--label '{k}={}'", v.replace('\'', r"'\''")))
         .collect::<Vec<_>>()
         .join(" \\\n  ");
     Ok(Built {
@@ -239,6 +240,38 @@ mod tests {
         );
     }
 
+    /// Both forms are pasted, one into a shell and one into a Compose file.
+    /// What a path holds arrives there as it is.
+    #[test]
+    fn a_path_is_not_read_by_a_shell_or_by_compose() {
+        for path in [
+            "/it's",
+            "/x'$(id)'",
+            "/$HOME/${HOME}",
+            "/`id`",
+            "/a\\b\"c",
+            "/a;b&c|d*",
+        ] {
+            let mut r = req(&["app.example"]);
+            r.path = Some(path.into());
+            let b = build(&r).expect(path);
+            let label = format!("ployrix.gateway.path={path}");
+            let printed = format!("printf '%s\\n' {}", b.docker_run);
+            let sh = std::process::Command::new("sh")
+                .args(["-c", &printed])
+                .output()
+                .expect("sh");
+            let said = String::from_utf8_lossy(&sh.stdout);
+            assert!(said.lines().any(|l| l == label), "{path}: {said}");
+            assert_eq!(said.lines().count(), 2 * b.labels.len(), "{path}: {said}");
+            // (Compose reads `$$` as one $, and a single one as a variable.)
+            let lines: Vec<&str> = b.compose.lines().collect();
+            let quoted = lines.iter().find(|l| l.contains("gateway.path=")).unwrap();
+            let text: String = serde_json::from_str(quoted.trim_start_matches("  - ")).unwrap();
+            assert_eq!(text, label.replace('$', "$$"));
+        }
+    }
+
     #[test]
     fn bad_choices_are_refused() {
         assert!(build(&req(&[])).is_err());
@@ -262,8 +295,10 @@ mod tests {
         r.strip_path = true;
         assert!(build(&r).is_err());
         r.strip_path = false;
-        r.path = Some("api".into());
-        assert!(build(&r).is_err());
+        for path in ["api", "/a b", "/a\u{1b}[2J", "/a\nb"] {
+            r.path = Some(path.into());
+            assert!(build(&r).is_err(), "{path:?}");
+        }
         r.path = None;
         r.network = Some("net;rm".into());
         assert!(build(&r).is_err());

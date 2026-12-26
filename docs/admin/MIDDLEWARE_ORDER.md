@@ -63,7 +63,7 @@ deterministic: the same document always runs the same order.
 ## `disabled`
 
 ```json
-"middlewares": {"compress": true, "cache": {"preset": "static"}, "disabled": ["cache"]}
+"middlewares": {"compress": true, "cache": {"preset": "wordpress"}, "disabled": ["cache"]}
 ```
 
 A switched-off middleware keeps its settings in the document and does not
@@ -85,15 +85,15 @@ answers them, the panel shows them under the preview):
 
 ## Where to change it
 
-- **Panel:** Configuration → Routes → edit a route → **Order**. Drag the
+- **Panel:** Routes → edit a route → **Order**. Drag the
   access checks, use the arrows, or focus a handle and press Alt+↑ / Alt+↓;
   switch middlewares on or off; the preview below is the gateway's answer for
   the route as edited, with its errors and warnings. Saving goes to the
   draft; applying validates the whole document again.
 - **Terminal (`ployrix-gateway manage`):** Routes → select a route
   → `o`. `↑↓` select, `Shift+↑↓` or `K`/`J` move an access check, `Space`
-  switches a middleware on or off, `Enter` shows the change and its
-  validation, `y` applies.
+  switches a middleware on or off, `PgUp`, `PgDn` and the wheel scroll,
+  `Enter` shows the change and its validation, `y` applies.
 - **Files and the CLI:** write `order` and `disabled` in the document;
   `ployrix-gateway --check-config <file>` and every apply validate them with the same rules
   and name the entry at fault (`routes[0].middlewares.order[1]: ip_allowlist

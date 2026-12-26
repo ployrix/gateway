@@ -16,6 +16,8 @@ A release is a folder of files and one signed list of them:
 - `SHA256SUMS`,
 - `install.sh`, the one-line installer with the release public key written into it. The manifest lists it too.
 
+The workflow also publishes two container images made from these sources: `ghcr.io/ployrix/gateway:<version>`, and `<version>-kubernetes` with the Kubernetes controller. `scripts/features.sh` says what each has.
+
 The manifest lists every program with its SHA-256. Its signature is the only root of trust. `SHA256SUMS` is a convenience.
 
 ## How a release is made
@@ -29,7 +31,7 @@ scripts/release.sh --assemble-only
 scripts/release.sh --sign-only
 ```
 
-Only final versions (`vX.Y.Z`) and betas (`vX.Y.Z-beta.N`) are published as the latest GitHub release. Every other tag (`-rc.N`, `-alpha`, `-dev`, any other suffix) is published as a pre-release with `--latest=false`; `scripts/check-workflows.sh` enforces this. The one-line installer (`releases/latest/download/install.sh`) and the update check of installed gateways read `releases/latest/`, which GitHub never points at a pre-release. Versions are compared as SemVer orders them, so a gateway on `0.1.0-beta.1` is offered `0.1.0-beta.2` and later `0.1.0`.
+The newest final version (`vX.Y.Z`) is published as the latest GitHub release, and as long as there is none the newest beta (`vX.Y.Z-beta.N`). An older final version, a fix for an older line, does not take its place. Every other tag (a beta once there is a final version, `-rc.N`, `-alpha`, `-dev`, any other suffix) is published as a pre-release with `--latest=false`. `scripts/release-kind.sh` decides this, and which version the image's tags `latest` and `X.Y` name. The one-line installer (`releases/latest/download/install.sh`) and the update check of installed gateways read `releases/latest/`, which GitHub never points at a pre-release. Versions are compared as SemVer orders them, so a gateway on `0.1.0-beta.1` is offered `0.1.0-beta.2` and later `0.1.0`.
 
 Run `scripts/release.sh --help` for options. Set `SOURCE_DATE_EPOCH` to fix the signing time for a reproducible test.
 

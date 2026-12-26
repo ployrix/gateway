@@ -22,7 +22,7 @@ If a word is new, see [Concepts](/start/concepts/).
 }
 ```
 
-What this does: the gateway listens on port 80. Requests for `example.com` go to the application on `127.0.0.1:8080`. The gateway asks the application `GET /health` every 5 seconds and sends traffic only while that works.
+What this does: the gateway listens on port 80. Requests for `example.com` go to the application on `127.0.0.1:8080`. The gateway asks the application `GET /health` every 5 seconds and sends traffic only while that works. If your application has no such page, use a path it has or leave `health_check` out: otherwise every visitor gets `503`.
 
 ## The sections of the document
 
@@ -36,7 +36,8 @@ Every section except `version` is optional. An absent list means "none".
 | `certificates` | Certificate and key files you provide. | [TLS and ACME](/configure/tls-acme/) |
 | `upstreams` | Groups of backends, balancing, health checks and timeouts. | [Upstreams](/configure/upstreams/) |
 | `routes` | Which host and path goes where, and the middlewares. | [Routing](/configure/routing/) |
-| `tcp_routes` | Raw TCP and TLS passthrough routes. | [HTTP/2 and HTTP/3](/configure/http-protocols/) |
+| `tcp_routes` | Routes for TCP services, with TLS ended here or passed through. | [HTTP/2 and HTTP/3](/configure/http-protocols/) |
+| `udp_routes` | Routes for UDP services. | [UDP services](/configure/http-protocols/#udp-services) |
 | `limits` | Connection, request and timeout limits. | [Rate limits and connection limits](/configure/limits/) |
 | `resolver` | How target names such as `app:8080` are turned into addresses. | [Upstreams](/configure/upstreams/) |
 | `acme` | Automatic certificates. | [TLS and ACME](/configure/tls-acme/) |
@@ -63,7 +64,7 @@ A JSON Schema is in the repository: `schemas/gateway-config.schema.json`. Point 
 - Host names are lower-cased and a trailing dot is removed.
 - Names (`name`, `id`, `tenant`) use 1 to 128 characters of `a-z`, `0-9`, `.`, `_` and `-`, and start with a letter or digit.
 
-At most 64 listeners, 50,000 certificates, 50,000 upstreams, 100,000 routes and 10,000 TCP routes. The hosts of all routes, counted once for each listener they are on, are at most 1,000,000. A body for `PUT /config` is at most 64 MiB.
+At most 64 listeners, 50,000 certificates, 50,000 upstreams, 100,000 routes, 10,000 TCP routes and 1,000 UDP routes. The hosts of all routes, counted once for each listener they are on, are at most 1,000,000. A body for `PUT /config` is at most 64 MiB.
 
 ## Check before you apply
 
@@ -84,7 +85,7 @@ Three examples of what a bad file prints (exit status `1`):
 | Mistake | Output |
 |---|---|
 | A route names an upstream that does not exist. | `gateway.json: 1 configuration error; routes[0].action.upstream: unknown upstream 'app'` |
-| A key is misspelled (`actoin`). | `gateway.json: configuration is not valid JSON for the schema: unknown field` followed by the key and the list of the keys that are allowed there |
+| A key is misspelled (`actoin`). | `gateway.json: configuration is not valid JSON for the schema: unknown field` followed by the key, the list of the keys that are allowed there, the line and the place (`in routes[0].actoin`) |
 | An `https` listener but no certificate. | `gateway.json: 1 configuration error; certificates: an https listener needs at least one certificate` |
 
 ACME certificates are not checked here, because they exist only after they are issued. For deeper checks (risky settings, certificate files, timeouts) use Doctor: see [Doctor](/operate/doctor/).
@@ -114,12 +115,16 @@ sudo systemctl reload ployrix-gateway
 
 `reload` sends `SIGHUP`. If the file is not valid, the log says `reload skipped; previous configuration stays live` and the old configuration keeps serving. Read the reason with `journalctl -u ployrix-gateway -n 20`.
 
-**Panel or terminal mode:** use the panel, the terminal UI, or the CLI with a token. The CLI shows what would change first:
+**Panel or terminal mode:** use the panel, the terminal UI, or the CLI (on the server with `sudo`, from elsewhere with a token). There is no file to edit: export what runs now, change it and apply it. The CLI shows what would change first:
 
 ```bash
+ployrix-gateway config export --output gateway.json
+# edit gateway.json
 ployrix-gateway config apply gateway.json --dry-run
 ployrix-gateway config apply gateway.json
 ```
+
+The file becomes the whole configuration, so one written from scratch takes every other site away. A file that leaves out what leads to the panel (its own routes, their listener or their certificate) is refused, because nobody would reach the panel after it. If you mean it, add `--without-panel`. `ployrix-gateway config history` lists the earlier versions, and `ployrix-gateway config rollback <version> --yes` brings one back.
 
 See [Use the CLI with an API token](/guides/cli-token/).
 
@@ -143,12 +148,16 @@ A `422` answer lists the errors with their paths. Send `X-Expected-Generation: <
 | `--admin <addr\|off>` | Admin API address. Default `127.0.0.1:9901`. `off` means no TCP listener. An address that is not loopback needs `--admin-token-file`. |
 | `--admin-socket <path>` | Also serve the admin API on a Unix socket. |
 | `--admin-token-file <file>` | Bearer token (at least 32 characters) for the protected admin endpoints. |
-| `--drain-seconds <n>` | How long open connections may finish on shutdown. Default 30. |
-| `--log-format <text\|json>` | Default `text`. `RUST_LOG` sets the filter (default `info`). |
-| `--access-log-file <file>` | One JSON object per request. |
+| `--drain-seconds <n>` | How long open connections may finish on shutdown. Default 30. With more, raise `TimeoutStopSec` of the service too (45 in the unit). |
+| `--log-format <text\|json>` | Default `text`. `RUST_LOG` sets the filter (default `info`; with an access log file `info,access=off`). |
+| `--access-log-file <file>` | One JSON object per request in this file, instead of a line in the process log. |
 | `--access-log-query` | Keeps query strings in that file. They can hold secrets. |
+| `--access-log-max-mib <n>` | Begins a new file once that one has `n` MiB. Off unless you set it. |
+| `--access-log-keep <n>` | How many full files are kept (`access.log.1` is the newest). Default 5. |
 | `--healthcheck` | As the first option: ask a running gateway's `/healthz` and exit `0` (healthy) or `1`. With `--ready`: `/readyz`. |
 | `--version`, `--help` | Version and usage. |
+
+The access log's file and its two numbers can also come from the environment, as in the installed service: [A new file when one is full](/operate/observability/#a-new-file-when-one-is-full).
 
 The full flag list is in the [reference](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#14-command-line-flags) and in `ployrix-gateway --help`.
 

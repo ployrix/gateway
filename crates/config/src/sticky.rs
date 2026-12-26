@@ -45,20 +45,29 @@ impl crate::Validator {
     }
 }
 
-/// Routes for which their upstream's `sticky` does nothing: TCP ones carry
-/// no cookies, and behind the firewall it is the firewall that connects.
+/// Routes for which their upstream's `sticky` does nothing: TCP and UDP ones
+/// carry no cookies, and behind the firewall it is the firewall that connects.
 pub(crate) fn warnings(c: &GatewayConfig) -> impl Iterator<Item = crate::ConfigError> + '_ {
     let with_cookie = c.upstreams.iter().filter(|u| u.sticky.is_some());
     let with_cookie: std::collections::HashSet<&str> = with_cookie.map(|u| u.id.as_str()).collect();
     let with_cookie = std::rc::Rc::new(with_cookie);
     let sticky = move |id: &str| with_cookie.contains(id);
     let behind_waf = sticky.clone();
+    let on_udp = sticky.clone();
     let tcp = c.tcp_routes.iter().enumerate();
     let tcp = tcp.filter(move |(_, r)| sticky(&r.upstream)).map(|(i, r)| {
         (
             format!("tcp_routes[{i}].upstream"),
             &r.upstream,
             "on a TCP route, which sees no cookies; use consistent_hash to keep clients on a target",
+        )
+    });
+    let udp = c.udp_routes.iter().enumerate();
+    let udp = udp.filter(move |(_, r)| on_udp(&r.upstream)).map(|(i, r)| {
+        (
+            format!("udp_routes[{i}].upstream"),
+            &r.upstream,
+            "on a UDP route, which sees no cookies; use consistent_hash to keep clients on a target",
         )
     });
     let waf = c.waf_routes().filter_map(move |(i, r, _)| match &r.action {
@@ -69,10 +78,12 @@ pub(crate) fn warnings(c: &GatewayConfig) -> impl Iterator<Item = crate::ConfigE
         )),
         _ => None,
     });
-    tcp.chain(waf).map(|(path, id, why)| crate::ConfigError {
-        path,
-        message: format!("sticky of upstream '{id}' has no effect {why}"),
-    })
+    tcp.chain(udp)
+        .chain(waf)
+        .map(|(path, id, why)| crate::ConfigError {
+            path,
+            message: format!("sticky of upstream '{id}' has no effect {why}"),
+        })
 }
 
 #[cfg(test)]

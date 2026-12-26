@@ -4,7 +4,8 @@
 use crate::finding::{Finding, Severity};
 use crate::host::HostFacts;
 use ployrix_gateway_config::{
-    GatewayConfig, Limits, ListenerProtocol, Protection, RouteAction, UpstreamTimeouts,
+    GatewayConfig, Limits, ListenerProtocol, MiddlewareKind, PathRewrite, Protection, RouteAction,
+    UpstreamTimeouts,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -475,9 +476,15 @@ fn http_beside_https(cfg: &GatewayConfig, subject: &str) -> Finding {
 /// its action (`domain add` gives the alias name a forward action behind
 /// that middleware).
 fn redirects_to_https(r: &ployrix_gateway_config::Route) -> bool {
+    let runs = r.middlewares.runs(MiddlewareKind::Redirect);
     r.middlewares.redirect.as_ref().is_some_and(|d| {
-        d.to.get(..8)
-            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        // (Of one that looks for something in the path, the action answers
+        // the paths that do not have it.)
+        let all = !matches!(d.path, Some(PathRewrite::ReplaceRegex { .. }));
+        runs && all
+            && d.to
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
             && matches!(d.code(), 301 | 302 | 307 | 308)
     })
 }
@@ -749,5 +756,13 @@ mod tests {
                 );
             }
         }
+        // Nor does one for some paths alone: the action answers the others.
+        v["routes"][2]["middlewares"] = json!({"redirect": {"to": "https://www.example.com",
+            "path": {"type": "replace_regex", "regex": "^/old/(.*)$", "with": "/$1"}}});
+        assert_eq!(worst(&run(v.clone()), "CFG-010"), Severity::Recommendation);
+        // Nor does one that is turned off.
+        v["routes"][2]["middlewares"] =
+            json!({"redirect": {"to": "https://www.example.com"}, "disabled": ["redirect"]});
+        assert_eq!(worst(&run(v), "CFG-010"), Severity::Recommendation);
     }
 }

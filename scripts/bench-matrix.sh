@@ -83,6 +83,17 @@ out="$here/bench/results/$(date +%Y-%m-%d)-$run.jsonl"
 mkdir -p "$here/bench/results" "$work/certs"
 . "$here/scripts/bench-record.sh"
 
+# The proxy's CPUs. NGINX gets a worker for each, as its manual has it, and
+# so do Traefik and Caddy: Go does not look at a container's limit and would
+# start a thread for every CPU of the host.
+proxy_workers=2
+if [ -n "${BENCH_PROXY_CPUSET:-}" ]; then
+  proxy_workers=$(awk -F, '{c=0; for(i=1;i<=NF;i++){split($i,r,"-"); c+= (r[2]==""?1:r[2]-r[1]+1)} print c}' <<<"$BENCH_PROXY_CPUSET")
+fi
+# The same room for everybody's access log: a full one is no longer written.
+tmp_room=128m
+[ "$profile" = prod ] && tmp_room=3g
+
 # Extra environment for the gateway container: BENCH_GATEWAY_ENV="A=1 B=2".
 gw_env=()
 for kv in ${BENCH_GATEWAY_ENV:-}; do gw_env+=(-e "$kv"); done
@@ -208,7 +219,7 @@ JSON
             "action":{"type":"respond","status":204}}]}
 JSON
       cat >"$work/nginx.conf" <<NGX
-worker_processes 2;
+worker_processes $proxy_workers;
 worker_rlimit_nofile 65535;
 events { worker_connections 8192; }
 http {
@@ -251,7 +262,11 @@ YML
   }
 }
 http://bench.test:8000 {
-  reverse_proxy $b1_ip:8080
+  reverse_proxy $b1_ip:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
 }
 CAD
       cat >"$work/Caddyfile-alt" <<CAD
@@ -263,10 +278,18 @@ CAD
   }
 }
 http://bench.test:8000 {
-  reverse_proxy $b1_ip:8080
+  reverse_proxy $b1_ip:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
 }
 http://canary.bench.test:8000 {
-  reverse_proxy $b1_ip:8080
+  reverse_proxy $b1_ip:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
 }
 CAD
       if [ "$profile" = "dynamic-reload" ]; then
@@ -279,7 +302,11 @@ CAD
   }
 }
 http://bench.test:8000 {
-  reverse_proxy $b1_ip:8080
+  reverse_proxy $b1_ip:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
 }
 CAD
       fi
@@ -297,11 +324,11 @@ CAD
             "action":{"type":"forward","upstream":"u"}}]}
 JSON
       cat >"$work/nginx.conf" <<NGX
-worker_processes 2;
+worker_processes $proxy_workers;
 worker_rlimit_nofile 65535;
 events { worker_connections 8192; }
 http {
-  access_log /tmp/access.log;
+  access_log /tmp/access.log combined buffer=256k flush=1s;
   keepalive_requests 1000000;
   upstream backend {
     server $b1_ip:8080;
@@ -355,7 +382,9 @@ YML
 }
 http://bench.test:8000 {
   log {
-    output file /tmp/access.log
+    output file /tmp/access.log {
+      roll_disabled
+    }
     format json
   }
   header {
@@ -365,6 +394,9 @@ http://bench.test:8000 {
   }
   reverse_proxy $b1_ip:8080 $b2_ip:8080 {
     lb_policy round_robin
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
   }
 }
 CAD
@@ -380,7 +412,7 @@ CAD
             "action":{"type":"forward","upstream":"u"}}]}
 JSON
       cat >"$work/nginx.conf" <<NGX
-worker_processes 2;
+worker_processes $proxy_workers;
 worker_rlimit_nofile 65535;
 events { worker_connections 8192; }
 http {
@@ -426,7 +458,11 @@ YML
 }
 https://bench.test:8443 {
   tls /certs/cert.pem /certs/key.pem
-  reverse_proxy $b1_ip:8080
+  reverse_proxy $b1_ip:8080 {
+    transport http {
+      keepalive_idle_conns_per_host 512
+    }
+  }
 }
 CAD
       ;;
@@ -444,7 +480,7 @@ CAD
             "action":{"type":"forward","upstream":"u"}}]}
 JSON
       cat >"$work/nginx.conf" <<NGX
-worker_processes 2;
+worker_processes $proxy_workers;
 worker_rlimit_nofile 65535;
 events { worker_connections 8192; }
 http {
@@ -502,7 +538,7 @@ YML
             "action":{"type":"forward","upstream":"u"}}]}
 JSON
       cat >"$work/nginx.conf" <<NGX
-worker_processes 2;
+worker_processes $proxy_workers;
 worker_rlimit_nofile 65535;
 events { worker_connections 8192; }
 http {
@@ -569,7 +605,7 @@ start_proxy() {
         "${net_opts[@]}" \
         -e RUST_LOG=warn ${gw_env[@]+"${gw_env[@]}"} \
         -v "$work/live-gateway.json:/etc/ployrix-gateway/gateway.json:$cfg_mount_mode" \
-        --tmpfs /tmp:rw,size=64m \
+        --tmpfs "/tmp:rw,size=$tmp_room" \
         ${cert_mount[@]+"${cert_mount[@]}"} \
         --entrypoint /ployrix-gateway "$img" \
         --config /etc/ployrix-gateway/gateway.json $gw_access_flag >/dev/null ;;
@@ -577,7 +613,7 @@ start_proxy() {
       docker run -d --label "$label" --name "$name" --network "$run" --cpus "$cpus" ${pin[@]+"${pin[@]}"} \
         "${net_opts[@]}" \
         -v "$work/live-nginx.conf:/etc/nginx/nginx.conf:$cfg_mount_mode" \
-        --tmpfs /tmp:rw,size=128m \
+        --tmpfs "/tmp:rw,size=$tmp_room" \
         ${cert_mount[@]+"${cert_mount[@]}"} \
         "$NGINX_IMAGE" >/dev/null ;;
     traefik)
@@ -585,23 +621,23 @@ start_proxy() {
       [ "$use_tls" -eq 1 ] && ep_flag="--entrypoints.websecure.address=:8443"
       local tr_access=()
       if [ "$profile" = "prod" ]; then
-        tr_access=(--accesslog=true --accesslog.filepath=/tmp/access.log --accesslog.format=json)
+        tr_access=(--accesslog=true --accesslog.filepath=/tmp/access.log --accesslog.format=json --accesslog.bufferingsize=1000)
       fi
       docker run -d --label "$label" --name "$name" --network "$run" --cpus "$cpus" ${pin[@]+"${pin[@]}"} \
-        "${net_opts[@]}" \
+        "${net_opts[@]}" -e "GOMAXPROCS=$proxy_workers" \
         -v "$work/live-traefik.yml:/etc/traefik/dyn.yml:$cfg_mount_mode" \
-        --tmpfs /tmp:rw,size=64m \
+        --tmpfs "/tmp:rw,size=$tmp_room" \
         ${cert_mount[@]+"${cert_mount[@]}"} \
         "$TRAEFIK_IMAGE" \
         "$ep_flag" --providers.file.filename=/etc/traefik/dyn.yml \
-        --providers.file.watch=true \
+        --providers.file.watch=true --serverstransport.maxidleconnsperhost=512 \
         ${tr_access[@]+"${tr_access[@]}"} \
         --log.level=ERROR >/dev/null ;;
     caddy)
       docker run -d --label "$label" --name "$name" --network "$run" --cpus "$cpus" ${pin[@]+"${pin[@]}"} \
-        "${net_opts[@]}" \
+        "${net_opts[@]}" -e "GOMAXPROCS=$proxy_workers" \
         -v "$work/live-Caddyfile:/etc/caddy/Caddyfile:$cfg_mount_mode" \
-        --tmpfs /tmp:rw,size=64m \
+        --tmpfs "/tmp:rw,size=$tmp_room" \
         ${cert_mount[@]+"${cert_mount[@]}"} \
         "$CADDY_IMAGE" caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null ;;
     ceiling|ceiling-tokio)
@@ -675,7 +711,7 @@ for r in $(seq 1 "$rounds"); do
     addr=$(start_proxy "$p")
     ready=0
     for _ in $(seq 1 50); do
-      if run_loadgen "$addr" 1 1 0 2>/dev/null | grep -q '"errors":0'; then ready=1; break; fi
+      if run_loadgen "$addr" 1 1 0 2>/dev/null | grep '"errors":0' >/dev/null; then ready=1; break; fi
       sleep 0.2
     done
     [ "$ready" -eq 1 ] || { echo "$p ($profile) did not become ready on $addr" >&2; exit 1; }
@@ -805,6 +841,15 @@ for r in $(seq 1 "$rounds"); do
       if [ "$idle_mib" != "null" ] && [ "$conns" -gt 0 ]; then
         mem_per_conn_kib=$(awk -v pk="$peak_mib" -v id="$idle_mib" -v c="$conns" \
           'BEGIN { d = (pk - id) * 1024.0 / c; printf "%.2f", (d > 0 ? d : 0) }')
+      fi
+      if [ "$profile" = prod ]; then
+        # Every answer has to be in the log, else the rows are not equal work.
+        sleep 1.5
+        logged=$(docker run --rm --label "$label" --privileged --pid "container:$c" "$CG_IMAGE" \
+          sh -c 'wc -l < /proc/1/root/tmp/access.log' 2>/dev/null || echo 0)
+        [ "$logged" -ge "$tot_reqs" ] ||
+          echo "round $r: $p logged $logged of $tot_reqs requests; this row is not comparable" >&2
+        proxy_diag="${proxy_diag%\}},\"log_lines\":$logged}"
       fi
       docker rm -f "$c" >/dev/null 2>&1 || true
     fi

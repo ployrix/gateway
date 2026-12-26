@@ -79,7 +79,7 @@ fn targets(snap: &Snapshot) -> BTreeMap<RouteKey, Target> {
         let tls = match table.protocol {
             ListenerProtocol::Https => true,
             ListenerProtocol::Http => false,
-            ListenerProtocol::Tcp => continue,
+            ListenerProtocol::Tcp | ListenerProtocol::Udp => continue,
         };
         table.router.each(|host, route| {
             if !route.action.is_cacheable()
@@ -127,14 +127,16 @@ impl Ctx {
     /// the scheme the upstream is told, which is also the key's.
     fn conn(&self, t: &Target, tls: bool) -> Arc<ConnInfo> {
         Arc::new(ConnInfo {
-            listener: t.listener.clone(),
+            on: Arc::new(crate::proxy::ConnShared {
+                listener: t.listener.clone(),
+                requests: self.requests.clone(),
+                metrics: self.metrics.clone(),
+            }),
             peer: SocketAddr::new(IpAddr::V4(SELF_ADDR), 0),
             tls,
             sni: None,
             client_cert: Default::default(),
             trusted: None,
-            requests: self.requests.clone(),
-            metrics: self.metrics.clone(),
             slot: None,
             places: None,
             peer_header: std::sync::OnceLock::new(),
@@ -153,9 +155,11 @@ fn origin() -> Origin {
 fn shape() -> Shape {
     Shape {
         #[cfg(feature = "compression")]
-        coding: None,
+        accepted: crate::compress::Accepted::default(),
         #[cfg(feature = "compression")]
         head: false,
+        #[cfg(feature = "compression")]
+        client: IpAddr::V4(SELF_ADDR),
         #[cfg(feature = "compression")]
         defer: true,
         warm: true,
@@ -615,6 +619,7 @@ async fn fetch_sitemap(
             origin(),
             &mut None,
             &run.snap,
+            None,
             run.target.route.middlewares.as_deref(),
             host,
             shape(),

@@ -716,11 +716,6 @@ async fn a_node_that_never_takes_its_files_holds_up_nobody() {
     let served = gw_n.status().await.revision;
     assert!(served.is_some());
 
-    // The sender between rollouts takes over; nothing failed.
-    let background = tokio::spawn({
-        let state = env.state.clone();
-        async move { nodes::schedule(&state.store).await }
-    });
     let asked = |what: &str| {
         let all = h.asked.lock().expect("lock");
         let of = all.iter().filter(|(p, _)| p.contains(what));
@@ -728,6 +723,13 @@ async fn a_node_that_never_takes_its_files_holds_up_nobody() {
     };
     let staged =
         |r: &ployrix_gateway_admin::sites::Release| asked(&format!("/content/blog/{}", r.id));
+    // The sender between rollouts takes over; nothing failed. (More than one
+    // may have been counted before: a rollout tries a lost connection again.)
+    let before = staged(&new);
+    let background = tokio::spawn({
+        let state = env.state.clone();
+        async move { nodes::schedule(&state.store).await }
+    });
     let eventually = async |what: &str, done: &dyn Fn() -> bool| {
         for _ in 0..600 {
             if done() {
@@ -737,7 +739,7 @@ async fn a_node_that_never_takes_its_files_holds_up_nobody() {
         }
         panic!("not in a minute: {what}");
     };
-    eventually("sent in the background", &|| staged(&new) >= 2).await;
+    eventually("sent in the background", &|| staged(&new) > before).await;
     let step = async || {
         let steps = nodes::reconcile_with(store, "test", false)
             .await

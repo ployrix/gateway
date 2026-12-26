@@ -92,7 +92,7 @@ Set these under the top-level `limits` object. They apply to the whole gateway.
 | `idle_connection_timeout_ms` | `75000` | An idle client connection is closed after this. Keep it longer than the idle timeout of a load balancer in front (often 60 s). | The connection closes. |
 | `max_request_head_bytes` | none: about 417,000 bytes for HTTP/1 | Largest request line plus headers (8,192 to 1,048,576). | `431` |
 
-If you raise `max_request_body_bytes` for uploads, every route accepts bigger bodies, not only the upload route. Prefer to raise it only as much as your biggest upload needs.
+A route can have its own: `"limits": {"max_request_body_bytes": 1073741824}` on the upload route lets only that route take bodies up to 1 GiB. It may be larger or smaller than the limit here, which holds for every other route.
 
 ## Protection profiles
 

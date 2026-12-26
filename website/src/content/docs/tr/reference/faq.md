@@ -47,7 +47,7 @@ Host ve path'i hiçbir rotaya uymayan istek `404` alır. Bu bilerek böyledir: y
 
 ### Yalnızca HTTPS istiyorum, 80. port neden açık olmalı?
 
-Let's Encrypt sunucunuzu 80. portta bir HTTP isteğiyle denetler (HTTP-01 sınaması). 80. port olmadan sertifikayı veremez. Joker sertifikalar bunun yerine DNS-01 sınamasını kullanır. Bkz. [TLS ve ACME](/tr/configure/tls-acme/).
+Let's Encrypt sunucunuzu 80. portta bir HTTP isteğiyle denetler (HTTP-01 sınaması). 80. port açılamıyorsa sertifikaya `"challenge": "tls-alpn-01"` yazın: denetim o zaman 443. portta yapılır. Joker sertifikalar bunun yerine DNS-01 sınamasını kullanır. Bkz. [TLS ve ACME](/tr/configure/tls-acme/).
 
 ### Sertifikalar ne sıklıkla yenilenir?
 
@@ -61,7 +61,7 @@ Evet. Dosyaları diske koyun ve `certificates` altında listeleyin. Bkz. [TLS ve
 
 ### Günlükler nerede?
 
-Kurulum programıyla sistem günlüğünde: `sudo journalctl -u ployrix-gateway -f`. Kapsayıcıda `docker logs`.
+Kurulum programıyla: gateway'in kendi söyledikleri sistem günlüğünde (`sudo journalctl -u ployrix-gateway -f`), istekler `/var/log/ployrix-gateway/access.log` dosyasındadır. Kapsayıcıda ikisi de `docker logs` çıktısındadır. Bkz. [Günlükler, metrikler ve izleme](/tr/operate/observability/).
 
 ### Hangi sürümün çalıştığını nasıl anlarım?
 

@@ -32,11 +32,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub(crate) struct ConnWatch {
-    start: Instant,
+    start_ms: u64,
     idle_ms: Option<u64>,
     write_ms: Option<u64>,
     /// Requests from their head until their response body is sent or
@@ -126,7 +126,7 @@ impl ConnWatch {
         let rate = (min_rate > 0).then_some(min_rate);
         (idle_ms.is_some() || write_ms.is_some() || rate.is_some()).then(|| {
             Arc::new(Self {
-                start: Instant::now(),
+                start_ms: crate::clock::coarse_ms(),
                 idle_ms,
                 write_ms,
                 in_flight: AtomicUsize::new(0),
@@ -150,7 +150,7 @@ impl ConnWatch {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        crate::clock::coarse_ms().saturating_sub(self.start_ms)
     }
 
     /// A request begins; taken before it is handled, so one dropped half
@@ -574,6 +574,50 @@ impl Drop for ConnBody {
         {
             busy.0.settle(0, false);
         }
+    }
+}
+
+impl crate::file_body::FileParts for ConnBody {
+    #[inline]
+    fn file_here(self: Pin<&mut Self>) -> usize {
+        #[cfg(feature = "hosting")]
+        {
+            let this = self.get_mut();
+            if let Body::File(file) = &mut this.inner
+                && this.rest.is_none()
+            {
+                // As with pieces: whoever asks for the next has sent the
+                // one before.
+                if let Some(busy) = &this.busy
+                    && std::mem::take(&mut this.handed)
+                {
+                    busy.0.settle(0, true);
+                }
+                let here = file.file_here();
+                if here > 0
+                    && let Some(busy) = this.busy.as_ref().filter(|b| b.0.watches_writes())
+                {
+                    this.handed = true;
+                    busy.0.hand_out();
+                }
+                return here;
+            }
+        }
+        0
+    }
+
+    fn send_file(
+        self: Pin<&mut Self>,
+        socket: &tokio::net::TcpStream,
+        most: usize,
+    ) -> std::io::Result<usize> {
+        #[cfg(feature = "hosting")]
+        if let Body::File(file) = &mut self.get_mut().inner {
+            return file.send_file(socket, most);
+        }
+        #[cfg(not(feature = "hosting"))]
+        let _ = (socket, most);
+        Ok(0)
     }
 }
 

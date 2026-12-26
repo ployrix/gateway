@@ -498,3 +498,246 @@ async fn sites_are_uploaded_served_and_deleted_from_the_cli() {
         .expect("join");
     assert_eq!(missing.status.code(), Some(1), "{}", out(&missing));
 }
+
+/// A panel with one release of the site `docs`, and the command line with a
+/// token that may change the configuration.
+async fn with_a_release(
+    tag: &str,
+) -> (
+    Env,
+    Browser,
+    ployrix_gateway_admin::sites::Release,
+    impl Fn(&[&str]) -> tokio::task::JoinHandle<std::process::Output>,
+) {
+    let dir = std::fs::canonicalize(tmpdir(tag)).expect("dir");
+    let sites = Arc::new(ployrix_gateway_admin::sites::Sites::open(&dir).expect("sites"));
+    let env = start_full("127.0.0.1", |p| p.sites = Some(sites.clone())).await;
+    let (mut o, _, _) = owner(&env).await;
+    let scopes = json!(["read", "config_write"]);
+    let run = cli_runner(&env, &mut o, scopes, &format!("{tag}-token")).await;
+    let archive = tmpdir(&format!("{tag}-files")).join("site.tar.gz");
+    std::fs::write(&archive, tar_gz(&[("index.html", b"<h1>docs</h1>")], &[])).expect("archive");
+    let a = archive.to_str().expect("path");
+    let up = run(&["site", "upload", "docs", a]).await.expect("join");
+    assert!(up.status.success(), "{}", out(&up));
+    let release = sites.list().expect("list")[0].releases[0].clone();
+    (env, o, release, run)
+}
+
+/// A route may have led to an application before; the settings of a static
+/// one stay.
+#[actix_web::test]
+async fn a_release_takes_the_place_of_what_the_route_did() {
+    let (_env, mut o, release, run) = with_a_release("cli-serve").await;
+
+    let (_, cur) = o.get("/api/v1/config").await;
+    let mut d = cur["document"].clone();
+    assert_eq!(d["routes"][0]["action"]["type"], "forward", "{d}");
+    d["routes"].as_array_mut().expect("routes").push(
+        json!({"id": "spa", "tenant": "t", "listeners": ["web"], "hosts": ["spa.test"],
+               "action": {"type": "static", "root": "/srv/spa", "index": ["home.html"],
+                          "fallback": "/index.html", "cache_control": "no-cache"}}),
+    );
+    let (s, v) = apply(&mut o, d).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    for (route, action) in [
+        ("r", json!({"type": "static", "root": release.root})),
+        (
+            "spa",
+            json!({"type": "static", "root": release.root, "index": ["home.html"],
+                   "fallback": "/index.html", "cache_control": "no-cache"}),
+        ),
+    ] {
+        let served = run(&["site", "serve", "docs", &release.id, route])
+            .await
+            .expect("join");
+        assert!(served.status.success(), "{route}: {}", out(&served));
+        let (_, now) = o.get("/api/v1/config").await;
+        let routes = now["document"]["routes"].as_array().expect("routes");
+        let r = routes.iter().find(|r| r["id"] == route).expect("route");
+        for (field, value) in action.as_object().expect("fields") {
+            assert_eq!(&r["action"][field], value, "{r}");
+        }
+        assert!(r["action"].get("upstream").is_none(), "{r}");
+    }
+}
+
+/// Only an application's answers are cached, asked for again or copied: that
+/// goes with the action it was for, and is named.
+#[actix_web::test]
+async fn a_release_takes_off_what_only_an_application_has() {
+    let (_env, mut o, release, run) = with_a_release("cli-serve-off").await;
+    let (_, cur) = o.get("/api/v1/config").await;
+    let mut d = cur["document"].clone();
+    d["cache"] = json!({"memory_bytes": 8 << 20, "max_object_bytes": 1 << 20});
+    let of = |id: &str, more: Value| {
+        let mut r = json!({"id": id, "tenant": "t", "listeners": ["web"],
+                           "hosts": [format!("{id}.test")]});
+        for (k, v) in more.as_object().expect("fields") {
+            r[k] = v.clone();
+        }
+        r
+    };
+    let upstream = d["routes"][0]["action"]["upstream"].clone();
+    let other = json!({"id": "other", "tenant": "t", "targets": [{"address": "10.0.0.7:80"}]});
+    d["upstreams"].as_array_mut().expect("list").push(other);
+    let php = json!({"type": "php", "root": "/var/www/wp", "fpm": "10.0.0.9:9000",
+                     "index": ["index.php"], "front_controller": "/index.php"});
+    d["routes"].as_array_mut().expect("routes").extend([
+        of(
+            "wp",
+            json!({"action": php.clone(), "middlewares": {
+                "cache": {"preset": "wordpress"}, "compress": true,
+                "browser_cache": {"preset": "wordpress"},
+                "login_guard": {"preset": "wordpress"}}}),
+        ),
+        of(
+            "off",
+            json!({"action": php, "middlewares": {
+                "cache": {"preset": "wordpress"}, "disabled": ["cache"]}}),
+        ),
+        of(
+            "app",
+            json!({"action": {"type": "forward", "upstream": upstream},
+                   "retry": {"attempts": 2},
+                   "mirror": {"upstream": "other", "percent": 10}}),
+        ),
+    ]);
+    let (s, v) = apply(&mut o, d).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    for (route, gone) in [
+        ("wp", &["cache"][..]),
+        ("off", &["cache"]),
+        ("app", &["retry", "mirror"]),
+    ] {
+        let named = format!("only an application can have it: {}", gone.join(", "));
+        let serve = ["site", "serve", "docs", release.id.as_str(), route];
+        let dry = [&serve[..], &["--dry-run"]].concat();
+        let dry = run(&dry).await.expect("join");
+        assert!(dry.status.success(), "{route}: {}", out(&dry));
+        assert!(out(&dry).contains(&named), "{route}: {}", out(&dry));
+        for name in gone {
+            let line = format!("{name} (was ");
+            assert!(out(&dry).contains(&line), "{route}: {}", out(&dry));
+        }
+        let served = run(&serve).await.expect("join");
+        assert!(served.status.success(), "{route}: {}", out(&served));
+        assert!(out(&served).contains(&named), "{route}: {}", out(&served));
+
+        let (_, now) = o.get("/api/v1/config").await;
+        let routes = now["document"]["routes"].as_array().expect("routes");
+        let r = routes.iter().find(|r| r["id"] == route).expect("route");
+        assert_eq!(r["action"]["root"], release.root.as_str(), "{r}");
+        for name in gone {
+            assert!(r[name].is_null() && r["middlewares"][name].is_null(), "{r}");
+        }
+        assert!(r["middlewares"]["disabled"].is_null(), "{r}");
+        // What files can have as well stays.
+        if route == "wp" {
+            assert_eq!(r["middlewares"]["compress"], true, "{r}");
+            assert!(r["middlewares"]["login_guard"].is_object(), "{r}");
+        }
+        // The next release changes the folder and nothing else.
+        let again = run(&serve).await.expect("join");
+        assert!(out(&again).contains("already served"), "{}", out(&again));
+    }
+}
+
+/// The other name of a domain has the site's files as well, behind its
+/// redirect. It gets the new release along, so that the old one can be deleted.
+#[actix_web::test]
+async fn the_other_name_of_a_domain_gets_the_new_release_too() {
+    let (_env, mut o, first, run) = with_a_release("cli-serve-names").await;
+    let archive = tmpdir("cli-serve-names-second").join("site.tar.gz");
+    std::fs::write(&archive, tar_gz(&[("index.html", b"<h1>new</h1>")], &[])).expect("archive");
+    let archive = archive.to_str().expect("path");
+    let up = run(&["site", "upload", "docs", archive, "--json"]);
+    let up = up.await.expect("join");
+    let up: Value = serde_json::from_slice(&up.stdout).expect("json");
+    let second = up["id"].as_str().expect("second release");
+    let added = run(&[
+        "domain",
+        "add",
+        "shop.test",
+        "--target",
+        &first.root,
+        "--no-https",
+    ]);
+    let added = added.await.expect("join");
+    assert!(added.status.success(), "{}", out(&added));
+    let (_, cur) = o.get("/api/v1/config").await;
+    let of = |host: &str| {
+        let routes = cur["document"]["routes"].as_array().expect("routes");
+        let r = routes.iter().find(|r| r["hosts"] == json!([host]));
+        r.expect(host)["id"].as_str().expect("id").to_owned()
+    };
+    let (main, other) = (of("shop.test"), of("www.shop.test"));
+
+    let served = run(&["site", "serve", "docs", second, &main]);
+    let served = served.await.expect("join");
+    assert!(served.status.success(), "{}", out(&served));
+    let along = format!("route {other}, which redirects to it, has the release too");
+    assert!(out(&served).contains(&along), "{}", out(&served));
+    let delete = ["site", "delete", "docs", first.id.as_str(), "--yes"];
+
+    // Nobody sees the files there, and that is said.
+    let serve = ["site", "serve", "docs", second, other.as_str()];
+    let says = "its redirect to http://shop.test answers first";
+    for more in [&["--dry-run"][..], &[], &[]] {
+        let yes = run(&[&serve[..], more].concat()).await.expect("join");
+        assert!(yes.status.success(), "{more:?}: {}", out(&yes));
+        assert!(out(&yes).contains(says), "{more:?}: {}", out(&yes));
+    }
+    let yes = run(&delete).await.expect("join");
+    assert!(yes.status.success(), "{}", out(&yes));
+}
+
+/// A redirect answers before any file: the release would be there for nobody.
+#[actix_web::test]
+async fn a_release_is_not_put_behind_a_redirect() {
+    let (env, mut o, release, run) = with_a_release("cli-serve-away").await;
+    let added = run(&[
+        "domain",
+        "add",
+        "old.test",
+        "--redirect-to",
+        "https://new.test",
+        "--no-https",
+    ]);
+    let added = added.await.expect("join");
+    assert!(added.status.success(), "{}", out(&added));
+    let (_, before) = o.get("/api/v1/config").await;
+    let serve = [
+        "site",
+        "serve",
+        "docs",
+        release.id.as_str(),
+        "domain-old-test",
+    ];
+    for more in [&["--dry-run"][..], &[]] {
+        let no = run(&[&serve[..], more].concat()).await.expect("join");
+        assert_eq!(no.status.code(), Some(3), "{more:?}: {}", out(&no));
+        assert!(
+            out(&no).contains("route domain-old-test redirects to https://new.test"),
+            "{}",
+            out(&no)
+        );
+    }
+    let (_, now) = o.get("/api/v1/config").await;
+    assert_eq!(now["version"], before["version"]);
+
+    // One that is switched off, or for some paths only, leaves the rest to
+    // the files.
+    let mut d = now["document"].clone();
+    let routes = d["routes"].as_array_mut().expect("routes");
+    let r = (routes.iter_mut().find(|r| r["id"] == "domain-old-test")).expect("route");
+    r["middlewares"]["disabled"] = json!(["redirect"]);
+    let (s, v) = apply(&mut o, d).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let yes = run(&serve).await.expect("join");
+    assert!(yes.status.success(), "{}", out(&yes));
+    let web = env.gw.listener_addr("web").await.expect("listener");
+    assert!(page(web, "old.test", "/").await.contains("<h1>docs</h1>"));
+}

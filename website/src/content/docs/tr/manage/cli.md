@@ -15,7 +15,7 @@ Bir belirtecin adım adım kurulumu için bkz. [CLI'yi API belirteciyle kullanma
 | `ployrix-gateway-admin` | Panel (`serve`), panelin makinesinde çalışan komutlar ve yönetim istemcisi. |
 | `ployrix-gateway-installer` | Kurulum, yükseltme, onarım, kaldırma ve terminal arayüzü. |
 
-`ployrix-gateway <word> ...` şu kelimeler için kardeş programı çalıştırır. `setup`, `manage`, `update` ve `uninstall` kurulum programına gider. `status`, `config`, `route`, `upstream`, `topology`, `domain`, `app`, `middleware`, `container`, `certificate`, `site`, `cache`, `rollout`, `migrate`, `node`, `security`, `settings`, `diagnostics`, `traffic`, `doctor`, `backup` ve `user` yönetim programına gider. Her program kullanımını `--help` ile yazdırır.
+`ployrix-gateway <word> ...` şu kelimeler için kardeş programı çalıştırır. `setup`, `manage`, `update` ve `uninstall` kurulum programına gider. `status`, `config`, `route`, `upstream`, `topology`, `domain`, `app`, `middleware`, `container`, `certificate`, `site`, `cache`, `rollout`, `migrate`, `node`, `security`, `settings`, `diagnostics`, `traffic`, `alert`, `doctor`, `backup` ve `user` yönetim programına gider. Her program kullanımını `--help` ile yazdırır. `ployrix-gateway commands` bütün komutları listeler, `ployrix-gateway <word> --help` ise birine ait satırları gösterir.
 
 ## Bağlanma
 
@@ -28,7 +28,7 @@ Yönetim komutları yönetim API'siyle konuşur (panelinkiyle ya da panel ve ter
 | `--ca-file <file>` | Panelin sertifikası için özel bir sertifika otoritesi. | yok |
 | `--json` | Makinenin okuyabileceği çıktı. | metin |
 
-Belirteç asla bir argümandan alınmaz, çünkü argümanlar süreç listelerinde görünür. Terminal kipinde kurulmuş bir sunucuda `sudo ployrix-gateway route list` belirteç gerektirmez: root'un soketini kullanır.
+Belirteç asla bir argümandan alınmaz, çünkü argümanlar süreç listelerinde görünür. Gateway'in kendi sunucusunda `sudo ployrix-gateway route list` belirteç gerektirmez: root'un soketini kullanır.
 
 ```bash
 export PLOYRIX_GATEWAY_TOKEN_FILE=~/.config/ployrix/gateway.token   # kip 600
@@ -46,8 +46,8 @@ ployrix-gateway status
 | Yeniden denemeler ve yansıtma | `ployrix-gateway route retries site --attempts 3 --statuses 502,503` |
 | Upstream'ler | `ployrix-gateway upstream list` |
 | Topoloji | `ployrix-gateway topology` |
-| Alan adları | `ployrix-gateway domain add example.com --target 127.0.0.1:8080 --tenant me` |
-| Uygulamalar | `ployrix-gateway app setup site wordpress` |
+| Alan adları | `ployrix-gateway domain add example.com --target 10.0.0.5:8080 --agree-tos` |
+| Uygulamalar | `ployrix-gateway app setup domain-example-com wordpress --root /var/www/wp --fpm unix:/run/php/php-fpm.sock` |
 | Middleware kümeleri | `ployrix-gateway middleware list` |
 | Sertifikalar | `ployrix-gateway certificate list` |
 | Statik siteler | `ployrix-gateway site list` |
@@ -58,25 +58,25 @@ ployrix-gateway status
 | Trafik | `ployrix-gateway traffic routes` |
 | Canlı istekler | `ployrix-gateway traffic requests --refused` |
 | Düğümler | `ployrix-gateway node list` |
-| İçe aktarma | `ployrix-gateway migrate nginx nginx.conf --dry-run` |
+| İçe aktarma | `ployrix-gateway migrate nginx sites.conf --dry-run` |
 | Güvenlik | `ployrix-gateway security posture` |
 | Ayarlar | `ployrix-gateway settings show` |
 
 Bazı grupların daha fazla alt komutu vardır:
 
-- `config`: `validate <file>`, `diff <file>`, `apply <file> [--dry-run] [--note <text>] [--base <version>]`, `export [--output <file>]`, `history` (her sürümün durumuyla: uygulandı, reddedildi ya da uygulanmadı), `show <version>`, `rollback <version> [--yes]`, `remove-unavailable [--dry-run] [--yes]` (AI gateway'i olmayan bir derlemeye yükseltmeden sonra: bu derlemenin sunamadığı parçaları önce listeler, sonra kaldırır; böylece düzenlemeler yeniden çalışır. Her `ai` rotası kalır ve 503 ile cevap verir; istekleri başka bir rotaya gitmeliyse onu kendiniz silin).
+- `config`: `validate <file>`, `diff <file>`, `apply <file> [--dry-run] [--note <text>] [--base <version>]`, `export [--output <file>]`, `history` (her sürümün durumuyla: uygulandı, reddedildi ya da uygulanmadı), `show <version>`, `rollback <version> [--yes]`, `remove-unavailable [--dry-run] [--yes]` (AI gateway'i olmayan bir derlemeye yükseltmeden sonra: bu derlemenin sunamadığı parçaları önce listeler, sonra kaldırır; böylece düzenlemeler yeniden çalışır. Belirteçte `config_write` izni, modülün anahtarı da bu parçalar arasındaysa ayrıca `settings` izni olmalıdır. Her `ai` rotası kalır ve 503 ile cevap verir; istekleri başka bir rotaya gitmeliyse onu kendiniz silin).
 - `route`: `list`, `show`, `put <route> <file>`, `delete <route> --yes`, `explain <host> <path>`.
 - `certificate`: `list`, `import`, `renew <name>`, `prune`.
 - `site`: `list`, `upload`, `serve`, `delete`.
-- `domain`: `add <ad> (--upstream <id> | --target <host:port>) [--canonical www|apex|none] [--no-https] [--status 301|302|307|308] [--tenant <t>] [--dry-run]`. HTTPS ile (varsayılan) yapılandırmada önce 443 portunda bir `https` listener'ı ve bir `acme` bölümü bulunmalıdır; yoksa önce `no HTTPS listener; add one (port 443) first`, sonra `certificates are not set up: configure ACME (Certificates) first` diyerek durur. Panel host adı verilmeden kurulan bir panelde ikisi de yoktur. Alan adını zaten listeleyen bir `acme` sertifika kaydı yeniden kullanılır (eksik bir ad ona eklenir). Bir API token'ıyla bu makinedeki bir `--target` ve `acme` bölümü yalnızca sahibe (owner) açıktır: bir sahibin token'ı `config_write` dışında `settings` kapsamını (HTTPS için `certificates` kapsamını da) taşımalıdır. `certificates` yoksa komut `this needs the Certificates permission` diyerek durur (`acme` bölümünün `config apply` komutu ise ``changing `acme` needs the Certificates permission`` diyerek); `settings` yoksa sahip mesajını alır: `... only an owner may ...` ve ardından ``This API token belongs to an owner but lacks the `settings` scope: an owner's token acts as the owner only with `settings`; use one that has it, or sign in``. Tekrar çalıştırma `nothing to change` yazar ve sürüm kaydetmez; `--dry-run` yetkiler dahil gerçek çalıştırmanın denetimlerini yapar. Bkz. [www ve HTTP yönlendirme](/tr/guides/redirects/#komut-satırıyla).
+- `domain`: `add <ad> (--target <adres> | --upstream <id> | --redirect-to <url> [--keep path|query|none]) [--canonical www|apex|none] [--no-https] [--status 301|302|307|308] [--tenant <t>] [--dry-run] [--agree-tos [--email <adres>] [--staging]]`. Hedef `10.0.0.5:8080`, `app:3000`, gateway'in kendi makinesi için yalnızca port ya da sitenin dosyalarının bulunduğu klasör olabilir; `--redirect-to` ise alan adının ziyaretçilerini başka bir siteye, her sayfayı oradaki aynı sayfaya gönderir (`--keep none`: hepsini sitenin ilk sayfasına). HTTPS'li ilk alan adı otomatik sertifikaları açar ve Let's Encrypt'in hizmet koşullarını kabul eden `--agree-tos`'u ister. Bir API token'ıyla bu ve bu makinedeki bir hedef yalnızca sahibe (owner) açıktır: bir sahibin token'ı `config_write` dışında `settings` kapsamını (HTTPS için `certificates` kapsamını da) taşımalıdır. Bkz. [www ve HTTP yönlendirme](/tr/guides/redirects/#panelden-ya-da-komut-satırından). `remove <ad> [--dry-run] [--yes]`, `add` komutunun ya da bir sihirbazın bir alan adı için kurduklarını kaldırır. Neyin gideceğini gösterir ve önce sorar; betikte `--yes` ekleyin. Bkz. [Bir siteyi kaldırma](/tr/guides/add-second-site/#bir-siteyi-kaldırma).
 - `cache`: `purge`, `stats`.
 - `backup`: `create`, `list`, `verify`, `restore` (bkz. [Yedekleme ve geri yükleme](/tr/manage/backup/)).
 
-Bir şeyi değiştiren komutlar önce farkı yazdırır. Hiçbir şey uygulamamak için `--dry-run` ekleyin. Tam tablo [CLI.md](https://github.com/ployrix/gateway/blob/main/docs/admin/CLI.md) dosyasındadır.
+Bir şeyi değiştiren komutlar önce farkı yazdırır. Hiçbir şey uygulamamak için `--dry-run` ekleyin; deneme çalıştırması olmayan bir komut bu seçeneği reddeder ve hiçbir şey yapmaz. Tam tablo [CLI.md](https://github.com/ployrix/gateway/blob/main/docs/admin/CLI.md) dosyasındadır.
 
 ## Bir komutun hangi belirteç kapsamına ihtiyaç duyduğu
 
-Bir belirteç kapsamlar taşır: `read`, `config_write`, `certificates`, `users`, `settings`, `backups`, `audit` ve `requests`. Belirtecin sahip olmadığı bir kapsama ihtiyaç duyan komut `6` ile çıkar ve bunu söyler. `security posture` ve `security tokens` komutları `users` iznini gerektirir (Administrator ya da Owner rolü, ya da `users` kapsamlı bir belirteç); yoksa `6` ile çıkar. Yalnızca sahibin yapabileceği değişiklikler (örneğin bir modülü açıp kapatmak) bir sahibe ait olan ve `settings` kapsamını taşıyan bir belirteç gerektirir. Belirteçler panelde Security, API tokens altında oluşturulur. Terminalin root soketinde oluşturulamazlar.
+Bir belirteç kapsamlar taşır: `read`, `config_write`, `certificates`, `users`, `settings`, `backups`, `audit` ve `requests`. Belirtecin sahip olmadığı bir kapsama ihtiyaç duyan komut `6` ile çıkar ve bunu söyler. `security posture` ve `security tokens` komutları `users` iznini gerektirir (Administrator ya da Owner rolü, ya da `users` kapsamlı bir belirteç); yoksa `6` ile çıkar. Yalnızca sahibin yapabileceği değişiklikler (örneğin bir modülü açıp kapatmak) bir sahibe ait olan ve `settings` kapsamını taşıyan bir belirteç gerektirir. Belirteçler panelde **Users and access**, **API tokens** altında oluşturulur. Terminalin root soketinde oluşturulamazlar.
 
 ## Çıkış durumu
 

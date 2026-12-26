@@ -81,7 +81,7 @@ Within schema version 1 fields are only ever added. `severity` is `critical`, `w
 | 0 | nothing above a recommendation |
 | 1 | at least one warning, no critical finding |
 | 2 | at least one critical finding |
-| 3 | Doctor could not run: bad arguments, an unreadable `--config` or `--ca-bundle` |
+| 3 | Doctor could not run: bad arguments, an unreadable `--config` or `--ca-bundle`; with `--json` the answer is `{"ok": false, "error": "...", "exit": 3}` |
 
 No prompt is ever shown. A CI job runs, for example, `ployrix-gateway-admin doctor --config gateway.json --no-host --json` and fails on status 2 (or on 1 as well).
 
@@ -116,7 +116,7 @@ Each table gives the severity a check reports when it finds the problem; every c
 | `CFG-007` | security | Client timeouts switched off (0): idle connection, client write, tunnel idle, request body idle or total. | warning | The defaults (proposed). |
 | `CFG-008` | reliability | An upstream's `response_body_idle_ms` is 0 (warning; the default is proposed), or its `response_header_ms` is over 5 minutes (recommendation). | warning | Bound it; consider `timeouts.total_ms`. |
 | `CFG-009` | reliability | How failing targets of an upstream with several are skipped: by its `health_check` or `passive_health`, or by the built-in breaker. | passed | none |
-| `CFG-010` | security | A name served over HTTPS that also gets content, not a redirect, on a public HTTP listener. A route whose `redirect` middleware sends every request to an `https://` origin (301, 302, 307 or 308; the alias route of `domain add`) is a redirect, whatever its action. | recommendation | A `redirect_https` route on the HTTP listener for those names. |
+| `CFG-010` | security | A name served over HTTPS that also gets content, not a redirect, on a public HTTP listener. A route whose `redirect` middleware sends every request to an `https://` origin (301, 302, 307 or 308; `domain add` makes such routes for the other name of a site and for a domain that leads to another website) is a redirect, whatever its action, unless the middleware is turned off. | recommendation | A `redirect_https` route on the HTTP listener for those names. |
 | `CFG-011` | performance | A public static file route without a browser cache policy or explicit cache control. | recommendation | Static preset in keep mode (proposed). Check file versioning first. |
 | `CFG-012` | performance | Compression is off on a public static file route. | recommendation | Enable compression (proposed). Dynamic routes require a manual review of secret reflection risks. |
 | `CFG-013` | security | A dedicated HTTP forwarding route has a single matching HTTPS route on the same address, ports 80 and 443, with a certificate configured for the exact host. | recommendation | Temporary method-preserving 307 redirect (proposed). Verify the certificate, client support and external port mapping first. |
@@ -140,7 +140,7 @@ For every `certificates` entry and every certificate ACME has stored under `acme
 | `LIVE-001` | reliability | The admin API does not answer or refuses the token (the HTTP status is in the evidence). | critical | The service, the `--admin` address and the token file. |
 | `LIVE-002` | reliability | The last document sent was refused (`last_rejected`, with its first errors). | warning | Correct it and apply again. |
 | `LIVE-003` | reliability | Listeners of the live document missing from `/status`: they are not bound. | critical | The bind error in the gateway's log; free the port or grant `CAP_NET_BIND_SERVICE`. |
-| `ACME-001` | reliability | An ACME certificate `failing` (critical, with its last error) or `pending` (warning), or `reorder_pending` (warning: issued by another `directory_url` than the configured one, served until the new one is issued), or valid but close to expiry (as `TLS-002`). | critical / warning | DNS pointing here and port 80 reachable (HTTP-01), or a working DNS hook (DNS-01). |
+| `ACME-001` | reliability | An ACME certificate `failing` (critical, with its last error) or `pending` (warning), or `reorder_pending` (warning: issued by another `directory_url` than the configured one, served until the new one is issued), or valid but close to expiry (as `TLS-002`). | critical / warning | DNS pointing here and port 80 (HTTP-01) or 443 (TLS-ALPN-01) reachable, or a working DNS hook (DNS-01). |
 | `TLS-007` | reliability | Changed certificate files the gateway refused; it keeps serving the previous certificate. | warning | Replace them with a matching, complete pair. |
 | `UPS-001` | reliability | Targets the gateway sees as unhealthy: all of an upstream's (critical) or some (warning). | critical / warning | The target, or its health check path. |
 | `UPS-002` | reliability | Target names of the document that have no address in the gateway (critical when none of an upstream's targets resolved). | critical / warning | The name or the Docker network. |
@@ -156,7 +156,7 @@ For every `certificates` entry and every certificate ACME has stored under `acme
 |---|---|---|---|---|
 | `RES-001` | reliability | The gateway process's open-files limit is below twice the connections the document allows plus 256 (warning), or below the connections themselves (critical). | warning / critical | `LimitNOFILE` in the unit, `--ulimit nofile` in Docker, or lower connection limits. |
 | `RES-002` | reliability | The response cache's memory is more than half of the gateway's cgroup memory limit (critical when it is all of it). | warning | A smaller `cache.memory_bytes`, a larger limit, or memory shedding. |
-| `RES-003` | reliability | Less than 5 % or 1 GiB free (warning), less than 1 % or 100 MiB (critical) where the state, ACME storage or disk cache lives; a disk cache allowed to grow past the free space (warning). | warning / critical | Free space or move the directory; a smaller `cache.disk.max_bytes`. |
+| `RES-003` | reliability | Less than 5 % or 1 GiB free (warning), less than 1 % or 100 MiB (critical) where the state, an installed gateway's access log, ACME storage or the disk cache lives; a disk cache allowed to grow past the free space (warning). | warning / critical | Free space or move the directory; a smaller `cache.disk.max_bytes`. |
 | `RES-004` | performance | A CPU quota below one CPU. | recommendation | A larger `--cpus` or `CPUQuota`. |
 | `HOST-001` | reliability | With the gateway not running: a listener's port is already taken by another program. | warning | Stop that program (`ss -ltnp` shows it) or move the listener. |
 | `HOST-002` | reliability | systemd-timesyncd has not synchronised the clock (`unknown` with other NTP clients). | warning | `timedatectl status`; reachable NTP servers. |
@@ -181,7 +181,7 @@ Measured from the host Doctor runs on, one sample each. None of these are Lighth
 | `TLS-103` | reliability | The served chain is the leaf alone, or self-signed. | warning | Serve the full chain. |
 | `TLS-104` | security | No TLS 1.3 (recommendation), or neither 1.2 nor 1.3 (warning). TLS 1.0 and 1.1 cannot be tested: Doctor's TLS library does not speak them. | recommendation | A TLS 1.3 terminator (the gateway offers 1.2 and 1.3). |
 | `TLS-105` | performance | ALPN does not choose HTTP/2. | recommendation | Serve HTTPS through the gateway (HTTP/2 by default). |
-| `TLS-106` | performance | No `h3` in `Alt-Svc`; heuristic: the advertisement is read, QUIC itself is not tested. | recommendation | The `http3` build feature and `http3` on the listener. |
+| `TLS-106` | performance | No `h3` in `Alt-Svc`; heuristic: the advertisement is read, QUIC itself is not tested. | recommendation | `http3` on the listener, and UDP 443 open. |
 | `SEC-101` | security | No `Strict-Transport-Security` (warning), or a `max-age` under 180 days (recommendation). | warning | `security_headers` standard (see `CFG-004`). |
 | `SEC-102` | security | No `X-Content-Type-Options: nosniff`. | recommendation | As above. |
 | `SEC-103` | security | Neither `X-Frame-Options` nor a CSP `frame-ancestors`. | recommendation | As above. |

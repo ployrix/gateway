@@ -126,6 +126,38 @@ async fn a_head_request_gets_no_body_and_the_connection_goes_on() {
     assert!(a[0].ends_with("\r\n\r\none"), "{}", a[0]);
 }
 
+/// Open connections go off the count again: at once, after an answer, and
+/// after a request that makes no sense.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_connections_are_not_counted_as_open() {
+    let one = upstream("one").await;
+    let (gw, addr) = start(one.addr, json!({})).await;
+    let open = || {
+        let line = "connections_active{listener=\"web\"} ";
+        let metrics = gw.metrics().encode();
+        let count = metrics.lines().find_map(|l| l.split_once(line));
+        count.map_or(0, |(_, n)| n.parse::<i64>().expect("a number"))
+    };
+    let limit = Duration::from_secs(5);
+    let mut all = Vec::new();
+    for ask in [&b""[..], GET, b"NOT HTTP\r\n\r\n"] {
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        assert!(eventually(limit, || open() == 1).await, "{}", open());
+        s.write_all(ask).await.expect("write");
+        if ask == GET {
+            answers(&mut s, 1, false).await;
+        }
+        drop(s);
+        assert!(eventually(limit, || open() == 0).await, "{}", open());
+    }
+    for n in 1..=5 {
+        all.push(TcpStream::connect(addr).await.expect("connect"));
+        assert!(eventually(limit, || open() == n).await, "{}", open());
+    }
+    all.truncate(2);
+    assert!(eventually(limit, || open() == 2).await, "{}", open());
+}
+
 /// A plain `Connection` header does not change who serves a request, and
 /// the answer is what hyper's is.
 #[tokio::test]
@@ -651,4 +683,112 @@ async fn nothing_of_an_answer_waits_for_the_application() {
         let (path, got) = one.expect("client");
         assert!(got >= HALF, "{path}: {} bytes held back", HALF - got);
     }
+}
+
+/// The end of a connection goes with the last of its answer: all of the
+/// answer is there, whatever its size and shape, the end comes with it, and
+/// nothing is held back until a timer of the kernel sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_answer_and_the_end_come_together() {
+    let big = "x".repeat(3_000_000);
+    let shapes = [
+        ("/none", "HTTP/1.1 204 No Content\r\n\r\n".to_owned(), 0),
+        (
+            "/small",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_owned(),
+            5,
+        ),
+        (
+            "/empty",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            0,
+        ),
+        (
+            "/chunks",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+                .to_owned(),
+            5,
+        ),
+        (
+            "/big",
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{big}",
+                big.len()
+            ),
+            big.len(),
+        ),
+        (
+            "/bigchunk",
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{big}\r\n0\r\n\r\n",
+                big.len()
+            ),
+            big.len(),
+        ),
+    ];
+    let answers: std::collections::HashMap<&str, String> = shapes
+        .iter()
+        .map(|(path, answer, _)| (*path, answer.clone()))
+        .collect();
+    let answers = Arc::new(answers);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let target = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let answers = answers.clone();
+            tokio::spawn(async move {
+                let mut asked = Vec::new();
+                while s.read_buf(&mut asked).await.is_ok_and(|n| n > 0) {
+                    if !asked.ends_with(b"\r\n\r\n") {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&asked).into_owned();
+                    let path = text.split(' ').nth(1).expect("a path");
+                    if s.write_all(answers[path].as_bytes()).await.is_err() {
+                        return;
+                    }
+                    asked.clear();
+                }
+            });
+        }
+    });
+    let (_gw, addr) = start(target, json!({})).await;
+    let started = std::time::Instant::now();
+    let rounds = 20;
+    for round in 0..rounds {
+        for (path, _, len) in &shapes {
+            // (Read slowly, the big ones do not fit the socket at once.)
+            for ask in [
+                format!("GET {path} HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n"),
+                format!("GET {path} HTTP/1.0\r\nHost: h.test\r\n\r\n"),
+            ] {
+                let mut s = TcpStream::connect(addr).await.expect("connect");
+                s.write_all(ask.as_bytes()).await.expect("write");
+                let mut got = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got))
+                    .await
+                    .expect("the end comes")
+                    .expect("not reset");
+                let at = got
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("a head")
+                    + 4;
+                let head = String::from_utf8_lossy(&got[..at]).to_ascii_lowercase();
+                let chunked = head.contains("transfer-encoding: chunked");
+                let body = got.len() - at;
+                if chunked {
+                    assert!(got.ends_with(b"\r\n0\r\n\r\n"), "{path}, round {round}");
+                    assert!(body > *len, "{path}: {body}");
+                } else {
+                    assert_eq!(body, *len, "{path}, round {round}: {head}");
+                }
+            }
+        }
+    }
+    // Held back, an answer would wait for 200 ms.
+    let each = started.elapsed() / (rounds * shapes.len() as u32 * 2);
+    assert!(each < Duration::from_millis(100), "{each:?} each");
 }

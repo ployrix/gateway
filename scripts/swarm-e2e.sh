@@ -8,7 +8,7 @@
 #   - the service answers through the gateway at its virtual IP, a label
 #     change moves the route, removing the service removes it.
 #
-# Usage: scripts/swarm-e2e.sh <gateway-image>   (GATEWAY_FEATURES=docker scripts/build-image.sh <tag>)
+# Usage: scripts/swarm-e2e.sh <gateway-image>   (scripts/build-image.sh <tag>)
 set -Eeuo pipefail
 
 image=${1:?usage: $0 <gateway-image built with the docker feature>}
@@ -73,7 +73,7 @@ wait_for() { # host want
 }
 
 wait_for shop.test 200
-get shop.test | grep -q "Welcome to nginx" || { echo "FAIL: not nginx's page" >&2; exit 1; }
+get shop.test | grep "Welcome to nginx" >/dev/null || { echo "FAIL: not nginx's page" >&2; exit 1; }
 echo "ok: shop.test served through the service's virtual IP"
 
 [[ "$(status hidden.test)" == "404" ]] || { echo "FAIL: an unlabelled service answered" >&2; exit 1; }

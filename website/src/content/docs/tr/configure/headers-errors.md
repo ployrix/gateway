@@ -76,13 +76,13 @@ content-type: text/html; charset=utf-8
 | Harita başına başlık | En fazla 32. |
 | Adlar | HTTP başlık adı karakterleri, 1 ile 64 arası, büyük/küçük harf gözetmeden benzersiz. |
 | Değerler | Boşluk, sekme ya da yazdırılabilir ASCII'den en fazla 1.024 karakter. |
-| Ayarlanamaz ya da kaldırılamaz | cevaplarda `host` (isteklerde de kaldırılamaz ve eklenemez), `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`, `x-forwarded-prefix`. |
+| Ayarlanamaz ya da kaldırılamaz | cevaplarda `host` (isteklerde de kaldırılamaz ve eklenemez), cevaplarda `x-forwarded-prefix`, `content-length`, `transfer-encoding`, `connection`, `upgrade`, `te`, `trailer`, `keep-alive`, `proxy-connection`. |
 
 Ayrılmış bir adı ayarlarsanız `--check-config` belgeyi reddeder ve yolu adlandırır. Cevap başlıkları arka ucun cevaplarına uygulanır, gateway'in kendi retlerine (`403`, `401`, `429`) uygulanmaz.
 
 ## Sıkıştırma
 
-`"compress": true`, metin benzeri cevapları Brotli, Zstandard (`zstd` özelliğiyle derlenmiş sürümlerde) ya da gzip ile sıkıştırır; ağırlıklar eşitse bu sırayla tercih eder. Ziyaretçi bunu istemelidir (`Accept-Encoding`). Çok küçük gövdeler sıkıştırmaya değmez ve olduğu gibi bırakılabilir.
+`"compress": true`, metin benzeri cevapları Zstandard, Brotli ya da gzip ile sıkıştırır. Ziyaretçi bunu istemelidir (`Accept-Encoding`). Ziyaretçi birkaçını eşit ağırlıkla kabul ediyorsa, geçerken sıkıştırılan bir cevap en hızlısı olan Zstandard'ı, gateway'in sıkıştırılmış hâlini sakladığı bir dosya ya da sayfa ise en küçüğü olan Brotli'yi alır. Yoğun yük altında gateway kendiliğinden daha hafif sıkıştırır; böylece cevaplar beklemez. Çok küçük gövdeler sıkıştırmaya değmez ve olduğu gibi bırakılabilir.
 
 Varsayılan olarak kapalıdır, çünkü sıkıştırma bir sırrı sızdırabilir: ziyaretçi girdisini bir sırrın yanında yansıtan bir sayfa, saldırganın sırrı sıkıştırılmış boyuttan tahmin etmesine izin verir (BREACH adlı bir saldırı). Statik içerik ve sır içermeyen sayfalar için açın. `cache` da olan bir route'ta önbellek sıkıştırılmamış tek bir kopya saklar ve her kodlama için bir kez sıkıştırır.
 

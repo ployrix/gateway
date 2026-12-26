@@ -1,4 +1,6 @@
 import { targetHealth } from './health';
+import { routeRedirect } from './forms';
+import { isObject, str, type Item } from './gwconfig';
 import { pathNote } from './middleware';
 import type { GatewayDoc, GatewayStatus, TargetHealth } from './types';
 
@@ -15,6 +17,8 @@ export interface TopoUpstream {
   /** Targets known healthy, and targets known down (unhealthy or failing). Unchecked ones are neither. */
   healthy: number;
   down: number;
+  /** The upstream that stands in while all targets of this one are down. */
+  fallback: string;
 }
 export interface TopoRoute {
   id: string;
@@ -28,6 +32,10 @@ export interface TopoRoute {
   /** What it sends to: an upstream, a folder, a status. */
   target: string;
   upstream: TopoUpstream | null;
+  /** The upstream that is asked about each request first (`forward_auth`). */
+  asks: string;
+  /** Where a share of the requests goes as well: `10% to shadow`. */
+  mirror: string;
 }
 export interface TopoHost {
   host: string;
@@ -40,11 +48,13 @@ export interface TopoListener {
   address: string;
   protocol: string;
   hosts: TopoHost[];
-  tcp: { id: string; sni: string; upstream: TopoUpstream | null }[];
+  /** `tls`: TLS ends at the gateway; `noCertificate`: with no certificate for one of its names. */
+  tcp: { id: string; sni: string; tls: boolean; noCertificate: boolean; upstream: TopoUpstream | null }[];
+  udp: { id: string; upstream: TopoUpstream | null }[];
 }
 export interface Topology {
   listeners: TopoListener[];
-  /** Upstreams no route or TCP route uses. */
+  /** Upstreams no route of any kind uses. */
   unused: TopoUpstream[];
 }
 
@@ -77,6 +87,7 @@ export function topology(doc: GatewayDoc, status: GatewayStatus | null): Topolog
       targets,
       healthy: targets.filter((t) => t.health === 'healthy').length,
       down: targets.filter((t) => t.health === 'unhealthy' || t.health === 'failing').length,
+      fallback: isObject(u) ? str(u, 'fallback') : '',
     });
   }
   const used = new Set<string>();
@@ -87,15 +98,24 @@ export function topology(doc: GatewayDoc, status: GatewayStatus | null): Topolog
       if (!r.listeners.includes(l.name)) continue;
       const up = r.action.type === 'forward' && r.action.upstream ? upstreams.get(r.action.upstream) ?? null : null;
       if (up) used.add(up.id);
+      const item: Item = isObject(r) ? r : {};
+      // The alias of a domain: every request is sent on, none reaches the upstream.
+      const away = routeRedirect(item);
+      const mw = isObject(item.middlewares) ? item.middlewares : {};
+      const asks = isObject(mw.forward_auth) ? str(mw.forward_auth, 'upstream') : '';
+      const mirror = isObject(item.mirror) ? item.mirror : null;
+      for (const id of [asks, mirror ? str(mirror, 'upstream') : '']) if (id) used.add(id);
       const route: TopoRoute = {
         id: r.id,
         path: `${r.path_prefix ?? '/'}${pathNote(r)}${r.query?.length ? ` ?${r.query.map((q) => q.name).join('&')}` : ''}`,
         methods: r.methods ?? [],
         headers: (r.headers ?? []).map((h) => h.name),
         priority: r.priority ?? 0,
-        action: r.action.type,
-        target: describe(r),
-        upstream: up,
+        action: away ? 'redirect' : r.action.type,
+        target: away ? str(away, 'to') : describe(r),
+        upstream: away ? null : up,
+        asks,
+        mirror: mirror ? `${Number(mirror.percent ?? 0)}% to ${str(mirror, 'upstream')}` : '',
       };
       for (const h of r.hosts) byHost.set(h, [...(byHost.get(h) ?? []), route]);
     }
@@ -112,9 +132,23 @@ export function topology(doc: GatewayDoc, status: GatewayStatus | null): Topolog
       .map((t) => {
         const up = upstreams.get(t.upstream) ?? null;
         if (up) used.add(up.id);
-        return { id: t.id, sni: t.sni?.length ? t.sni.join(', ') : 'catch-all', upstream: up };
+        const tls = !!t.tls;
+        const bare = (t.sni ?? []).some((h) => !certNames.some((n) => covers(n, h)));
+        return { id: t.id, sni: t.sni?.length ? t.sni.join(', ') : 'catch-all', tls, noCertificate: tls && bare, upstream: up };
       });
-    return { name: l.name, address: l.address, protocol: l.protocol, hosts, tcp };
+    const udp = (doc.udp_routes ?? [])
+      .filter((r) => r.listeners.includes(l.name))
+      .map((r) => {
+        const up = upstreams.get(r.upstream) ?? null;
+        if (up) used.add(up.id);
+        return { id: r.id, upstream: up };
+      });
+    return { name: l.name, address: l.address, protocol: l.protocol, hosts, tcp, udp };
   });
+  // What stands in for one that is used is used as well. It has none itself.
+  for (const id of [...used]) {
+    const spare = upstreams.get(id)?.fallback;
+    if (spare) used.add(spare);
+  }
   return { listeners, unused: [...upstreams.values()].filter((u) => !used.has(u.id)) };
 }

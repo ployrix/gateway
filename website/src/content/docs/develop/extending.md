@@ -12,7 +12,7 @@ Start from an existing example and copy its shape. Run the checks from [Build an
 A DNS-01 provider publishes and removes the `_acme-challenge` TXT records.
 
 1. Add a variant to `DnsProviderKind` in `crates/config/src/lib.rs` and its `label()`.
-2. Implement it in `crates/gateway/src/dns_provider/`. Several providers share a module: `records.rs` for APIs that manage one record at a time, `rrsets.rs` for APIs that store a name's values as one set. Others have their own file (`cloudflare.rs`, `hostinger.rs`, `route53.rs`).
+2. Implement it in `crates/gateway/src/dns_provider/`. Several providers share a module: `records.rs` for APIs that manage one record at a time, `rrsets.rs` for APIs that store a name's values as one set. Others have their own file (`cloudflare.rs`, `hostinger.rs`, `route53.rs`, `rfc2136.rs`, `acme_dns.rs`).
 3. Add the variant to the `match` in `run` in `crates/gateway/src/dns_provider/mod.rs`.
 4. Add a test against a miniature of the provider's API (see `fakes.rs`).
 5. Regenerate the schema (below) and document the provider's credentials and permissions in `docs/CONFIGURATION.md`.

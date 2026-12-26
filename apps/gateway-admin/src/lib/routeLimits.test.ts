@@ -5,7 +5,7 @@ describe('route limits', () => {
   it('reads and writes the document, keeping unknown fields and dropping empty ones', () => {
     const stored = { protection: 'standard', max_in_flight: 50, queue_timeout_ms: 500, future: 1 };
     const f = routeLimitsToForm(stored);
-    expect(f).toEqual({ protection: 'standard', max_in_flight: '50', max_queue: '', queue_timeout: '0.5' });
+    expect(f).toEqual({ protection: 'standard', max_in_flight: '50', max_queue: '', queue_timeout: '0.5', max_body: { value: '', unit: 'MiB' } });
     expect(formToRouteLimits(stored, { ...f, max_queue: '10' })).toEqual({ ...stored, max_queue: 10 });
     expect(formToRouteLimits(stored, { ...f, protection: '', max_in_flight: '' })).toEqual({ queue_timeout_ms: 500, future: 1 });
     expect(formToRouteLimits(null, routeLimitsToForm(null))).toBeUndefined();
@@ -24,6 +24,15 @@ describe('route limits', () => {
     const f = { ...routeLimitsToForm(null), max_in_flight: '1000001', max_queue: 'x', queue_timeout: '601' };
     const e = validateRouteLimits(f, '');
     expect(Object.keys(e).sort()).toEqual(['max_in_flight', 'max_queue', 'queue_timeout']);
+  });
+  it('has the largest request body of the route', () => {
+    const f = routeLimitsToForm({ max_request_body_bytes: 50 * 1024 * 1024 });
+    expect(f.max_body).toEqual({ value: '50', unit: 'MiB' });
+    expect(formToRouteLimits(null, { ...f, max_body: { value: '1', unit: 'GiB' } })).toEqual({ max_request_body_bytes: 1024 ** 3 });
+    // None at all is a limit too.
+    expect(formToRouteLimits(null, { ...f, max_body: { value: '0', unit: 'MiB' } })).toEqual({ max_request_body_bytes: 0 });
+    for (const value of ['x', '-1', '2000000']) expect(validateRouteLimits({ ...f, max_body: { value, unit: 'MiB' } }, '').max_body, value).toBeTruthy();
+    expect(validateRouteLimits(f, '').max_body).toBeUndefined();
   });
   it('shows what an empty field means', () => {
     const f = routeLimitsToForm(null);

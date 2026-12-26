@@ -64,28 +64,62 @@ async fn start(cfg: serde_json::Value) -> (Arc<Gateway>, HttpClient) {
     (gw, HttpClient::new(addr))
 }
 
-/// A root swapped for a symbolic link (by whoever can write its parent)
-/// is not followed: the link's target is never served.
+/// Who may write the folder a root is in can put a link in its place. It
+/// leads to their own files at most, never to those of another account.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_root_replaced_by_a_link_is_not_followed() {
+async fn a_root_replaced_by_a_link_does_not_lead_to_another_account() {
     let d = Dir::new("rootswap");
     d.put("site/index.html", b"ok");
-    d.put("other/secret.txt", b"SECRET");
     let root = d.0.join("site");
     let (_gw, c) = start(site(&root, json!({}))).await;
     assert_eq!(c.get("h.test", "/").await.1, "ok");
     std::fs::rename(&root, d.0.join("site.old")).expect("rename");
-    std::os::unix::fs::symlink(d.0.join("other"), &root).expect("symlink");
+    // `/etc` is root's, and everybody can read `/etc/hosts`.
+    std::os::unix::fs::symlink("/etc", &root).expect("symlink");
+    // Fails unless this is root, whose own links count everywhere.
+    let _ = std::os::unix::fs::lchown(&root, Some(4001), Some(4001));
     tokio::time::sleep(Duration::from_millis(1_200)).await;
-    let (code, body, _) = c.get("h.test", "/secret.txt").await;
-    assert!(!body.contains("SECRET"), "{code}: {body}");
-    assert!(code.is_client_error() || code.is_server_error(), "{code}");
+    let (code, body, _) = c.get("h.test", "/hosts").await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+    assert!(!body.contains("localhost"), "{body}");
     // Put back as a directory, it serves again.
     std::fs::remove_file(&root).expect("unlink");
     std::fs::rename(d.0.join("site.old"), &root).expect("rename back");
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(c.get("h.test", "/").await.1, "ok");
+}
+
+/// Deployment tools put each release beside the last and switch a link to
+/// it, and delete the old ones some releases later.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_switched_by_a_link_is_served_within_a_second() {
+    let d = Dir::new("rootlink");
+    let switch = |to: &str| {
+        std::os::unix::fs::symlink(to, d.0.join("next")).expect("symlink");
+        std::fs::rename(d.0.join("next"), d.0.join("current")).expect("switch");
+    };
+    let root = d.0.join("current/public");
+    // One site is set up before the first release is there, one after it.
+    let (_early, early) = start(site(&root, json!({}))).await;
+    assert_eq!(early.get("h.test", "/").await.0, StatusCode::NOT_FOUND);
+    d.put("releases/1/public/index.html", b"one");
+    switch("releases/1");
+    let (_late, late) = start(site(&root, json!({}))).await;
+    d.put("releases/2/public/index.html", b"two");
+    // Asked for often enough to be kept.
+    for _ in 0..20 {
+        assert_eq!(early.get("h.test", "/").await.1, "one");
+        assert_eq!(late.get("h.test", "/").await.1, "one");
+    }
+    switch("releases/2");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(early.get("h.test", "/").await.1, "two");
+    assert_eq!(late.get("h.test", "/").await.1, "two");
+    std::fs::remove_dir_all(d.0.join("releases/1")).expect("old release");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(late.get("h.test", "/").await.1, "two");
 }
 
 /// A FIFO under the root (a site's own code can make one) is not a file:
@@ -608,41 +642,61 @@ mod compression {
         .expect("apply");
         let gaddr = gw.listener_addr("web").await.expect("addr");
 
-        // The first part arrives (compressed) before the second is sent.
-        let mut s = tokio::net::TcpStream::connect(gaddr)
-            .await
-            .expect("connect");
-        s.write_all(b"GET /stream HTTP/1.1\r\nHost: h.test\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write");
-        let started = std::time::Instant::now();
-        let mut first = vec![0u8; 8192];
-        let n = s.read(&mut first).await.expect("read");
-        let mut got = first[..n].to_vec();
-        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = s.read(&mut first).await.expect("read");
-            got.extend_from_slice(&first[..n]);
-        }
-        let head = String::from_utf8_lossy(&got).to_lowercase();
-        assert!(head.contains("content-encoding: gzip"), "{head}");
-        let body_start = got.windows(4).position(|w| w == b"\r\n\r\n").expect("head") + 4;
-        if got.len() == body_start {
-            let n = tokio::time::timeout(Duration::from_millis(800), s.read(&mut first))
-                .await
-                .expect("first part before the second is sent")
-                .expect("read");
-            assert!(n > 0);
-        }
-        assert!(started.elapsed() < Duration::from_millis(900));
-        let mut rest = Vec::new();
-        s.read_to_end(&mut rest).await.expect("rest");
-
+        // What a client may say, what it gets, and how that is read.
+        type Read = fn(&[u8]) -> Vec<u8>;
+        let clients: &[(&str, &str, Read)] = &[
+            ("gzip", "gzip", ungzip),
+            #[cfg(feature = "brotli")]
+            ("gzip, deflate, br", "br", unbrotli),
+            // A browser: at equal weight what costs least.
+            #[cfg(feature = "zstd")]
+            ("gzip, deflate, br, zstd", "zstd", |b| {
+                zstd::decode_all(b).expect("valid zstd")
+            }),
+        ];
         let c = HttpClient::new(gaddr);
-        let (_, body, h) = c
-            .send_bytes("h.test", "/stream", &[("accept-encoding", "gzip")])
-            .await;
-        assert_eq!(h["content-encoding"], "gzip");
-        assert_eq!(ungzip(&body), "streamed text ".repeat(400).as_bytes());
+        for (accept, coding, read) in clients {
+            // The first part arrives (compressed) before the second is sent.
+            let mut s = tokio::net::TcpStream::connect(gaddr)
+                .await
+                .expect("connect");
+            s.write_all(format!("GET /stream HTTP/1.1\r\nHost: h.test\r\nAccept-Encoding: {accept}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .expect("write");
+            let started = std::time::Instant::now();
+            let mut first = vec![0u8; 8192];
+            let n = s.read(&mut first).await.expect("read");
+            let mut got = first[..n].to_vec();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut first).await.expect("read");
+                got.extend_from_slice(&first[..n]);
+            }
+            let head = String::from_utf8_lossy(&got).to_lowercase();
+            assert!(
+                head.contains(&format!("content-encoding: {coding}\r\n")),
+                "{head}"
+            );
+            let body_start = got.windows(4).position(|w| w == b"\r\n\r\n").expect("head") + 4;
+            if got.len() == body_start {
+                let n = tokio::time::timeout(Duration::from_millis(800), s.read(&mut first))
+                    .await
+                    .expect("first part before the second is sent")
+                    .expect("read");
+                assert!(n > 0);
+            }
+            assert!(started.elapsed() < Duration::from_millis(900));
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).await.expect("rest");
+
+            // Several at once, and whole.
+            let headers = [("accept-encoding", *accept)];
+            let ask = || c.send_bytes("h.test", "/stream", &headers);
+            let (one, two, three) = tokio::join!(ask(), ask(), ask());
+            for (_, body, h) in [one, two, three] {
+                assert_eq!(h["content-encoding"], *coding);
+                assert_eq!(read(&body), "streamed text ".repeat(400).as_bytes());
+            }
+        }
         let (_, body, h) = c
             .send_bytes("h.test", "/encoded", &[("accept-encoding", "br, gzip")])
             .await;
@@ -695,7 +749,9 @@ mod php {
                 let pool = pool.clone();
                 tokio::spawn(async move {
                     let _worker = pool.acquire_owned().await.expect("workers");
+                    let mut last = [0, 0];
                     loop {
+                        let mut id = [0, 0];
                         let mut params = Vec::new();
                         let mut stdin = Vec::new();
                         let mut params_done = false;
@@ -709,6 +765,12 @@ mod php {
                             let mut c = vec![0u8; len + usize::from(h[6])];
                             s.read_exact(&mut c).await.expect("content");
                             c.truncate(len);
+                            if h[1] == 1 {
+                                id = [h[2], h[3]];
+                                assert_ne!(id, last, "every request has its own number");
+                                last = id;
+                            }
+                            assert_eq!([h[2], h[3]], id, "a record of another request");
                             match h[1] {
                                 1 => keep = c[2] & 1 == 1,
                                 4 if len == 0 => {
@@ -730,7 +792,7 @@ mod php {
                         let vars = decode(&params);
                         let mut out = Vec::new();
                         let rec = |out: &mut Vec<u8>, kind: u8, data: &[u8]| {
-                            out.extend_from_slice(&[1, kind, 0, 1]);
+                            out.extend_from_slice(&[1, kind, id[0], id[1]]);
                             out.extend_from_slice(&(data.len() as u16).to_be_bytes());
                             out.extend_from_slice(&[3, 0]);
                             out.extend_from_slice(data);
@@ -1005,6 +1067,306 @@ mod php {
         .await
         .expect("the upload is not left waiting behind idle connections");
         assert!(body.contains(&format!("STDIN={}", "q".repeat(200_000))));
+    }
+
+    /// What an FPM does with a request, one after the other.
+    #[derive(Clone)]
+    enum Step {
+        Send(Vec<u8>),
+        /// Goes on when the test says so.
+        Await(Arc<tokio::sync::Notify>),
+        Close,
+    }
+
+    /// A record as FPM writes it.
+    fn record(kind: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![1, kind, 0, 1];
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[5, 0]);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0; 5]);
+        out
+    }
+
+    fn output(data: &[u8]) -> Vec<u8> {
+        record(6, data)
+    }
+
+    fn end() -> Vec<u8> {
+        record(3, &[0; 8])
+    }
+
+    /// `answer`, which was written for a request number 1, for number `id`.
+    fn numbered(answer: &[Step], id: [u8; 2]) -> Vec<Step> {
+        let sent = |s: &Step| match s {
+            Step::Send(bytes) => bytes.clone(),
+            _ => Vec::new(),
+        };
+        let mut all: Vec<u8> = answer.iter().flat_map(sent).collect();
+        let mut at = 0;
+        while let Some(head) = all.get_mut(at..at + 8) {
+            if head[2..4] == [0, 1] {
+                head[2..4].copy_from_slice(&id);
+            }
+            at += 8 + usize::from(u16::from_be_bytes([head[4], head[5]])) + usize::from(head[6]);
+        }
+        let mut answer = answer.to_vec();
+        for step in &mut answer {
+            if let Step::Send(bytes) = step {
+                *bytes = all.drain(..bytes.len()).collect();
+            }
+        }
+        answer
+    }
+
+    /// An FPM that answers `/<n>.php` with the steps of `answers[n]`, byte
+    /// for byte, and says how many connections it was given.
+    async fn scripted_fpm(sock: PathBuf, answers: Vec<Vec<Step>>) -> Arc<FpmCounts> {
+        let l = tokio::net::UnixListener::bind(&sock).expect("bind");
+        let counts = Arc::new(FpmCounts::default());
+        let (count, answers) = (counts.clone(), Arc::new(answers));
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                count
+                    .accepted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut params = Vec::new();
+                        let id = loop {
+                            let mut h = [0u8; 8];
+                            if s.read_exact(&mut h).await.is_err() {
+                                return;
+                            }
+                            let len = usize::from(u16::from_be_bytes([h[4], h[5]]));
+                            let mut c = vec![0u8; len];
+                            s.read_exact(&mut c).await.expect("content");
+                            match h[1] {
+                                4 => params.extend_from_slice(&c),
+                                5 if len == 0 => break [h[2], h[3]],
+                                _ => {}
+                            }
+                        };
+                        let script = &decode(&params)["SCRIPT_NAME"];
+                        let n: usize = script
+                            .trim_matches(|c: char| !c.is_ascii_digit())
+                            .parse()
+                            .expect("a number");
+                        for step in &numbered(&answers[n], id) {
+                            match step {
+                                Step::Send(bytes) => {
+                                    if s.write_all(bytes).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Step::Await(go) => go.notified().await,
+                                Step::Close => return,
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        counts
+    }
+
+    /// A site whose scripts are `/0.php`, `/1.php`... as told, with kept
+    /// connections.
+    async fn scripted(answers: Vec<Vec<Step>>) -> (Dir, Arc<Gateway>, HttpClient, Arc<FpmCounts>) {
+        let d = Dir::new("fs");
+        for n in 0..answers.len() {
+            d.put(&format!("{n}.php"), b"<?php");
+        }
+        let sock = d.0.join("fpm.sock");
+        let counts = scripted_fpm(sock.clone(), answers).await;
+        let mut cfg = php_site(&d.0, &format!("unix:{}", sock.display()), json!({}));
+        cfg["routes"][0]["action"]["max_connections"] = json!(4);
+        let (gw, c) = start(cfg).await;
+        (d, gw, c, counts)
+    }
+
+    const HEAD: &[u8] = b"X-Php: 1\r\nContent-Type: text/plain\r\n\r\n";
+
+    fn joined(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    /// The answer to one request on a connection of its own, as it is.
+    async fn plain(gw: &Gateway, method: &str, path: &str) -> String {
+        let addr = gw.listener_addr("web").await.expect("addr");
+        let ask = format!("{method} {path} HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n");
+        raw(addr, ask.as_bytes(), Duration::from_secs(5)).await
+    }
+
+    /// Output that came with the headers, up to the end of the request, goes
+    /// out with its length and in one piece, however FPM cut it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn output_that_is_here_whole_has_a_length() {
+        let whole = |parts: &[&[u8]]| vec![Step::Send(joined(parts))];
+        let (_d, gw, c, counts) = scripted(vec![
+            whole(&[&output(&joined(&[HEAD, b"hello"])), &end()]),
+            whole(&[
+                &output(&HEAD[..20]),
+                &output(&HEAD[20..]),
+                &output(b"he"),
+                &record(7, b"PHP Notice: x"),
+                &output(b"l"),
+                &output(b"lo"),
+                &output(b""),
+                &end(),
+            ]),
+            // Nothing but headers, with and without the line behind them.
+            whole(&[&output(HEAD), &end()]),
+            whole(&[&output(&HEAD[..HEAD.len() - 2]), &end()]),
+            // A status that has no body, sent with one all the same.
+            whole(&[&output(b"Status: 304 Not Modified\r\n\r\nbody"), &end()]),
+        ])
+        .await;
+        for (path, length, body) in [
+            ("/0.php", "5", "hello"),
+            ("/1.php", "5", "hello"),
+            ("/2.php", "0", ""),
+            ("/3.php", "0", ""),
+        ] {
+            let out = plain(&gw, "GET", path).await;
+            let (head, rest) = out.split_once("\r\n\r\n").expect("a head");
+            assert!(head.starts_with("HTTP/1.1 200"), "{path}: {out}");
+            let length = format!("content-length: {length}");
+            assert!(head.lines().any(|l| l == length), "{path}: {out}");
+            assert!(!head.contains("transfer-encoding"), "{path}: {out}");
+            assert_eq!(rest, body, "{path}");
+            // HEAD has the same head and never a body, whatever PHP sends.
+            let out = plain(&gw, "HEAD", path).await;
+            assert!(out.starts_with("HTTP/1.1 200"), "{path}: {out}");
+            assert!(out.contains("x-php: 1\r\n"), "{path}: {out}");
+            assert!(out.ends_with("\r\n\r\n") && !out.contains("hello"), "{out}");
+        }
+        let out = plain(&gw, "GET", "/4.php").await;
+        assert!(out.starts_with("HTTP/1.1 304"), "{out}");
+        assert!(out.ends_with("\r\n\r\n") && !out.contains("body"), "{out}");
+        // The next answer on the client's connection is in its place.
+        for _ in 0..3 {
+            for (path, method) in [("/0.php", Method::HEAD), ("/1.php", Method::GET)] {
+                let get = method == Method::GET;
+                let (code, body, _) = c.send("h.test", method, path, Bytes::new(), &[]).await;
+                assert_eq!(code, StatusCode::OK);
+                assert_eq!(body, if get { "hello" } else { "" }, "{path}");
+            }
+        }
+        let taken = counts.accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(taken, 1, "the connection is free after each of them");
+    }
+
+    /// What PHP has not finished is passed on as it comes, and one that
+    /// breaks off is not taken for a whole answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn output_goes_out_as_it_comes() {
+        let go = Arc::new(tokio::sync::Notify::new());
+        let first = output(&joined(&[HEAD, b"first,"]));
+        let large: Vec<u8> = (0..400_000u32).flat_map(u32::to_le_bytes).collect();
+        let mut records = output(HEAD);
+        for piece in large.chunks(65_535) {
+            records.extend_from_slice(&output(piece));
+        }
+        records.extend_from_slice(&end());
+        let cut = records.len() / 2;
+        let (_d, gw, c, counts) = scripted(vec![
+            vec![
+                Step::Send(first.clone()),
+                Step::Await(go.clone()),
+                Step::Send(output(b"second,")),
+                Step::Await(go.clone()),
+                Step::Send(output(b"third")),
+                Step::Await(go.clone()),
+                Step::Send(end()),
+            ],
+            vec![
+                Step::Send(first.clone()),
+                Step::Await(go.clone()),
+                Step::Close,
+            ],
+            vec![Step::Send(first), Step::Close],
+            vec![
+                Step::Send(records[..cut].to_vec()),
+                Step::Send(records[cut..].to_vec()),
+            ],
+        ])
+        .await;
+        let addr = gw.listener_addr("web").await.expect("addr");
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        s.write_all(b"GET /0.php HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut got = String::new();
+        for part in ["first,", "second,", "third"] {
+            while !got.contains(part) {
+                let mut buf = [0u8; 1024];
+                let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+                    .await
+                    .expect("not held back")
+                    .expect("read");
+                assert!(n > 0, "{part}: {got}");
+                got.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            go.notify_one();
+        }
+        s.read_to_string(&mut got).await.expect("read");
+        assert!(got.contains("transfer-encoding: chunked\r\n"), "{got}");
+        assert!(got.ends_with("\r\n0\r\n\r\n"), "{got}");
+        go.notify_one();
+        for path in ["/1.php", "/2.php"] {
+            let out = plain(&gw, "GET", path).await;
+            assert!(out.contains("first,"), "{path}: {out}");
+            assert!(!out.ends_with("0\r\n\r\n"), "{path}: looks whole: {out}");
+        }
+        for _ in 0..3 {
+            let (_, body, h) = c.send_bytes("h.test", "/3.php", &[]).await;
+            assert_eq!(h["x-php"], "1");
+            assert!(body == large, "{} bytes", body.len());
+        }
+        let taken = counts.accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(taken <= 3, "whole answers leave it usable: {taken}");
+    }
+
+    /// Output that makes no sense is no answer, and a connection with more
+    /// on it than was asked for is not used again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn output_that_makes_no_sense_is_refused() {
+        let other = [1, 6, 0, 9, 0, 1, 0, 0, b'x'];
+        let (_d, gw, _, counts) = scripted(vec![
+            // Another protocol, or another's request, behind the headers.
+            vec![Step::Send(joined(&[&output(HEAD), b"HTTP/1.1 200 OK"]))],
+            vec![Step::Send(joined(&[&output(HEAD), &other]))],
+            vec![Step::Send(joined(&[
+                &output(HEAD),
+                &output(b"one"),
+                &record(3, &[0; 7]),
+            ]))],
+            // An answer, and a second one nobody asked for.
+            vec![Step::Send(joined(&[
+                &output(&joined(&[HEAD, b"mine"])),
+                &end(),
+                &output(&joined(&[HEAD, b"another's"])),
+                &end(),
+            ]))],
+            vec![Step::Send(joined(&[
+                &output(&joined(&[HEAD, b"mine"])),
+                &end(),
+            ]))],
+        ])
+        .await;
+        for path in ["/0.php", "/1.php", "/2.php"] {
+            let out = plain(&gw, "GET", path).await;
+            assert!(out.starts_with("HTTP/1.1 502"), "{path}: {out}");
+        }
+        let taken = || counts.accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(taken(), 3, "none of them is used again");
+        for (path, connections) in [("/3.php", 4), ("/4.php", 5), ("/3.php", 5), ("/4.php", 6)] {
+            let out = plain(&gw, "GET", path).await;
+            assert!(out.ends_with("\r\n\r\nmine"), "{path}: {out}");
+            assert_eq!(taken(), connections, "{path}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

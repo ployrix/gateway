@@ -69,10 +69,42 @@
         "service": "svc",
         "tls": {}
       },
+      "small": {
+        "rule": "Host(`app.mig.test`) && PathPrefix(`/small`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["small-bodies"],
+        "service": "svc",
+        "tls": {}
+      },
       "plain": {
         "rule": "Host(`plain.mig.test`)",
         "entryPoints": ["web"],
         "service": "svc"
+      },
+      "moved": {
+        "rule": "PathPrefix(`/moved`)",
+        "priority": 1000,
+        "entryPoints": ["web"],
+        "middlewares": ["to-https"],
+        "service": "svc"
+      },
+      "header-http": {
+        "rule": "Host(`header.mig.test`) && Header(`X-Forwarded-Proto`, `http`)",
+        "entryPoints": ["web"],
+        "middlewares": ["to-https"],
+        "service": "svc"
+      },
+      "header-plain": {
+        "rule": "Host(`header.mig.test`)",
+        "entryPoints": ["web"],
+        "service": "svc"
+      },
+      "header": {
+        "rule": "Host(`header.mig.test`)",
+        "entryPoints": ["websecure"],
+        "middlewares": ["to-https"],
+        "service": "svc",
+        "tls": {}
       }
     },
     "middlewares": {
@@ -94,6 +126,7 @@
         }
       },
       "gzip": {"compress": {}},
+      "small-bodies": {"buffering": {"maxRequestBodyBytes": 1024}},
       "strip-api": {"stripPrefix": {"prefixes": ["/api"]}},
       "admin-auth": {"basicAuth": {"users": ["migtest:@BCRYPT@"]}},
       "legacy-auth": {"basicAuth": {"users": ["migtest:@APR1@"]}},

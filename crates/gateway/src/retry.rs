@@ -6,9 +6,13 @@
 //! needs replaying) and with an allowed (idempotent) method, and only while
 //! the route's budget allows: within each 10-second window, retries are at
 //! most `budget_percent` of the route's requests, or
-//! `min_retries_per_second` × 10, whichever is larger. A route without a
-//! policy keeps the gateway's own single retry of a bodyless request whose
-//! connection could not be made.
+//! `min_retries_per_second` × 10, whichever is larger.
+//!
+//! What the gateway does without a policy is not decided here: a request
+//! goes to another target when no connection could be made
+//! (`crate::proxy::one_more`), and once more to the same one when it was
+//! lost with a kept connection (`crate::client::NoAnswer`). The latter it
+//! does with a policy as well, which is not asked and charged nothing.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

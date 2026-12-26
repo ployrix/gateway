@@ -275,7 +275,7 @@ async fn copy(
     *req.headers_mut() = headers;
     match up
         .client
-        .request_upstream_at(&addr, req, std::time::Instant::now())
+        .request_upstream_at(&addr, req, std::time::Instant::now(), &mut false)
         .await
     {
         Ok(resp) => {

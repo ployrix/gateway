@@ -13,9 +13,25 @@ Sonunda `example.com` birinci uygulamaya, `shop.example.org` ikinciye gider; her
 
 `shop.example.org` için, `example.com` ile aynı adrese sahip bir `A` kaydı oluşturun (IPv6 kullanıyorsanız `AAAA` kaydı da). Denetleyin: `dig +short shop.example.org`.
 
+:::tip[Tek form ya da tek komut]
+Panelle ya da terminal arayüzüyle iş neredeyse bitti. Panelde **Routes**, sonra **Add a domain** seçin ya da komutu kullanın (sunucuda root olarak ya da bir token ile); ardından [4. adımla](#4-her-siteyi-deneyin) devam edin:
+
+```bash
+sudo ployrix-gateway domain add shop.example.org --target 127.0.0.1:9090
+```
+
+Adım 2 ve 3 aynısını elle yapar; headless modda böyle yaparsınız.
+:::
+
 ## 2. Bir upstream, bir route ve bir sertifika ekleyin
 
-Mevcut `gateway.json` dosyanızı alın ve üç şey ekleyin: yeni bir upstream, iki yeni route (biri HTTP, biri HTTPS için) ve `acme` bölümüne yeni ad. Tam sonuç şöyle:
+Mevcut `gateway.json` dosyanızı alın ve üç şey ekleyin: yeni bir upstream, iki yeni route (biri HTTP, biri HTTPS için) ve `acme` bölümüne yeni ad. Panel ve terminal modunda mevcut olanı şu komut yazar:
+
+```bash
+ployrix-gateway config export --output gateway.json
+```
+
+Bu rehberdeki iki site için tam sonuç şöyle:
 
 ```json
 {
@@ -76,6 +92,8 @@ gateway.json: ok (2 listeners, 4 routes, 2 upstreams, 0 certificates)
 
 Uygulamak için `sudo systemctl reload ployrix-gateway` (headless mod) ya da `ployrix-gateway config apply gateway.json` (panel ya da terminal modu) kullanın. Gateway yeni sertifikayı alırken ilk site hizmet vermeye devam eder.
 
+`config apply` tüm yapılandırmanın yerine dosyayı koyar: dışa aktarılanda olup dosyada olmayan her şey, diğer siteleriniz dahil, o anda gider. `ployrix-gateway config history` önceki sürümleri listeler, `ployrix-gateway config rollback <sürüm> --yes` birini geri getirir.
+
 ## 4. Her siteyi deneyin
 
 `curl`'e hangi adresi kullanacağını söyleyerek DNS yayılmadan önce de deneyebilirsiniz:
@@ -94,6 +112,20 @@ ployrix-gateway route explain shop.example.org /
 ## Tek host adı üzerinde birkaç site
 
 Bir host adını path'e göre de bölebilirsiniz. Örneğin `example.com/shop` adresini mağaza uygulamasına gönderin. Route'a `"path_prefix": "/shop"` ekleyin. Birden çok route uyuyorsa en uzun path kazanır. Bkz. [Yönlendirme](/tr/configure/routing/).
+
+## Bir siteyi kaldırma
+
+**Add a domain** formunun ya da `domain add` komutunun kurduklarını tek komut kaldırır. Panel modunda da terminal modunda da çalışır; şu haliyle yalnızca ne yapacağını gösterir:
+
+```bash
+sudo ployrix-gateway domain remove shop.example.org --dry-run
+```
+
+`--dry-run` olmadan aynısını gösterir ve devam etmeden önce sorar. Sitenin route'ları, sertifikası ve siteyle birlikte gelen upstream gider. Kendi kurduğunuz route'lar ve upstream'ler kalır, bir sitenin dosyaları da silinmez. Öteki siteler hizmet vermeye devam eder. Komut sonunda siteyi geri getirecek sürümü de söyler.
+
+`*.example.org` ya da `*` için bir route'unuz varsa bundan sonra `shop.example.org` adına o yanıt verir. Komut bu route'u söyler; site bazı ziyaretçilere kapalıysa, örneğin bir adres listesiyle ya da parolayla, bunu en başta söyler. Bu koruma siteyle birlikte gider.
+
+Elle kurduğunuz bir site geldiği yoldan gider: route'larını, upstream'ini ve `acme.certificates` içindeki kaydını `gateway.json` dosyasından çıkarın ([2. adım](#2-bir-upstream-bir-route-ve-bir-sertifika-ekleyin)), sonra dosyayı [3. adımdaki](#3-denetleyin-ve-uygulayın) gibi denetleyip uygulayın.
 
 ## Çalışmıyorsa
 

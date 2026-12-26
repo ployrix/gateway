@@ -259,7 +259,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2784,6 +2783,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mimalloc"
 version = "0.1.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2831,6 +2839,19 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
 
 [[package]]
 name = "nohash-hasher"
@@ -3345,6 +3366,7 @@ dependencies = [
  "bytes",
  "cap-std",
  "flate2",
+ "h2",
  "h3",
  "h3-quinn",
  "hickory-proto",
@@ -3360,6 +3382,7 @@ dependencies = [
  "libc",
  "maxminddb",
  "mimalloc",
+ "nix",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
@@ -3410,6 +3433,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "idna",
  "libc",
  "maxminddb",
  "p256",
@@ -3523,6 +3547,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sqlx",
  "tokio",
  "unicode-segmentation",
  "unicode-width",
@@ -3533,6 +3558,7 @@ dependencies = [
 name = "ployrix-gateway-kubernetes"
 version = "0.1.0-beta.2"
 dependencies = [
+ "flate2",
  "futures",
  "k8s-openapi",
  "kube",

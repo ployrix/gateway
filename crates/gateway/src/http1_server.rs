@@ -14,6 +14,7 @@
 //! readiness.
 
 use crate::conn_watch::{ConnWatch, Ending, Expiry, Parts, written};
+use crate::file_body::FileParts;
 use crate::park::ParkIo;
 use bytes::{Buf, Bytes, BytesMut};
 use http::header::{CONNECTION, CONTENT_LENGTH, DATE, EXPECT, TRANSFER_ENCODING, UPGRADE};
@@ -261,14 +262,11 @@ fn date_now(out: &mut Vec<u8>) {
     thread_local! {
         static DATE_LINE: std::cell::RefCell<(u64, String)> = const { std::cell::RefCell::new((0, String::new())) };
     }
-    let now = std::time::SystemTime::now();
-    let secs = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let secs = crate::clock::coarse_unix_secs();
     DATE_LINE.with_borrow_mut(|(at, line)| {
         if *at != secs || line.is_empty() {
             *at = secs;
-            *line = httpdate::fmt_http_date(now);
+            *line = httpdate::fmt_http_date(std::time::UNIX_EPOCH + Duration::from_secs(secs));
         }
         out.extend_from_slice(line.as_bytes());
     });
@@ -424,11 +422,29 @@ impl<'a> End<'a> {
     }
 }
 
+/// One attempt after the other to write to `socket`, until one does or it
+/// takes no more for now.
+fn poll_socket(
+    socket: &tokio::net::TcpStream,
+    cx: &mut std::task::Context<'_>,
+    mut write: impl FnMut() -> std::io::Result<usize>,
+) -> Poll<std::io::Result<usize>> {
+    loop {
+        std::task::ready!(socket.poll_write_ready(cx))?;
+        match socket.try_io(tokio::io::Interest::WRITABLE, &mut write) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            wrote => return Poll::Ready(wrote),
+        }
+    }
+}
+
 /// Writes all of `parts`, with `end` where the body does not watch it.
-/// `watch` is told what went out.
+/// `watch` is told what went out. `closes`: nothing follows but the end of
+/// the stream, which then travels with the last of it.
 async fn write_all<IO: AsyncWrite + Unpin + ParkIo>(
     io: &mut IO,
     parts: &[&[u8]],
+    closes: bool,
     watch: Option<&Arc<ConnWatch>>,
     mut end: Option<&mut End<'_>>,
 ) -> std::io::Result<()> {
@@ -450,11 +466,14 @@ async fn write_all<IO: AsyncWrite + Unpin + ParkIo>(
             n += 1;
         }
         let wrote = poll_fn(|cx| {
-            let to = Pin::new(&mut *io);
-            let polled = if together && n > 1 {
-                to.poll_write_vectored(cx, &slices[..n])
+            let polled = if let Some(socket) = io.plain().filter(|_| closes) {
+                poll_socket(socket, cx, || {
+                    crate::file_body::send_more(socket, &slices[..n])
+                })
+            } else if together && n > 1 {
+                Pin::new(&mut *io).poll_write_vectored(cx, &slices[..n])
             } else {
-                to.poll_write(cx, &slices[0])
+                Pin::new(&mut *io).poll_write(cx, &slices[0])
             };
             if let Some(watch) = watch {
                 watch.took(io, written(&polled));
@@ -470,6 +489,57 @@ async fn write_all<IO: AsyncWrite + Unpin + ParkIo>(
         }
         done += wrote;
     }
+    Ok(())
+}
+
+/// Sends a file's part of an answer, behind what is in `out`, for as long
+/// as the kernel has the file in memory and can send it itself. The body
+/// stays until all of it is with the socket, and watches how the client
+/// takes it.
+async fn send_file<IO: ParkIo, B: FileParts>(
+    io: &mut IO,
+    out: &mut Vec<u8>,
+    mut body: Pin<&mut B>,
+    left: &mut u64,
+    watch: Option<&Arc<ConnWatch>>,
+) -> std::io::Result<()> {
+    let mut head = 0;
+    while *left > 0 {
+        let here = body.as_mut().file_here();
+        if here == 0 {
+            break;
+        }
+        let most = usize::try_from(*left).map_or(here, |left| left.min(here));
+        let sent = poll_fn(|cx| {
+            let Some(socket) = io.plain() else {
+                return Poll::Ready(Ok(0));
+            };
+            poll_socket(socket, cx, || {
+                match out.get(head..).filter(|h| !h.is_empty()) {
+                    Some(head) => crate::file_body::send_more(socket, &[IoSlice::new(head)]),
+                    None => body.as_mut().send_file(socket, most),
+                }
+            })
+        })
+        .await?;
+        if let Some(watch) = watch {
+            watch.took(io, sent);
+        }
+        if head < out.len() {
+            if sent == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            head += sent;
+            continue;
+        }
+        *left -= sent as u64;
+        if sent == here && *left > 0 {
+            // A client that takes all at once does not keep the others of
+            // this thread waiting.
+            tokio::task::yield_now().await;
+        }
+    }
+    out.drain(..head);
     Ok(())
 }
 
@@ -497,7 +567,7 @@ async fn send_ahead<IO: AsyncWrite + Unpin + ParkIo>(
     watch: Option<&Arc<ConnWatch>>,
 ) -> std::io::Result<()> {
     let mut end = End::new(watch, true);
-    write_all(io, &[out], watch, Some(&mut end)).await?;
+    write_all(io, &[out], false, watch, Some(&mut end)).await?;
     flush(io, watch, &mut end).await?;
     out.clear();
     if out.capacity() > GATHER_KEEP {
@@ -604,68 +674,6 @@ where
     .await
 }
 
-/// Most idle request slots a thread keeps.
-const FREE_SLOTS: usize = 256;
-
-thread_local! {
-    /// Idle request slots of this thread, last used first: a
-    /// `Vec<Pin<Box<Option<Fut>>>>` for the service's future type.
-    static SLOTS: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-type Slot<Fut> = Pin<Box<Option<Fut>>>;
-
-/// Where a request's future lives while it is served. Slots are shared by
-/// the thread's connections and the one used last is taken first: with
-/// many connections open, a request then starts in memory that is still
-/// in the processor's cache, not in its connection's own, long cold.
-fn take_slot<Fut: 'static>() -> Slot<Fut> {
-    SLOTS
-        .with(|slots| {
-            slots
-                .borrow_mut()
-                .as_mut()
-                .and_then(|all| all.downcast_mut::<Vec<Slot<Fut>>>())
-                .and_then(Vec::pop)
-        })
-        .unwrap_or_else(|| Box::pin(None))
-}
-
-/// A connection has idled for a while: one idle slot of the thread goes
-/// with it, so that what a burst left behind is not kept for good.
-fn drop_slot<Fut: 'static>() {
-    let slot = SLOTS.with(|slots| {
-        slots
-            .borrow_mut()
-            .as_mut()
-            .and_then(|all| all.downcast_mut::<Vec<Slot<Fut>>>())
-            .and_then(Vec::pop)
-    });
-    drop(slot);
-}
-
-/// Gives an emptied slot back to the thread.
-///
-/// The thread keeps slots of one future type: the service's, which is the
-/// same for plain and TLS connections. Slots of another type would take
-/// the list over (the ones dropped are empty), which is safe but would
-/// make the list useless: a second kind of caller needs a list per type.
-fn give_slot<Fut: 'static>(mut slot: Slot<Fut>) {
-    slot.set(None);
-    SLOTS.with(|slots| {
-        let mut slots = slots.borrow_mut();
-        match slots
-            .as_mut()
-            .and_then(|all| all.downcast_mut::<Vec<Slot<Fut>>>())
-        {
-            Some(all) if all.len() < FREE_SLOTS => all.push(slot),
-            Some(_) => {}
-            None => *slots = Some(Box::new(vec![slot])),
-        }
-    });
-}
-
 /// What of a request matters to how its answer is sent. (Aligned like a
 /// pointer: an `async fn` keeps an argument of a smaller alignment behind
 /// all its other state, and calling it then copies everything in between.)
@@ -678,16 +686,9 @@ struct Asked {
     close: bool,
 }
 
-/// Where a request's answer comes from: the flat path has it ready, the
-/// handler's future gives it from a slot.
-enum From<B, Fut> {
-    Ready(Response<B>),
-    Slot(Slot<Fut>),
-}
-
-/// One exchange: the answer to `req`, written to `io`: `ready`, or else
-/// what the service's future in `answer` gives. `Ok(true)` when the
-/// connection may serve another request.
+/// One exchange: the answer to a request, written to `io`: `ready`, or else
+/// what the service's future `answer` gives. `Ok(true)` when the connection
+/// may serve another request.
 ///
 /// The body is dropped as soon as it has given its last piece, before
 /// that piece is written: what the body holds (the request's place in
@@ -701,19 +702,18 @@ async fn exchange<IO, Fut, B>(
     out: &mut Vec<u8>,
     asked: Asked,
     ready: Option<Response<B>>,
-    answer: Option<Pin<&mut Option<Fut>>>,
+    mut answer: Pin<&mut Option<Fut>>,
     draining: &watch::Receiver<bool>,
     watch: Option<&Arc<ConnWatch>>,
 ) -> std::io::Result<bool>
 where
     IO: AsyncRead + AsyncWrite + Unpin + ParkIo,
     Fut: Future<Output = Response<B>>,
-    B: Body<Data = Bytes>,
+    B: Body<Data = Bytes> + FileParts,
 {
-    let resp = match (ready, answer) {
-        (Some(resp), _) => Some(resp),
-        (None, None) => None,
-        (None, Some(mut answer)) => {
+    let resp = match ready {
+        Some(resp) => Some(resp),
+        None => {
             // While the service works the socket is watched, as hyper
             // does: a client that goes away cancels its request. (Read
             // only once the socket has something: the buffer is still the
@@ -731,7 +731,6 @@ where
                 Poll::Pending
             })
             .await;
-            // The service's future is dropped where it lies.
             answer.set(None);
             resp
         }
@@ -760,6 +759,16 @@ where
         let Some(mut piece) = body.as_mut().as_pin_mut() else {
             break;
         };
+        // A file is not read here where the kernel can send it.
+        if let Framing::Length(left) = &mut framing
+            && io.plain().is_some()
+            && piece.as_mut().file_here() > 0
+        {
+            send_file(io, out, piece.as_mut(), left, watch).await?;
+            if *left == 0 {
+                break;
+            }
+        }
         // What is not sent yet (the head, chunks) goes out with the next
         // piece when that is there already, and before a wait for it.
         let here = poll_fn(|cx| Poll::Ready(piece.as_mut().poll_frame(cx))).await;
@@ -837,13 +846,14 @@ where
             }
             Framing::None => {}
         }
+        let closes = !keep && matches!(framing, Framing::None | Framing::Length(0));
         let end = last.then_some(&mut end);
         if !io.is_write_vectored() && data.len() <= COPY_MAX {
             out.extend_from_slice(data);
             out.extend_from_slice(tail);
-            write_all(io, &[out], watch, end).await?;
+            write_all(io, &[out], closes, watch, end).await?;
         } else {
-            write_all(io, &[out, data, tail], watch, end).await?;
+            write_all(io, &[out, data, tail], closes, watch, end).await?;
         }
         out.clear();
         if too_long {
@@ -860,7 +870,7 @@ where
         _ => {}
     }
     if !out.is_empty() {
-        write_all(io, &[out], watch, Some(&mut end)).await?;
+        write_all(io, &[out], !keep, watch, Some(&mut end)).await?;
         out.clear();
     }
     flush(io, watch, &mut end).await?;
@@ -907,14 +917,16 @@ pub(crate) async fn serve<IO, H, Fut, B, E>(
     // The flat path's view of the connection, when that path is on.
     flat: Option<crate::http1_flat::Ctx<'_, B>>,
     park: &std::sync::Arc<crate::park::ParkState>,
-    draining: &mut watch::Receiver<bool>,
+    // To look at, and to wait on.
+    draining: &watch::Receiver<bool>,
+    drain_wait: &mut watch::Receiver<bool>,
     mut expiry: Pin<&mut E>,
 ) -> Outcome
 where
     IO: AsyncRead + AsyncWrite + Unpin + ParkIo,
     H: Fn(Request<Bytes>) -> Fut,
-    Fut: Future<Output = Response<B>> + 'static,
-    B: Body<Data = Bytes>,
+    Fut: Future<Output = Response<B>>,
+    B: Body<Data = Bytes> + FileParts,
     E: Future<Output = Expiry>,
 {
     let mut out = Vec::new();
@@ -923,7 +935,6 @@ where
     // what it asked for is followed by a full-sized one at once).
     let mut read_size = READ_MIN;
     // The waits of the whole connection: set up once, not per request.
-    let mut drain_wait = draining.clone();
     let drained = drain_wait.changed();
     tokio::pin!(drained);
     // Only the wait for a connection's first head has a timer here.
@@ -993,7 +1004,7 @@ where
                             // socket.
                             if buf.capacity() > 0 {
                                 crate::park::parked();
-                                drop_slot::<Fut>();
+                                crate::request_slots::drop_free(1);
                             }
                             buf = BytesMut::new();
                             out = Vec::new();
@@ -1034,7 +1045,7 @@ where
         // A plain forward is answered by the flat path; anything else is
         // the handler's, untouched: asking whose a request is has no
         // effect and sets nothing up.
-        let from = 'whose: {
+        let (ready, answer) = 'whose: {
             if let Some(ctx) = &flat
                 && back_off.asks()
             {
@@ -1057,39 +1068,24 @@ where
                             e = expiry.as_mut() => return Outcome::Expired(e),
                         };
                         match served {
-                            Some(resp) => break 'whose From::Ready(resp),
+                            Some(resp) => break 'whose (Some(resp), None),
                             // The client left.
                             None => return close(io).await,
                         }
                     }
                 }
             }
-            let mut answer = take_slot::<Fut>();
-            answer.as_mut().set(Some(handler(req)));
-            From::Slot(answer)
+            (None, Some(handler(req)))
         };
         // One place sends every answer.
-        let (ready, mut answer) = match from {
-            From::Ready(resp) => (Some(resp), None),
-            From::Slot(answer) => (None, Some(answer)),
-        };
+        let answer = pin!(answer);
         let kept = tokio::select! {
             biased;
             k = exchange(
-                io,
-                &mut buf,
-                &mut out,
-                asked,
-                ready,
-                answer.as_mut().map(|a| a.as_mut()),
-                draining,
-                watch,
+                io, &mut buf, &mut out, asked, ready, answer, draining, watch,
             ) => k,
             e = expiry.as_mut() => return Outcome::Expired(e),
         };
-        if let Some(answer) = answer {
-            give_slot(answer);
-        }
         if !matches!(kept, Ok(true)) {
             return close(io).await;
         }
@@ -1203,6 +1199,7 @@ mod tests {
 
     /// A body that says when it is dropped.
     struct Flagged(Option<Bytes>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl FileParts for Flagged {}
     impl Body for Flagged {
         type Data = Bytes;
         type Error = std::convert::Infallible;
@@ -1238,7 +1235,8 @@ mod tests {
         let _client = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let (mut io, _) = listener.accept().await.expect("accept");
         let park = crate::park::ParkState::new(std::sync::Arc::default());
-        let (_tx, mut draining) = watch::channel(false);
+        let (_tx, draining) = watch::channel(false);
+        let mut drain_wait = draining.clone();
         let expiry = pin!(std::future::pending::<Expiry>());
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handler = move |_req: Request<Bytes>| {
@@ -1255,7 +1253,8 @@ mod tests {
             handler,
             None,
             &park,
-            &mut draining,
+            &draining,
+            &mut drain_wait,
             expiry,
         );
         let size = std::mem::size_of_val(&fut);
@@ -1302,7 +1301,7 @@ mod tests {
                     close: false,
                 },
                 None,
-                Some(slot.as_mut()),
+                slot.as_mut(),
                 &draining,
                 Some(&bounds),
             ),
@@ -1319,8 +1318,72 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    /// The kernel sends a file itself where it can (in memory, and on the
+    /// layers of a container), behind the head, and is not asked to where
+    /// it cannot say whether it would have to wait.
+    #[cfg(all(target_os = "linux", feature = "hosting"))]
+    #[tokio::test]
+    async fn files_are_sent_by_the_kernel() {
+        use crate::file_body::{FileBody, Opened, SENT};
+        struct Whole(FileBody);
+        impl FileParts for Whole {
+            fn file_here(self: Pin<&mut Self>) -> usize {
+                self.get_mut().0.file_here()
+            }
+            fn send_file(
+                self: Pin<&mut Self>,
+                to: &tokio::net::TcpStream,
+                most: usize,
+            ) -> std::io::Result<usize> {
+                self.get_mut().0.send_file(to, most)
+            }
+        }
+        let content: Vec<u8> = (0..3_000_000u32).flat_map(u32::to_le_bytes).collect();
+        for dir in ["/dev/shm", "/tmp"] {
+            let path = format!("{dir}/pgw-sent-{}", std::process::id());
+            std::fs::write(&path, &content).expect("write");
+            let file = std::fs::File::open(&path).expect("open");
+            let file = std::sync::Arc::new(Opened::new(file, content.len() as u64, None));
+            std::fs::remove_file(&path).expect("remove");
+            let (from, len) = (70_001, content.len() - 90_002);
+            let mut body = Box::pin(Whole(FileBody::new(file, from as u64, len as u64)));
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr().expect("addr"))
+                .await
+                .expect("connect");
+            let (mut io, _) = listener.accept().await.expect("accept");
+            let mut out = b"head\r\n\r\n".to_vec();
+            let mut left = len as u64;
+            let before = SENT.get();
+            let (sent, got) = tokio::join!(
+                async {
+                    let sent = send_file(&mut io, &mut out, body.as_mut(), &mut left, None).await;
+                    drop(io);
+                    sent
+                },
+                async {
+                    let mut got = Vec::new();
+                    tokio::io::AsyncReadExt::read_to_end(&mut client, &mut got)
+                        .await
+                        .expect("read");
+                    got
+                }
+            );
+            sent.expect("sent");
+            assert_eq!(left, 0, "{dir}");
+            assert!(out.is_empty(), "{dir}");
+            assert_eq!(SENT.get() - before, len as u64, "{dir}");
+            assert!(got.starts_with(b"head\r\n\r\n"), "{dir}");
+            assert!(got[8..] == content[from..from + len], "{dir}");
+        }
+    }
+
     /// A body of the given steps: a piece, a failure, or a wait.
     struct Steps(std::collections::VecDeque<Step>);
+    impl FileParts for Steps {}
     enum Step {
         Piece(Bytes),
         Fail,
@@ -1532,7 +1595,7 @@ mod tests {
             &mut Vec::new(),
             Asked { head: false, close },
             Some(answer),
-            None,
+            pin!(None),
             &draining,
             None,
         )

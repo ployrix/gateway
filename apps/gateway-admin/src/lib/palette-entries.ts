@@ -11,6 +11,7 @@ export function nav(can: (p: Permission) => boolean, hidden: readonly HiddenSect
       ? ([
           { id: 'config/acme', group: 'Go to', title: 'ACME certificates', subtitle: 'Routing', href: '#/config/acme', icon: 'lock' },
           { id: 'config/tcp', group: 'Go to', title: 'TCP routes', subtitle: 'Routing', href: '#/config/tcp', icon: 'plug' },
+          { id: 'config/udp', group: 'Go to', title: 'UDP routes', subtitle: 'Routing', href: '#/config/udp', icon: 'plug' },
           { id: 'config/sets', group: 'Go to', title: 'Middleware sets', subtitle: 'Gateway settings', href: '#/config/sets', icon: 'config' },
           { id: 'config/json', group: 'Go to', title: 'Configuration as JSON', subtitle: 'Gateway settings', href: '#/config/json', icon: 'config' },
         ] as Entry[])

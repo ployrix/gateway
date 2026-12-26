@@ -23,8 +23,7 @@ Bu eksiksiz belge bir siteyi HTTPS arkasına alır, HTTP'den yönlendirme yapar,
   "upstreams": [{
     "id": "app", "tenant": "me",
     "targets": [{"address": "10.0.0.5:8080"}, {"address": "10.0.0.6:8080"}],
-    "health_check": {"path": "/health"},
-    "passive_health": {"max_failures": 5, "ejection_seconds": 30}
+    "health_check": {"path": "/health"}
   }],
   "routes": [
     {"id": "to-https", "tenant": "me", "listeners": ["web"], "hosts": ["example.com"],
@@ -82,7 +81,7 @@ Beklenen: `gateway.json: ok (2 listeners, 2 routes, 1 upstreams, 0 certificates)
 - [ ] **Uygulamadan önce doğrulayın:** `ployrix-gateway --check-config` ve Doctor. Bkz. [Doctor](/tr/operate/doctor/).
 - [ ] **Yedek alın**: panel verisini yedekleyin ve `admin.key` dosyasını yedeklerden ayrı tutun. Bkz. [Yedekleme](/tr/manage/backup/).
 - [ ] **Güncellemeler:** bir güncelleme kaynağı ayarlayın ya da yeni kurulum programının `upgrade` komutunu düzenli çalıştırın. Deponun güvenlik duyurularını takip edin.
-- [ ] **İzleyin:** `/metrics`, erişim günlüğü, `journalctl -u ployrix-gateway -u ployrix-gateway-admin` ve sertifika bitiş tarihleri.
+- [ ] **İzleyin:** `/metrics`, erişim günlüğü (`/var/log/ployrix-gateway/access.log`), `journalctl -u ployrix-gateway -u ployrix-gateway-admin` ve sertifika bitiş tarihleri.
 - [ ] **Aşırı yük koruması:** `"limits": {"protection": "standard"}` ayarını düşünün. Bkz. [Sınırlar](/tr/configure/limits/).
 
 ## Denetimler nasıl okunur

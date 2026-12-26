@@ -40,7 +40,8 @@
 #             binaries.sh writes them) instead of building; one folder may
 #             hold both architectures; give the --features they were built
 #             with, so the SBOMs describe them
-# --features  extra gateway features for the build (default docker)
+# --features  extra gateway features for the build (default `release`: the
+#             list in scripts/features.sh)
 # --allow-dirty  release from a tree with uncommitted changes (refused
 #             otherwise; BUILDINFO records it)
 #
@@ -63,7 +64,7 @@ set -Eeuo pipefail
 die() { printf 'release: %s\n' "$*" >&2; exit 1; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-VERSION="" BASE_URL="" KEY="" OUT="" ARCHES="amd64,arm64" BIN="" FEATURES="docker" EXPECT="" ALLOW_DIRTY=0
+VERSION="" BASE_URL="" KEY="" OUT="" ARCHES="amd64,arm64" BIN="" FEATURES="release" EXPECT="" ALLOW_DIRTY=0
 MODE=all PUBLIC=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -111,7 +112,7 @@ else
   PUB="$PUBLIC"
 fi
 [[ "$PUB" =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "the public key must be 32 bytes as base64 (44 characters)"
-[[ "$FEATURES" =~ ^([a-z0-9-]+(,[a-z0-9-]+)*)?$ ]] || die "--features: comma-separated feature names"
+FEATURES="$("$here/scripts/features.sh" "$FEATURES")" || die "--features: comma-separated feature names"
 IFS=',' read -r -a arches <<<"$ARCHES"
 for arch in "${arches[@]}"; do
   case "$arch" in amd64|arm64) ;; *) die "--arch: amd64 or arm64, not $arch" ;; esac

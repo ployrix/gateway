@@ -23,6 +23,7 @@
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 /// Directories a document may never point into or expose.
@@ -31,7 +32,11 @@ use std::path::{Component, Path, PathBuf};
 /// (`/run/php/…`), and the gateway's account cannot open other services'
 /// private sockets anyway. Only this installation's runtime directories are
 /// kept out (both spellings: `/var/run` is a link to `/run`).
-const SYSTEM: [&str; 13] = [
+///
+/// The log says who asked for what, on every site. In the `private` folders
+/// systemd keeps what a service without an account of its own has in
+/// `/var/lib` and `/var/log`, as with the unit in `deploy/systemd`.
+const SYSTEM: [&str; 16] = [
     "/etc",
     "/proc",
     "/sys",
@@ -41,23 +46,28 @@ const SYSTEM: [&str; 13] = [
     "/home",
     "/var/lib/ployrix-gateway",
     "/var/lib/ployrix-gateway-admin",
+    "/var/lib/private",
+    "/var/log/ployrix-gateway",
+    "/var/log/private",
     "/run/ployrix-gateway",
     "/var/run/ployrix-gateway",
     "/run/ployrix-gateway-admin",
     "/var/run/ployrix-gateway-admin",
 ];
 
-/// State and runtime folders of any gateway or panel instance by the
+/// State, log and runtime folders of any gateway or panel instance by the
 /// conventional names (`/var/lib/ployrix-gateway-2`, `/run/ployrix-gateway-edge`):
-/// further nodes keep their tokens and keys there.
+/// further nodes keep their tokens, keys and requests there.
 fn gateway_state(p: &Path) -> bool {
-    ["/var/lib", "/run", "/var/run"].iter().any(|base| {
-        p.strip_prefix(base)
-            .ok()
-            .and_then(|rest| rest.components().next())
-            .and_then(|c| c.as_os_str().to_str())
-            .is_some_and(|name| name.starts_with("ployrix-gateway"))
-    })
+    ["/var/lib", "/var/log", "/run", "/var/run"]
+        .iter()
+        .any(|base| {
+            p.strip_prefix(base)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .and_then(|c| c.as_os_str().to_str())
+                .is_some_and(|name| name.starts_with("ployrix-gateway"))
+        })
 }
 
 /// Where a non-owner may put a site's files.
@@ -426,15 +436,26 @@ fn check_paths(doc: &Value, prot: &Protected, show_resolved: bool) -> Result<(),
                 Some(r) if *r != p => format!("{} (a link to a protected location)", p.display()),
                 _ => p.display().to_string(),
             };
+            let instead = if root {
+                format!("; put the site's files under {}", SITE_ROOTS.join(" or "))
+            } else {
+                String::new()
+            };
             return Err(Refused(format!(
-                "{at}: {shown} is a protected location (system or Ployrix Gateway files)"
+                "{at}: {shown} is a protected location (system or Ployrix Gateway files){instead}"
             )));
         }
     }
     Ok(())
 }
 
-const SECTIONS: [&str; 4] = ["routes", "upstreams", "certificates", "tcp_routes"];
+const SECTIONS: [&str; 5] = [
+    "routes",
+    "upstreams",
+    "certificates",
+    "tcp_routes",
+    "udp_routes",
+];
 
 fn items<'a>(doc: &'a Value, section: &str) -> impl Iterator<Item = &'a Value> {
     doc[section].as_array().into_iter().flatten()
@@ -506,6 +527,20 @@ fn is_kept(doc: &Value, host: &str) -> bool {
     system_hosts(doc).iter().any(|h| h != "*" && takes(h, host))
 }
 
+/// Whether a TCP route ends TLS: it then shows the certificate of the name
+/// asked for, whoever's that is, as an HTTP route does.
+fn ends_tls(tcp_route: &Value) -> bool {
+    tcp_route["tls"].is_object()
+}
+
+/// Whether a TCP route takes connections for one of `hosts`. One that names
+/// none takes them all.
+fn takes_name(tcp_route: &Value, mut hosts: impl Iterator<Item = impl AsRef<str>>) -> bool {
+    let sni = strs(&tcp_route["sni"]);
+    let meets = |s: &str, h: &str| takes(s, h) || takes(h, s);
+    sni.is_empty() || hosts.any(|h| sni.iter().any(|s| meets(s, h.as_ref())))
+}
+
 /// What answers for `host` in the name of other tenants: their routes that
 /// take it, the listeners those are on and the applications they lead to,
 /// each with whether visitors get anything of somebody's there
@@ -528,6 +563,17 @@ fn answering_for(doc: &Value, host: &str) -> BTreeMap<String, bool> {
                 texts(v, &mut names);
             }
         }
+    }
+    // Behind TLS that ends here, a TCP route's application gets what
+    // browsers send for the name.
+    for r in items(doc, "tcp_routes")
+        .filter(|r| !is_system(r) && ends_tls(r) && takes_name(r, [host].iter()))
+    {
+        out.insert(r.to_string(), true);
+        for l in r["listeners"].as_array().into_iter().flatten() {
+            on.insert(l.as_str().unwrap_or_default(), true);
+        }
+        names.extend(r["upstream"].as_str());
     }
     for l in items(doc, "listeners") {
         if let Some(shows) = l["name"].as_str().and_then(|n| on.get(n)) {
@@ -566,7 +612,7 @@ fn tells_which(field: &str) -> bool {
 
 /// Whether a route sends every visitor to HTTPS at the same name, or tells
 /// them nothing but an error, and does nothing else with the request.
-fn shows_nothing(route: &Value) -> bool {
+pub(crate) fn shows_nothing(route: &Value) -> bool {
     let action = &route["action"];
     let nothing = match action["type"].as_str() {
         Some("redirect_https") => true,
@@ -633,8 +679,9 @@ fn asks_for(route: &Value, hosts: &BTreeSet<String>) -> bool {
 /// not know the name a TCP connection is for unless a route asks for one:
 /// a TCP route that takes them all counts where visitors of the panel
 /// arrive and on the usual two ports, as whoever answers there for a name
-/// can have a certificate issued for it. So does one that asks for the
-/// panel's.
+/// can have a certificate issued for it. One that names the panel's and
+/// ends TLS counts anywhere: it answers with the panel's certificate.
+/// A route that asks its application for the panel's name counts too.
 fn on_system_hosts(
     doc: &Value,
     hosts: &BTreeSet<String>,
@@ -652,15 +699,10 @@ fn on_system_hosts(
         let on = r["listeners"].as_array().into_iter().flatten();
         on.filter_map(Value::as_str).any(|l| there.contains(l))
     };
+    let names_it = |r: &Value| ends_tls(r) && !strs(&r["sni"]).is_empty();
     let tcp: Vec<_> = items(doc, "tcp_routes")
-        .filter(|r| !hosts.is_empty() && !is_system(r) && is_there(r))
-        .filter(|r| {
-            let sni = strs(&r["sni"]);
-            sni.is_empty()
-                || sni
-                    .iter()
-                    .any(|s| hosts.iter().any(|h| takes(s, h) || takes(h, s)))
-        })
+        .filter(|r| !hosts.is_empty() && !is_system(r))
+        .filter(|r| (is_there(r) || names_it(r)) && takes_name(r, hosts.iter()))
         .collect();
     let names = tcp.iter().filter_map(|r| r["upstream"].as_str()).collect();
     http.chain(tcp.iter().map(|r| r.to_string()))
@@ -673,8 +715,11 @@ const WEB_PORTS: [u16; 2] = [80, 443];
 
 /// The port of a listener; `None` where the system picks one.
 fn listener_port(l: &Value) -> Option<u16> {
-    let at: std::net::SocketAddr = l["address"].as_str()?.parse().ok()?;
-    Some(at.port()).filter(|p| *p != 0)
+    Some(listener_address(l)?.port()).filter(|p| *p != 0)
+}
+
+fn listener_address(l: &Value) -> Option<SocketAddr> {
+    l["address"].as_str()?.parse().ok()
 }
 
 /// The listeners the panel's own routes are on, by name, and their ports.
@@ -689,6 +734,107 @@ fn system_places(doc: &Value) -> (BTreeSet<String>, BTreeSet<u16>) {
         .filter_map(listener_port)
         .collect();
     (names, ports)
+}
+
+/// What `new` leaves out of what leads to the panel in `old`: its own routes,
+/// each with the names and the upstream it has, a listener wherever they
+/// answer, and a certificate for their names. (One that only sends visitors
+/// on does so from any port.)
+pub fn panel_left_out(old: &Value, new: &Value) -> Vec<String> {
+    fn own(doc: &Value) -> BTreeMap<&str, &Value> {
+        let own = items(doc, "routes").filter(|r| is_system(r));
+        own.filter_map(|r| Some((r["id"].as_str()?, r))).collect()
+    }
+    let targets = |doc, id: &str| -> BTreeSet<String> {
+        let of = items(doc, "upstreams").filter(|u| u["id"] == id);
+        of.flat_map(|u| items(u, "targets"))
+            .map(|t| t["address"].to_string())
+            .collect()
+    };
+    let is_on = |r: &Value, l: &Value| items(r, "listeners").any(|name| *name == l["name"]);
+    let (before, after) = (own(old), own(new));
+    let missing = before.keys().filter(|id| !after.contains_key(*id));
+    let mut gone: Vec<String> = missing.map(|id| format!("route {id}")).collect();
+    for (id, was) in before.into_iter().filter(|(_, r)| !sends_on(r)) {
+        let names = strs(&was["hosts"]);
+        let now = after.get(id).copied();
+        if let Some(now) = now {
+            let taken = strs(&now["hosts"]);
+            let lost = names.iter().filter(|h| !taken.iter().any(|t| takes(t, h)));
+            gone.extend(lost.map(|h| format!("route {id} for {h}")));
+            let upstream = was["action"]["upstream"].as_str();
+            if !answers_alike(was, now) {
+                gone.push(format!("route {id} as it is now"));
+            } else if let Some(u) = upstream.filter(|u| targets(old, u) != targets(new, u)) {
+                gone.push(format!("upstream {u} as it is now"));
+            }
+        }
+        let on: Vec<&Value> = items(old, "listeners").filter(|l| is_on(was, l)).collect();
+        for l in &on {
+            let Some((at, port)) = listener_address(l).zip(listener_port(l)) else {
+                continue;
+            };
+            let mut there = items(new, "listeners")
+                .filter(|n| listener_port(n) == Some(port))
+                .peekable();
+            if there.peek().is_none() {
+                gone.push(format!("the listener on port {port}"));
+                continue;
+            }
+            let alike: Vec<&Value> = there
+                .filter(|n| n["protocol"] == l["protocol"])
+                .filter(|n| listener_address(n).is_some_and(|new| answers_at(new, at)))
+                .collect();
+            if alike.is_empty() {
+                gone.push(format!("the listener at {at}"));
+            } else if now.is_some_and(|now| !alike.iter().any(|l| is_on(now, l))) {
+                gone.push(format!("route {id} on port {port}"));
+            }
+        }
+        if on.iter().any(|l| l["protocol"] == "https") {
+            let has =
+                |doc, h: &String| !certificates_for(doc, &BTreeSet::from([h.clone()])).is_empty();
+            let lost = names.iter().filter(|h| has(old, h) && !has(new, h));
+            gone.extend(lost.map(|h| format!("the certificate for {h}")));
+        }
+    }
+    let mut said = BTreeSet::new();
+    gone.retain(|what| said.insert(what.clone()));
+    gone
+}
+
+/// Whether a route only sends its visitors on, to HTTPS or to another
+/// address.
+fn sends_on(route: &Value) -> bool {
+    route["action"]["type"] == "redirect_https" || route["middlewares"]["redirect"].is_object()
+}
+
+/// Whether `now` takes the same requests for its names as `was`, and does the
+/// same with them.
+fn answers_alike(was: &Value, now: &Value) -> bool {
+    let read = |r: &Value| serde_json::from_value::<ployrix_gateway_config::Route>(r.clone());
+    // As the gateway reads them, so that a default may be written out. (One
+    // of a newer gateway may have what this program does not know.)
+    let same = match (read(was), read(now)) {
+        (Ok(was), Ok(now)) => {
+            let which = |r: ployrix_gateway_config::Route| {
+                let path = (r.path_prefix, r.path_exact, r.path_regex);
+                (path, r.headers, r.query, r.methods, r.action)
+            };
+            which(was) == which(now)
+        }
+        _ => was["action"] == now["action"],
+    };
+    same && sends_on(was) == sends_on(now)
+}
+
+/// Whether a listener at `new` answers everybody who comes to `old`.
+fn answers_at(new: SocketAddr, old: SocketAddr) -> bool {
+    let (here, there) = (new.ip(), old.ip());
+    // (`[::]` takes IPv4 with it.)
+    let all =
+        here.is_unspecified() && (here.is_ipv6() || there.is_ipv4() || there.is_unspecified());
+    new.port() == old.port() && (here == there || all)
 }
 
 /// The listeners of these names and all others on these ports, with what
@@ -753,10 +899,14 @@ fn certificates_for(doc: &Value, hosts: &BTreeSet<String>) -> BTreeSet<String> {
         .collect()
 }
 
-/// The servers the gateway asks whether a DNS record is there, by setting.
+/// The servers the gateway asks whether a DNS record is there, or to put it
+/// there, by setting.
 fn dns_servers(doc: &Value) -> BTreeSet<(String, String)> {
     let mut out = BTreeSet::new();
     for (k, v) in doc["acme"].as_object().into_iter().flatten() {
+        if let Some(s) = v["server"].as_str() {
+            out.insert((format!("{k}/server"), s.to_owned()));
+        }
         for list in ["resolvers", "nameservers"] {
             for s in strs(&v["propagation_check"][list]) {
                 out.insert((format!("{k}/{list}"), s));
@@ -1193,7 +1343,7 @@ fn judge(old: Option<&Value>, new: &Value, who: Who, prot: &Protected) -> Result
     }
     if dns_servers(old) != dns_servers(new) {
         return Err(Refused(
-            "only an owner may change the `resolvers` and `nameservers` of a `propagation_check` (servers the gateway asks)".into(),
+            "only an owner may change the name servers the gateway asks (`resolvers` and `nameservers` of a `propagation_check`, `server` of a `dns_provider`)".into(),
         ));
     }
     if system_waf(old) != system_waf(new) {
@@ -1523,6 +1673,12 @@ impl std::fmt::Debug for Resolver {
     }
 }
 
+/// Lookups that the system is asked for at the same time. One that nobody
+/// waits for any more goes on until its name servers' time is up, on a
+/// thread of those that check passwords and read files too: names whose
+/// servers never answer must not take them all.
+static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+
 impl Resolver {
     /// One name may take this long; the whole check, [`Self::TOTAL`].
     const PER_NAME: std::time::Duration = std::time::Duration::from_secs(3);
@@ -1539,13 +1695,23 @@ impl Resolver {
         Self(Some(std::sync::Arc::new(move |h, p| Box::pin(f(h, p)))))
     }
 
-    async fn lookup(&self, host: String, port: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+    pub(crate) async fn lookup(
+        &self,
+        host: String,
+        port: u16,
+    ) -> std::io::Result<Vec<std::net::IpAddr>> {
         match &self.0 {
             Some(f) => f(host, port).await,
-            None => Ok(tokio::net::lookup_host((host.as_str(), port))
-                .await?
-                .map(|a| a.ip())
-                .collect()),
+            None => {
+                let place = LOOKUPS.acquire().await;
+                let place = place.map_err(std::io::Error::other)?;
+                let found = tokio::task::spawn_blocking(move || {
+                    let _until_it_answers = place;
+                    let all = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))?;
+                    Ok(all.map(|a| a.ip()).collect())
+                });
+                found.await.map_err(std::io::Error::other)?
+            }
         }
     }
 
@@ -1795,7 +1961,7 @@ fn hidden_url(url: &str) -> Option<String> {
 }
 
 /// What stands for `kept` when the value of `key` is not for the reader.
-fn hidden(key: &str, kept: &str) -> Option<String> {
+pub(crate) fn hidden(key: &str, kept: &str) -> Option<String> {
     match key {
         "base_url" => hidden_url(kept),
         k if is_secret_file_key(k) && !kept.is_empty() => Some(HIDDEN.into()),
@@ -2084,6 +2250,11 @@ mod tests {
             "/var",
             "/var/lib",
             "/var/lib/ployrix-gateway/acme",
+            "/var/lib/private/ployrix-gateway/acme",
+            // Who asked for what, on every site of the server.
+            "/var/log/ployrix-gateway",
+            "/var/log/private/ployrix-gateway",
+            "/var/log",
             "/srv/../etc",
             "/proc/self",
         ] {
@@ -2102,6 +2273,30 @@ mod tests {
         // A site under /srv is fine, for operators too.
         let ok = with_route(json!({"type": "static", "root": "/srv/site"}));
         assert_eq!(check(Some(&base()), &ok, OP, &prot()), Ok(()));
+    }
+
+    /// No setting of the service opens a home folder here, so the answer
+    /// says where a site's files may be. A secret file has no such place.
+    #[test]
+    fn a_refused_site_is_told_where_its_files_may_be() {
+        let refused = |d: &Value| {
+            let Err(Refused(said)) = check(Some(&base()), d, OWNER, &prot()) else {
+                panic!("{d}");
+            };
+            assert!(said.contains("is a protected location"), "{said}");
+            said
+        };
+        for action in [
+            json!({"type": "static", "root": "/home/anna/site"}),
+            json!({"type": "php", "root": "/home/anna/blog", "fpm": "unix:/run/php/fpm.sock"}),
+        ] {
+            let said = refused(&with_route(action));
+            assert!(said.contains("under /var/www or /srv"), "{said}");
+        }
+        let mut key = base();
+        key["certificates"] = json!([{"name": "own", "key_file": "/home/anna/own.key"}]);
+        let said = refused(&key);
+        assert!(!said.contains("/srv"), "{said}");
     }
 
     #[test]
@@ -2637,9 +2832,10 @@ mod tests {
             AiProvider ClusterSettings
             IntrospectionProvider JwtProvider LdapDirectory OidcClient
             Blocklist.sources Listener.address Listener.name Listener.trusted_proxies
-            PropagationCheck.nameservers PropagationCheck.resolvers
+            DnsProvider.server PropagationCheck.nameservers PropagationCheck.resolvers
             Route.hosts Route.id Route.listeners Route.tenant
             TcpRoute.id TcpRoute.listeners TcpRoute.sni TcpRoute.tenant
+            UdpRoute.id UdpRoute.tenant
             Upstream.id Upstream.tenant Target.address
             UpstreamTls.ca UpstreamTls.pins UpstreamTls.server_name
             RouteAction.fpm WafEndpoint.address
@@ -2654,12 +2850,13 @@ mod tests {
             BrowserCache CachePolicy CacheWarm ClientCertificate Cors
             ErrorPages.pages ErrorPages.status ForwardAuth.response_headers ForwardAuth.upstream
             HashBy HeaderMatch HealthCheck.expect_body HealthCheck.host LoginGuard
-            Middlewares MirrorPolicy OriginRedirect PathRewrite.with QueryMatch
+            Middlewares MirrorPolicy OriginRedirect PathRewrite.regex PathRewrite.with QueryMatch
             RetryPolicy Route.methods Route.path_prefix Route.path_regex
             RouteAction.body RouteAction.cache_control RouteAction.fallback
             RouteAction.front_controller RouteAction.index RouteAction.models
             RouteAction.no_php_under RouteAction.to RouteAction.upstream
-            SecurityHeaders Sticky TcpRoute.upstream Upstream.fallback
+            SecurityHeaders Sticky TcpRoute.upstream TcpTls Upstream.fallback
+            UdpRoute.listeners UdpRoute.upstream
             WafEndpoint.site_header WafRuleExclusion WafTarget
         ";
         let schema = serde_json::to_value(ployrix_gateway_config::json_schema()).unwrap();
@@ -2782,6 +2979,153 @@ mod tests {
     }
 
     #[test]
+    fn what_a_document_leaves_out_of_the_way_to_the_panel_is_named() {
+        let old = installed();
+        assert_eq!(panel_left_out(&old, &old), Vec::<String>::new());
+        assert_eq!(panel_left_out(&Value::Null, &old), Vec::<String>::new());
+        // Other sites and their listener may come and go.
+        let mut new = old.clone();
+        new["routes"].as_array_mut().unwrap().truncate(2);
+        new["listeners"].as_array_mut().unwrap().truncate(2);
+        assert_eq!(panel_left_out(&old, &new), Vec::<String>::new());
+        // An item of the same name that is somebody else's is not the panel's.
+        new["routes"][1]["tenant"] = json!("t");
+        assert_eq!(panel_left_out(&old, &new), ["route panel"]);
+        // Its routes are there, and nobody listens where its visitors come.
+        let mut new = old.clone();
+        new["listeners"][1]["address"] = json!("0.0.0.0:8443");
+        assert_eq!(panel_left_out(&old, &new), ["the listener on port 443"]);
+        // The port that only sends them on to HTTPS may change: a gateway
+        // installed beside another web server moves to port 80 later.
+        let mut new = old.clone();
+        new["listeners"][0]["address"] = json!("0.0.0.0:8081");
+        assert_eq!(panel_left_out(&old, &new), Vec::<String>::new());
+        // A document of one site.
+        let guide = json!({
+            "version": 1,
+            "listeners": [{"name": "web", "address": "0.0.0.0:80", "protocol": "http"}],
+            "routes": [{"id": "site", "tenant": "default", "listeners": ["web"],
+                        "hosts": ["example.com"], "action": {"type": "static", "root": "/srv/www"}}]
+        });
+        let gone = [
+            "route panel",
+            "route panel-https",
+            "the listener on port 443",
+            "the certificate for admin.example.com",
+        ];
+        assert_eq!(panel_left_out(&old, &guide), gone);
+    }
+
+    /// Its routes may be there and lead nobody to it: who copies them into a
+    /// file of their own forgets what they rely on.
+    #[test]
+    fn what_leads_to_the_panel_no_more_is_named_too() {
+        type Change = fn(&mut Value);
+        let named: [(&str, Change); 11] = [
+            ("the certificate for admin.example.com", |d| {
+                d["certificates"] = json!([]);
+                d["acme"]["certificates"].as_array_mut().unwrap().remove(0);
+            }),
+            ("route panel for admin.example.com", |d| {
+                d["routes"][1]["hosts"] = json!(["admin.example.net"]);
+            }),
+            ("route panel as it is now", |d| {
+                d["routes"][1]["action"] = json!({"type": "respond", "status": 404});
+            }),
+            ("route panel as it is now", |d| {
+                d["routes"][1]["action"]["upstream"] = json!("app");
+            }),
+            ("route panel as it is now", |d| {
+                d["routes"][1]["path_prefix"] = json!("/panel");
+            }),
+            ("upstream panel as it is now", |d| {
+                d["upstreams"][0]["targets"][0]["address"] = json!("127.0.0.1:9");
+            }),
+            ("the listener at 0.0.0.0:443", |d| {
+                d["listeners"][1]["address"] = json!("127.0.0.1:443");
+            }),
+            ("the listener at 0.0.0.0:443", |d| {
+                d["listeners"][1]["protocol"] = json!("http");
+            }),
+            ("route panel on port 443", |d| {
+                d["routes"][1]["listeners"] = json!(["web"]);
+            }),
+            ("route panel as it is now", |d| {
+                d["routes"][1]["middlewares"] =
+                    json!({"redirect": {"to": "https://www.example.net"}});
+            }),
+            ("route panel-https", |d| {
+                d["routes"].as_array_mut().unwrap().remove(0);
+            }),
+        ];
+        let old = installed();
+        for (what, change) in named {
+            let mut new = old.clone();
+            change(&mut new);
+            is_read(&new);
+            assert_eq!(panel_left_out(&old, &new), [what]);
+        }
+        // What does as well as before is not missed.
+        let fine: [(&str, Change); 7] = [
+            ("a certificate of another kind", |d| {
+                d["certificates"] = json!([]);
+            }),
+            ("one for every name of the domain", |d| {
+                d["acme"] = Value::Null;
+            }),
+            ("a second name", |d| {
+                d["routes"][1]["hosts"] = json!(["admin.example.com", "panel.example.com"]);
+            }),
+            ("IPv6 too", |d| {
+                d["listeners"][1]["address"] = json!("[::]:443");
+            }),
+            ("another name of the listener", |d| {
+                d["listeners"][1]["name"] = json!("https");
+                d["routes"][1]["listeners"] = json!(["https"]);
+                d["routes"][2]["listeners"] = json!(["https"]);
+            }),
+            ("only from the office", |d| {
+                d["routes"][1]["middlewares"] = json!({"ip_allowlist": ["203.0.113.0/24"]});
+            }),
+            ("defaults in full", |d| {
+                d["routes"][1]["action"]["rewrite"] = Value::Null;
+                d["routes"][1]["path_prefix"] = json!("/");
+            }),
+        ];
+        for (what, change) in fine {
+            let mut new = old.clone();
+            change(&mut new);
+            is_read(&new);
+            assert_eq!(panel_left_out(&old, &new), Vec::<String>::new(), "{what}");
+        }
+        // Without HTTPS there is no certificate to miss, and with a port that
+        // the system picks none to compare.
+        let mut old = old.clone();
+        old["listeners"][1] =
+            json!({"name": "websecure", "address": "127.0.0.1:0", "protocol": "http"});
+        let mut new = old.clone();
+        new["certificates"] = json!([]);
+        new["acme"] = Value::Null;
+        assert_eq!(panel_left_out(&old, &new), Vec::<String>::new());
+    }
+
+    /// A panel on another port than 443: its plain address is led there by
+    /// name, and may be on any port as well.
+    #[test]
+    fn a_route_that_only_sends_visitors_on_is_no_place_of_the_panel() {
+        let mut old = installed();
+        old["routes"][0]["action"] = json!({"type": "respond", "status": 404});
+        old["routes"][0]["middlewares"] =
+            json!({"redirect": {"to": "https://admin.example.com:8443", "status": 308}});
+        is_read(&old);
+        let mut new = old.clone();
+        new["listeners"][0]["address"] = json!("0.0.0.0:8081");
+        assert_eq!(panel_left_out(&old, &new), Vec::<String>::new());
+        new["routes"].as_array_mut().unwrap().remove(0);
+        assert_eq!(panel_left_out(&old, &new), ["route panel-https"]);
+    }
+
+    #[test]
     fn only_an_owner_changes_who_answers_where_the_panels_visitors_arrive() {
         fn add(d: &mut Value, section: &str, item: Value) {
             if d[section].is_null() {
@@ -2795,7 +3139,7 @@ mod tests {
         }
         let prot = prot().with_own_ports(&[9443]);
         type Change = fn(&mut Value);
-        let refused: [(&str, Change); 11] = [
+        let refused: [(&str, Change); 12] = [
             ("one address of the same port", |d| {
                 add(
                     d,
@@ -2842,6 +3186,10 @@ mod tests {
             ("DNS servers to ask", |d| {
                 d["acme"]["dns_provider"]["propagation_check"]["resolvers"] =
                     json!(["127.0.0.1:53"]);
+            }),
+            ("a DNS server to change records on", |d| {
+                d["acme"]["dns_provider"]["provider"] = json!("rfc2136");
+                d["acme"]["dns_provider"]["server"] = json!("127.0.0.1");
             }),
             ("a host asked for", |d| {
                 d["routes"][2]["middlewares"] =
@@ -3469,6 +3817,8 @@ mod tests {
         assert!(prot.inside(Path::new("/var/lib/ployrix-gateway-2/acme")));
         assert!(prot.inside(Path::new("/run/ployrix-gateway-edge/admin.sock")));
         assert!(prot.refuses_root(Path::new("/var/lib/ployrix-gateway-2")));
+        assert!(prot.refuses_root(Path::new("/var/log/ployrix-gateway-2")));
+        assert!(!prot.refuses_root(Path::new("/var/log/app")));
         assert!(!prot.inside(Path::new("/opt/edge/site")));
         assert!(!prot.inside(Path::new("/var/lib/other")));
         // An enrolled node has no token file (stored as ""): nothing more
@@ -3669,6 +4019,27 @@ mod tests {
             is_read(&new);
             let answer = check(Some(&own_port), &new, OP, &panel);
             assert_eq!(answer.is_ok(), fine, "{answer:?} {sni}");
+        }
+        // The same where TLS ends here, on any port: its application would
+        // get what browsers send to the panel, as an HTTP route's does.
+        for (sni, fine) in [
+            (json!(["example.com"]), false),
+            (json!(["*.com"]), false),
+            (json!([]), false),
+            (json!(["db.example.org"]), true),
+        ] {
+            let mut new = own_port.clone();
+            new["listeners"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "far", "address": "0.0.0.0:5432", "protocol": "tcp"}));
+            new["tcp_routes"] = json!([{"id": "far", "tenant": "t", "listeners": ["far"],
+                                        "sni": sni, "upstream": "shop", "tls": {}}]);
+            let answer = check(Some(&own_port), &new, OP, &panel);
+            assert_eq!(answer.is_ok(), fine, "{answer:?} {sni}");
+            assert!(check(Some(&own_port), &new, OWNER, &panel).is_ok());
+            new["tcp_routes"][0].as_object_mut().unwrap().remove("tls");
+            assert!(check(Some(&own_port), &new, OP, &panel).is_ok(), "{sni}");
         }
         // The gateway keeps a name that a route of the panel's says.
         let kept = installed();

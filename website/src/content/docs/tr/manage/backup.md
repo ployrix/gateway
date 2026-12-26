@@ -40,7 +40,7 @@ Yalnızca sunucunun kendisinde, asla HTTP üzerinden değil. Önce paneli durdur
 Ne olur:
 
 - Dosya önce doğrulanır. Hasarlı bir dosya hiçbir şeyi değiştirmez.
-- Mevcut veritabanı `admin.db.before-restore-<time>` olarak saklanır; böylece geri yüklemeyi geri alabilirsiniz.
+- Mevcut veritabanı `admin.db.before-restore-<time>` olarak saklanır; böylece geri yüklemeyi geri alabilirsiniz. Aynı adın sonunda `-wal` olan bir dosya da varsa ona aittir: ikisini birlikte geri koyun.
 - Geri yüklenen veritabanındaki her oturum sonlandırılır. Herkes yeniden giriş yapar.
 - Gateway son yapılandırmasını sunmaya devam eder. Daha önceki bir yapılandırmaya dönmek için giriş yapın ve geri alın (bkz. [Güncelleme ve geri alma](/tr/manage/updates/)).
 

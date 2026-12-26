@@ -103,21 +103,33 @@ standard input is the script's pipe.
 | `--from <https URL>` | A mirror: the URL of the folder that holds `manifest.json` and the files. Also the environment variable `PLOYRIX_GATEWAY_RELEASE_URL`. |
 | `--from <folder>` | A release folder on this machine (also `file:///path`): an offline install. Nothing is downloaded, so `curl` is not needed. The folder must belong to root, to you, or (under `sudo`) to the account that called `sudo`, and nobody else may be able to write it: its files are read as root, and another account could swap them meanwhile. Its group may not write it, also not a group whose number is the owner's: `chmod g-w` it or copy it. A folder with an access control list (`ls -ld` shows a `+`) is refused: `setfacl -b` it or copy it. Links are resolved first, and every folder above it, up to `/`, must be root's, yours or the `sudo` caller's, without an access control list, and not writable by group or others (unless sticky); the same holds for `TMPDIR` and the folders above it. busybox's `ls` cannot show access control lists, so on a system whose `ls` is busybox's they go unseen. A folder you downloaded into your home directory works as it is; one in `/tmp` that everyone can write does not. |
 | `--dry-run` | Download and verify only; print the command that would be run. Needs neither root nor systemd. |
-| `--allow-downgrade` | Accept a release older than the installed one, or older than the script's own release (passed on to the installer). |
+| `--allow-downgrade` | Accept a release older than the installed one, or older than the script's own release (passed on to the installer). Back from a newer release it runs the installer that is installed, which puts the panel's kept database back ("Going back to the release before" below); without one (headless mode) that of the older release. |
 | `--allow-unsigned` | Only for a copy of the script without a release key (a development checkout): install without verifying, with a loud warning; passed on to the installer. A release's script has a key and refuses this option. |
 | `-h`, `--help` | The usage text. |
 
 Everything else goes to the installer as it is: nothing (interactive, or
 `upgrade` where the gateway is installed), `install --answers … [--admin-password-file …] [--smtp-password-file …]`,
-`upgrade` or `check`. `--bundle` is set by the script. For `repair`,
-`uninstall`, `status` and the rest, run the installed
+`upgrade`, `repair`, `uninstall [--purge]`, `status` or `check`. `--bundle`
+is set by the script. For the rest, run the installed
 `ployrix-gateway-installer`. The script ends with the installer's exit
 status.
+
+`repair`, `uninstall` and `status` are done by the release that is installed,
+as `/etc/ployrix-gateway/install.json` names it: the script downloads and
+verifies that one, not the latest, and takes it also when it is older than the
+script. So the server needs no copy of the installer for them; headless mode
+keeps none, and an uninstall removes the one that was kept. After a plain
+uninstall no release is recorded, and the latest does it. With `--version` or
+`--from` you name another release: a newer one may show and remove the
+installation, and `repair` refuses it, because it would write the services of
+its own programs.
 
 ```bash
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version 0.1.0-beta.2        # a fixed release
 curl -fsSL https://get.ployrix.com/gateway | sh -s -- --dry-run                   # verify only, as any user
 curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- check                  # system checks only
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- status                 # what is installed and running
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- uninstall --purge      # remove it, with data and accounts
 ```
 
 Sources other than `https://` URLs and local folders are refused
@@ -178,7 +190,8 @@ curl -fsSL https://github.com/ployrix/gateway/releases/latest/download/install.s
 Tests: `scripts/test-install.sh` (the script under dash and busybox ash:
 changed, missing and foreign-signed files, older releases, cut-off scripts,
 refused sources, folders and temporary directories of other accounts,
-downloads without an end, missing tools; and that `verify-release.sh` has
+downloads without an end, missing tools, which release repairs, shows and
+removes an installation; and that `verify-release.sh` has
 no rule of its own) and `scripts/test-install.sh --e2e` (a real install through the
 pipe on systemd in a container).
 
@@ -257,7 +270,7 @@ What is left is root itself: whoever is root on that server can manage the
 gateway, as they could edit its file in headless mode, read the panel's
 database or replace its binaries. No design removes that on a host root
 controls; what this mode removes is everything else (a port, a password, a
-token on disk that could be copied). The account shows under Security →
+token on disk that could be copied). The account shows under Users and access →
 Users and its changes are audited as `terminal@ployrix-gateway.local
 (root)`. Its address is reserved (no one else can be given it), the panel
 refuses any password for it, and the host's `user` commands
@@ -273,22 +286,22 @@ reports this as TRM-001. In terminal mode steps 6 to 13 are skipped.
 ## The seventeen steps
 
 1. System requirements: Linux, x86_64 or aarch64, root, systemd, earlier installation.
-2. Port conflicts: 80, 443, 9443 (panel, loopback); the gateway's admin API has no port (Unix socket `/run/ployrix-gateway/admin.sock`, 0660, in a 0750 directory); running nginx, Apache, Caddy, Traefik, HAProxy, lighttpd or Envoy.
+2. Port conflicts: 80, 443, 9443 (panel, loopback); the gateway's admin API has no port (Unix socket `/run/ployrix-gateway/admin.sock`, 0660, in a 0750 directory); running nginx, Apache, Caddy, Traefik, HAProxy, lighttpd or Envoy. A port that is taken is shown with the program that has it (from `ss`), and the step asks for another one: 8080, 8443 and 9444 are offered where they are free. The last page then says how to move to port 80. Kept data is served on the ports it had, so the choice does not apply to it: "Keep the existing accounts" is refused while another program has one of them.
 3. Installation mode.
 4. Installation directories (fixed system paths, shown; the units' sandboxing depends on them).
 5. Gateway hostname (node id in logs and metrics).
-6. Admin panel address: a hostname the gateway serves the panel on over HTTPS (the gateway reaches the panel on its socket `/run/ployrix-gateway-admin/panel.sock`), or none (loopback only, reach it over SSH: `ssh -L 9443:127.0.0.1:9443 server`). Only with a hostname does the installer add the HTTPS listener (port 443) and the ACME settings; without one there is neither.
+6. Admin panel address: a hostname the gateway serves the panel on over HTTPS (the gateway reaches the panel on its socket `/run/ployrix-gateway-admin/panel.sock`), or none (loopback only, reach it over SSH: `ssh -L 9443:127.0.0.1:9443 server`). Only with a hostname does the installer add the HTTPS listener (port 443) and the ACME settings; without one there is neither until the first domain with HTTPS brings both.
 7. TLS certificate for that hostname: Let's Encrypt (you accept its terms with Ctrl+T) or your own PEM files.
 8. Administrator email.
 9. Password: masked, pasting from a password manager works, long passphrases welcome; weak and common passwords are refused.
 10. Password confirmation.
-11. Two-factor enrollment: a QR code drawn in the terminal and the key; the code you type is checked before going on. On a terminal too short for the QR code (it needs about 33 rows) the step says so and shows the key to type into the app, with the code field still on screen.
+11. Two-factor enrollment: a QR code drawn in the terminal and the key; the code you type is checked before going on. The QR code fits a window of 80×24: there it comes first and alone, `Enter` or the first digit goes on to the code, and `Tab` shows it again. Where it does not fit, the step says so and shows the key to type into the app.
 12. Recovery codes: ten single-use codes, shown once; you confirm you saved them.
 13. Email (optional SMTP) for password resets and security notices.
 14. Firewall review: ufw, firewalld and nftables are inspected and the needed rules suggested. **The installer never changes the firewall.**
 15. Service installation (the only step that changes the system). Before you press `i` the step lists what runs as root: the system accounts it creates (the services run as them, not as root), the programs it copies, the folders and systemd units it creates, and that the firewall, DNS and other services stay as they are. While it runs, each step shows as it starts with the time taken so far; keys (Ctrl+C included) only say that it cannot be stopped halfway, since a failure undoes every change on its own. After a failure the message names what to fix, the answers and secrets are kept, and `i` tries again.
 16. Health checks: the gateway's `/healthz`, the panel's `/api/v1/health` (in panel mode on its port and on root's socket), and, for a panel with a hostname, that the gateway routes to it: `GET /upstreams/ployrix-admin-panel` on the gateway's admin API has a target with `"healthy": true` whose `health` is neither `unhealthy` nor `failing` (`healthy` when its health check passed, `unchecked` for an upstream without one); until then the panel's address answers 503. Waited for at most 30 s in all, each question at most 2 s (an upgrade's rollback waits the same); `Installed` (and `Upgraded`, `Repaired`) is printed only after it.
-17. Summary: where to sign in, how to recover.
+17. Summary: where to sign in, how to recover. For a panel on loopback it has the whole `ssh -L` command to run on your own computer, with the user and the address of the SSH connection the installer runs in (without one, or when you come from outside and the server's address is a private one, `<this server>` stands in its place).
 
 The sidebar lists the steps: finished ones ticked, the current one in brand
 orange, the ones this mode skips crossed out; the title says how far along
@@ -310,16 +323,19 @@ options as well as fields (certificate files, email), ←/→ change the option
 until you start editing a field. A step taller than the terminal scrolls
 with PgUp/PgDn or the wheel, keeps the focused field in view and says on
 its last row that there is more.
-`PLOYRIX_GATEWAY_THEME=light` and `NO_COLOR` work as in `manage`.
+`PLOYRIX_GATEWAY_THEME=light` and `NO_COLOR` work as in `manage` (the QR code
+stays black on white).
 
 In panel mode the installer also asks "Static site uploads" (off by
 default; see "Static site uploads" below). The step numbers here do not
 count it.
 
-Nothing is written before step 15. If any part of step 15 fails, every
-change is undone in reverse order: files restored or removed, units stopped
-and disabled, created service accounts deleted, the admin data directory
-removed. An existing installation is never overwritten: `install` refuses
+Nothing is written before step 15. If any part of step 15 fails, the changes
+are undone in reverse order: files restored or removed, units stopped and
+disabled, created service accounts deleted, a new admin data directory
+removed. Where the installation took over the data of an earlier one, some of
+what that changed stays (ended sessions, for example); the message names it
+after "Not undone:". An existing installation is never overwritten: `install` refuses
 and points at `upgrade`, `repair` and `uninstall`.
 
 ## What is installed
@@ -335,9 +351,13 @@ and points at `upgrade`, `repair` and `uninstall`.
 | `/run/ployrix-gateway-admin/root.sock` | 0600 panel account | panel and terminal mode: root's socket (created by the service; the kernel-reported peer must be root) |
 | `/etc/ployrix-gateway/tls/` | key 0600 | the panel certificate when you gave files |
 | `/etc/ployrix-gateway/install.json` | 0644 | installation record (no secrets) |
+| `/etc/ployrix-gateway/installer.lock` | 0600 root | only while a run of the installer changes something ("One run at a time" below) |
 | `/etc/systemd/system/ployrix-gateway{,-admin}.service` | 0644 | units |
 | `/var/lib/ployrix-gateway` | 0700 | ACME data, last known good configuration |
 | `/var/lib/ployrix-gateway-admin` | 0700 | accounts, sessions, history, audit (panel) |
+| `/var/log/ployrix-gateway` | 0750, files 0600 | the log of requests: `access.log`, and `access.log.1` (the newest) to `access.log.5`, each full at 100 MiB (`GATEWAY_ACCESS_LOG_MAX_MIB` and `GATEWAY_ACCESS_LOG_KEEP` in a drop-in say otherwise). The journal (`journalctl -u ployrix-gateway`) has what the gateway itself says; systemd makes the folder (`LogsDirectory=`) |
+| `/var/lib/ployrix-gateway-admin/admin.db.release-<version>` | 0600 panel account | after an upgrade: the panel's database as the release before left it ("Going back to the release before"), with its log (`admin.db-wal.release-<version>`) |
+| `/var/lib/ployrix-gateway-admin/admin.db.before-upgrade-from-<version>` | 0600 panel account | while an upgrade runs, and after one that was cut off or could not put everything back: the panel's database from before it, with its log |
 
 Both services run as their own system accounts (`ployrix-gateway`,
 `ployrix-gw-admin`) with `NoNewPrivileges`, a read-only system, no home,
@@ -403,6 +423,16 @@ wizard shows the same check with the firewall's.
 For terminal management, `"mode": "terminal"` with `hostname` (and
 optionally ports, `sources`, `update`) is enough; no password file is read.
 
+Where another web server has port 80 or 443, `"http_port": 8080` and
+`"https_port": 8443` put the gateway on others, and the output says how to
+move to port 80 afterwards. (`"panel_port"` is the panel's own port on
+loopback, 9443 where it is left out.) Until the move there are no
+certificates from Let's Encrypt, which asks port 80. A panel with a
+`panel_host` keeps the `https_port` it was installed with. `check --answers
+answers.json` prints the checks alone, for the ports the file names or, over
+kept data, for those its configuration listens on. It also says what is wrong
+with the answers. A key that the installer does not know is named and ignored.
+
 Without `panel_host`, panel mode puts the panel on loopback only (reach it
 over `ssh -L 9443:127.0.0.1:9443 server` and open exactly
 `http://127.0.0.1:9443`: the panel accepts sign-in only from pages at its
@@ -410,9 +440,10 @@ own address, so `localhost` or another local port is refused with a message
 that names the expected origin) and adds no HTTPS listener (port
 443) and no ACME settings to the first configuration. With a `panel_host`
 the installer adds the 443 listener and the ACME (or certificate-file)
-settings for that name. `ployrix-gateway domain add` with HTTPS needs both,
-so on an installation without a panel host add them first (the document
-needs an `https` listener and an `acme` section with one certificate).
+settings for that name. Without one, the first domain with HTTPS brings
+both: "Add a domain" in the panel, or `ployrix-gateway domain add <name>
+--target <address> --agree-tos` (a target can be a port alone, for a
+program on the server, or a folder with the site's files).
 
 `site_uploads` (default `false`) lets the panel keep static sites: see
 "Static site uploads" below.
@@ -517,23 +548,39 @@ sudo ./ployrix-gateway-installer-linux-$(uname -m) uninstall --purge  # also dat
 sudo ployrix-gateway-installer status
 ```
 
-(In headless mode there is no installed copy: run `repair`, `uninstall` and
-`status` from the release folder too.)
+The one line does each of them too, in every mode and without a release
+folder: `curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- repair` (or
+`uninstall`, `uninstall --purge`, `status`); without a command it upgrades.
+In headless mode there is no installed copy, so it is this line or the
+installer in the release folder.
 
-A plain `uninstall` keeps the data folders, the accounts it created, the
-files you changed and the panel's certificate files (`/etc/ployrix-gateway/tls`,
+A plain `uninstall` keeps the data folders, the log of requests, the
+accounts it created, the files you changed and the panel's certificate files (`/etc/ployrix-gateway/tls`,
 which the kept configuration names), and writes a small record of what it left
 (`/etc/ployrix-gateway/uninstalled.json`). It also removes the installed
 copy of the installer (`/usr/local/bin/ployrix-gateway-installer`), so a
-later purge runs from the release folder:
+later purge runs with the one line,
+`curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- uninstall --purge`,
+or from the release folder:
 `sudo ./ployrix-gateway-installer-linux-$(uname -m) uninstall --purge` reads
-that record and removes the data folders and accounts too. The plain
-uninstall prints that command when it finishes.
+that record and removes the data folders, the log and the accounts too. The
+plain uninstall prints that command when it finishes.
+
+`upgrade` writes the gateway's unit in every mode, because a new version may
+have settings the old unit lacks, and tells systemd. When the upgrade is undone,
+the unit before comes back with the program before. The gateway of an older
+release starts with a newer unit too: what it does not know is a variable there
+(`Environment=`), which it ignores, and no option, at which it would end. So the
+unit is no obstacle when you go back, whichever release's installer does it, or
+when you put the old program back by hand; the requests are in the journal
+again then. A gateway's unit that you changed is left as it is by `upgrade`; the
+output names the settings it lacks and how to get them: move your changes to a
+drop-in (`systemctl edit ployrix-gateway`), then run `repair`.
 
 ### Reinstall after a plain uninstall
 
-A new `install` from the release folder reuses what a plain uninstall
-kept, as its record (`/etc/ployrix-gateway/uninstalled.json`) names it:
+A new `install`, with the one line or from the release folder, reuses what a
+plain uninstall kept, as its record (`/etc/ployrix-gateway/uninstalled.json`) names it:
 
 ```bash
 sudo ./ployrix-gateway-installer-linux-$(uname -m) install --answers answers.json
@@ -572,6 +619,12 @@ sudo ./ployrix-gateway-installer-linux-$(uname -m) install --answers answers.jso
   `--fresh`, not "the panel's hostname needs a certificate". The installer has no command that changes how an installed
   panel is reached. A record without `exposure` (an earlier installer wrote
   it) is not reused in panel mode.
+- The ports (panel and terminal mode): the gateway listens where the kept
+  configuration says. It may have been moved since the installation, so
+  `http_port` and `https_port` of the record are only those of the first
+  day. The output names the ports in use (`Ports, as they were kept: …`),
+  and so do the wizard's screens. A program that has one of them is named
+  before anything is installed: the gateway would not start.
 - The panel's certificate files (`/etc/ployrix-gateway/tls/admin-panel.crt`
   and `.key`, when the panel's hostname had its certificate as files): a
   plain uninstall keeps them with the gateway's state, with their SHA-256
@@ -749,8 +802,9 @@ stops the install, which is undone.
   revoke a node's certificate other than removing the node.
 - The wizard asks before the owner steps: after the mode comes the screen
   "Earlier installation" with the owners, the number of other accounts,
-  live API tokens and sessions, enrolled nodes, the kept panel exposure
-  and any note about a re-created account.
+  live API tokens and sessions, enrolled nodes, how the kept panel is
+  reached, the ports of the kept configuration and any note about a
+  re-created account.
   "Keep the existing accounts" skips the panel hostname, certificate,
   owner, password, two-factor, recovery code and SMTP steps (the panel is
   served as it was reached); the box "End the kept sessions and revoke
@@ -770,6 +824,7 @@ The installer also refuses, before anything changes, when:
   message names `uninstalled.json` before anything else is asked for, a
   password included;
 - the answers ask for another panel exposure than the kept one (above);
+- another program has a port that the kept configuration listens on;
 
 - `/var/lib/ployrix-gateway-admin`, `/var/lib/ployrix-gateway` or (panel
   and terminal mode) `/var/lib/ployrix-gateway-geoip` is there but no
@@ -824,17 +879,168 @@ output:
 
 `upgrade` verifies the folder as above, then restarts the services and
 checks their health; if they do not come up, the previous binaries are put
-back and started again. A gateway that served its stored configuration
-before the upgrade must serve one after it: if the new program starts
-without a configuration (its `/readyz` says so although `/healthz`
-answers), the upgrade has failed and is undone the same way. A stored
-configuration that uses the AI gateway (a preview that the release
-binaries do not contain) starts: the gateway serves the rest, its AI
-routes answer 503 ("this route needs a module that is not in this build"),
-it logs each part it leaves out as an error and lists them in
-`GET /status` and `GET /modules` (`left_out`); the stored document is not
-changed. Such an upgrade is rolled back all the same, with a message
-listing what would stop being served, unless one of these was done:
+back and started again. A service that does not come up again after that is
+named, with the command that shows its log.
+
+In panel and terminal mode the admin panel's database is part of this. A
+newer panel changes its database as soon as it starts, and the older one
+does not open it any more. So the panel is stopped first and its database
+copied in its own folder (`admin.db.before-upgrade-from-<version>`, and
+`admin.db-wal.before-upgrade-from-<version>` for its log). When that is not
+possible, nothing is installed and the panel is started again. Then the
+gateway is restarted and checked, and only after that the new panel starts.
+
+- **The upgrade stands:** the copy is kept for going back (next part).
+- **It is undone:** the database is put back with the programs, and the
+  services are started again. What was changed in the panel while the new
+  release was checked is gone from it; the gateway keeps what was applied
+  to it. The panel's next change can then be refused ("a second controller
+  may be writing to this gateway"): apply it again. The copy goes when the
+  previous panel runs again with all that is in it. When that is not sure, or
+  the database or the panel's program cannot be put back, it stays, and the
+  message says where it is and what to do.
+- **It is cut off** (the power lost, the process killed): run the same
+  command again. It ends what was begun, and the copy that the first run
+  made stays the one that counts. Until then the panel may be stopped:
+  `sudo systemctl start ployrix-gateway-admin`. If the panel then says that
+  its database is missing, `repair` puts the copy in its place. `status`
+  names a copy that was left and what to do with it. To go back to the release
+  of before instead, use the command in the next part, which puts that copy in
+  place. If you install another release, and the copy has something that the
+  database in use lacks (going back was cut off half-way), the run says so and
+  changes nothing. It does the same when it cannot compare the two, on a full
+  disk for example.
+
+Once an upgrade has begun to change the server, Ctrl-C, a closed terminal and
+a plain `kill` do not end it, nor its undo: it comes to its end by itself, and
+says so.
+
+The disk needs room for one more copy of `admin.db`, and going back for three
+more for a moment. An undo makes one more as well, if there is room. A panel
+whose data folder was set elsewhere by a drop-in is not covered: the upgrade
+says that it found no database, and an undo does not bring that one back.
+
+A command of root's can use the database at the same time, a `backup create`
+from a timer for example. When it writes while the database is copied, that is
+done again, a few times; then the upgrade ends with that reason. When it has
+the database open that is about to be replaced, it gets three seconds to end.
+Afterwards the installer looks whether the panel has the right one, and puts
+it in place again if not.
+
+### Going back to the release before
+
+An upgrade that stands keeps the panel's database as the release before left
+it, for the panel's account alone:
+`/var/lib/ployrix-gateway-admin/admin.db.release-<version>`. There is one; the
+next upgrade that stands replaces it. `status` names it with its time, its
+size and this command:
+
+```bash
+sudo ployrix-gateway-installer upgrade --bundle <folder of the release before> --allow-downgrade
+```
+
+The one line fetches and verifies that folder and then runs the same:
+
+```bash
+curl -fsSL https://get.ployrix.com/gateway | sudo sh -s -- --version X.Y.Z --allow-downgrade
+```
+
+Use the installed installer, as both do: it is the newer one of the two and
+knows both forms of the database. Before anything is stopped it says what is
+lost: what was changed in the panel since the upgrade (accounts, passwords,
+second factors, API tokens, settings, history) is not in that database, and
+everybody signs in again. An account or API token removed since then is valid
+again: remove it once more, and set anew what was changed because somebody
+knew it. The gateway keeps the configuration it serves, and the panel takes
+that into its history. When the older gateway cannot load it (a field that
+release does not know), the run is undone as any other upgrade.
+
+The database in use until then is kept in turn. To go forward again with it,
+run the newer release's own installer in its folder:
+
+```bash
+sudo ./ployrix-gateway-installer-linux-$(uname -m) upgrade --allow-downgrade
+```
+
+Without `--allow-downgrade` that upgrade goes on with the database in use, and
+the kept one goes when it stands; it says so first.
+
+A plain `uninstall` leaves the kept database with the panel's data, and
+`uninstall --purge` removes it with them.
+
+### Going back without a kept database
+
+None is kept when 0.1.0-beta.1 carried the upgrade out (an update started in
+its panel), or when the release you want is not the one before. Going back is
+then refused at once, with nothing stopped. Instead the older panel can begin
+with a backup that the older release made (docs/admin/BACKUP.md; the panel
+makes one a day). In the verified folder of the older release:
+
+```bash
+sudo systemctl stop ployrix-gateway-admin
+sudo mkdir -m 0700 /root/panel-database
+sudo sh -c 'mv /var/lib/ployrix-gateway-admin/admin.db* /root/panel-database/'
+chmod +x ployrix-gateway-admin-linux-$(uname -m)
+sudo ./ployrix-gateway-admin-linux-$(uname -m) backup restore <file> --data-dir /var/lib/ployrix-gateway-admin
+sudo ployrix-gateway-installer upgrade --bundle "$PWD" --allow-downgrade
+```
+
+`<file>` is one of `/var/lib/ployrix-gateway-admin/backups/` from before the
+upgrade: the older release refuses a backup of the newer one. The gateway
+takes no change with a lower number than the one it runs. If it refuses the
+panel's next change as older, apply it again: each try takes the next number.
+
+The newer database is only in `/root/panel-database` then. The installer keeps
+none for going forward again, because the one in use was the backup, and says
+so. A later `upgrade` to the newer release goes on with the database in use.
+To have the newer one back instead, put its files in place after that upgrade:
+
+```bash
+sudo systemctl stop ployrix-gateway-admin
+sudo mkdir -m 0700 /root/panel-database-older
+sudo sh -c 'mv /var/lib/ployrix-gateway-admin/admin.db* /root/panel-database-older/'
+sudo sh -c 'mv /root/panel-database/admin.db* /var/lib/ployrix-gateway-admin/'
+sudo systemctl start ployrix-gateway-admin
+```
+
+### One run at a time
+
+A run that changes something (`install`, `upgrade`, `repair`, `uninstall`,
+`sources`, `site-uploads`, `update-source`, and what the panel asks for) holds
+`/etc/ployrix-gateway/installer.lock`. A second one says who is at work and
+ends with nothing changed; it does not wait. A run that was killed holds
+nothing. `status` and `check` need no lock.
+
+`repair` and `site-uploads` open the panel's database, which a newer release
+changes. So only the installed release's own installer does them: another
+one ends at once and names the installed command.
+
+### A key in the panel's certificate file
+
+0.1.0-beta.1 copied the certificate file you gave it for the panel as it was
+to `/etc/ployrix-gateway/tls/admin-panel.crt`, which every account of the
+server can read. If that file held the private key as well (one PEM file with
+both), so does the copy. `upgrade` and `repair` leave the certificate alone in
+it and say so; an upgrade that is undone does not undo this. Have the
+certificate issued anew, with a new key: others may have read the old one.
+
+An update started in the panel of 0.1.0-beta.1 is carried out by that release,
+which leaves the key there and the services as it wrote them. Run
+`sudo ployrix-gateway-installer repair` once after it. `status` says to root
+when a key is still in that file.
+
+### What an upgrade checks in the gateway
+
+A gateway that served its stored configuration before the upgrade must serve
+one after it: if the new program starts without a configuration (its `/readyz`
+says so although `/healthz` answers), the upgrade has failed and is undone the
+same way. A stored configuration that uses the AI gateway (a preview that the
+release binaries do not contain) starts: the gateway serves the rest, its AI
+routes answer 503 ("this route needs a module that is not in this build"), it
+logs each part it leaves out as an error and lists them in `GET /status` and
+`GET /modules` (`left_out`); the stored document is not changed. Such an
+upgrade is rolled back all the same, with a message listing what would stop
+being served, unless one of these was done:
 
 - remove those parts first: `ployrix-gateway config remove-unavailable
   --dry-run` lists them, `--yes` applies the configuration without them as
@@ -869,10 +1075,11 @@ named in the output ("was not given to ..."). If you see that note, look
 at the file: the service's account cannot normally make such a link
 (`fs.protected_hardlinks`), so someone with more rights did.
 
-`upgrade` does not go back. A release older than the installed one is
-refused (the same release again is accepted), and so is a folder that names
-no version, because nothing shows that it is not older. To install an older
-release on purpose, pass `--allow-downgrade`; verification stays as it is.
+`upgrade` does not go back by itself. A release older than the installed one
+is refused (the same release again is accepted), and so is a folder that
+names no version, because nothing shows that it is not older. To install an
+older release on purpose, pass `--allow-downgrade` ("Going back to the
+release before" above); verification stays as it is.
 After programs were installed from a folder that names no version
 (`--allow-unsigned --allow-downgrade` on a developer build), the record
 says the version is unknown: `status` shows it, and updates from the panel
@@ -963,6 +1170,13 @@ Source changes rewrite the gateway's unit (flags checked word by word) and
 roll back if the gateway is not healthy afterwards. The outcome is written
 to `/var/lib/ployrix-gateway-host/status.json`, which the panel shows.
 
+An update stops the panel for a while. However the root service ends (done,
+killed, out of memory, after its 20 minutes), systemd starts the panel again
+(`ExecStopPost=` in `ployrix-gateway-host.service`). The installed release's
+installer does the work: 0.1.0-beta.1's keeps no copy of the panel's
+database, so from there run the new release's `upgrade` on the server if you
+want to be able to go back.
+
 A compromised panel can therefore ask only for these actions; it cannot
 install anything the release key did not sign or change the key or URL.
 The request directory is opened once without following links, and a FIFO
@@ -986,11 +1200,19 @@ Route sources from the panel are narrower than root's:
   panel can keep such a source and tune it, but cannot give a token to a
   new catalog or a new address; set those as root:
   ```bash
-  sudo ployrix-gateway-installer sources --json '{"kind":"consul","url":"https://consul.example.com:8501","token_file":"/etc/ployrix-gateway/sources/consul.token"}'
+  sudo ployrix-gateway-installer sources --json '{"kind":"consul","url":"https://consul.example.com:8501","token_file":"/etc/ployrix-gateway/sources/consul.token","tls_ca":"/etc/ployrix-gateway/sources/consul-ca.pem"}'
   ```
 - A catalog over plain `http://` is reached from the panel only at a
-  loopback or private IP address; use `https://` otherwise.
+  loopback or private IP address; use `https://` otherwise, with the CA
+  that signed the catalog's certificate as `tls_ca`.
+- If the gateway does not start with the new sources (a file that is not
+  there, for example), it runs with those of before again, and the answer
+  says why. Ctrl-C and a closed terminal do not end the change before that.
 - The gateway never proxies to a Unix socket named `docker.sock`.
+
+When the gateway does not start with new sources (a CA bundle that is not
+there, for example), the unit from before is put back and the gateway serves
+as before. `journalctl -u ployrix-gateway` names the reason.
 
 ## Recovery
 
@@ -1038,7 +1260,10 @@ lock an account out. Each command is written to the audit log as `local-cli`.
 
 Tests: `cargo test -p ployrix-gateway-installer` (the whole wizard on a
 temporary root, rollback, upgrade, repair, uninstall; release verification
-with throwaway keys in `tests/release_verification.rs`) and
+with throwaway keys in `tests/release_verification.rs`; upgrades with a real
+panel database in `tests/release_folder_checks.rs`: undone, cut off at every
+step, taken back and gone forward again; one test needs root and says that it
+did nothing without it, CI runs it as root) and
 `scripts/installer-e2e.sh` (a real systemd in a container; it signs its
 release folders with a throwaway key, and takes binaries built with
 `--unsigned-dev` or, with `RELEASE_KEY_FILE`, binaries built for a

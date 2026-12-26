@@ -4,7 +4,7 @@
 use crate::tls::CertError;
 use crate::{ApplyError, Gateway};
 use ployrix_gateway_config::GatewayConfig;
-use ployrix_gateway_kubernetes::controller::{self, Applier, ApplyFailure, Settings};
+use ployrix_gateway_kubernetes::controller::{self, Applier, ApplyFailure, Held, Settings};
 use ployrix_gateway_kubernetes::model::CertFiles;
 use std::sync::Arc;
 
@@ -57,7 +57,16 @@ impl Applier for Target {
 /// when the cluster cannot be served (no Gateway API, API unreachable at
 /// start, or not fully listed within `start_limit`).
 pub async fn run(client: Client, settings: Settings, gw: Arc<Gateway>) -> Result<(), String> {
-    controller::run(client, settings, Target(gw, crate::tls::provider()))
+    run_with(client, settings, gw, &mut Held::default()).await
+}
+
+async fn run_with(
+    client: Client,
+    settings: Settings,
+    gw: Arc<Gateway>,
+    held: &mut Held,
+) -> Result<(), String> {
+    controller::run(client, settings, Target(gw, crate::tls::provider()), held)
         .await
         .map_err(|e| e.to_string())
 }
@@ -85,8 +94,11 @@ pub async fn serve(
     gw: Arc<Gateway>,
     retry: std::time::Duration,
 ) -> ! {
+    // What this process knows of the cluster outlives a start that failed.
+    let mut held = Held::default();
     loop {
-        if let Err(e) = run(client.clone(), settings.clone(), gw.clone()).await {
+        let run = run_with(client.clone(), settings.clone(), gw.clone(), &mut held);
+        if let Err(e) = run.await {
             let live = if gw.snapshot().generation == 0 {
                 "nothing is served yet"
             } else {
@@ -162,9 +174,11 @@ mod tests {
                     template: one(),
                     reserved_ports: Default::default(),
                     own_ips: Default::default(),
+                    memory: 512 << 20,
                 },
                 state_dir: state.clone(),
                 write_status: false,
+                addresses: Vec::new(),
                 start_limit: Duration::from_secs(3),
                 look_again: ployrix_gateway_kubernetes::controller::LOOK_AGAIN,
             };

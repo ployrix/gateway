@@ -29,7 +29,7 @@ description: The words used in this guide, in plain language, in alphabetical or
 
 **HSTS.** A header that tells browsers to use only HTTPS for your site for a given time.
 
-**HTTP-01 and DNS-01.** The two ways to prove to Let's Encrypt that you control a name. HTTP-01 answers a request on port 80. DNS-01 sets a DNS record, and is needed for wildcard names.
+**HTTP-01, TLS-ALPN-01 and DNS-01.** The three ways to prove to Let's Encrypt that you control a name. HTTP-01 answers a request on port 80. TLS-ALPN-01 answers a TLS handshake on port 443. DNS-01 sets a DNS record, and is needed for wildcard names.
 
 **Last known good.** The most recent configuration that loaded. The gateway keeps it, and uses it when a new file is invalid.
 

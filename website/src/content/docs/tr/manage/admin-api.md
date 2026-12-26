@@ -48,6 +48,7 @@ ployrix-gateway --config gateway.json --state-dir /var/lib/ployrix-gateway \
 | `GET /config` | belirteç | Canlı yapılandırma |
 | `PUT /config` | belirteç | Yapılandırmayı değiştirir |
 | `POST /explain` | belirteç | Bir isteğin hangi rotayı izleyeceği |
+| `POST /folder` | belirteç | Gateway'in bir klasörü açıp açamadığı ve içinde hangi başlangıç sayfasının olduğu |
 | `POST /requests` | belirteç | Son sorudan bu yana cevaplanan istekler ([Canlı istek izleme](/tr/operate/observability/#canlı-istek-izleme)) |
 | `GET /certificates` | belirteç | Sunulan sertifikalar ve durumları |
 | `POST /cache/purge` | belirteç | Önbelleği temizler |

@@ -74,6 +74,58 @@ fn host_cannot_be_claimed_by_two_tenants() {
     );
 }
 
+/// Whoever has the reverse name of an address gets certificates for it.
+#[test]
+fn the_reverse_name_of_an_address_is_its_owners() {
+    assert_eq!(reverse_name("a.example.com"), None);
+    let v6 = reverse_name("[2001:db8::1]").expect("an address");
+    assert!(v6.starts_with("1.0.0.0.") && v6.ends_with(".8.b.d.0.1.0.0.2.ip6.arpa"));
+    for (address, name, fine) in [
+        ("192.0.2.1", "1.2.0.192.in-addr.arpa", false),
+        ("192.0.2.1", "*.2.0.192.in-addr.arpa", false),
+        ("192.0.2.1", "2.2.0.192.in-addr.arpa", true),
+        ("[2001:db8::1]", v6.as_str(), false),
+    ] {
+        for same in [true, false] {
+            let mut c = base();
+            c.routes[0].hosts = vec![address.into()];
+            c.routes[1].hosts = vec![name.into()];
+            c.routes[1].action = RouteAction::Respond {
+                status: 200,
+                body: None,
+            };
+            if same {
+                c.routes[1].tenant = c.routes[0].tenant.clone();
+            }
+            let refused = (messages(&c).iter()).any(|m| m.contains("is the reverse name of host"));
+            assert_eq!(refused, !same && !fine, "{address} {name} {same}");
+        }
+    }
+}
+
+/// Another spelling of an address is not another host.
+#[test]
+fn an_ipv6_host_has_one_spelling() {
+    for other in [
+        "[2001:db8:0::1]",
+        "[2001:0DB8::0001]",
+        "[2001:db8::0.0.0.1]",
+        " [2001:db8:0:0:0:0:0:1] ",
+    ] {
+        let mut c = base();
+        c.routes[0].hosts = vec!["[2001:db8::1]".into()];
+        c.routes[1].hosts = vec![other.into()];
+        // A document that was not brought to it is refused for that.
+        let m = messages(&c);
+        assert!(!m.is_empty(), "{other}");
+        c.normalize();
+        assert_eq!(c.routes[1].hosts, ["[2001:db8::1]"]);
+        let m = messages(&c);
+        let taken = "already belongs to another tenant";
+        assert!(m.iter().any(|m| m.contains(taken)), "{other}: {m:?}");
+    }
+}
+
 #[test]
 fn wildcard_cannot_cover_another_tenants_host() {
     let mut c = base();
@@ -301,7 +353,7 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
     verify.headers = vec![HeaderMatch {
         name: "X-Ployrix-Verify".into(),
         value: "abc".into(),
-        regex: None,
+        ..HeaderMatch::default()
     }];
     c.routes.push(verify);
     c.normalize();
@@ -322,7 +374,7 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
         bad.routes[2].headers = vec![HeaderMatch {
             name: name.into(),
             value: value.into(),
-            regex: None,
+            ..HeaderMatch::default()
         }];
         bad.normalize();
         let m = messages(&bad);
@@ -343,6 +395,7 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
             name: "user-agent".into(),
             value: value.into(),
             regex: Some(regex.into()),
+            ..HeaderMatch::default()
         }];
         let m = messages(&like);
         match expect {
@@ -357,8 +410,8 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
         route.id = format!("huge-{r}");
         route.headers = vec![HeaderMatch {
             name: "user-agent".into(),
-            value: String::new(),
             regex: Some(format!("[ab]*a[ab]{{40}}{r}")),
+            ..HeaderMatch::default()
         }];
         huge.routes.push(route);
     }
@@ -372,8 +425,8 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
     let conditions = |r: usize| {
         let one = |h: usize| HeaderMatch {
             name: format!("x-{h}"),
-            value: String::new(),
             regex: Some(format!("[ab]*a[ab]{{10}}{r}x{h}")),
+            ..HeaderMatch::default()
         };
         (0..8).map(one).collect::<Vec<_>>()
     };
@@ -389,9 +442,16 @@ fn header_conditions_are_checked_and_part_of_the_match_key() {
     twice.routes[2].headers.push(HeaderMatch {
         name: "x-ployrix-verify".into(),
         value: "other".into(),
-        regex: None,
+        ..HeaderMatch::default()
     });
     assert!(messages(&twice).iter().any(|m| m.contains("listed twice")));
+    // It is written only where it is so.
+    let shown = |h: &HeaderMatch| serde_json::to_value(h).expect("header");
+    let mut one = c.routes[2].headers[0].clone();
+    let short = serde_json::json!({"name": "x-ployrix-verify", "value": "abc"});
+    assert_eq!(shown(&one), short);
+    one.joined = true;
+    assert_eq!(shown(&one)["joined"], true);
 }
 
 #[test]
@@ -504,6 +564,18 @@ fn origin_redirect_status_is_one_of_four_and_agrees_with_permanent() {
         ),
         (
             serde_json::json!({"type": "replace_prefix", "with": "x"}),
+            "redirect.path.with",
+        ),
+        (
+            serde_json::json!({"type": "replace_regex", "regex": "^/(a|b)/", "with": "/$1-"}),
+            "",
+        ),
+        (
+            serde_json::json!({"type": "replace_regex", "regex": "^/(a|b", "with": "/$1"}),
+            "redirect.path.regex",
+        ),
+        (
+            serde_json::json!({"type": "replace_regex", "regex": "^/(a|b)", "with": "/$2"}),
             "redirect.path.with",
         ),
     ] {
@@ -796,6 +868,42 @@ fn dns01_allows_wildcards_and_needs_a_hook() {
     ] {
         assert!(m.iter().any(|x| x.contains(expect)), "{expect}: {m:?}");
     }
+}
+
+#[test]
+fn tls_alpn01_needs_a_tls_port_of_this_node() {
+    let mut c = base();
+    let acme = |hosts: serde_json::Value| {
+        serde_json::from_value::<Acme>(serde_json::json!({
+            "directory_url": "https://ca.test/dir",
+            "agree_to_terms": true,
+            "storage_dir": "/var/lib/gw/acme",
+            "certificates": [{"name": "w", "hosts": hosts, "challenge": "tls-alpn-01"}]
+        }))
+        .expect("parses")
+    };
+    let listeners = |c: &mut GatewayConfig, protocol: ListenerProtocol| {
+        for l in &mut c.listeners {
+            l.protocol = protocol;
+        }
+    };
+    let says = |c: &GatewayConfig, what: &str| messages(c).iter().any(|m| m.contains(what));
+    c.acme = Some(acme(serde_json::json!(["own.example.com"])));
+    // Port 80 is not asked for, a TLS port is.
+    listeners(&mut c, ListenerProtocol::Https);
+    assert!(!says(&c, "TLS-ALPN-01") && !says(&c, "HTTP-01"));
+    listeners(&mut c, ListenerProtocol::Tcp);
+    assert!(!says(&c, "TLS-ALPN-01"));
+    listeners(&mut c, ListenerProtocol::Http);
+    assert!(says(&c, "needs an https or tcp listener"));
+
+    listeners(&mut c, ListenerProtocol::Https);
+    c.cluster = serde_json::from_value(serde_json::json!({"challenge_peers": ["10.0.0.2:80"]}))
+        .expect("parses");
+    assert!(says(&c, "nodes pass on HTTP-01 validations only"));
+    c.cluster = None;
+    c.acme = Some(acme(serde_json::json!(["*.example.com"])));
+    assert!(says(&c, "hosts[0]"), "a wildcard needs dns-01");
 }
 
 #[test]
@@ -1189,6 +1297,132 @@ fn tcp_routes_are_refused_when_wrong() {
             .join("\n")
             .contains("is a tcp listener; use tcp_routes")
     );
+}
+
+#[test]
+fn tls_on_a_tcp_route_is_checked() {
+    let route = |tls: serde_json::Value| {
+        let mut c = with_tcp(serde_json::json!([
+            {"id": "db", "tenant": "org-a", "listeners": ["tls"], "sni": ["db.a.example.com"],
+             "upstream": "u-a", "tls": tls}
+        ]));
+        c.certificates = serde_json::from_value(serde_json::json!([
+            {"name": "a", "hosts": ["db.a.example.com"], "cert_path": "/c.pem", "key_path": "/k.pem"}
+        ]))
+        .unwrap();
+        c
+    };
+    let c = route(serde_json::json!({"alpn": ["postgresql"]}));
+    assert_eq!(messages(&c), Vec::<String>::new());
+
+    // TLS at both ends, and never around bytes that are passed on.
+    let https = |mut c: GatewayConfig| {
+        let u = c.upstreams.iter_mut().find(|u| u.id == "u-a").unwrap();
+        for t in &mut u.targets {
+            t.address = "https://10.0.0.1:5432".parse().unwrap();
+        }
+        c
+    };
+    assert_eq!(
+        messages(&https(route(serde_json::json!({})))),
+        Vec::<String>::new()
+    );
+    let m = messages(&https(route(serde_json::Value::Null))).join("\n");
+    assert!(m.contains("without tls passes bytes on"), "{m}");
+
+    let m = messages(&route(serde_json::json!({"alpn": ["", "a b", "x"]}))).join("\n");
+    assert!(
+        m.contains("tls.alpn[0]") && m.contains("tls.alpn[1]"),
+        "{m}"
+    );
+    assert!(!m.contains("tls.alpn[2]"), "{m}");
+    let many: Vec<String> = (0..17).map(|n| format!("p{n}")).collect();
+    let m = messages(&route(serde_json::json!({"alpn": many}))).join("\n");
+    assert!(m.contains("at most 16 protocol names"), "{m}");
+
+    let mut c = route(serde_json::json!({}));
+    c.certificates.clear();
+    c.listeners
+        .retain(|l| l.protocol != ListenerProtocol::Https);
+    let m = messages(&c).join("\n");
+    assert!(
+        m.contains("a tcp route with tls needs a certificate"),
+        "{m}"
+    );
+}
+
+fn with_udp(routes: serde_json::Value) -> GatewayConfig {
+    let mut c = base();
+    c.listeners.push(Listener::new(
+        "dns",
+        "127.0.0.1:5353".parse().unwrap(),
+        ListenerProtocol::Udp,
+    ));
+    c.udp_routes = serde_json::from_value(routes).expect("udp routes parse");
+    c
+}
+
+#[test]
+fn udp_routes_are_checked() {
+    let one = serde_json::json!([
+        {"id": "dns", "tenant": "org-a", "listeners": ["dns"], "upstream": "u-a"}
+    ]);
+    let c = with_udp(one.clone());
+    assert_eq!(messages(&c), Vec::<String>::new());
+    assert_eq!(c.udp_routes[0].idle_timeout_seconds, 60);
+
+    let m = messages(&with_udp(serde_json::json!([
+        {"id": "a", "tenant": "org-a", "listeners": ["web", "dns", "nope"], "upstream": "u-b"},
+        {"id": "a", "tenant": "org-a", "listeners": ["dns"], "upstream": "none", "idle_timeout_seconds": 0},
+        {"id": "c", "tenant": "org-a", "listeners": [], "upstream": "u-a"}
+    ])))
+    .join("\n");
+    for want in [
+        "udp_routes[0].listeners[0]: listener 'web' is not a udp listener",
+        "udp_routes[0].listeners[2]: unknown listener 'nope'",
+        "udp_routes[0].upstream: upstream 'u-b' belongs to another tenant",
+        "udp_routes[1].id: duplicate udp route 'a'",
+        "udp_routes[1].listeners[0]: listener 'dns' already has a route",
+        "udp_routes[1].upstream: unknown upstream 'none'",
+        "udp_routes[1].idle_timeout_seconds",
+        "udp_routes[2].listeners: must name at least one listener",
+    ] {
+        assert!(m.contains(want), "missing '{want}' in:\n{m}");
+    }
+
+    // Neither other kind of route, nor TLS targets, nor proxies to believe.
+    let mut c = with_udp(one.clone());
+    c.routes[0].listeners.push("dns".into());
+    c.tcp_routes = serde_json::from_value(serde_json::json!([
+        {"id": "t", "tenant": "org-a", "listeners": ["dns"], "upstream": "u-a"}
+    ]))
+    .unwrap();
+    let dns = c.listeners.last_mut().unwrap();
+    dns.trusted_proxies = vec!["10.0.0.1".into()];
+    let m = messages(&c).join("\n");
+    for want in [
+        "is a udp listener; use udp_routes",
+        "listener 'dns' is not a tcp listener",
+        "trusted_proxies: a udp listener takes the client from the datagram",
+    ] {
+        assert!(m.contains(want), "missing '{want}' in:\n{m}");
+    }
+}
+
+/// TCP and UDP have ports of their own; HTTP/3 takes both.
+#[test]
+fn a_udp_listener_may_share_the_number_of_a_tcp_port() {
+    let twice = |tcp: ListenerProtocol, h3: bool| {
+        let mut c = with_udp(serde_json::json!([]));
+        let mut l = Listener::new("same", "127.0.0.1:5353".parse().unwrap(), tcp);
+        l.http3 = h3.then(|| serde_json::from_value(serde_json::json!({})).unwrap());
+        c.listeners.push(l);
+        messages(&c).join("\n").contains("is used twice")
+    };
+    assert!(!twice(ListenerProtocol::Tcp, false));
+    assert!(!twice(ListenerProtocol::Https, false));
+    assert!(twice(ListenerProtocol::Https, true));
+    assert!(twice(ListenerProtocol::Udp, false));
 }
 
 #[test]
@@ -1714,6 +1948,75 @@ fn a_dns_provider_is_checked_like_a_hook() {
 }
 
 #[test]
+fn an_own_name_server_or_acme_dns_takes_the_records() {
+    let problems = |provider: serde_json::Value| {
+        let mut c = base();
+        c.acme = Some(
+            serde_json::from_value::<Acme>(serde_json::json!({
+                "directory_url": "https://ca.test/dir", "agree_to_terms": true,
+                "storage_dir": "/var/lib/gw/acme",
+                "certificates": [{"name": "w", "hosts": ["*.example.com"], "challenge": "dns-01"}],
+                "dns_provider": provider,
+            }))
+            .expect("parses"),
+        );
+        messages(&c)
+    };
+    let with = |provider: &str, key: &str, value: Option<&str>| {
+        let mut p = serde_json::json!({"provider": provider, "api_token_file": "/etc/gw/t"});
+        if let Some(v) = value {
+            p[key] = v.into();
+        }
+        problems(p)
+    };
+    for (server, reads) in [
+        ("ns1.example.com", ("ns1.example.com", 53)),
+        ("ns1.example.com:5353", ("ns1.example.com", 5353)),
+        ("192.0.2.1", ("192.0.2.1", 53)),
+        ("192.0.2.1:54", ("192.0.2.1", 54)),
+        ("2001:db8::1", ("2001:db8::1", 53)),
+        ("[2001:db8::1]:54", ("2001:db8::1", 54)),
+    ] {
+        assert_eq!(dns_server(server), Some(reads), "{server}");
+        assert_eq!(with("rfc2136", "server", Some(server)), [""; 0], "{server}");
+    }
+    for bad in [
+        "",
+        ":53",
+        "ns1:0",
+        "ns1:99999",
+        "ns1:x",
+        "a b",
+        "*.example.com",
+        "0.0.0.0",
+        "[::]:53",
+        "[2001:db8::1",
+        "https://ns1.example.com",
+        "ns1.example.com/x",
+        "user@ns1",
+    ] {
+        assert_eq!(dns_server(bad), None, "{bad:?}");
+        assert_eq!(with("rfc2136", "server", Some(bad)).len(), 1, "{bad:?}");
+    }
+    let one = |m: Vec<String>, what: &str| assert!(m.len() == 1 && m[0].contains(what), "{m:?}");
+    one(with("rfc2136", "server", None), "dns_provider.server");
+    one(with("cloudflare", "server", Some("ns1")), "is for rfc2136");
+    assert_eq!(
+        with("acme_dns", "api_url", Some("https://auth.example.org")),
+        [""; 0]
+    );
+    one(with("acme_dns", "api_url", None), "dns_provider.api_url");
+    let both = serde_json::json!({
+        "provider": "acme_dns", "api_token_file": "/t", "api_url": "https://a.org", "zone": "a.org"
+    });
+    one(problems(both), "has no zones");
+    let both = serde_json::json!({
+        "provider": "rfc2136", "api_token_file": "/t", "api_url": "https://a.org", "server": "ns1"
+    });
+    one(problems(both), "has no API");
+}
+
+#[test]
 fn unix_targets_parse_display_and_round_trip() {
     let a: TargetAddress = "unix:/run/app/app.sock".parse().expect("unix");
     assert_eq!(a, TargetAddress::Unix("/run/app/app.sock".into()));
@@ -1765,6 +2068,175 @@ fn bad_unix_target_paths_are_refused_with_a_reason() {
 }
 
 #[test]
+fn a_password_in_a_target_is_refused_and_not_shown() {
+    for (input, shown) in [
+        ("https://user:s3cret@app:443", "'https://***@app:443'"),
+        ("http://user:s3cret@app:80", "'http://***@app:80'"),
+        ("user:s3cret@app:80", "'***@app:80'"),
+        ("user@app:80", "'***@app:80'"),
+        ("https://user:s3/cr@et?#@app", "'https://***@app'"),
+    ] {
+        let err = input.parse::<TargetAddress>().unwrap_err();
+        assert!(err.starts_with(shown), "{input}: {err}");
+        assert!(!err.contains("s3") && !err.contains("cr"), "{err}");
+    }
+    assert_eq!(
+        crate::without_credentials("https://app:443"),
+        "https://app:443"
+    );
+}
+
+/// What a value in the wrong place is could be a password (Traefik lists
+/// users as `name:hash`), and a refusal is logged. The place is named.
+#[test]
+fn a_value_in_the_wrong_place_is_not_repeated() {
+    let with = |middlewares: serde_json::Value| {
+        let route = |id: &str| {
+            serde_json::json!({"id": id, "tenant": "t", "listeners": [], "hosts": ["a.test"],
+                "action": {"type": "respond", "status": 200}})
+        };
+        let mut second = route("b");
+        second["middlewares"] = middlewares;
+        serde_json::json!({"version": 1, "routes": [route("a"), second]})
+    };
+    for (document, says, place) in [
+        (
+            with(serde_json::json!({"basic_auth": [{"username": "u", "hash": "h"}, "u:s3cret"]})),
+            ": invalid type: string, expected struct BasicAuthUser at line 1 column ",
+            "in routes[1].middlewares.basic_auth[1]",
+        ),
+        (
+            with(serde_json::json!({"request_headers": "s3cret"})),
+            ": invalid type: string, expected a map at line 1 column ",
+            "in routes[1].middlewares.request_headers",
+        ),
+        // Its own quotes do not end it.
+        (
+            with(serde_json::json!({"request_headers": "\\\" s3cret\", expected \u{1b}s3cret"})),
+            ": invalid type: string, expected a map at line 1 column ",
+            "in routes[1].middlewares.request_headers",
+        ),
+        // Nor does a comma or a bracket in a text count.
+        (
+            with(serde_json::json!({"request_headers": {"x-a": "b,c]}\"", "x-key": 3141592}})),
+            ": invalid type: integer, expected a string at line 1 column ",
+            "in routes[1].middlewares.request_headers.x-key",
+        ),
+        // The list or the object itself is wrong, not what is in it.
+        (
+            with(serde_json::json!({"request_headers": [["x-key", "s3cret"]]})),
+            ": invalid type: sequence, expected a map at line 1 column ",
+            "in routes[1].middlewares.request_headers",
+        ),
+        (
+            with(serde_json::json!({"basic_auth": {"u": "s3cret"}})),
+            ": invalid type: map, expected a sequence at line 1 column ",
+            "in routes[1].middlewares.basic_auth",
+        ),
+        // A key that does not exist is still named, and what is out of range.
+        (
+            with(serde_json::json!({"compres": true})),
+            ": unknown field `compres`, expected one of ",
+            "in routes[1].middlewares.compres",
+        ),
+        (
+            serde_json::json!({"version": -7}),
+            ": invalid value: integer `-7`, expected u32 at line 1 column ",
+            "in version",
+        ),
+        // What is missing is missing in all of it.
+        (
+            serde_json::json!({"version": 1, "upstreams": [{"id": "u", "tenant": "t"}]}),
+            ": missing field `targets` at line 1 column ",
+            "in upstreams[0]",
+        ),
+    ] {
+        let e = GatewayConfig::from_json(document.to_string().as_bytes()).unwrap_err();
+        let said = e.to_string();
+        assert!(said.contains(says) && said.ends_with(place), "{said}");
+        for hidden in ["s3cret", "3141592"] {
+            assert!(!said.contains(hidden), "{said}");
+            assert!(!format!("{e:?}").contains(hidden), "{e:?}");
+        }
+    }
+    // The line is that of the file.
+    let file = b"{\n \"version\": 1,\n \"route\\u0073\": {}\n}";
+    let said = GatewayConfig::from_json(file).unwrap_err().to_string();
+    assert!(said.contains("at line 3 column "), "{said}");
+    assert!(said.ends_with("in routes"), "{said}");
+    // What is said of the whole document has no place in it.
+    let said = GatewayConfig::from_json(b"7").unwrap_err().to_string();
+    assert!(said.ends_with("at line 1 column 1"), "{said}");
+}
+
+/// Of a configuration as it is written, here or for another proxy, only the
+/// passwords of its addresses are hidden.
+#[test]
+fn the_passwords_of_addresses_are_hidden_in_a_text() {
+    for (text, shown) in [
+        ("http://me:s3cret@10.0.0.5:80", "http://***@10.0.0.5:80"),
+        ("me:s3cret@10.0.0.5:80", "***@10.0.0.5:80"),
+        (
+            "return 301 https://me:s3cret@new.test/a?c=d;",
+            "return 301 https://***@new.test/a?c=d;",
+        ),
+        // Whatever a password consists of.
+        ("http://me:s3/c@r?e,t@app/x", "http://***@app/x"),
+        ("http://me:s3@c/r@app/x", "http://***@app/x"),
+        (
+            "http://me:s3cret@a:80,http://me:s3cret@b:80",
+            "http://***@a:80,http://***@b:80",
+        ),
+        (
+            r#"{"dial": "me:s3cret@app:80", "to": 'https://s3cret@b'}"#,
+            r#"{"dial": "***@app:80", "to": 'https://***@b'}"#,
+        ),
+    ] {
+        assert_eq!(crate::hide_passwords(text), shown);
+        assert!(!shown.contains("s3"));
+    }
+    for text in [
+        "https://cdn.test/npm/vue@3.5/vue.js",
+        "http://app:8080/@me",
+        "http://[::1]/@me",
+        "ops@example.com, mailto:ops@example.com",
+        "unix:/run/a@b.sock",
+        "location ~ ^/a:b@c { root /srv/a:b@c; }",
+        "https://app.test/?next=/a",
+        "~^(www\\.)?(.+)$",
+    ] {
+        assert_eq!(crate::hide_passwords(text), text);
+    }
+}
+
+/// A token can stand in the query of an address, or behind a `#`.
+#[test]
+fn a_query_is_not_shown() {
+    for (input, shown) in [
+        ("https://app/x?token=s3cret", "https://app/x?…"),
+        ("https://app/#token=s3cret", "https://app/#…"),
+        ("app?s3cret", "app?…"),
+        (
+            "https://me:s3cret@app/x?token=s3cret",
+            "https://***@app/x?…",
+        ),
+        // The @ is one of the query's.
+        (
+            "https://app/?mail=a@b.test&token=s3cret",
+            "https://***@b.test&…",
+        ),
+        ("https://app/?mail=a@b.test/s3cret", "https://***@b.test/…"),
+        ("https://app/a&b", "https://app/a&b"),
+    ] {
+        assert_eq!(crate::without_credentials(input), shown, "{input}");
+    }
+    let err = "https://app/?token=s3cret"
+        .parse::<TargetAddress>()
+        .unwrap_err();
+    assert!(!err.contains("s3cret"), "{err}");
+}
+
+#[test]
 fn tcp_routes_and_check_ports_refuse_unix_targets() {
     let mut c = with_tcp(serde_json::json!([
         {"id": "t-1", "tenant": "org-a", "listeners": ["tls"], "upstream": "u-a"}
@@ -1776,6 +2248,29 @@ fn tcp_routes_and_check_ports_refuse_unix_targets() {
             && m.contains("tcp routes can only use ip or host targets"),
         "{m}"
     );
+    // Nor when connections go there only while the others are down.
+    let own = c.upstreams[0].clone();
+    for (address, why) in [
+        (
+            "unix:/run/app/app.sock",
+            "upstream 'spare' has a unix socket target",
+        ),
+        (
+            "https://10.0.0.7:443",
+            "upstream 'spare' has https:// targets",
+        ),
+    ] {
+        c.upstreams[0].targets[0].address = "10.0.0.6:443".parse().expect("ip");
+        c.upstreams[0].fallback = Some("spare".into());
+        let mut spare = own.clone();
+        spare.id = "spare".into();
+        spare.targets[0].address = address.parse().expect("target");
+        c.upstreams.push(spare);
+        let m = messages(&c).join("\n");
+        assert!(m.contains(why), "{address}: {m}");
+        c.upstreams.pop();
+        c.upstreams[0] = own.clone();
+    }
     // The same upstream serves HTTP routes without complaint.
     c.tcp_routes.clear();
     assert_eq!(messages(&c), Vec::<String>::new());

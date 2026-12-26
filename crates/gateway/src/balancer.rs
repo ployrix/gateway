@@ -68,15 +68,40 @@ pub struct Balancer {
 pub struct Tried {
     idx: [u32; Self::MOST],
     n: u8,
+    /// How it ends may stay open ([`Tried::open_ended`]).
+    open: bool,
 }
 
 impl Tried {
     /// More than any request makes attempts.
     pub const MOST: usize = 8;
 
+    /// Those of a request that may stay without an outcome for as long as
+    /// its client likes, whatever its target does: its body is still to
+    /// come, or it asks for something that is not answered (UDP).
+    pub fn open_ended() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
+        }
+    }
+
+    /// None yet, of an HTTP request.
+    #[inline]
+    pub fn of(bodyless: bool) -> Self {
+        Self {
+            open: !bodyless,
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, attempt: &Attempt) {
+        self.add(attempt.idx);
+    }
+
+    fn add(&mut self, idx: u32) {
         if let Some(slot) = self.idx.get_mut(usize::from(self.n)) {
-            *slot = attempt.idx;
+            *slot = idx;
             self.n += 1;
         }
     }
@@ -116,6 +141,8 @@ pub struct Attempt {
     passive: Option<PassiveHealth>,
     longest_ejection: u64,
     kind: Kind,
+    /// For a trial, when it went out ([`TargetHealth::admit`]).
+    trial: u32,
     reported: bool,
     /// When it was picked, on [`now_ms`]'s clock; 0: nobody asks.
     began: u64,
@@ -123,9 +150,9 @@ pub struct Attempt {
     measured: bool,
     /// It counts as waiting for its answer.
     waits: bool,
-    /// It has a body to send: until its answer the time is not the
-    /// target's alone.
-    sends_body: bool,
+    /// Until its answer the time is not the target's alone
+    /// ([`Tried::open_ended`]).
+    open: bool,
 }
 
 impl Attempt {
@@ -133,6 +160,11 @@ impl Attempt {
     #[inline]
     pub fn has_authority(&self) -> bool {
         self.has_authority
+    }
+
+    /// Whether the health checks find the target well (they may not run).
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.health.is_healthy()
     }
 
     /// The target's place among the balancer's endpoints.
@@ -185,10 +217,16 @@ impl Attempt {
         }
     }
 
-    /// The request has a body.
+    /// Whether it is the one request let through after an ejection.
     #[inline]
-    pub fn sends_body(&mut self) {
-        self.sends_body = true;
+    pub(crate) fn is_trial(&self) -> bool {
+        self.kind == Kind::Trial
+    }
+
+    /// Who is to be told that a trial's body has been sent, and what.
+    #[inline]
+    pub(crate) fn trial_with_body(&self) -> Option<(Arc<TargetHealth>, u32)> {
+        (self.is_trial() && self.open).then(|| (self.health.clone(), self.trial))
     }
 
     /// A relayed connection is there, which is all the answer there is.
@@ -223,12 +261,12 @@ impl Attempt {
     /// The end of an attempt at `now`.
     fn over(&mut self, now: impl FnOnce() -> u64) {
         self.health.end(self.waits);
-        if self.kind == Kind::Trial && !self.reported {
-            self.health.release_trial();
+        if self.is_trial() && !self.reported {
+            self.health.release_trial(self.trial);
         }
         // The client gave up before the answer: a target that hangs would
         // look as good as ever if that said nothing.
-        if self.waits && !self.reported && !self.sends_body {
+        if self.waits && !self.reported && !self.open {
             let now = now();
             self.health
                 .no_answer_for(now.saturating_sub(self.began), now);
@@ -325,25 +363,37 @@ impl Balancer {
         &self.endpoints
     }
 
+    /// As if a UDP client had been to the targets with `address`.
+    pub(crate) fn tried(&self, address: &EndpointAddr) -> Tried {
+        let mut out = Tried::open_ended();
+        for (i, _) in (0_u32..)
+            .zip(&self.endpoints)
+            .filter(|(_, e)| e.address == *address)
+        {
+            out.add(i);
+        }
+        out
+    }
+
     /// Whether endpoint `i` may get a request now (active health and the
-    /// breaker), without taking the breaker's trial slot.
+    /// breaker), without making it the breaker's trial.
     #[inline]
     fn available(&self, i: usize, now: u64, tried: &Tried) -> bool {
         let h = &self.endpoints[i].health;
-        h.is_healthy() && !tried.has(i) && (self.passive.is_none() || h.may_admit(now))
+        h.is_healthy() && !tried.has(i) && (self.passive.is_none() || h.may_admit(now, tried.open))
     }
 
-    /// Whether any endpoint is there for a request now. Ejected ones are
-    /// not, also when [`Balancer::pick`] would try them for want of others:
-    /// a fallback upstream is better than those.
-    pub fn any_available(&self) -> bool {
+    /// Whether any endpoint is there now for a request like that of `tried`.
+    /// Ejected ones are not, also when [`Balancer::pick`] would try them for
+    /// want of others: a fallback upstream is better than those.
+    pub fn any_available(&self, tried: &Tried) -> bool {
         // The clock is only read when a breaker has ejected something.
         let open = |e: &Endpoint| {
             e.health.is_healthy() && (self.passive.is_none() || !e.health.is_ejected())
         };
         self.endpoints.iter().any(open) || {
             let now = self.clock();
-            (0..self.endpoints.len()).any(|i| self.available(i, now, &Tried::default()))
+            (0..self.endpoints.len()).any(|i| self.available(i, now, tried))
         }
     }
 
@@ -418,7 +468,7 @@ impl Balancer {
         let i = (0..n)
             .map(|k| start.wrapping_add(k) % n)
             .find(|i| self.endpoints[*i].health.is_healthy() && !tried.has(*i))?;
-        Some(self.attempt(i, Kind::Regardless, now))
+        Some(self.attempt(i, (Kind::Regardless, 0), now, tried.open))
     }
 
     /// The target whose turn it is, or a better one.
@@ -507,9 +557,9 @@ impl Balancer {
         if their_trouble > CLEARLY_WORSE * own_trouble || other.share(now) * 2 < h.share(now) {
             return None;
         }
-        let (ms, other_ms) = match (own.and_then(Recent::ms), theirs.and_then(Recent::ms)) {
+        let (ms, other_ms) = match (own.and_then(Recent::speed), theirs.and_then(Recent::speed)) {
             (Some(own), Some(theirs)) => (own + NOISE_MS, theirs + NOISE_MS),
-            // Nothing good is known of the other one (it may answer
+            // Nothing good is known of the other one (it is new, or answers
             // everything with 404 at once): it gets its own turns only.
             (Some(_), None) => return None,
             // Only what waits for an answer can be compared.
@@ -596,17 +646,17 @@ impl Balancer {
             return None;
         }
         let kind = match self.passive {
-            None => Kind::Normal,
-            Some(_) => match self.endpoints[i].health.admit(now) {
+            None => (Kind::Normal, 0),
+            Some(_) => match self.endpoints[i].health.admit(now, tried.open) {
                 Admission::No => return None,
-                Admission::Yes => Kind::Normal,
-                Admission::Trial => Kind::Trial,
+                Admission::Yes => (Kind::Normal, 0),
+                Admission::Trial(began) => (Kind::Trial, began),
             },
         };
-        Some(self.attempt(i, kind, now))
+        Some(self.attempt(i, kind, now, tried.open))
     }
 
-    fn attempt(&self, i: usize, kind: Kind, now: u64) -> Attempt {
+    fn attempt(&self, i: usize, (kind, trial): (Kind, u32), now: u64, open: bool) -> Attempt {
         let e = &self.endpoints[i];
         e.health.begin(self.compares);
         Attempt {
@@ -621,11 +671,12 @@ impl Balancer {
                 MAX_EJECTION_MS
             },
             kind,
+            trial,
             reported: false,
             began: now,
             measured: self.compares,
             waits: self.compares,
-            sends_body: false,
+            open,
         }
     }
 }

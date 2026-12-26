@@ -8,7 +8,7 @@ the panel. Nothing here touches the gateway's files directly.
 
 ## Token
 
-Create a token under **Security → API tokens** with the scopes the pipeline
+Create a token under **Users and access → API tokens** with the scopes the pipeline
 needs, and store it as a CI secret:
 
 | Job | Scopes |
@@ -41,11 +41,11 @@ never from an argument. The panel address comes from `--url` or
 | Command | What it does | Exit status |
 |---|---|---|
 | `config validate <file>` | the server validates the document; nothing changes | 0 valid, 3 invalid |
-| `config diff <file>` | running configuration against the file, path by path | 0 same, 5 different |
+| `config diff <file>` | running configuration against the file, path by path | 0 same, 3 the file does not fit the schema, 5 different |
 | `config apply <file> [--base <v>] [--note <text>] [--dry-run]` | validates, shows the changes, applies them as a new version | 0 applied (or nothing to apply), 3 invalid, 4 the running version is not `<v>` |
 | `config export [--output <file>]` | the running document, keys sorted, so it diffs cleanly | 0 |
 | `config history` | versions: number, when, who, note | 0 |
-| `config rollback <version> [--yes]` | applies an earlier version again, as a new version | 0, 4 if someone changed it first |
+| `config rollback <version> [--dry-run \| --yes]` | applies an earlier version again, as a new version; without `--yes` it only shows the differences | 0, 4 if someone changed it first |
 
 Every command takes `--json` for machine-readable output. Exit statuses are
 stable: 0 ok, 1 error (transport, server, local file), 2 usage, 3 invalid
@@ -61,12 +61,31 @@ finding from `security posture`.
    ployrix-gateway config export --output gateway.json
    ```
 
+   The file becomes the whole configuration. One that leaves out what leads
+   to the panel is refused with exit 3, since nobody would reach the panel
+   after it: its own `system` routes with their names, action and upstream, a
+   listener where they answer now, and a certificate for their names. What is
+   missing is named; `--without-panel` applies the file all the same.
+
 2. On each pull request, validate and show what would change:
 
    ```bash
    ployrix-gateway config validate gateway.json
    ployrix-gateway config apply gateway.json --dry-run
    ```
+
+   A token with `read` alone is enough. It may not apply, so its dry run
+   ends after the validation and the differences, exits 0, and says what it
+   did not check (`"permissions_checked": false` with `--json`): whether the
+   token of the apply may make these changes, uploaded sites and firewall
+   rules. A change that token may not make is refused after the merge, with
+   exit 6. A dry run with a token that may apply checks this as well.
+
+   No dry run finds out whether the gateway can run the file: a listener's
+   port may be in use, for example. Every dry run says so, and with `--json`
+   `not_checked` names what was left out (`gateway_activation` is this one;
+   the list is in [CONFIGURATION.md](../CONFIGURATION.md)) and `warnings`
+   what the apply will only warn about.
 
 3. After merge, apply with the version the reviewed change was planned
    against, so a change made in the panel meanwhile is not overwritten:
@@ -100,20 +119,29 @@ An export made with a `config_write` token holds the document as the
 gateway runs it: basic-auth password hashes and request header values
 (which may carry upstream credentials) included. Keep such a repository
 private, or keep those values out of Git. An export with a `read`-only
-token shows them as `(redacted)`; do not apply that file back, the
-placeholder would replace the real values.
+token shows them as `(redacted)`. `config validate` and `config apply`
+refuse such a file with exit 3 and name the place, whatever the token may
+see and also on a new route: the placeholder would be the value from then on.
+
+A new password hash or header value alone is a change too: `config diff`
+lists its path, exits 5, and shows neither the old nor the new value. A
+`read`-only token cannot see these values, so `config diff` lists them as
+`not compared` (`not_compared` with `--json`): use a `config_write` token
+where a replaced secret must be noticed.
 
 The paths of secret files (`api_key_file`, `client_secret_file`,
 `cookie_key_file`, `api_token_file`, `password_file`) are shown as
 `(redacted)` to every reader who is not an owner (a token: an owner's with
 `settings`). Here the placeholder is safe to apply back: left where it was
-read, on the same item, it means "keep the stored path". The path in an AI
-provider's `base_url` is shown and kept the same way. On another item,
-on a new one, or where no path is stored, it is refused. An export for an
-archive that must hold the real paths needs an owner's token with
-`settings`. Certificate private keys are
-never part of the document: they are imported separately
-(`certificate import`) and referenced by path.
+read, on the same item, it means "keep the stored path" and is no change,
+whoever applies it. The path in an AI provider's `base_url` is shown and kept
+the same way. On another item, on a new one, or where no path is stored, it is
+refused. A file with the real paths can be applied without them being seen:
+`config diff` then lists them as `not compared`, and `config apply` leaves it
+to the server to find that nothing is new (`"unchanged": true` with `--json`).
+An export for an archive that must hold the real paths needs an owner's token
+with `settings`. Certificate private keys are never part of the document: they
+are imported separately (`certificate import`) and referenced by path.
 
 ## Example: GitHub Actions
 

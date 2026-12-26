@@ -63,6 +63,13 @@ A `redirect` middleware needs an `https://` or `http://` origin in `to`, with no
 {"redirect": {"to": "https://{host}", "status": 308, "path": {"type": "replace_prefix", "with": "/new"}}}
 ```
 
+With an expression, only the paths it is found in are redirected. This sends `/blog/7/title` to `/posts/7/title` and leaves every other path to the application:
+
+```json
+{"redirect": {"to": "https://{host}", "status": 308,
+              "path": {"type": "replace_regex", "regex": "^/blog/([0-9]+)/", "with": "/posts/$1/"}}}
+```
+
 The certificate files must be readable by the account that runs the gateway, which is `ployrix-gateway` with the installer. A key that belongs to another account is refused with "Permission denied". Give it to the gateway and keep it private:
 
 ```bash
@@ -83,13 +90,13 @@ Expected output of the check:
 gateway.json: ok (2 listeners, 3 routes, 1 upstreams, 1 certificates)
 ```
 
-This is for a gateway that reads a file (headless mode, or one you started with `--config`). In panel and terminal mode there is no such file, and `config apply` replaces the whole configuration, the panel's own routes included. Start from the current configuration, add the parts of this guide to it, then check and apply. In terminal mode use `sudo`; in panel mode the command needs an API token ([Use the CLI with an API token](/guides/cli-token/)):
+This is for a gateway that reads a file (headless mode, or one you started with `--config`). In panel and terminal mode there is no such file, and `config apply` replaces the whole configuration, the panel's own routes included. Start from the current configuration, add the parts of this guide to it, then check and apply. On the server itself use `sudo`; from another computer the command needs an API token ([Use the CLI with an API token](/guides/cli-token/)):
 
 ```bash
-ployrix-gateway config export --output gateway.json
-# edit gateway.json and add the parts shown above
-ployrix-gateway config validate gateway.json
-ployrix-gateway config apply gateway.json --note "redirects"
+ployrix-gateway config export --output running.json
+# edit running.json and add the parts shown above
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "redirects"
 ```
 
 ## 3. Test
@@ -124,37 +131,41 @@ A visitor who types `http://www.example.com` goes through two redirects: to HTTP
 
 Swap the names: the redirect route takes `hosts: ["example.com"]` with `"to": "https://www.example.com"`, and `site` takes `www.example.com`.
 
-## With the command line
+## With the panel or the command line
 
-In panel or terminal mode one command makes the whole set, with the HTTPS redirect and the canonical name, and lets you preview it first:
+In the panel one form makes the whole set: **Routes**, then **Add a domain**. Enter the domain and where the application runs (or the website it only redirects to), and choose **Preview**. It lists what will happen; nothing changes before **Apply**. After that the form follows the certificate until it is there.
 
-```bash
-ployrix-gateway domain add example.com --upstream app --dry-run
-ployrix-gateway domain add example.com --upstream app
-```
-
-A gateway that the installer set up in panel mode without a panel host name has only a plain HTTP listener and no ACME settings, so `domain add` stops first with `the configuration has no HTTPS listener; add one (port 443) first`, then with `certificates are not set up: configure ACME (Certificates) first, then add the domain`. Both are prerequisites, and you do them once:
-
-1. An `https` listener on port 443.
-2. An `acme` section: the authority's `directory_url`, `agree_to_terms`, a `contact` address and a `storage_dir` (see [TLS and ACME](/configure/tls-acme/#automatic-certificates-http-01)). A document with an `https` listener is valid only with at least one certificate, so the `acme` section needs one `certificates` entry for a name this server will serve. Make it the entry for the domain you add next, for example `{"name": "example", "hosts": ["example.com", "www.example.com"]}`: `domain add example.com` then uses that entry and adds a name it lacks, so no name is listed twice. If the names are split over two entries, `domain add` stops and names them; merge them into one entry first.
-
-In the panel use Configuration, Listeners and Certificates. There is no command that adds a listener, so on the command line edit the document:
+The same from a shell:
 
 ```bash
-ployrix-gateway config export --output gateway.json
-# add {"name": "websecure", "address": "0.0.0.0:443", "protocol": "https"} to "listeners"
-# add the "acme" section, with one certificate entry for your first domain
-ployrix-gateway config apply gateway.json --note "HTTPS listener and ACME"
+ployrix-gateway domain add example.com --target 10.0.0.5:8080 --agree-tos --dry-run
+ployrix-gateway domain add example.com --target 10.0.0.5:8080 --agree-tos
 ```
 
-With an API token, both steps need more than `config_write`. The `acme` section sets a host path (`storage_dir`) and an outbound endpoint (`directory_url`), and `--target 127.0.0.1:8080` sends traffic to this machine. Only an owner may do either, and an owner's API token counts as the owner only when it also has the `settings` scope; HTTPS needs the `certificates` scope as well. Signed in to the panel as an owner, no token scope is involved. A token without these scopes is refused (exit code 6) with these messages:
+What this does:
 
-- Without `certificates`: `domain add` (HTTPS is the default) stops with `this needs the Certificates permission`, and `config apply` of a document that adds or changes the `acme` section stops with ``changing `acme` needs the Certificates permission``.
-- Without `settings`: the owner message. The `acme` section gives `/acme/directory_url: only an owner may set host paths, sockets and outbound endpoints (site roots under /var/www, /srv or the panel's sites folder excepted)`, and `--target 127.0.0.1:8080` gives `target 127.0.0.1:8080: only an owner may send traffic to this machine, link-local or cloud metadata addresses (...)`. For an owner's token the message ends with ``This API token belongs to an owner but lacks the `settings` scope: an owner's token acts as the owner only with `settings`; use one that has it, or sign in``; for the token of an account that is not an owner it ends with ``That needs an owner account: signed in, or an owner's API token with the `settings` scope``.
+- `https://example.com` goes to the application. `www.example.com` and plain HTTP lead there with one redirect (308).
+- The first domain also brings what HTTPS needs: a listener on port 443 beside the one on port 80, and automatic certificates from Let's Encrypt. `--agree-tos` accepts its [terms of service](https://letsencrypt.org/repository/); later domains do not need it. Add `--staging` for test certificates, which browsers do not trust ([and how to get real ones afterwards](/configure/tls-acme/#try-without-risk-the-staging-authority)).
+- A name below a domain, such as `app.example.com`, gets no `www.` name. Neither does a domain whose `www.` name has no address in DNS, because nobody can visit it and its own certificate would only wait.
 
-If you give the installer a panel host name, it adds both for you (the 443 listener and the ACME settings). Without one it adds neither. Port 443 and port 80 must be free and reachable from the internet.
+A target is `10.0.0.5:8080`, `app:3000`, `https://host:port`, or only a port (`3000`) for a program on the gateway's own machine. Several addresses, separated by commas, share the traffic. A folder (`/srv/www`) serves the files in it. `--upstream app` takes an upstream you already have.
 
-By default the canonical name is `www`. `--canonical apex` redirects `www` to the bare name, `--canonical none` leaves both, and `--status 301|302|307|308` chooses the HTTP to HTTPS status. Running the same command again changes nothing: it prints `nothing to change` and records no new version. `--dry-run` runs the same checks as the real run (validation and permissions included) and records nothing, so a dry run that passes is one the real run passes.
+To send a whole domain to another website, give its address instead of a target (in the panel: **Leads to**, **Another website**). The domain still gets its certificate, so `https://` links to it work too:
+
+```bash
+ployrix-gateway domain add old-example.com --redirect-to example.com
+```
+
+Each page leads to the same page there: `https://old-example.com/blog?page=2` goes to `https://example.com/blog?page=2`. To lead all of them to one page, give the address of that page (`https://example.com/moved`), or add `--keep none` for the first page of the site. A redirect that would lead its visitors round in circles is refused; if only some of them would go round, or if it depends on where the other name leads, the plan says so. If the `www.` name of the domain is at another server and the domain is to lead there, add `--canonical none`.
+
+The names have to lead to this server, and ports 80 and 443 have to be open to the internet. When a name has no address in DNS yet, the preview says so. If a certificate for a name is already there, from a file, from Let's Encrypt or as a wildcard, it is used; each other name gets one of its own. If your plain HTTP listener is not on port 80, add an `https` listener yourself.
+
+With an API token this needs more than `config_write`. Automatic certificates set a host path (`storage_dir`) and an outbound endpoint (`directory_url`), and a target of only a port sends traffic to this machine. Only an owner may do either, and an owner's API token counts as the owner only when it also has the `settings` scope; HTTPS needs the `certificates` scope as well. Signed in to the panel as an owner, no token scope is involved. A token without these scopes is refused (exit code 6) with these messages:
+
+- Without `certificates`: `this needs the Certificates permission`.
+- Without `settings`: the owner message. Automatic certificates give `/acme/directory_url: only an owner may set host paths, sockets and outbound endpoints (site roots under /var/www, /srv or the panel's sites folder excepted)`, and `--target 127.0.0.1:8080` gives `target 127.0.0.1:8080: only an owner may send traffic to this machine, link-local or cloud metadata addresses (...)`. For an owner's token the message ends with ``This API token belongs to an owner but lacks the `settings` scope: an owner's token acts as the owner only with `settings`; use one that has it, or sign in``; for the token of an account that is not an owner it ends with ``That needs an owner account: signed in, or an owner's API token with the `settings` scope``.
+
+`--canonical www` or `--canonical apex` chooses the name that serves, whichever one you typed. `--canonical none` sets up only the typed name. Without the option, a domain that is there already keeps its main name. `--status 301|302|307|308` chooses the status of the redirects. Running the same command again changes nothing: it prints `nothing to change` and records no new version. Running it with another target changes where the domain leads and nothing else: a password, an address list or a cache you set on its routes since stays, and so do routes you made for some of its paths. An upstream the command had made and nobody uses any more is removed. `--dry-run` runs the same checks as the real run (validation and permissions included) and records nothing, so a dry run that passes is one the real run passes.
 
 ## If it does not work
 

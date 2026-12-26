@@ -189,7 +189,7 @@ fn acme(status: &Value, now: i64) -> Vec<Finding> {
                     ))
                     .expected("state valid")
                     .explain("The certificate is not obtained or renewed; when the current one expires the names fail over HTTPS.")
-                    .fix("Make sure the names resolve to this gateway and port 80 reaches it (HTTP-01), or that the DNS hook works (DNS-01); the error says which step failed."),
+                    .fix("Make sure the names resolve to this gateway and port 80 (HTTP-01) or port 443 (TLS-ALPN-01) reaches it, or that the DNS hook works (DNS-01); the error says which step failed."),
                 "pending" => Finding::new("ACME-001", Severity::Warning, &subject, "the certificate has not been obtained yet")
                     .evidence(format!("state pending; next attempt {}", a["next_attempt_unix"].as_u64().unwrap_or(0)))
                     .expected("state valid within minutes of the first apply")

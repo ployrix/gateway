@@ -9,7 +9,7 @@
   import { list, removeAt, str, upsert, usedBy, type Item } from '../../lib/gwconfig';
   import { session } from '../../lib/session.svelte';
   import type { Column } from '../../lib/table';
-  import { hasErrors, validateListener, type ListenerForm } from '../../lib/validation';
+  import { hasErrors, samePorts, validateListener, type ListenerForm } from '../../lib/validation';
   import Blocked from './Blocked.svelte';
 
   let { draft, canWrite }: { draft: ConfigDraft; canWrite: boolean } = $props();
@@ -35,7 +35,7 @@
   const dirty = $derived(open && opened !== '' && snapshot() !== opened);
 
   const others = $derived(otherRows(rows, editing));
-  const errors = $derived(validateListener(f, { otherNames: others.map((r) => str(r.item, 'name')), otherAddresses: others.map((r) => str(r.item, 'address')) }));
+  const errors = $derived(validateListener(f, { otherNames: others.map((r) => str(r.item, 'name')), otherAddresses: others.filter((r) => samePorts(f.protocol, r.item)).map((r) => str(r.item, 'address')) }));
   const shown = $derived(tried ? errors : {});
   const used = $derived(removing ? usedBy(doc, 'listeners', str(removing.item, 'name')) : []);
 
@@ -92,7 +92,8 @@
       <select id="ls-proto" class="input" bind:value={f.protocol}>
         <option value="http">HTTP</option>
         <option value="https">HTTPS (certificates by SNI)</option>
-        <option value="tcp">TCP (raw, for TCP routes)</option>
+        <option value="tcp">TCP (for TCP routes)</option>
+        <option value="udp">UDP (for UDP routes)</option>
       </select>
     </Field>
     <p class="text-xs text-muted">Other settings (trusted proxies, PROXY protocol, HTTP/3) are kept as they are. Edit them in the JSON tab.{owner ? '' : ' Only owners change trusted proxies and PROXY protocol.'}</p>

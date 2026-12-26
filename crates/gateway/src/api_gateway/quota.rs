@@ -242,6 +242,8 @@ pub struct QuotaStore {
     /// at each report.
     changed: [AtomicBool; SHARDS],
     dirty: AtomicBool,
+    /// Held while the counters are written.
+    saving: Mutex<()>,
     full_logged: AtomicBool,
     /// When a full table was last swept (Unix seconds): at most every ten
     /// seconds, so a full table does not make every request scan it.
@@ -257,6 +259,7 @@ impl Default for QuotaStore {
             overflow: Mutex::default(),
             changed: std::array::from_fn(|_| AtomicBool::new(false)),
             dirty: AtomicBool::new(false),
+            saving: Mutex::default(),
             full_logged: AtomicBool::new(false),
             last_sweep: std::sync::atomic::AtomicU64::new(0),
         }
@@ -558,7 +561,10 @@ impl QuotaStore {
     /// Writes the day and month counters to `dir` when something changed
     /// since the last save: a temporary file, synced, renamed over the
     /// state file, the directory synced. `Ok(false)`: nothing to write.
+    /// One at a time: a write that a disk holds up is waited for, so that
+    /// older numbers never come after newer ones.
     pub fn save(&self, dir: &Path, now: u64) -> std::io::Result<bool> {
+        let _turn = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return Ok(false);
         }
@@ -680,6 +686,15 @@ mod tests {
         }
         assert!(a.save(&dir, t).unwrap());
         assert!(!a.save(&dir, t).unwrap(), "nothing changed");
+        a.dirty.store(true, Ordering::Relaxed);
+        let held = a.saving.lock().unwrap();
+        std::thread::scope(|s| {
+            let next = s.spawn(|| a.save(&dir, t));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!next.is_finished(), "beside one that a disk holds up");
+            drop(held);
+            assert!(next.join().unwrap().unwrap());
+        });
         let b = QuotaStore::default();
         b.load(&dir, t + 3_600);
         assert_eq!(b.used("c:acme", t + 3_600), [0, 0, 4, 4]);

@@ -20,6 +20,7 @@
 
 use crate::metrics::RouteMetrics;
 use ployrix_gateway_config::path_regex::PathRegex;
+use ployrix_gateway_config::path_replace::Replacement;
 use ployrix_gateway_config::{GatewayConfig, SYSTEM_TENANT};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,6 +53,8 @@ pub struct CompiledRoute {
     /// The tenant's in-flight limit, shared by all its routes; `None`
     /// when off.
     pub(crate) tenant_gate: Option<Arc<crate::overload::Gate>>,
+    /// Largest request body (`limits.max_request_body_bytes` of the route).
+    pub(crate) max_body: Option<u64>,
     /// Security headers added to the route's responses; `None` when off.
     pub security: Option<Arc<crate::security_headers::Policy>>,
     /// The route's requests may be served by the flat path
@@ -67,13 +70,44 @@ pub struct CompiledRoute {
 pub enum Wanted {
     Exactly(http::HeaderValue),
     Like(Arc<PathRegex>),
+    /// The same of all its lines as one value.
+    Joined(Box<Wanted>),
 }
 
 impl Wanted {
-    fn is_met(&self, value: &http::HeaderValue) -> bool {
+    fn is_met(&self, value: &[u8]) -> bool {
         match self {
-            Self::Exactly(v) => v == value,
-            Self::Like(x) => x.is_value(value.as_bytes()),
+            Self::Exactly(v) => v.as_bytes() == value,
+            Self::Like(x) => x.is_value(value),
+            Self::Joined(one) => one.is_met(value),
+        }
+    }
+
+    /// Whether the header `name` is there with what is asked for.
+    fn is_met_by(&self, name: &http::HeaderName, headers: &http::HeaderMap) -> bool {
+        let mut lines = headers
+            .get_all(name)
+            .iter()
+            .map(http::HeaderValue::as_bytes);
+        if !matches!(self, Self::Joined(_)) {
+            return lines.any(|v| self.is_met(v));
+        }
+        match (lines.next(), lines.next()) {
+            (None, _) => false,
+            (Some(one), None) => self.is_met(one),
+            (Some(first), Some(second)) => {
+                let all: Vec<&[u8]> = [first, second].into_iter().chain(lines).collect();
+                self.is_met(&all.join(&b", "[..]))
+            }
+        }
+    }
+
+    /// The expression that is looked for; `None` where the value is named.
+    pub(crate) fn expression(&self) -> Option<&Arc<PathRegex>> {
+        match self {
+            Self::Exactly(_) => None,
+            Self::Like(x) => Some(x),
+            Self::Joined(one) => one.expression(),
         }
     }
 }
@@ -89,10 +123,11 @@ impl CompiledRoute {
 
     /// How many header conditions it has, and how many name their value.
     fn told_headers(&self) -> (usize, usize) {
-        let exact = |(_, w): &&(_, Wanted)| matches!(w, Wanted::Exactly(_));
         (
             self.headers.len(),
-            self.headers.iter().filter(exact).count(),
+            (self.headers.iter())
+                .filter(|(_, w)| w.expression().is_none())
+                .count(),
         )
     }
 
@@ -117,7 +152,7 @@ impl CompiledRoute {
             self.path_exact,
             self.path_prefix
                 .len()
-                .max(regex.map_or(0, |r| r.fixed().len())),
+                .max(regex.map_or(0, PathRegex::closeness)),
             regex.map_or(0, |r| r.pattern().len()),
         )
     }
@@ -179,8 +214,8 @@ pub enum Action {
         behind: Option<Arc<crate::snapshot::UpstreamRt>>,
         fallback: Option<Arc<crate::snapshot::UpstreamRt>>,
         rewrite: Option<Rewrite>,
-        /// The route's retry policy; `None`: the gateway's own single retry
-        /// of a bodyless request that could not connect.
+        /// The route's retry policy; `None`: another target is asked only
+        /// when no connection could be made.
         retry: Option<Box<crate::retry::RetryRt>>,
         /// The route's mirror and its upstream, resolved when compiled.
         mirror: Option<
@@ -257,7 +292,7 @@ impl Action {
             }
             #[cfg(feature = "hosting")]
             _ => match (self.files(), other.files()) {
-                (Some(a), Some(b)) => a.starts_with(b) || b.starts_with(a),
+                (Some(a), Some(b)) => a.shares_files(b),
                 _ => false,
             },
             #[cfg(not(feature = "hosting"))]
@@ -265,12 +300,12 @@ impl Action {
         }
     }
 
-    /// The document root of a site.
+    /// The files of a site.
     #[cfg(feature = "hosting")]
-    fn files(&self) -> Option<&std::path::Path> {
+    fn files(&self) -> Option<&crate::static_files::Site> {
         match self {
-            Self::Php(p) => Some(p.root()),
-            Self::Static(s) => Some(s.root()),
+            Self::Php(p) => Some(p.files()),
+            Self::Static(s) => Some(s),
             _ => None,
         }
     }
@@ -291,19 +326,44 @@ impl Action {
 pub enum Rewrite {
     Replace(Box<str>),
     ReplacePrefix { prefix: Box<str>, with: Box<str> },
+    ReplaceRegex(Box<Replacement>),
+}
+
+/// Why a request's path cannot be rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoPath {
+    /// It is too long to look for the expression in, or becomes so.
+    TooLong,
+    /// What the expression makes of it is no path that is sent on: a dot
+    /// segment, for one, that the parts put together.
+    Unsafe,
+}
+
+impl NoPath {
+    pub fn status(self) -> http::StatusCode {
+        match self {
+            Self::TooLong => http::StatusCode::URI_TOO_LONG,
+            Self::Unsafe => http::StatusCode::BAD_REQUEST,
+        }
+    }
 }
 
 impl Rewrite {
-    /// `prefix`: the route's own.
-    pub fn new(r: &ployrix_gateway_config::PathRewrite, prefix: &str) -> Self {
+    /// `prefix`: the route's own. Fails for an expression that validation
+    /// refuses.
+    pub fn new(r: &ployrix_gateway_config::PathRewrite, prefix: &str) -> Result<Self, String> {
         use ployrix_gateway_config::PathRewrite;
-        match r {
+        Ok(match r {
             PathRewrite::Replace { path } => Self::Replace(path.as_str().into()),
             PathRewrite::ReplacePrefix { with } => Self::ReplacePrefix {
                 prefix: prefix.into(),
                 with: with.as_str().into(),
             },
-        }
+            PathRewrite::ReplaceRegex { regex, with } => Self::ReplaceRegex(Box::new(
+                Replacement::new(regex, with)
+                    .map_err(|(field, why)| format!("rewrite.{field}: {why}"))?,
+            )),
+        })
     }
 
     /// The upstream path and query for a request path and query. It
@@ -318,11 +378,28 @@ impl Rewrite {
     /// to the upstream as it came, because there the script named first
     /// does the routing and reads the rest as its path info. The route's
     /// rules (credentials, address rules) have been applied all the same.
-    pub fn apply(&self, path: &str, query: Option<&str>) -> String {
+    ///
+    /// An expression is looked for in the path as it came and, if it is not
+    /// in it, in the path as it was matched: what is put back is always
+    /// something the expression has seen.
+    pub fn apply(&self, path: &str, query: Option<&str>) -> Result<String, NoPath> {
         let read;
         let at_boundary = |rest: &&str| rest.is_empty() || rest.starts_with('/');
         let mut out = match self {
             Self::Replace(p) => p.to_string(),
+            Self::ReplaceRegex(x) => {
+                let on = |path: &str| {
+                    let (text, at) = read_escapes_at(path);
+                    x.apply(&text, &at, path).map_err(|_| NoPath::TooLong)
+                };
+                match (on(path)?, match_path(path)) {
+                    (Some(out), _) => out,
+                    (None, std::borrow::Cow::Owned(read)) => {
+                        on(&read)?.unwrap_or_else(|| path.to_owned())
+                    }
+                    (None, _) => path.to_owned(),
+                }
+            }
             Self::ReplacePrefix { prefix, with } => {
                 let rest = if &**prefix == "/" {
                     Some(path)
@@ -345,17 +422,31 @@ impl Rewrite {
         };
         // `/api//x` stripped of `/api` must not reach the app as `//x`,
         // which many frameworks read as a scheme-relative URL.
-        while out.starts_with("//") {
-            out.remove(0);
-        }
+        let slashes = out.bytes().take_while(|b| *b == b'/').count();
+        out.drain(..slashes.saturating_sub(1));
         if !out.starts_with('/') {
             out.insert(0, '/');
+        }
+        if matches!(self, Self::ReplaceRegex(_)) && !crate::host::path_is_safe(&out) {
+            return Err(NoPath::Unsafe);
         }
         if let Some(q) = query {
             out.push('?');
             out.push_str(q);
         }
-        out
+        Ok(out)
+    }
+
+    /// Whether it changes `path`: an expression may not be in it.
+    pub fn changes(&self, path: &str) -> bool {
+        let Self::ReplaceRegex(x) = self else {
+            return true;
+        };
+        let on = |path: &str| {
+            let (text, at) = read_escapes_at(path);
+            !matches!(x.apply(&text, &at, path), Ok(None))
+        };
+        on(path) || matches!(match_path(path), std::borrow::Cow::Owned(read) if on(&read))
     }
 
     /// The prefix removed from the path, for `X-Forwarded-Prefix`.
@@ -470,8 +561,16 @@ impl Owners {
     /// The names to keep of a document: those of the installation's own
     /// tenant, or everybody's where it says so.
     pub fn of(cfg: &GatewayConfig) -> Self {
+        Self::those(cfg, |t| cfg.exclusive_hosts || t == SYSTEM_TENANT)
+    }
+
+    /// Everybody's names.
+    pub fn everybody(cfg: &GatewayConfig) -> Self {
+        Self::those(cfg, |_| true)
+    }
+
+    fn those(cfg: &GatewayConfig, kept: impl Fn(&str) -> bool) -> Self {
         let mut out = Self::default();
-        let kept = |t: &str| cfg.exclusive_hosts || t == SYSTEM_TENANT;
         let http = cfg.routes.iter().map(|r| (&r.tenant, &r.hosts));
         let tcp = cfg.tcp_routes.iter().map(|r| (&r.tenant, &r.sni));
         for (tenant, hosts) in http.chain(tcp).filter(|(t, _)| kept(t)) {
@@ -486,12 +585,26 @@ impl Owners {
     fn insert(&mut self, host: &str, tenant: Arc<str>) {
         match host.strip_prefix("*.") {
             Some(parent) => self.wildcard.insert(parent.into(), tenant),
-            None => self.exact.insert(host.into(), tenant),
+            None => {
+                // An address is asked for by its reverse name when a
+                // certificate for it is validated over TLS (RFC 8738).
+                if let Some(reverse) = ployrix_gateway_config::reverse_name(host) {
+                    let it = self.exact.entry(reverse.into());
+                    it.or_insert_with(|| tenant.clone());
+                }
+                self.exact.insert(host.into(), tenant)
+            }
         };
     }
 
+    /// Whether a name belongs to another than `tenant`.
+    pub(crate) fn has_other_than(&self, tenant: &str) -> bool {
+        let mut all = self.exact.values().chain(self.wildcard.values());
+        all.any(|t| **t != *tenant)
+    }
+
     /// Whose `host` is, if it is kept.
-    fn owner(&self, host: &str) -> Option<&str> {
+    pub(crate) fn owner(&self, host: &str) -> Option<&str> {
         let below = || self.wildcard.get(host.split_once('.')?.1);
         self.exact.get(host).or_else(below).map(|t| &**t)
     }
@@ -807,7 +920,7 @@ fn matches(
         && r.path_regex.as_ref().is_none_or(|x| x.is_match(path))
         && r.headers
             .iter()
-            .all(|(name, want)| headers.get_all(name).iter().any(|v| want.is_met(v)))
+            .all(|(name, want)| want.is_met_by(name, headers))
         && r.query.iter().all(|c| query.has(c))
 }
 
@@ -968,6 +1081,47 @@ pub fn read_escapes(path: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// [`read_escapes`], and where in `path` each byte of it begins; the end of
+/// `path` comes last.
+fn read_escapes_at(path: &str) -> (std::borrow::Cow<'_, str>, Vec<usize>) {
+    let b = path.as_bytes();
+    if !path.contains('%') {
+        return (std::borrow::Cow::Borrowed(path), (0..=b.len()).collect());
+    }
+    let mut bytes = Vec::with_capacity(b.len());
+    let mut from = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        let read = escape_at(b, i);
+        bytes.push(read.unwrap_or(c));
+        from.push(i);
+        i += if read.is_some() { 3 } else { 1 };
+    }
+    let mut text = String::with_capacity(bytes.len());
+    let mut at = Vec::with_capacity(bytes.len() + 1);
+    let mut n = 0;
+    for chunk in bytes.utf8_chunks() {
+        // Control characters and what is no text stay escaped.
+        for c in chunk.valid().chars() {
+            if c.is_ascii_control() {
+                text.push_str(&format!("%{:02X}", u32::from(c)));
+                at.extend([from[n], from[n] + 1, from[n] + 2]);
+            } else {
+                text.push(c);
+                at.extend_from_slice(&from[n..n + c.len_utf8()]);
+            }
+            n += c.len_utf8();
+        }
+        for byte in chunk.invalid() {
+            text.push_str(&format!("%{byte:02X}"));
+            at.extend([from[n], from[n] + 1, from[n] + 2]);
+            n += 1;
+        }
+    }
+    at.push(b.len());
+    (std::borrow::Cow::Owned(text), at)
+}
+
 /// The byte an escape at `i` stands for.
 fn escape_at(b: &[u8], i: usize) -> Option<u8> {
     let hex = |at: usize| {
@@ -1096,6 +1250,7 @@ mod tests {
             metrics: crate::metrics::Metrics::new().route("l", id),
             gate: None,
             tenant_gate: None,
+            max_body: None,
             security: None,
         })
     }
@@ -1627,6 +1782,79 @@ mod tests {
         assert_eq!(id(&[b"Bot/1"]).as_deref(), Some("named"));
     }
 
+    /// The import of an NGINX configuration numbers its routes by this.
+    #[test]
+    fn of_two_expressions_that_are_found_the_lower_id_counts() {
+        let agent = http::header::USER_AGENT;
+        let with = |id: &str, x: &str| {
+            let like = Wanted::Like(Arc::new(PathRegex::for_value(x).expect(x)));
+            Arc::new(CompiledRoute {
+                headers: Box::new([(agent.clone(), Wanted::Joined(Box::new(like)))]),
+                ..Arc::into_inner(route(id, "/", 0)).expect("unique")
+            })
+        };
+        let mut r = Router::default();
+        for (id, x) in [("a-010", "."), ("a-002", "^b"), ("a", "^a"), ("a-009", "c")] {
+            r.insert("a.test", with(id, x));
+        }
+        r.finish();
+        for (value, wanted) in [
+            ("abc", "a"),
+            ("bc", "a-002"),
+            ("dc", "a-009"),
+            ("d", "a-010"),
+        ] {
+            let mut h = http::HeaderMap::new();
+            h.insert(&agent, http::HeaderValue::from_static(value));
+            let found = r.find("a.test", &http::Method::GET, "/", None, &h);
+            assert_eq!(found.map(|r| &*r.id), Some(wanted), "{value}");
+        }
+    }
+
+    #[test]
+    fn joined_lines_of_a_header_are_one_value() {
+        let proto = http::HeaderName::from_static("x-forwarded-proto");
+        let https = || Wanted::Exactly(http::HeaderValue::from_static("https"));
+        let like = |p: &str| Wanted::Like(Arc::new(PathRegex::for_value(p).expect(p)));
+        let met = |want: &Wanted, lines: &[&'static str]| {
+            let mut h = http::HeaderMap::new();
+            for v in lines {
+                h.append(&proto, http::HeaderValue::from_static(v));
+            }
+            want.is_met_by(&proto, &h)
+        };
+        let joined = |want: Wanted| Wanted::Joined(Box::new(want));
+        // Alone each is any of the lines.
+        for lines in [&["https"][..], &["https", "http"], &["http", "https"]] {
+            assert!(met(&https(), lines), "{lines:?}");
+            assert_eq!(met(&joined(https()), lines), lines.len() == 1, "{lines:?}");
+        }
+        assert!(!met(&joined(https()), &[]) && !met(&joined(like("^")), &[]));
+        let both = joined(like("^https, http, x$"));
+        assert!(met(&both, &["https", "http", "x"]) && met(&both, &["https, http", "x"]));
+        assert!(!met(&both, &["https", "http"]) && !met(&like("^https, http"), &["https", "http"]));
+        // One that names the value still goes before an expression.
+        let with = |id: &str, want: Wanted| {
+            Arc::new(CompiledRoute {
+                headers: Box::new([(proto.clone(), want)]),
+                ..Arc::into_inner(route(id, "/", 0)).expect("unique")
+            })
+        };
+        let mut r = Router::default();
+        r.insert("a.test", with("any", joined(like("."))));
+        r.insert("a.test", with("exact", joined(https())));
+        r.finish();
+        let id = |v: &'static str| {
+            let mut h = http::HeaderMap::new();
+            h.append(&proto, http::HeaderValue::from_static(v));
+            r.find("a.test", &http::Method::GET, "/", None, &h)
+                .map(|r| r.id.to_string())
+        };
+        assert_eq!(id("https").as_deref(), Some("exact"));
+        assert_eq!(id("http").as_deref(), Some("any"));
+        assert_eq!(id(""), None);
+    }
+
     #[test]
     fn header_conditions_must_all_match_and_win_over_plain_routes() {
         let verify = Arc::new(CompiledRoute {
@@ -1662,31 +1890,79 @@ mod tests {
     }
 
     #[test]
+    fn an_expression_changes_the_path_and_keeps_what_was_sent() {
+        let rw = |regex: &str, with: &str| {
+            let r = ployrix_gateway_config::PathRewrite::ReplaceRegex {
+                regex: regex.into(),
+                with: with.into(),
+            };
+            Rewrite::new(&r, "/").expect(regex)
+        };
+        let api = rw("^/api/v([0-9]+)/(.*)$", "/$2/v$1");
+        let ok = |rw: &Rewrite, path: &str, query: Option<&str>| rw.apply(path, query).expect(path);
+        assert_eq!(ok(&api, "/api/v2/users", Some("a=1")), "/users/v2?a=1");
+        // Escapes are read to match and sent on as they came.
+        assert_eq!(ok(&api, "/%61pi/v2/a%20b%3Fc", None), "/a%20b%3Fc/v2");
+        assert_eq!(ok(&api, "/api/v2/%C3%BC%0a%ff", None), "/%C3%BC%0a%ff/v2");
+        // Matched with its parameters if it can be, else without them.
+        assert_eq!(ok(&api, "/api/v2/a;s=1/b", None), "/a;s=1/b/v2");
+        assert_eq!(ok(&api, "/api;s=1//v2/a", None), "/a/v2");
+        let word = rw("^/files/([a-z]+)$", "/store/$1.txt");
+        assert_eq!(ok(&word, "/files/a;x=../y", None), "/files/a;x=../y");
+        assert_eq!(ok(&word, "/files/a;x=1", None), "/store/a.txt");
+        // Not in it: it goes on as it is.
+        assert_eq!(ok(&api, "/other", Some("q")), "/other?q");
+        assert!(api.changes("/api/v2/") && !api.changes("/other"));
+        // Never what would be read as another host.
+        assert_eq!(ok(&rw("^/x", ""), "/x/evil.test", None), "/evil.test");
+        assert_eq!(ok(&rw("^/x/", "//"), "/x/evil.test", None), "/evil.test");
+        assert_eq!(ok(&rw("^/.*", ""), "/x", None), "/");
+        // Parts that make a dot segment together are refused.
+        let dots = rw("^/u(.)/(.)(.*)$", "/$1$2/$3");
+        assert_eq!(dots.apply("/u./.x", None), Err(NoPath::Unsafe));
+        assert_eq!(ok(&dots, "/ua/bc", None), "/ab/c");
+        assert_eq!(api.removed_prefix(), None);
+        let grows = rw("^/(.*)$", &"/$1".repeat(300));
+        let long = format!("/{}", "a".repeat(1_000));
+        assert_eq!(grows.apply(&long, None), Err(NoPath::TooLong));
+        assert!(grows.changes(&long));
+    }
+
+    #[test]
     fn rewrites_keep_segments_and_queries() {
         let strip = Rewrite::ReplacePrefix {
             prefix: "/api".into(),
             with: "/".into(),
         };
-        assert_eq!(strip.apply("/api", None), "/");
-        assert_eq!(strip.apply("/api/", None), "/");
-        assert_eq!(strip.apply("/api/x/y", Some("a=1")), "/x/y?a=1");
-        assert_eq!(strip.apply("/api//evil.com/x", None), "/evil.com/x");
-        assert_eq!(strip.apply("/api///", None), "/");
+        assert_eq!(strip.apply("/api", None).expect("a path"), "/");
+        assert_eq!(strip.apply("/api/", None).expect("a path"), "/");
+        assert_eq!(
+            strip.apply("/api/x/y", Some("a=1")).expect("a path"),
+            "/x/y?a=1"
+        );
+        assert_eq!(
+            strip.apply("/api//evil.com/x", None).expect("a path"),
+            "/evil.com/x"
+        );
+        assert_eq!(strip.apply("/api///", None).expect("a path"), "/");
         assert_eq!(strip.removed_prefix(), Some("/api"));
         let internal = Rewrite::ReplacePrefix {
             prefix: "/api".into(),
             with: "/v1/".into(),
         };
-        assert_eq!(internal.apply("/api/x", None), "/v1/x");
-        assert_eq!(internal.apply("/api", None), "/v1/");
+        assert_eq!(internal.apply("/api/x", None).expect("a path"), "/v1/x");
+        assert_eq!(internal.apply("/api", None).expect("a path"), "/v1/");
         let root = Rewrite::ReplacePrefix {
             prefix: "/".into(),
             with: "/app".into(),
         };
-        assert_eq!(root.apply("/x", None), "/app/x");
+        assert_eq!(root.apply("/x", None).expect("a path"), "/app/x");
         assert_eq!(root.removed_prefix(), None);
         let page = Rewrite::Replace("/suspended".into());
-        assert_eq!(page.apply("/any/thing", Some("q")), "/suspended?q");
+        assert_eq!(
+            page.apply("/any/thing", Some("q")).expect("a path"),
+            "/suspended?q"
+        );
     }
 
     #[test]
@@ -1696,17 +1972,20 @@ mod tests {
             with: "/".into(),
         };
         // `;x` is a parameter of the segment `app`.
-        assert_eq!(strip.apply("/app;x/y", None), "/y");
-        assert_eq!(strip.apply("/app;x", Some("q=1")), "/?q=1");
-        assert_eq!(strip.apply("/;x/app/y", None), "/y");
-        assert_eq!(strip.apply("//app//y", None), "/y");
+        assert_eq!(strip.apply("/app;x/y", None).expect("a path"), "/y");
+        assert_eq!(strip.apply("/app;x", Some("q=1")).expect("a path"), "/?q=1");
+        assert_eq!(strip.apply("/;x/app/y", None).expect("a path"), "/y");
+        assert_eq!(strip.apply("//app//y", None).expect("a path"), "/y");
         // Parameters further down stay.
-        assert_eq!(strip.apply("/app/y;z=1/w", None), "/y;z=1/w");
+        assert_eq!(
+            strip.apply("/app/y;z=1/w", None).expect("a path"),
+            "/y;z=1/w"
+        );
         let inner = Rewrite::ReplacePrefix {
             prefix: "/app".into(),
             with: "/v1".into(),
         };
-        assert_eq!(inner.apply("/app;x/y", None), "/v1/y");
+        assert_eq!(inner.apply("/app;x/y", None).expect("a path"), "/v1/y");
     }
 
     /// A request held to a route through a front controller's name does
@@ -1724,7 +2003,10 @@ mod tests {
                 "/blog/index.php/private/x",
                 "/private.php/private/x",
             ] {
-                assert_eq!(rw.apply(path, Some("a=1")), format!("{path}?a=1"));
+                assert_eq!(
+                    rw.apply(path, Some("a=1")).expect("a path"),
+                    format!("{path}?a=1")
+                );
             }
         }
     }
@@ -2008,6 +2290,9 @@ mod tests {
             ("/%3Fa=1%23", "/?a=1#"),
         ] {
             assert_eq!(read_escapes(raw), read, "{raw}");
+            let (text, at) = read_escapes_at(raw);
+            assert_eq!((&*text, at.len()), (read, text.len() + 1), "{raw}");
+            assert!(at.is_sorted() && at.last() == Some(&raw.len()), "{raw}");
         }
         assert!(matches!(
             read_escapes("/a/b"),
@@ -2029,10 +2314,16 @@ mod tests {
             prefix: "/@fs".into(),
             with: "/".into(),
         };
-        assert_eq!(rw.apply("/%40fs/a%3Fb%20c", None), "/a%3Fb%20c");
-        assert_eq!(rw.apply("/%40fs;v=1/a%3Fb", None), "/a%3Fb");
-        assert_eq!(rw.apply("/%40fs", Some("q")), "/?q");
-        assert_eq!(rw.apply("/%40fsx/y", None), "/%40fsx/y");
+        assert_eq!(
+            rw.apply("/%40fs/a%3Fb%20c", None).expect("a path"),
+            "/a%3Fb%20c"
+        );
+        assert_eq!(
+            rw.apply("/%40fs;v=1/a%3Fb", None).expect("a path"),
+            "/a%3Fb"
+        );
+        assert_eq!(rw.apply("/%40fs", Some("q")).expect("a path"), "/?q");
+        assert_eq!(rw.apply("/%40fsx/y", None).expect("a path"), "/%40fsx/y");
     }
 
     proptest::proptest! {
@@ -2112,7 +2403,7 @@ mod tests {
             query in proptest::option::of("[a=&]{0,4}"),
         ) {
             let rw = Rewrite::ReplacePrefix { prefix: prefix.into(), with: with.into() };
-            let out = rw.apply(&path, query.as_deref());
+            let out = rw.apply(&path, query.as_deref()).expect("a path");
             proptest::prop_assert!(out.starts_with('/'), "{out}");
             proptest::prop_assert!(!out.starts_with("//"), "{out}");
             let target = out.split('?').next().unwrap_or(&out);

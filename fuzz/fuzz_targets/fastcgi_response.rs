@@ -4,7 +4,7 @@
 #![no_main]
 use bytes::BytesMut;
 use libfuzzer_sys::fuzz_target;
-use ployrix_gateway::fastcgi::{MAX_RECORD, Record, parse};
+use ployrix_gateway::fastcgi::{MAX_RECORD, REQUEST_ID, Record, parse};
 use ployrix_gateway::php::parse_cgi_head;
 
 fuzz_target!(|data: &[u8]| {
@@ -20,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
     let mut consumed = 0usize;
     loop {
         let before = buf.len();
-        match parse(&mut buf) {
+        match parse(&mut buf, REQUEST_ID) {
             Ok(Some(r)) => {
                 let used = before - buf.len();
                 assert!(used >= 8 && used <= MAX_RECORD);

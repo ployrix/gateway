@@ -31,7 +31,8 @@
 
   const errors = $derived(validateAcme(f));
   const shown = $derived(tried ? errors : {});
-  const provider = $derived(DNS_PROVIDERS.find((p) => p.value === f.provider.kind));
+  const kind = $derived(f.provider.kind);
+  const provider = $derived(DNS_PROVIDERS.find((p) => p.value === kind));
 
   function save(e: SubmitEvent) {
     e.preventDefault();
@@ -89,13 +90,22 @@
             {#each DNS_PROVIDERS as p (p.value)}<option value={p.value}>{p.label}</option>{/each}
           </select>
         </Field>
-        <Field id="ac-token" label="API token file" error={shown.token_file} hint="Absolute path of a file on the gateway's host that holds the credential. The gateway reads it for every call; type no secret here."><input id="ac-token" class="input mono" bind:value={f.provider.api_token_file} autocomplete="off" aria-invalid={!!shown.token_file} /></Field>
+        <Field id="ac-token" label={kind === 'rfc2136' ? 'TSIG key file' : kind === 'acme_dns' ? 'Registration file' : 'API token file'} error={shown.token_file} hint="Absolute path of a file on the gateway's host that holds the credential. The gateway reads it for every call; type no secret here."><input id="ac-token" class="input mono" bind:value={f.provider.api_token_file} autocomplete="off" aria-invalid={!!shown.token_file} /></Field>
         <div class="grid gap-3.5 sm:grid-cols-2">
-          <Field id="ac-zone" label="Zone (optional)" error={shown.zone} hint="The domain that holds the records. Empty: found through the API."><input id="ac-zone" class="input mono" bind:value={f.provider.zone} autocomplete="off" autocapitalize="off" aria-invalid={!!shown.zone} /></Field>
-          {#if f.provider.kind === 'cloudflare'}
+          {#if kind === 'rfc2136'}
+            <Field id="ac-server" label="Name server" error={shown.server} hint="Takes the updates, over TCP. Port 53 unless you give one."><input id="ac-server" class="input mono" bind:value={f.provider.server} placeholder="ns1.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" aria-invalid={!!shown.server} /></Field>
+          {/if}
+          {#if kind !== 'acme_dns'}
+            <Field id="ac-zone" label="Zone (optional)" error={shown.zone} hint="The domain that holds the records. Empty: {kind === 'rfc2136' ? 'the server is asked.' : 'found through the API.'}"><input id="ac-zone" class="input mono" bind:value={f.provider.zone} autocomplete="off" autocapitalize="off" aria-invalid={!!shown.zone} /></Field>
+          {/if}
+          {#if kind === 'cloudflare'}
             <Field id="ac-zid" label="Cloudflare zone id (optional)" error={shown.zone_id}><input id="ac-zid" class="input mono" bind:value={f.provider.zone_id} autocomplete="off" aria-invalid={!!shown.zone_id} /></Field>
           {/if}
-          <Field id="ac-api" label="API URL (optional)" error={shown.api_url} hint="Empty: the provider's public API."><input id="ac-api" class="input mono" bind:value={f.provider.api_url} autocomplete="off" aria-invalid={!!shown.api_url} /></Field>
+          {#if kind === 'acme_dns'}
+            <Field id="ac-api" label="acme-dns address" error={shown.api_url} hint="https://… The API of your acme-dns server."><input id="ac-api" class="input mono" bind:value={f.provider.api_url} autocomplete="off" autocapitalize="off" spellcheck="false" aria-invalid={!!shown.api_url} /></Field>
+          {:else if kind !== 'rfc2136'}
+            <Field id="ac-api" label="API URL (optional)" error={shown.api_url} hint="Empty: the provider's public API."><input id="ac-api" class="input mono" bind:value={f.provider.api_url} autocomplete="off" aria-invalid={!!shown.api_url} /></Field>
+          {/if}
           <Field id="ac-pps" label="Wait after publishing (s)" error={shown.prop_seconds} hint="Empty: 10."><input id="ac-pps" class="input mono" inputmode="numeric" bind:value={f.provider.propagation_seconds} autocomplete="off" aria-invalid={!!shown.prop_seconds} /></Field>
         </div>
         {@render prop(f.provider_check, 'ac-pc')}

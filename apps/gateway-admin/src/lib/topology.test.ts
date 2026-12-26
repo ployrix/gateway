@@ -49,8 +49,48 @@ describe('topology', () => {
     expect(tls.hosts[2]!.noCertificate).toBe(false);
     expect(t.listeners[0]!.hosts[0]!.routes[0]).toMatchObject({ action: 'redirect_https', target: '308', upstream: null });
     const raw = t.listeners.find((l) => l.name === 'raw')!;
-    expect(raw.tcp).toEqual([{ id: 'pg', sni: 'catch-all', upstream: { id: 'db', targets: [{ address: '10.0.0.9:5432', health: null }], healthy: 0, down: 0 } }]);
+    expect(raw.tcp).toEqual([{ id: 'pg', sni: 'catch-all', tls: false, noCertificate: false, upstream: { id: 'db', targets: [{ address: '10.0.0.9:5432', health: null }], healthy: 0, down: 0, fallback: '' } }]);
     expect(t.unused.map((u) => u.id)).toEqual(['old']);
+  });
+
+  it('shows UDP routes, and TLS that ends here without a certificate', () => {
+    const t = topology(
+      {
+        ...doc,
+        listeners: [{ name: 'raw', address: ':5432', protocol: 'tcp' }, { name: 'dns', address: ':53', protocol: 'udp' }],
+        tcp_routes: [
+          { id: 'ends', tenant: 't', listeners: ['raw'], sni: ['nowhere.test'], upstream: 'db', tls: {} },
+          { id: 'passes', tenant: 't', listeners: ['raw'], sni: ['elsewhere.test'], upstream: 'db' },
+        ],
+        udp_routes: [{ id: 'ns', tenant: 't', listeners: ['dns'], upstream: 'old' }],
+      } as unknown as typeof doc,
+      null,
+    );
+    expect(t.listeners[0]!.tcp.map((r) => [r.id, r.tls, r.noCertificate])).toEqual([['ends', true, true], ['passes', false, false]]);
+    expect(t.listeners[1]!.udp).toEqual([{ id: 'ns', upstream: expect.objectContaining({ id: 'old' }) }]);
+    expect(t.unused.map((u) => u.id)).not.toContain('old');
+  });
+
+  it('knows what stands in, is asked first or gets a copy as used', () => {
+    const at = (id: string, more: object = {}) => ({ id, tenant: 't', targets: [{ address: `10.0.0.1:${id.length}` }], ...more });
+    const t = topology(
+      {
+        listeners: [{ name: 'web', address: ':80', protocol: 'http' }],
+        upstreams: [at('app', { fallback: 'spare' }), at('spare'), at('shadow'), at('login'), at('old', { fallback: 'older' }), at('older')],
+        routes: [
+          {
+            id: 'site', tenant: 't', hosts: ['a.test'], listeners: ['web'], action: { type: 'forward', upstream: 'app' },
+            mirror: { upstream: 'shadow', percent: 10 }, middlewares: { forward_auth: { upstream: 'login', path: '/verify' } },
+          },
+        ],
+      } as unknown as typeof doc,
+      null,
+    );
+    // What stands in for one that nothing uses is not used either.
+    expect(t.unused.map((u) => u.id)).toEqual(['old', 'older']);
+    const route = t.listeners[0]!.hosts[0]!.routes[0]!;
+    expect(route).toMatchObject({ asks: 'login', mirror: '10% to shadow' });
+    expect(route.upstream).toMatchObject({ id: 'app', fallback: 'spare' });
   });
 
   it('never counts a target without a health check as healthy', () => {
@@ -60,6 +100,33 @@ describe('topology', () => {
     const up = topology(doc, unchecked).listeners.find((l) => l.name === 'tls')!.hosts[0]!.routes[0]!.upstream!;
     expect(up).toMatchObject({ healthy: 1, down: 0 });
     expect(up.targets.map((x) => x.health)).toEqual(['unchecked', 'healthy']);
+  });
+
+  it('shows where the alias of a domain leads, not the upstream it never asks', () => {
+    const action = { type: 'forward', upstream: 'app' };
+    const t = topology(
+      {
+        listeners: [{ name: 'web', address: ':80', protocol: 'http' }],
+        upstreams: [{ id: 'app', tenant: 't', targets: [{ address: '10.0.0.1:80' }] }],
+        routes: [{ id: 'alias', tenant: 't', hosts: ['www.a.test'], listeners: ['web'], middlewares: { redirect: { to: 'https://a.test', permanent: true } }, action }],
+      } as unknown as typeof doc,
+      null,
+    );
+    expect(t.listeners[0]!.hosts[0]!.routes[0]).toMatchObject({ action: 'redirect', target: 'https://a.test', upstream: null });
+    expect(t.unused).toEqual([]);
+  });
+
+  it('keeps the upstream of a route that redirects only some paths', () => {
+    const redirect = { to: 'https://{host}', permanent: true, path: { type: 'replace_regex', regex: '^/blog/([0-9]+)/', with: '/posts/$1/' } };
+    const t = topology(
+      {
+        listeners: [{ name: 'web', address: ':80', protocol: 'http' }],
+        upstreams: [{ id: 'app', tenant: 't', targets: [{ address: '10.0.0.1:80' }] }],
+        routes: [{ id: 'blog', tenant: 't', hosts: ['a.test'], listeners: ['web'], middlewares: { redirect }, action: { type: 'forward', upstream: 'app' } }],
+      } as unknown as typeof doc,
+      null,
+    );
+    expect(t.listeners[0]!.hosts[0]!.routes[0]).toMatchObject({ action: 'forward', target: 'app', upstream: { id: 'app' } });
   });
 
   it('works without live status', () => {

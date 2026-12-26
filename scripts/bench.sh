@@ -154,7 +154,7 @@ for r in $(seq 1 "$rounds"); do
     addr=$(start_proxy "$p")
     ready=0
     for _ in $(seq 1 50); do
-      if loadgen "$addr" 1 1 0 2>/dev/null | grep -q '"errors":0'; then ready=1; break; fi
+      if loadgen "$addr" 1 1 0 2>/dev/null | grep '"errors":0' >/dev/null; then ready=1; break; fi
       sleep 0.2
     done
     [ "$ready" -eq 1 ] || { echo "$p did not become ready on $addr" >&2; exit 1; }

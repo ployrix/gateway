@@ -42,6 +42,17 @@ ployrix-gateway --check-config gateway.json
 sudo systemctl reload ployrix-gateway
 ```
 
+Bu, bir dosyayı okuyan gateway içindir (headless mod ya da `--config` ile kendiniz başlattığınız gateway). Panel ve terminal modunda böyle bir dosya yoktur ve `config apply` diğer siteleriniz dahil tüm yapılandırmayı değiştirir. Mevcut yapılandırmadan başlayın, bu rehberdeki parçaları ona ekleyin, sonra denetleyip uygulayın. Sunucunun kendisinde `sudo` kullanın; başka bir bilgisayardan komut bir API belirteci ister ([CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/)):
+
+```bash
+ployrix-gateway config export --output running.json
+# running.json dosyasını düzenleyin ve yukarıda gösterilen parçaları ekleyin
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "önbellek"
+```
+
+`ployrix-gateway config history` önceki sürümleri listeler, `ployrix-gateway config rollback <sürüm> --yes` birini geri getirir.
+
 ## 3. Çalıştığını görün
 
 ```bash
@@ -65,7 +76,7 @@ Yalnızca `MISS` görüyorsanız cevap saklanmıyor demektir. Sık nedenler: uyg
 Bir sayfayı değiştirdikten sonra kopyasını temizleyin. Panel ya da terminal modunda:
 
 ```bash
-ployrix-gateway cache purge --tenant me --url /blog/post --soft
+ployrix-gateway cache purge --tenant me --host example.com --url /blog/post --soft
 ployrix-gateway cache purge --tenant me --all --yes
 ployrix-gateway cache stats --tenant me
 ```

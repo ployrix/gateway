@@ -25,6 +25,7 @@
       {const down = $derived(x.health === 'unhealthy' || x.health === 'failing')}
       <span class="mono text-[13px] {down ? 'text-bad' : 'text-muted'}" title={x.health === null ? 'not reported' : (HEALTH_BADGE[x.health].title ?? x.health)}>{x.address}{down ? ' ✕' : ''}</span>
     {/each}
+    {#if u.fallback}<span class="text-[13px] text-muted">if all are down: {u.fallback}</span>{/if}
   </span>
 {/snippet}
 
@@ -46,6 +47,8 @@
                     {#if r.priority}<span class="text-[13px] text-muted">priority {r.priority}</span>{/if}
                     <span class="text-muted">→</span>
                     {#if r.upstream}{@render upstream(r.upstream)}{:else}<span class="mono">{r.action}{r.target ? ` ${r.target}` : ''}</span>{/if}
+                    {#if r.asks}<span class="text-[13px] text-muted">asks {r.asks} first</span>{/if}
+                    {#if r.mirror}<span class="text-[13px] text-muted">copies {r.mirror}</span>{/if}
                     <span class="text-[13px] text-muted">route {r.id}</span>
                   </li>
                 {/each}
@@ -56,10 +59,18 @@
             <li class="flex flex-wrap items-center gap-2 text-sm">
               <span class="mono">TLS name {c.sni}</span><span class="text-muted">→</span>
               {#if c.upstream}{@render upstream(c.upstream)}{:else}<span class="text-bad">unknown upstream</span>{/if}
-              <span class="text-[13px] text-muted">TCP route {c.id}</span>
+              <span class="text-[13px] text-muted">TCP route {c.id}{c.tls ? ', TLS ends here' : ''}</span>
+              {#if c.noCertificate}<StatusBadge tone="warn" text="no certificate names it" />{/if}
             </li>
           {/each}
-          {#if !l.hosts.length && !l.tcp.length}<li class="text-sm text-muted">No routes on this listener.</li>{/if}
+          {#each l.udp as d (d.id)}
+            <li class="flex flex-wrap items-center gap-2 text-sm">
+              <span>Every datagram</span><span class="text-muted">→</span>
+              {#if d.upstream}{@render upstream(d.upstream)}{:else}<span class="text-bad">unknown upstream</span>{/if}
+              <span class="text-[13px] text-muted">UDP route {d.id}</span>
+            </li>
+          {/each}
+          {#if !l.hosts.length && !l.tcp.length && !l.udp.length}<li class="text-sm text-muted">No routes on this listener.</li>{/if}
         </ul>
       </div>
     {/each}

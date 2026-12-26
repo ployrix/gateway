@@ -6,8 +6,9 @@
 
 use crate::apply::{self, Live, Secrets};
 use crate::brand::{self, BAD, OK, WARN};
-use crate::checks::{self, Check, Level};
+use crate::checks::{self, Check, Level, Place};
 use crate::plan::{self, Answers, Mode, Tls};
+use crate::ports;
 use crate::sys::Host;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -15,14 +16,14 @@ use crossterm::event::{
 use ployrix_gateway_admin::web::mail;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
-use crate::manage::input;
+use crate::manage::{input, wrap};
 use crate::terminal_input;
 
 pub const STEPS: [&str; 19] = [
@@ -95,7 +96,7 @@ const ORDER: [Step; 19] = [
 
 /// Where an installation puts files, as the "Installation directories"
 /// step lists them (a trailing `*` matches any name with that prefix).
-pub const LOCATIONS: [(&str, &str); 10] = [
+pub const LOCATIONS: [(&str, &str); 11] = [
     (plan::BIN_GATEWAY, "gateway binary"),
     (plan::BIN_ADMIN, "admin panel binary (panel mode)"),
     (
@@ -110,6 +111,7 @@ pub const LOCATIONS: [(&str, &str); 10] = [
         plan::STATE_DIR,
         "certificates, last known good configuration",
     ),
+    (plan::LOG_DIR, "the log of requests"),
     (
         plan::ADMIN_DATA_DIR,
         "accounts, sessions, history, audit log (panel mode)",
@@ -141,8 +143,10 @@ pub struct Field {
     pub cursor: Option<usize>,
 }
 
-/// The longest value a field takes, in characters.
-const FIELD_MAX: usize = 1000;
+/// The most characters a field takes. More than any check allows: what is
+/// too long is refused there, where a password that was cut to fit would be
+/// taken and known to nobody.
+const FIELD_MAX: usize = 4096;
 
 impl std::fmt::Debug for Field {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -273,6 +277,8 @@ pub struct App {
     /// Choice in list steps (mode, TLS kind, SMTP on/off, security).
     pub choice: usize,
     pub checks: Vec<Check>,
+    /// The ports another program has, and those chosen instead.
+    ports: ports::Choice,
     pub error: Option<String>,
     pub log: Vec<String>,
     pub done: bool,
@@ -289,6 +295,8 @@ pub struct App {
     /// End the kept sessions and revoke the kept API tokens (on unless the
     /// operator unticks it).
     pub revoke: bool,
+    /// What `ssh` takes to come here again ([`crate::reach::login`]).
+    pub login: Option<String>,
     /// Where the last frame drew what a click can pick.
     hits: RefCell<Hits>,
     /// The first row of the step's text shown (long steps scroll).
@@ -297,6 +305,13 @@ pub struct App {
     follow: Cell<bool>,
     /// The size the step's text is drawn in (columns, rows).
     room: Cell<(u16, u16)>,
+    /// The size of the whole window.
+    window: Cell<(u16, u16)>,
+    /// The QR code may take the whole window, where there is no room for it
+    /// beside the step's text: from entering the step until a key.
+    qr_whole: bool,
+    /// The last frame was that QR code.
+    qr_shown: Cell<bool>,
     /// The installation is running (its progress is in `log`).
     pub installing: bool,
     /// When it started, for the elapsed time.
@@ -358,62 +373,19 @@ impl Body {
     /// space, so every row (and what a click on it picks) is known before
     /// drawing.
     fn rows(&self, width: usize) -> Vec<(Line<'static>, Option<Hit>)> {
-        let mut out = Vec::new();
-        for (line, hit) in &self.lines {
-            let cells: Vec<(char, Style)> = line
-                .spans
-                .iter()
-                .flat_map(|sp| {
-                    let st = line.style.patch(sp.style);
-                    sp.content.chars().map(move |c| (c, st))
-                })
-                .collect();
-            if width == 0 || cells.len() <= width {
-                out.push((line.clone(), *hit));
-                continue;
-            }
+        let broken = self.lines.iter().flat_map(|(line, hit)| {
             // Continuation rows go on under the line's last part: an
             // option's text, a check's detail, a checkbox's words; a line
             // of one part under its own indent.
             let hang = match line.spans.split_last() {
-                Some((_, rest)) if !rest.is_empty() => {
-                    rest.iter().map(|sp| sp.content.chars().count()).sum()
-                }
-                _ => cells.iter().take_while(|(c, _)| *c == ' ').count(),
-            }
-            .min(width / 2);
-            let mut start = 0;
-            let mut first = true;
-            while start < cells.len() {
-                let room = if first { width } else { width - hang };
-                let mut end = (start + room).min(cells.len());
-                if end < cells.len()
-                    && let Some(sp) = cells[start..end].iter().rposition(|(c, _)| *c == ' ')
-                    && sp > 0
-                {
-                    end = start + sp;
-                }
-                let mut spans: Vec<Span<'static>> = Vec::new();
-                if !first {
-                    spans.push(Span::raw(" ".repeat(hang)));
-                }
-                for (c, st) in &cells[start..end] {
-                    match spans.last_mut() {
-                        Some(last) if last.style == *st => {
-                            last.content.to_mut().push(*c);
-                        }
-                        _ => spans.push(Span::styled(c.to_string(), *st)),
-                    }
-                }
-                out.push((Line::from(spans), *hit));
-                start = end;
-                while start < cells.len() && cells[start].0 == ' ' {
-                    start += 1;
-                }
-                first = false;
-            }
-        }
-        out
+                Some((only, [])) => only.content.len() - only.content.trim_start_matches(' ').len(),
+                Some((_, rest)) => rest.iter().map(Span::width).sum(),
+                None => 0,
+            };
+            let rows = wrap::rows(line, width, hang);
+            rows.into_iter().map(|row| (row, *hit))
+        });
+        broken.collect()
     }
 }
 
@@ -445,6 +417,7 @@ impl App {
             focus: 0,
             choice: 0,
             checks: Vec::new(),
+            ports: ports::Choice::default(),
             error: None,
             log: Vec::new(),
             done: false,
@@ -454,10 +427,14 @@ impl App {
             kept: None,
             fresh: false,
             revoke: true,
+            login: None,
             hits: RefCell::default(),
             scroll: Cell::new(0),
             follow: Cell::new(true),
             room: Cell::new((80, 20)),
+            window: Cell::new((80, 24)),
+            qr_whole: false,
+            qr_shown: Cell::new(false),
             installing: false,
             started: None,
             note: None,
@@ -480,6 +457,24 @@ impl App {
     /// The kept accounts are reused: no owner is asked for.
     pub fn keeping(&self) -> bool {
         self.applies(Step::Kept) && !self.fresh
+    }
+
+    /// Where the kept configuration listens, when it is reused.
+    fn kept_places(&self) -> &[Place] {
+        match &self.kept {
+            Some(Ok(k)) if self.keeping() => &k.listens,
+            _ => &[],
+        }
+    }
+
+    /// The ports that clients come to after this installation.
+    fn public_ports(&self) -> Vec<u16> {
+        ports::public(&self.answers, self.kept_places())
+    }
+
+    /// Those of them for UDP.
+    fn public_udp(&self) -> Vec<u16> {
+        ports::public_udp(self.kept_places())
     }
 
     /// Steps this installation goes through.
@@ -513,11 +508,17 @@ impl App {
         self.follow.set(true);
         self.focus = 0;
         self.ticked = false;
+        self.qr_whole = true;
         self.fields.clear();
         let a = &self.answers;
         match self.step {
             Step::System => self.checks = checks::system(&self.host),
-            Step::Ports => self.checks = checks::ports(&self.host, &Answers::default().ports()),
+            Step::Ports => {
+                let (list, asked) = self.ports.look(&self.host, a);
+                self.checks = list;
+                let field = |(label, port): (_, u16)| Field::new(label, &port.to_string());
+                self.fields = asked.into_iter().map(field).collect();
+            }
             Step::Mode => self.choice = Self::MODES.iter().position(|m| *m == a.mode).unwrap_or(0),
             Step::Kept => {
                 self.choice = usize::from(self.fresh);
@@ -565,7 +566,11 @@ impl App {
                 }
                 self.totp = self.secrets.totp_secret.as_ref().map(|s| {
                     (
-                        ployrix_security::totp::otpauth_uri("Ployrix Gateway", &a.admin_email, s),
+                        ployrix_security::totp::otpauth_uri_short(
+                            "Ployrix Gateway",
+                            &a.admin_email,
+                            s,
+                        ),
                         ployrix_security::totp::base32(s),
                     )
                 });
@@ -608,7 +613,8 @@ impl App {
             }
             Step::Sites => self.choice = usize::from(a.site_uploads),
             Step::Firewall => {
-                self.checks = checks::firewall(&self.host, &self.answers.public_ports());
+                self.checks =
+                    checks::firewall(&self.host, &self.public_ports(), &self.public_udp());
                 self.checks
                     .extend(checks::ca_store(&self.host, self.answers.uses_acme()));
             }
@@ -652,12 +658,19 @@ impl App {
     /// Takes the step's input into the answers; an error keeps the step.
     fn commit(&mut self) -> Result<(), String> {
         match self.step {
-            Step::System | Step::Ports => {
+            Step::System => {
+                if self.host.exists(plan::MANIFEST) {
+                    return Err(ports::INSTALLED_ALREADY.into());
+                }
                 if self.host.live && checks::blocking(&self.checks) {
                     return Err(
                         "fix the failed checks first (or quit with Esc on the first step)".into(),
                     );
                 }
+            }
+            Step::Ports => {
+                let typed: Vec<String> = (0..self.fields.len()).map(|i| self.value(i)).collect();
+                self.ports.take(&self.host, &typed, &mut self.answers)?;
             }
             Step::Mode => {
                 self.answers.mode = Self::MODES[self.choice.min(Self::MODES.len() - 1)];
@@ -682,16 +695,25 @@ impl App {
                             {
                                 self.answers.admin_email = o.clone();
                             }
-                            // The panel is served as it was reached.
+                            // The panel is served as it was reached, and
+                            // the gateway where its configuration is now.
+                            let mut as_it_was = self.answers.clone();
                             if let Some(e) = &k.exposure {
-                                e.apply_to(&mut self.answers);
+                                e.apply_to(&mut as_it_was);
                             }
+                            ports::free_for_the_kept(
+                                &self.host,
+                                &ports::in_use(&as_it_was, &k.listens),
+                                "choose \"Start fresh\"",
+                            )?;
+                            self.answers = as_it_was;
                         }
                         None => {}
                     }
                     self.fresh = false;
                 } else {
                     self.fresh = true;
+                    self.ports.put_back(&mut self.answers);
                 }
             }
             Step::Hostname => {
@@ -709,12 +731,21 @@ impl App {
                     return Err(format!("{h} is not a host name"));
                 }
                 self.answers.panel_host = (!h.is_empty()).then_some(h);
-                self.answers.panel_port = self
+                let port = self
                     .value(1)
                     .parse()
                     .ok()
                     .filter(|p| *p > 1023)
                     .ok_or("the local port must be 1024–65535")?;
+                if self.answers.public_ports().contains(&port) {
+                    return Err(format!(
+                        "port {port} is the gateway's: the panel's process needs another"
+                    ));
+                }
+                if port != self.answers.panel_port {
+                    self.ports.panel_at(port);
+                }
+                self.answers.panel_port = port;
                 if self.answers.panel_host.is_none() {
                     self.answers.tls = None;
                 }
@@ -852,8 +883,8 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.installing {
             // Stopping halfway would leave a half-installed server; a
-            // failure undoes every change on its own.
-            self.note = Some(RUNNING.into());
+            // failure undoes its changes on its own.
+            self.note = Some(self.running());
             return Action::None;
         }
         if ctrl && k.code == KeyCode::Char('c') {
@@ -861,8 +892,17 @@ impl App {
         }
         self.note = None;
         let alt = k.modifiers.contains(KeyModifiers::ALT);
+        // Any key leaves the QR code; the first digit of the code is typed.
+        if self.leave_qr() && !matches!(k.code, KeyCode::Char('0'..='9')) {
+            return Action::None;
+        }
         let editing = self.field_mut().is_some_and(|f| f.cursor.is_some());
         match k.code {
+            // The code may need the rows an earlier refusal takes.
+            KeyCode::Tab if self.step == Step::Totp => {
+                self.qr_whole = true;
+                self.error = None;
+            }
             KeyCode::Esc => {
                 if self.step == Step::System || self.step == Step::Summary {
                     return Action::Quit;
@@ -950,6 +990,15 @@ impl App {
         Action::None
     }
 
+    /// Whether the window showed only the QR code; it does not any more.
+    fn leave_qr(&mut self) -> bool {
+        let shown = self.qr_shown.replace(false);
+        if shown {
+            self.qr_whole = false;
+        }
+        shown
+    }
+
     /// The editing a key does in a field: the same keys as in
     /// `ployrix-gateway manage` and a shell's line editor.
     fn field_edit(code: KeyCode, ctrl: bool, alt: bool) -> Option<input::Edit> {
@@ -997,7 +1046,7 @@ impl App {
         };
         let at = self.scroll.get();
         self.scroll.set(if down {
-            (at + n).min(max)
+            at.saturating_add(n).min(max)
         } else {
             at.saturating_sub(n)
         });
@@ -1129,6 +1178,7 @@ impl App {
         if self.installing {
             return;
         }
+        self.leave_qr();
         if let Some(f) = self.field_mut() {
             f.type_text(text.trim_end_matches(['\r', '\n']));
         }
@@ -1212,8 +1262,29 @@ impl App {
             Err(e) => {
                 self.secrets = job.secrets;
                 self.error = Some(e);
+                // The step it stopped at and what to do now stand last.
+                self.scroll.set(usize::MAX);
             }
         }
+    }
+
+    /// What a failure takes back, said before the installation starts and
+    /// while it runs. The kept panel data is opened by the new release and
+    /// its sessions are ended for good, so that is not promised.
+    fn undone(&self) -> &'static str {
+        if self.keeping() {
+            "every change is undone, but not what was done to the kept panel data"
+        } else {
+            "every change is undone"
+        }
+    }
+
+    /// What a key gets while the installation runs.
+    fn running(&self) -> String {
+        format!(
+            "the installation is running and cannot be stopped halfway; if a step fails, {}",
+            self.undone()
+        )
     }
 
     /// [`apply::kept_accounts`] for the answers so far, on a thread of its
@@ -1284,17 +1355,18 @@ impl App {
             self.draw_steps(f, side);
         }
         let main = main.inner(Margin::new(2, 1));
-        let err_h = match &self.error {
-            Some(e) => 2 + u16::try_from(e.lines().count()).unwrap_or(1).min(4),
-            None if self.note.is_some() => 3,
-            None => 0,
-        };
-        let [title, bar, _, body, err] = Layout::vertical([
+        // The error or note gets the rows it needs, a blank one above it;
+        // the step's text keeps three.
+        let room = usize::from(main.height).saturating_sub(3 + 3 + 1).max(1);
+        let said = self.said(usize::from(main.width), room);
+        let said_h = u16::try_from(said.len()).unwrap_or(u16::MAX);
+        let [title, bar, _, body, _, under] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(err_h),
+            Constraint::Length(said_h.min(1)),
+            Constraint::Length(said_h),
         ])
         .areas(main);
         let (at, total) = self.progress();
@@ -1324,6 +1396,18 @@ impl App {
             bar,
         );
         self.room.set((body.width, body.height));
+        self.window.set((area.width, area.height));
+        self.qr_shown.set(false);
+        // (Alone in the window it would hide why the code was refused.)
+        if self.qr_whole
+            && said.is_empty()
+            && let Some((qr, QrPlace::Whole)) = self.qr()
+        {
+            self.qr_shown.set(true);
+            *self.hits.borrow_mut() = Hits::default();
+            self.draw_qr(f, area, qr);
+            return;
+        }
         let rows = self.body().rows(usize::from(body.width));
         // A long step scrolls: the last row says where it is.
         let over = rows.len() > usize::from(body.height);
@@ -1349,6 +1433,10 @@ impl App {
                 // nothing below.
                 top = (at + 2).saturating_sub(height).min(max);
             }
+        }
+        // No key scrolls meanwhile: the step that runs stays in view.
+        if self.installing {
+            top = max;
         }
         self.scroll.set(top);
         self.follow.set(false);
@@ -1386,9 +1474,14 @@ impl App {
                     ),
                     Span::styled(
                         format!(
-                            "  rows {}–{last} of {} · PgUp PgDn or the wheel scroll",
+                            "  rows {}–{last} of {}{}",
                             top + 1,
-                            max + height
+                            max + height,
+                            if self.installing {
+                                ""
+                            } else {
+                                " · PgUp PgDn or the wheel scroll"
+                            }
                         ),
                         Style::new().fg(brand::MUTED),
                     ),
@@ -1396,31 +1489,66 @@ impl App {
                 more,
             );
         }
-        if let Some(e) = &self.error {
-            // Each line of the message on its own row (a span would run
-            // them together).
-            let lines: Vec<Line> = e
-                .lines()
-                .enumerate()
-                .map(|(i, part)| {
-                    Line::from(vec![
-                        Span::styled(
-                            if i == 0 { "✗ " } else { "  " },
-                            Style::new().fg(BAD).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(part.to_owned(), Style::new().fg(BAD)),
-                    ])
-                })
-                .collect();
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), err);
-        } else if let Some(n) = &self.note {
-            f.render_widget(
-                Paragraph::new(Line::styled(n.as_str(), Style::new().fg(WARN)))
-                    .wrap(Wrap { trim: true }),
-                err,
-            );
-        }
+        f.render_widget(Paragraph::new(said), under);
         self.draw_footer(f, foot);
+        brand::finish(f);
+    }
+
+    /// The error, or else the note, as at most `room` rows of `width`
+    /// cells. Where that is not enough, each line of the message keeps its
+    /// first row: the last ones say what a failure left changed.
+    fn said(&self, width: usize, room: usize) -> Vec<Line<'static>> {
+        let (text, mark, colour) = match (&self.error, &self.note) {
+            (Some(e), _) => (e, "✗ ", BAD),
+            (None, Some(n)) => (n, "", WARN),
+            (None, None) => return Vec::new(),
+        };
+        let hang = mark.chars().count();
+        let lines = text.lines().enumerate().map(|(i, part)| {
+            let mark = if i == 0 { mark } else { &"  "[..hang] };
+            let line = Line::from(vec![
+                Span::styled(mark, Style::new().fg(colour).add_modifier(Modifier::BOLD)),
+                Span::styled(part.to_owned(), Style::new().fg(colour)),
+            ]);
+            wrap::rows(&line, width, hang)
+        });
+        wrap::upto(wrap::share(lines.collect(), room, width), room, width)
+    }
+
+    /// The QR code of the two-factor step and where there is room for it.
+    fn qr(&self) -> Option<(Vec<Line<'static>>, QrPlace)> {
+        let (uri, _) = self.totp.as_ref().filter(|_| self.step == Step::Totp)?;
+        let qr = qr_lines(uri);
+        let (w, h) = self.window.get();
+        // Beside it the step has what to do, the key and the code's field,
+        // which must stay on screen.
+        let place = if usize::from(self.room.get().1) >= qr.len() + 6 {
+            QrPlace::Beside
+        } else if usize::from(h) > qr.len() && qr.iter().all(|l| l.width() <= usize::from(w)) {
+            QrPlace::Whole
+        } else {
+            QrPlace::None
+        };
+        Some((qr, place))
+    }
+
+    /// The QR code in the whole window, what to do under it.
+    fn draw_qr(&self, f: &mut Frame, area: Rect, qr: Vec<Line<'static>>) {
+        let used = u16::try_from(qr.len()).unwrap_or(u16::MAX);
+        let [_, code, text, _] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(used),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        f.render_widget(Clear, area);
+        brand::paint(f, area);
+        f.render_widget(Paragraph::new(qr).centered(), code);
+        f.render_widget(
+            Paragraph::new("Scan this with your authenticator app, then press Enter").centered(),
+            text,
+        );
         brand::finish(f);
     }
 
@@ -1431,7 +1559,7 @@ impl App {
         let mut accounts = vec![plan::USER_GATEWAY];
         let mut bins = vec![plan::BIN_GATEWAY];
         let mut units = vec!["ployrix-gateway.service"];
-        let mut dirs = vec![plan::CONFIG_DIR, plan::STATE_DIR];
+        let mut dirs = vec![plan::CONFIG_DIR, plan::STATE_DIR, plan::LOG_DIR];
         if api {
             accounts.push(plan::USER_ADMIN);
             bins.push(plan::BIN_ADMIN);
@@ -1475,8 +1603,10 @@ impl App {
     /// move that a click presses.
     fn draw_footer(&self, f: &mut Frame, foot: Rect) {
         let has_fields = self.active_fields() > 0;
-        let keys: &str = if self.installing {
-            "installing · it cannot be stopped halfway; a failure undoes every change"
+        let keys: &str = if self.installing && self.keeping() {
+            "installing · it cannot be stopped halfway"
+        } else if self.installing {
+            "installing · it cannot be stopped; a failure undoes every change"
         } else {
             match self.step {
                 Step::System => "Enter next · q/Esc quit",
@@ -1493,6 +1623,7 @@ impl App {
                     "←/→ choose · Tab/↑/↓ field · Enter next · Esc back · once you edit, ←/→ move the cursor"
                 }
                 _ if self.choices() > 0 => "←/→ or ↑/↓ choose · Enter next · Esc back",
+                Step::Totp => "Enter next · Esc back",
                 _ if has_fields => {
                     "Enter next · Esc back · Tab/↑/↓ field · ←/→ Home End move · Ctrl+W/U/K delete"
                 }
@@ -1801,6 +1932,10 @@ impl App {
                     l.push(Line::raw(
                         "  ployrix-gateway-installer upgrade | repair | uninstall",
                     ));
+                    l.push(Line::raw(
+                        "Headless mode does not keep that program. There the one line does it:",
+                    ));
+                    l.push(Line::raw(format!("  {} -s -- repair", apply::ONE_LINE)));
                 }
             }
             Step::Ports => {
@@ -1809,6 +1944,12 @@ impl App {
                 ));
                 l.push(Line::raw(""));
                 l.extend(self.checks_text());
+                if self.ports.any_taken() {
+                    l.push(Line::raw(""));
+                    l.push(Line::raw("The gateway can run beside that program on another port, and move once the program is gone: the last page says how. Or stop the program now and enter this step again (Esc, Enter)."));
+                    l.push(Line::raw(""));
+                    l.tagged(self.fields_text(0, self.fields.len()));
+                }
             }
             Step::Mode => {
                 l.tagged(self.radio(&[
@@ -1844,12 +1985,19 @@ impl App {
                                 Style::new().fg(WARN),
                             ));
                         }
+                        let mut as_it_was = self.answers.clone();
                         if let Some(e) = &k.exposure {
+                            e.apply_to(&mut as_it_was);
                             l.push(Line::raw(format!(
                                 "  Panel            {} (kept: not asked again when you keep the accounts)",
-                                e.describe()
+                                e.reached()
                             )));
                         }
+                        let places = ports::in_use(&as_it_was, &k.listens);
+                        l.push(Line::raw(format!(
+                            "  Ports            {}",
+                            ports::list(&places)
+                        )));
                         for w in &k.warnings {
                             l.push(Line::styled(format!("  {w}"), Style::new().fg(WARN)));
                         }
@@ -1902,7 +2050,7 @@ impl App {
                 l.tagged(self.fields_text(0, 1));
             }
             Step::Panel => {
-                l.push(Line::raw("With a hostname, the gateway serves the panel on HTTPS (port 443) for it; point its DNS record at this server. Without one, the panel listens on 127.0.0.1 only."));
+                l.push(Line::raw(format!("With a hostname, the gateway serves the panel on HTTPS (port {}) for it; point its DNS record at this server. Without one, the panel listens on 127.0.0.1 only.", self.answers.https_port)));
                 l.push(Line::raw(""));
                 l.tagged(self.fields_text(0, 2));
             }
@@ -1918,6 +2066,13 @@ impl App {
                         self.ticked,
                         "I accept the Let's Encrypt Subscriber Agreement (https://letsencrypt.org/repository/)",
                     )]);
+                    if self.answers.http_port != 80 {
+                        l.push(Line::raw(""));
+                        l.push(Line::styled(
+                            ports::NO_CERTIFICATE_YET,
+                            Style::new().fg(WARN),
+                        ));
+                    }
                 } else {
                     l.tagged(self.fields_text(1, 3));
                 }
@@ -1935,22 +2090,29 @@ impl App {
             Step::Totp => {
                 l.push(Line::raw("Scan this with an authenticator app (or type the key), then enter the code it shows."));
                 l.push(Line::raw(""));
-                if let Some((uri, key)) = &self.totp {
-                    let qr = qr_lines(uri);
-                    // The code field must stay on screen: on a short
-                    // terminal the key is typed into the app instead.
-                    let rows = usize::from(self.room.get().1);
-                    if rows >= qr.len() + 6 {
-                        l.extend(qr);
-                    } else {
-                        l.push(Line::styled(
-                            format!(
-                                "The QR code needs {} rows and this terminal has {rows}: make it taller to scan it, or type the key below into the app.",
-                                qr.len() + 6
-                            ),
-                            Style::new().fg(WARN),
-                        ));
-                        l.push(Line::raw(""));
+                if let (Some((qr, place)), Some((_, key))) = (self.qr(), &self.totp) {
+                    let hint = |text: String, color| Line::styled(text, Style::new().fg(color));
+                    match place {
+                        QrPlace::Beside => l.extend(qr),
+                        QrPlace::Whole => {
+                            l.push(hint(
+                                "Tab shows the QR code again.".into(),
+                                brand::BRAND_INK,
+                            ));
+                            l.push(Line::raw(""));
+                        }
+                        QrPlace::None => {
+                            let (w, h) = self.window.get();
+                            let wide = qr.iter().map(Line::width).max().unwrap_or(0);
+                            l.push(hint(
+                                format!(
+                                    "The QR code needs a window of {wide}×{} and this one is {w}×{h}: make it larger to scan it, or type the key below into the app.",
+                                    qr.len() + 1
+                                ),
+                                WARN,
+                            ));
+                            l.push(Line::raw(""));
+                        }
                     }
                     l.push(Line::from(vec![
                         Span::raw("Key: "),
@@ -2000,10 +2162,21 @@ impl App {
                 ));
             }
             Step::Firewall => {
-                l.push(Line::raw(format!(
-                    "TCP {} must be reachable from clients. The installer never changes the firewall.",
-                    self.answers.public_ports().iter().map(u16::to_string).collect::<Vec<_>>().join(" and ")
-                )));
+                let ports: Vec<String> = self.public_ports().iter().map(u16::to_string).collect();
+                l.push(Line::raw(match ports.split_last() {
+                    Some((last, others)) => {
+                        let and = if others.is_empty() { "" } else { " and " };
+                        format!(
+                            "TCP {}{and}{last} must be reachable from clients. The installer never changes the firewall.",
+                            others.join(", ")
+                        )
+                    }
+                    None => "The kept configuration listens on this server only: no port has to be reachable from other computers.".to_owned(),
+                }));
+                let udp: Vec<String> = self.public_udp().iter().map(u16::to_string).collect();
+                if !udp.is_empty() {
+                    l.push(Line::raw(format!("So must UDP {}.", udp.join(", "))));
+                }
                 l.push(Line::raw(""));
                 l.extend(self.checks_text());
             }
@@ -2075,11 +2248,7 @@ impl App {
                 }
                 l.push(kv(
                     "Ports",
-                    a.ports()
-                        .iter()
-                        .map(|(p, w)| format!("{p} ({w})"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    ports::list(&ports::in_use(a, self.kept_places())),
                 ));
                 l.push(Line::raw(""));
                 if self.installing || !self.log.is_empty() {
@@ -2123,14 +2292,25 @@ impl App {
                     }
                     if !self.installing {
                         l.push(Line::raw(""));
-                        l.push(Line::raw("Every change was undone. Fix what the message says, then press i to try again."));
+                        // (What was undone and what was not is in it.)
+                        l.push(Line::raw(
+                            "Fix what the message says, then press i to try again.",
+                        ));
                     }
                 } else {
                     l.extend(self.as_root());
                     l.push(Line::raw(""));
                     l.push(Line::from(vec![
-                        Span::styled("› ", Style::new().fg(brand::BRAND_INK).add_modifier(Modifier::BOLD)),
-                        Span::raw("Press i to install. Nothing has changed yet. If any step fails, every change is undone."),
+                        Span::styled(
+                            "› ",
+                            Style::new()
+                                .fg(brand::BRAND_INK)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(format!(
+                            "Press i to install. Nothing has changed yet. If any step fails, {}.",
+                            self.undone()
+                        )),
                     ]));
                 }
             }
@@ -2161,32 +2341,49 @@ impl App {
                 ));
                 l.push(Line::raw(""));
                 if self.panel() {
-                    match self.kept.as_ref().filter(|_| self.keeping()) {
-                        Some(Ok(k)) => {
+                    let kept = self.kept.as_ref().filter(|_| self.keeping());
+                    let kept = kept.and_then(|k| k.as_ref().ok());
+                    let who = if kept.is_some() {
+                        "with a kept owner (passwords and second factors are unchanged)".into()
+                    } else {
+                        format!("as {}", a.admin_email)
+                    };
+                    let url = a.public_url();
+                    let tunnel = crate::reach::tunnel(a.panel_port, self.login.as_deref());
+                    match (&a.panel_host, &self.login) {
+                        (Some(_), _) => {
+                            l.push(Line::raw(format!("  Open {url} and sign in {who}.")));
+                        }
+                        // On this server's loopback, and the reader is elsewhere.
+                        (None, Some(_)) => {
+                            l.push(Line::raw(
+                                "  1. On your own computer, run this and leave it open:",
+                            ));
+                            l.push(Line::styled(
+                                format!("     {tunnel}"),
+                                Style::new().add_modifier(Modifier::BOLD),
+                            ));
                             l.push(Line::raw(format!(
-                                "  Open {} and sign in with a kept owner (passwords and second factors are unchanged).",
-                                a.public_url()
+                                "  2. There, open {url} and sign in {who}."
                             )));
+                            l.push(Line::raw(""));
+                        }
+                        (None, None) => {
+                            l.push(Line::raw(format!("  Open {url} and sign in {who}.")));
                             l.push(Line::raw(format!(
-                                "  Kept existing accounts: {}{}",
-                                k.describe(),
-                                if self.revoke {
-                                    " (sessions ended, tokens revoked)"
-                                } else {
-                                    ""
-                                }
+                                "  From another computer, first run there: {tunnel}"
                             )));
                         }
-                        _ => l.push(Line::raw(format!(
-                            "  Open {} and sign in as {}.",
-                            a.public_url(),
-                            a.admin_email
-                        ))),
                     }
-                    if a.panel_host.is_none() {
+                    if let Some(k) = kept {
                         l.push(Line::raw(format!(
-                            "  From your computer: ssh -L {0}:127.0.0.1:{0} <this server>",
-                            a.panel_port
+                            "  Kept existing accounts: {}{}",
+                            k.describe(),
+                            if self.revoke {
+                                " (sessions ended, tokens revoked)"
+                            } else {
+                                ""
+                            }
                         )));
                     }
                     l.push(Line::raw(
@@ -2209,6 +2406,12 @@ impl App {
                 l.push(Line::raw(format!("  Status: {}", status_hint(a.mode))));
                 if self.panel() {
                     l.push(Line::raw("  Locked out? On this server: ployrix-gateway-admin user reset-password <email>"));
+                }
+                // (A kept configuration has listeners of its own.)
+                let later = ports::afterwards(a);
+                if !self.keeping() && !later.is_empty() {
+                    l.push(Line::raw(""));
+                    l.extend(later.iter().map(|s| Line::raw(format!("  {s}"))));
                 }
                 l.push(Line::raw(""));
                 l.extend(self.checks_text());
@@ -2247,8 +2450,17 @@ fn split_at_column(text: &str, col: usize) -> (String, String, String) {
     (before, here, after)
 }
 
+/// Where the two-factor step has room for its QR code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QrPlace {
+    Beside,
+    Whole,
+    None,
+}
+
 fn qr_lines(text: &str) -> Vec<Line<'static>> {
-    let Ok(qr) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) else {
+    // (A screen has no dirt that would call for more error correction.)
+    let Ok(qr) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Low) else {
         return vec![Line::raw(
             "(the link is too long for a QR code; type the key)",
         )];
@@ -2268,19 +2480,13 @@ fn qr_lines(text: &str) -> Vec<Line<'static>> {
                 (false, false) => '█',
             });
         }
-        out.push(Line::styled(
-            format!("  {s}"),
-            Style::new().fg(Color::White).bg(Color::Black),
-        ));
+        out.push(Line::styled(s, brand::QR));
         y += 2;
     }
     out
 }
 
 /// Runs the wizard in the terminal.
-/// What a key does while the installation runs.
-const RUNNING: &str = "the installation is running and cannot be stopped halfway; if a step fails, every change is undone";
-
 /// What an installation takes from the wizard; its secrets go with it to
 /// the thread that installs and come back if it fails.
 pub struct Job {
@@ -2356,7 +2562,7 @@ fn install_live(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Resul
                     if let Ok(Event::Key(k)) = terminal_input::read()
                         && k.kind == KeyEventKind::Press
                     {
-                        app.note = Some(RUNNING.into());
+                        app.note = Some(app.running());
                     }
                 }
                 Err(_) => break,
@@ -2364,7 +2570,7 @@ fn install_live(app: &mut App, terminal: &mut ratatui::DefaultTerminal) -> Resul
         }
         worker
             .join()
-            .map_err(|_| "the installation stopped unexpectedly; run the installer again (changes made so far were undone)".to_owned())
+            .map_err(|_| "the installation stopped unexpectedly, and what it had changed was not undone; run the installer again".to_owned())
     })?;
     while let Ok(line) = rx.try_recv() {
         app.log.push(line);
@@ -2377,6 +2583,7 @@ pub fn run(host: Host, bundle: PathBuf, trust: apply::Trust) -> Result<(), Strin
     // Before the first question, not after the last one.
     trust.usable()?;
     let mut app = App::new(host, bundle);
+    app.login = crate::reach::login();
     app.trust = trust;
     brand::detect_depth();
     let mut terminal = ratatui::init();
@@ -2418,15 +2625,19 @@ pub fn run(host: Host, bundle: PathBuf, trust: apply::Trust) -> Result<(), Strin
 }
 
 /// How to see what is installed. Panel and terminal mode keep the installer
-/// program in `/usr/local/bin`; the other modes do not, so the installer is
-/// run from the release folder, or the service is asked directly.
+/// program in `/usr/local/bin`; the other modes do not, so the service is
+/// asked directly, or the installer is fetched again by the one line (or run
+/// from the release folder, where there is one).
 fn status_hint(mode: Mode) -> String {
     if mode.has_api() {
         "ployrix-gateway-installer status".into()
     } else {
-        "systemctl status ployrix-gateway, or ./ployrix-gateway-installer status \
-         from the release folder (this mode does not keep the installer in PATH)"
-            .into()
+        format!(
+            "systemctl status ployrix-gateway, or {} -s -- status (this mode does not keep the \
+             installer in PATH; in a release folder: sudo \
+             ./ployrix-gateway-installer-linux-$(uname -m) status)",
+            crate::apply::ONE_LINE
+        )
     }
 }
 
@@ -2449,7 +2660,13 @@ mod tests {
         for m in [Mode::Headless, Mode::Platform] {
             let h = status_hint(m);
             assert!(h.contains("systemctl status ployrix-gateway"), "{h}");
-            assert!(h.contains("./ployrix-gateway-installer status"), "{h}");
+            // The name the program has in a release folder, and the one line
+            // for a server that was installed without such a folder.
+            assert!(
+                h.contains("sudo ./ployrix-gateway-installer-linux-$(uname -m) status"),
+                "{h}"
+            );
+            assert!(h.contains("| sudo sh -s -- status"), "{h}");
             assert!(h.contains("not keep the installer in PATH"), "{h}");
         }
     }
@@ -2588,7 +2805,11 @@ mod tests {
         let (uri, key) = a.totp.clone().expect("link");
         assert_eq!(
             uri,
-            ployrix_security::totp::otpauth_uri("Ployrix Gateway", "first@example.com", &secret)
+            ployrix_security::totp::otpauth_uri_short(
+                "Ployrix Gateway",
+                "first@example.com",
+                &secret
+            )
         );
         // The operator went back and changed the email.
         a.answers.admin_email = "second@example.com".into();
@@ -2598,8 +2819,54 @@ mod tests {
         assert_eq!(key2, key);
         assert_eq!(
             uri2,
-            ployrix_security::totp::otpauth_uri("Ployrix Gateway", "second@example.com", &secret)
+            ployrix_security::totp::otpauth_uri_short(
+                "Ployrix Gateway",
+                "second@example.com",
+                &secret
+            )
         );
+    }
+
+    #[test]
+    fn with_kept_accounts_the_promise_names_what_is_not_undone() {
+        let screen = |a: &App| -> String {
+            let mut t =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(220, 50)).unwrap();
+            t.draw(|f| a.draw(f)).unwrap();
+            let cells = t.backend().buffer().content();
+            cells.iter().map(|c| c.symbol()).collect()
+        };
+        let every = "every change is undone";
+        let but = "every change is undone, but not what was done to the kept panel data";
+        let mut a = app();
+        a.step = Step::Install;
+        a.enter();
+        let text = screen(&a);
+        assert!(text.contains(every) && !text.contains(but), "{text}");
+        // The kept accounts are used again: their database is brought up to
+        // this release and their sessions are ended, for good.
+        a.kept_found = true;
+        assert!(a.keeping());
+        assert!(screen(&a).contains(but), "{}", screen(&a));
+        let job = a.begin_install();
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            a.note.as_deref().unwrap_or("").contains(but),
+            "{:?}",
+            a.note
+        );
+        assert!(
+            !screen(&a).contains("undoes every change"),
+            "{}",
+            screen(&a)
+        );
+        drop(job);
+        // Started anew, it is moved aside and moved back.
+        a.installing = false;
+        a.note = None;
+        a.fresh = true;
+        let text = screen(&a);
+        assert!(text.contains(every) && !text.contains(but), "{text}");
     }
 
     #[test]

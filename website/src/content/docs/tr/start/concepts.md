@@ -44,9 +44,9 @@ Listener, gateway'in bağlantı kabul ettiği bir sokettir: bir adres ve port, b
 |---|---|---|
 | `name` | Rotaların ona başvurduğu ad. | Yukarıdaki kurala uyan bir ad. |
 | `address` | IP adresi ve port. `0.0.0.0`, "bu makinenin tüm IPv4 adresleri" demektir. | `ip:port`, örneğin `0.0.0.0:443` |
-| `protocol` | Listener'ın konuştuğu protokol. | `http` (düz), `https` (TLS), `tcp` (ham bayt) |
+| `protocol` | Listener'ın konuştuğu protokol. | `http` (düz), `https` (TLS), `tcp` (diğer servisler), `udp` (datagramlar) |
 
-`https` listener'ı TLS'i sonlandırır: trafiği çözer ve SNI'ye göre sertifika seçer. `tcp` listener'ı ham TCP rotaları ve TLS geçişi içindir. Port başka bir program tarafından kullanılıyorsa gateway portu bağlayamaz ve yapılandırmayı reddeder: bkz. [Sorun giderme](/tr/operate/troubleshooting/).
+`https` listener'ı TLS'i sonlandırır: trafiği çözer ve SNI'ye göre sertifika seçer. `tcp` listener'ı veritabanları gibi HTTP konuşmayan servisler, `udp` listener'ı DNS gibi datagram kullananlar içindir. Port başka bir program tarafından kullanılıyorsa gateway portu bağlayamaz ve yapılandırmayı reddeder: bkz. [Sorun giderme](/tr/operate/troubleshooting/).
 
 ## Host, path ve route (rota)
 
@@ -115,6 +115,7 @@ Gateway'e sertifika dosyaları verebilirsiniz (`certificates`) ya da sertifikala
 Otorite önce adı sizin denetlediğinizi görmek ister. Bir sınama (challenge) koyar:
 
 - **HTTP-01**: otorite sitenizden düz HTTP ile küçük bir dosya çeker. Gateway bunu bir `http` listener'ında cevaplar. 80. portun internetten erişilebilir olması ve genel DNS'in gateway'i göstermesi gerekir. Joker sertifika veremez.
+- **TLS-ALPN-01**: otorite 443. porta bir TLS bağlantısı açar ve gateway el sıkışmada cevap verir. 80. portu kapalı sunucular içindir. Joker sertifika veremez.
 - **DNS-01**: gateway, DNS sağlayıcınızın API'siyle adın DNS bölgesine bir TXT kaydı yazar. Güvenlik duvarı arkasında çalışır ve **joker** sertifika (`*.example.com`, her tek seviyeli alt alan adı için geçerli) almanın yoludur.
 
 ```json

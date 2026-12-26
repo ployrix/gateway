@@ -37,6 +37,9 @@ describe('routeHealth', () => {
   const fwd = { action: { type: 'forward', upstream: 'api' } };
   it('summarises the upstream of a forwarding route', () => {
     expect(routeHealth({ action: { type: 'respond' } }, status([]))).toBeNull();
+    expect(routeHealth({ ...fwd, middlewares: { redirect: { to: 'https://a.test' } } }, status([]))).toBeNull();
+    // A redirect for some paths only: the upstream answers the others.
+    expect(routeHealth({ ...fwd, middlewares: { redirect: { to: 'https://{host}', path: { type: 'replace_regex', regex: '^/old/', with: '/new/' } } } }, status([]))).toMatchObject({ tone: 'bad', text: 'No targets' });
     expect(routeHealth(fwd, null)).toBeNull();
     expect(routeHealth(fwd, status([]))).toMatchObject({ tone: 'bad', text: 'No targets' });
     expect(routeHealth(fwd, status([{ healthy: true, health: 'healthy' }, { healthy: false, health: 'unhealthy' }]))).toMatchObject({ tone: 'warn', text: '1/2 down' });

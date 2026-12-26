@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Let's Encrypt's production directory, the default CA.
 pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
@@ -30,6 +30,25 @@ pub enum Scheme {
     Https,
 }
 
+/// What answers a site's requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum To {
+    /// Applications that share them: `ip:port`, `name:port`,
+    /// `https://name:port` or `unix:/path`.
+    Targets(Vec<String>),
+    /// The files of a folder, by its absolute path.
+    Folder(String),
+}
+
+impl std::fmt::Display for To {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Targets(targets) => f.write_str(&targets.join(", ")),
+            Self::Folder(folder) => f.write_str(folder),
+        }
+    }
+}
+
 /// One `--proxy <from>=<to>` flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Site {
@@ -37,8 +56,7 @@ pub struct Site {
     /// `None`: every host name (`:8080=...`).
     pub host: Option<String>,
     pub port: u16,
-    /// `ip:port` or `name:port`.
-    pub targets: Vec<String>,
+    pub to: To,
 }
 
 impl Site {
@@ -62,7 +80,7 @@ impl Site {
 }
 
 const EXAMPLE: &str = "for example --proxy example.com=127.0.0.1:8080, --proxy :8080=3000 \
-                       or --proxy http://app.lan=10.0.0.5:80,10.0.0.6:80";
+                       or --proxy www.example.com=/srv/www";
 
 /// Parses `<from>=<to>[,<to>...]`.
 ///
@@ -73,11 +91,32 @@ const EXAMPLE: &str = "for example --proxy example.com=127.0.0.1:8080, --proxy :
 /// `*.test`, `*.internal`, a name without a dot) default to plain HTTP.
 ///
 /// `to`: `host:port`, `http://host:port` or a bare port (`3000` is
-/// `127.0.0.1:3000`); several, comma-separated, share the traffic.
+/// `127.0.0.1:3000`); several, comma-separated, share the traffic. Or a
+/// folder whose files are the site: `/srv/www`, `./public`.
 pub fn parse_site(spec: &str) -> Result<Site, String> {
-    let (from, to) = spec
-        .split_once('=')
-        .ok_or_else(|| format!("--proxy {spec:?}: expected <from>=<to>, {EXAMPLE}"))?;
+    let (from, to) = spec.split_once('=').unwrap_or((spec, ""));
+    // A folder is all of the text, a socket one of the targets.
+    let folder = to.trim_start().starts_with(['/', '.', '~']);
+    let named = |t: &str| t.contains('@') && !t.trim_start().starts_with("unix:");
+    if from.contains('@') || !folder && to.split(',').any(named) {
+        // Not repeated: this goes to the terminal and to logs.
+        return Err(
+            "--proxy: an address holds no user name or password (what stands before an @). To sign in to the application for its visitors, use a configuration file: a route's `request_headers`"
+                .into(),
+        );
+    }
+    // Nor is a query, which can hold a token. (In a folder's name or a
+    // socket's path these are letters like others.)
+    let asks = |t: &str| t.contains(['?', '#']) && !t.trim_start().starts_with("unix:");
+    if asks(from) || !folder && to.split(',').any(asks) {
+        return Err(
+            "--proxy: an address ends before the ? or #; what a visitor asks for is passed on as it is"
+                .into(),
+        );
+    }
+    if !spec.contains('=') {
+        return Err(format!("--proxy {spec:?}: expected <from>=<to>, {EXAMPLE}"));
+    }
     let (explicit, rest) = if let Some(r) = from.strip_prefix("https://") {
         (Some(Scheme::Https), r)
     } else if let Some(r) = from.strip_prefix("http://") {
@@ -148,6 +187,48 @@ pub fn parse_site(spec: &str) -> Result<Site, String> {
         Scheme::Http => 80,
         Scheme::Https => 443,
     });
+    let to = match parse_folder(spec, to.trim())? {
+        Some(folder) => To::Folder(folder),
+        None => To::Targets(parse_targets(spec, to)?),
+    };
+    Ok(Site {
+        scheme,
+        host,
+        port,
+        to,
+    })
+}
+
+/// The folder `to` names, if it names one: a path from the root, or one
+/// from the current folder that starts with a dot.
+fn parse_folder(spec: &str, to: &str) -> Result<Option<String>, String> {
+    if to.starts_with('~') {
+        return Err(format!(
+            "--proxy {spec:?}: the shell did not replace the ~; write the folder's whole path"
+        ));
+    }
+    let from_here = matches!(to, "." | "..") || to.starts_with("./") || to.starts_with("../");
+    if !from_here && !to.starts_with('/') {
+        return Ok(None);
+    }
+    let folder = if from_here {
+        std::fs::canonicalize(to).map_err(|e| format!("--proxy {spec:?}: {to}: {e}"))?
+    } else {
+        PathBuf::from(to.trim_end_matches('/'))
+    };
+    if folder.parent().is_none() {
+        return Err(format!(
+            "--proxy {spec:?}: that is this machine's whole file system; name the folder with the site's files"
+        ));
+    }
+    folder
+        .into_os_string()
+        .into_string()
+        .map(Some)
+        .map_err(|_| format!("--proxy {spec:?}: the folder's path is not UTF-8"))
+}
+
+fn parse_targets(spec: &str, to: &str) -> Result<Vec<String>, String> {
     let mut targets = Vec::new();
     for t in to.split(',') {
         let t = t.trim();
@@ -168,12 +249,7 @@ pub fn parse_site(spec: &str) -> Result<Site, String> {
     if targets.windows(2).any(|w| w[0] == w[1]) {
         return Err(format!("--proxy {spec:?}: a target is given twice"));
     }
-    Ok(Site {
-        scheme,
-        host,
-        port,
-        targets,
-    })
+    Ok(targets)
 }
 
 fn parse_target(spec: &str, t: &str) -> Result<String, String> {
@@ -199,9 +275,13 @@ fn parse_target(spec: &str, t: &str) -> Result<String, String> {
         return Ok(format!("127.0.0.1:{port}"));
     }
     let Some((host, port)) = t.rsplit_once(':') else {
-        return Err(format!(
-            "--proxy {spec:?}: {t} has no port (host:port, or just the port for this machine)"
-        ));
+        return Err(if Path::new(t).is_dir() {
+            format!("--proxy {spec:?}: write ./{t} to serve the files of that folder")
+        } else {
+            format!(
+                "--proxy {spec:?}: {t} has no port (host:port, or just the port for this machine)"
+            )
+        });
     };
     if port.parse::<u16>().map_or(true, |p| p == 0) {
         return Err(format!(
@@ -343,19 +423,29 @@ pub fn document(o: &Options) -> Result<Value, String> {
                 )
             });
         }
-        upstreams.push(json!({
-            "id": id,
-            "tenant": TENANT,
-            "targets": s.targets.iter().map(|t| json!({"address": t})).collect::<Vec<_>>(),
-            "passive_health": {},
-        }));
-        routes.push(json!({
+        let mut route = json!({
             "id": id,
             "tenant": TENANT,
             "listeners": [listeners[&(s.scheme, s.port)]],
             "hosts": [host],
-            "action": {"type": "forward", "upstream": id},
-        }));
+        });
+        match &s.to {
+            To::Targets(targets) => {
+                upstreams.push(json!({
+                    "id": id,
+                    "tenant": TENANT,
+                    "targets": targets.iter().map(|t| json!({"address": t})).collect::<Vec<_>>(),
+                }));
+                route["action"] = json!({"type": "forward", "upstream": id});
+            }
+            To::Folder(folder) => {
+                // (Files are the same for everyone: nothing for BREACH to
+                // guess, which is why a forwarded site does not have it.)
+                route["middlewares"] = json!({"compress": true});
+                route["action"] = json!({"type": "static", "root": folder});
+            }
+        }
+        routes.push(route);
         if s.scheme == Scheme::Https {
             certificates.push(json!({"name": id, "hosts": [host]}));
             // Plain HTTP on 80 goes to HTTPS; a redirect to another port
@@ -410,6 +500,202 @@ pub fn document(o: &Options) -> Result<Value, String> {
     Ok(doc)
 }
 
+/// Why the sites cannot be served from here, as far as that shows before
+/// anything starts. ([`document`] is also made to be served elsewhere.)
+pub fn ready(o: &Options) -> Result<(), String> {
+    let public = [LETS_ENCRYPT, LETS_ENCRYPT_STAGING].contains(&o.acme_directory.as_str());
+    for s in &o.sites {
+        if public
+            && s.scheme == Scheme::Https
+            && let Some(host) = s.host.as_deref().filter(|h| only_an_example(h))
+        {
+            return Err(format!(
+                "--proxy {host}: this name is for examples only, no certificate can be had for it: put your own domain in its place, or try it without one (http://{host}=..., :8080=...)"
+            ));
+        }
+    }
+    folders(o, true)
+}
+
+/// Why a folder among the sites is none to give to everybody. Without
+/// `here` the document is only made, perhaps for another machine: the
+/// folder need not be on this one.
+pub fn folders(o: &Options, here: bool) -> Result<(), String> {
+    o.sites.iter().try_for_each(|s| match &s.to {
+        To::Folder(folder) => check_folder(folder, &o.state_dir, here),
+        To::Targets(_) => Ok(()),
+    })
+}
+
+/// The names that documents use, this one's too (RFC 2606).
+fn only_an_example(host: &str) -> bool {
+    ["example.com", "example.net", "example.org"]
+        .iter()
+        .any(|e| {
+            host.strip_suffix(e)
+                .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        })
+}
+
+/// Folders of the system, and those its databases, mail, logs and backups
+/// are in: what is in them is no site.
+const SYSTEM: [&str; 23] = [
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/run",
+    "/var/run",
+    "/var/backups",
+    "/var/log",
+    "/var/mail",
+    "/var/spool",
+    "/var/lib/containerd",
+    "/var/lib/containers",
+    "/var/lib/docker/overlay2",
+    "/var/lib/kubelet",
+    "/var/lib/mariadb",
+    "/var/lib/mongodb",
+    "/var/lib/mysql",
+    "/var/lib/pgsql",
+    "/var/lib/postgresql",
+    "/var/lib/redis",
+    "/Library",
+    "/System",
+];
+/// Folders that hold those of many programs or people. One in them may be
+/// a site's.
+const SHARED: [&str; 12] = [
+    "/home",
+    "/Users",
+    "/root",
+    "/var/root",
+    "/var",
+    "/var/lib",
+    "/var/lib/docker",
+    "/var/lib/docker/volumes",
+    "/usr",
+    "/opt",
+    "/tmp",
+    "/mnt",
+];
+/// Where the people of a machine have their home folders.
+const HOMES: [&str; 2] = ["/home", "/Users"];
+/// Hidden folders of a home that hold keys and passwords.
+const KEYS: [&str; 7] = [
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".config",
+];
+
+/// What makes `folder` too much to give to everybody.
+fn too_much(folder: &Path) -> Option<&'static str> {
+    // Each place, and where it really is: `/etc` is `/private/etc` on
+    // macOS, `/home` is `/var/home` on some systems.
+    let real = |places: &[&str]| -> Vec<PathBuf> {
+        let real = places.iter().filter_map(|p| std::fs::canonicalize(p).ok());
+        real.chain(places.iter().map(PathBuf::from)).collect()
+    };
+    let system = real(&SYSTEM);
+    if system.iter().any(|place| folder.starts_with(place)) {
+        return Some("a folder of the system");
+    }
+    let homes = real(&HOMES);
+    let home = homes.iter().any(|h| folder.parent() == Some(h.as_path()));
+    if home || real(&SHARED).iter().any(|place| folder == place) {
+        return Some("more than a site: a whole home folder, or one that programs share");
+    }
+    if system.iter().any(|place| place.starts_with(folder)) {
+        return Some("more than a site: folders of the system are in it");
+    }
+    // (Build tools keep a site in a hidden folder, `.vitepress/dist`.)
+    let hidden = |name: &std::ffi::OsStr| name.as_encoded_bytes().starts_with(b".");
+    let keys = |name: &std::ffi::OsStr| KEYS.iter().any(|k| name == *k);
+    (folder.file_name().is_some_and(hidden) || folder.iter().any(keys))
+        .then_some("hidden, or in a folder where programs keep settings, keys and passwords")
+}
+
+fn check_folder(folder: &str, state_dir: &Path, here: bool) -> Result<(), String> {
+    let real = match std::fs::canonicalize(folder) {
+        Err(e) if here => return Err(format!("--proxy: {folder}: {e}")),
+        real => real.unwrap_or_else(|_| folder.into()),
+    };
+    if here {
+        if !real.is_dir() {
+            return Err(format!(
+                "--proxy: {folder} is a file; name the folder it is in"
+            ));
+        }
+        std::fs::read_dir(&real).map_err(|e| format!("--proxy: {folder}: {e}"))?;
+    }
+    let state = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let mut own = [state_dir, &state].into_iter();
+    if own.any(|own| own.starts_with(&real) || real.starts_with(own)) {
+        return Err(format!(
+            "--proxy: {folder} and the folder of the gateway's own keys and certificates ({}) are one in the other; keep the site's files in a folder of their own, or pick another --state-dir",
+            state_dir.display()
+        ));
+    }
+    if let Some(what) = too_much(&real) {
+        return Err(format!(
+            "--proxy: {folder} is {what}; everybody could read what is in it. Name the folder with the site's files"
+        ));
+    }
+    Ok(())
+}
+
+/// Says which applications do not answer yet, which is what most first
+/// starts fail on. Looks once.
+pub async fn tell_of_absent(sites: Vec<Site>) {
+    let in_container = ["/.dockerenv", "/run/.containerenv"]
+        .iter()
+        .any(|p| Path::new(p).exists());
+    for site in sites {
+        let To::Targets(targets) = &site.to else {
+            continue;
+        };
+        for target in targets {
+            if let Err(why) = answers(target).await {
+                let hint = absent_hint(target, in_container);
+                tracing::warn!(site = %site.url(), "{target} does not answer ({why}): visitors get an error page until the application runs{hint}");
+            }
+        }
+    }
+}
+
+/// Whether something listens at `target`.
+async fn answers(target: &str) -> Result<(), String> {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+    let connecting = async {
+        if let Some(path) = target.strip_prefix("unix:") {
+            return tokio::net::UnixStream::connect(path).await.map(drop);
+        }
+        let address = target.strip_prefix("https://").unwrap_or(target);
+        tokio::net::TcpStream::connect(address).await.map(drop)
+    };
+    match tokio::time::timeout(LIMIT, connecting).await {
+        Ok(done) => done.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("no answer in {} s", LIMIT.as_secs())),
+    }
+}
+
+/// In a container, `127.0.0.1` is not the machine people mean by it.
+fn absent_hint(target: &str, in_container: bool) -> String {
+    let address = target.strip_prefix("https://").unwrap_or(target);
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return String::new();
+    };
+    let here = host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if !in_container || !here || target.starts_with("unix:") {
+        return String::new();
+    }
+    format!(
+        ". {host} is this container itself: use the name of the application's container, or host.docker.internal:{port} for a program on the machine (on Linux with --add-host host.docker.internal:host-gateway)"
+    )
+}
+
 fn listener_name(scheme: Scheme, port: u16) -> String {
     match (scheme, port) {
         (Scheme::Http, 80) => "http".into(),
@@ -432,6 +718,13 @@ mod tests {
             acme_directory: LETS_ENCRYPT.into(),
             acme_ca_bundle: None,
             state_dir: "/var/lib/ployrix-gateway".into(),
+        }
+    }
+
+    fn targets(spec: &str) -> Vec<String> {
+        match parse_site(spec).expect(spec).to {
+            To::Targets(targets) => targets,
+            To::Folder(folder) => panic!("{spec}: a folder ({folder})"),
         }
     }
 
@@ -484,15 +777,15 @@ mod tests {
 
     #[test]
     fn several_targets_share_one_upstream() {
-        let site = parse_site("api.example.com=http://10.0.0.6:80/, 10.0.0.5:80").unwrap();
-        assert_eq!(site.targets, ["10.0.0.5:80", "10.0.0.6:80"]);
+        let all = targets("api.example.com=http://10.0.0.6:80/, 10.0.0.5:80");
+        assert_eq!(all, ["10.0.0.5:80", "10.0.0.6:80"]);
         assert!(parse_site("a.example.com=10.0.0.5:80,10.0.0.5:80").is_err());
     }
 
     #[test]
     fn a_unix_socket_is_a_target() {
-        let site = parse_site("example.com=unix:/run/app/app.sock").unwrap();
-        assert_eq!(site.targets, ["unix:/run/app/app.sock"]);
+        let all = targets("example.com=unix:/run/app/app.sock");
+        assert_eq!(all, ["unix:/run/app/app.sock"]);
         let err = parse_site("example.com=unix:run/app.sock").unwrap_err();
         assert!(err.contains("must be absolute"), "{err}");
     }
@@ -508,8 +801,7 @@ mod tests {
 
     #[test]
     fn localhost_targets_use_the_ipv4_loopback() {
-        let site = parse_site("example.com=localhost:8080").unwrap();
-        assert_eq!(site.targets, ["127.0.0.1:8080"]);
+        assert_eq!(targets("example.com=localhost:8080"), ["127.0.0.1:8080"]);
     }
 
     #[test]
@@ -518,6 +810,7 @@ mod tests {
             ("example.com", "expected <from>=<to>"),
             ("example.com=", "nothing after '='"),
             ("example.com=10.0.0.5", "has no port"),
+            ("example.com=src", "write ./src"),
             ("example.com=https://10.0.0.5/app", "without a path"),
             ("example.com/api=8080", "a path in <from>"),
             ("*.example.com=8080", "wildcard names"),
@@ -527,9 +820,184 @@ mod tests {
             ("example.com:70000=8080", "is not 1 to 65535"),
             ("example.com=0", "is not 1 to 65535"),
             ("exa_mple.com=8080", "not a valid host name"),
+            ("example.com=~/site", "did not replace the ~"),
+            ("example.com=/", "whole file system"),
+            ("example.com=./no such folder", "No such file"),
         ] {
             let e = parse_site(spec).expect_err(spec);
             assert!(e.contains(says), "{spec}: {e}");
+        }
+        // A password is not shown again, wherever it was written.
+        for spec in [
+            "example.com=https://user:s3cret@10.0.0.5",
+            "example.com=user:s3cret@10.0.0.5:80",
+            "example.com=10.0.0.6:80,http://user:s3cret@10.0.0.5:80/app",
+            "example.com=https://user:s3,cret=1@10.0.0.5",
+            "https://user:s3cret@example.com=8080",
+            "https://user:s3cret@example.com",
+            "https://user:s3=cret@example.com=8080",
+            // Beside a socket, whose path may hold an @.
+            "example.com=unix:/run/a.sock,https://user:s3cret@10.0.0.5",
+            "example.com=unix:/run/a@b.sock, http://user:s3cret@host/app",
+        ] {
+            let e = parse_site(spec).expect_err(spec);
+            assert!(e.contains("no user name or password"), "{spec}: {e}");
+            assert!(!e.contains("s3") && !e.contains("cret"), "{spec}: {e}");
+        }
+        // Nor is what a query holds.
+        for spec in [
+            "example.com=https://10.0.0.5/?token=s3cret",
+            "example.com=10.0.0.6:80,http://10.0.0.5:80#s3cret",
+            "https://example.com/?token=s3cret",
+            "https://example.com/?s3cret=8080",
+        ] {
+            let e = parse_site(spec).expect_err(spec);
+            assert!(e.contains("ends before the ?"), "{spec}: {e}");
+            assert!(!e.contains("s3cret"), "{spec}: {e}");
+        }
+        // One in a path is a letter like others.
+        assert_eq!(
+            targets("example.com=unix:/run/a@b.sock"),
+            ["unix:/run/a@b.sock"]
+        );
+        assert_eq!(
+            targets("example.com=10.0.0.5:80,unix:/run/a@b.sock"),
+            ["10.0.0.5:80", "unix:/run/a@b.sock"]
+        );
+        for folder in ["/srv/a@b", "/srv/what?", "/srv/c#"] {
+            let site = parse_site(&format!(":8080={folder}")).unwrap();
+            assert_eq!(site.to, To::Folder(folder.into()));
+        }
+    }
+
+    #[test]
+    fn a_folder_is_a_site() {
+        let (doc, _) = load(&["www.example.com=/srv/www/", "example.com=8080"]);
+        assert_eq!(
+            doc["routes"][0]["action"],
+            json!({"type": "static", "root": "/srv/www"})
+        );
+        assert_eq!(doc["routes"][0]["middlewares"], json!({"compress": true}));
+        assert_eq!(doc["routes"][1]["action"]["type"], "redirect_https");
+        // What an application answers may hold a secret.
+        assert_eq!(doc["routes"][2]["action"]["type"], "forward");
+        assert!(doc["routes"][2].get("middlewares").is_none());
+        assert_eq!(doc["upstreams"].as_array().unwrap().len(), 1);
+        // From the current folder: the document has the whole path.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        for (to, path) in [("./src", here.join("src")), (".", here.clone())] {
+            let site = parse_site(&format!(":8080={to}")).unwrap();
+            assert_eq!(site.to, To::Folder(path.to_str().unwrap().into()));
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_served_is_said_before_the_start() {
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let mut o = opts(&["shop.example.com=8080"]);
+        let err = ready(&o).unwrap_err();
+        assert!(err.contains("put your own domain"), "{err}");
+        // A certificate authority of one's own may know the name.
+        o.acme_directory = "https://ca.lan/directory".into();
+        ready(&o).unwrap();
+        for (spec, says) in [
+            ("http://example.com=8080", None),
+            ("notexample.com=8080", None),
+            ("example.com.tr=8080", None),
+            (":80=/no/such/folder", Some("No such file")),
+            (":80=./Cargo.toml", Some("is a file")),
+            (":80=./src", None),
+        ] {
+            let mut o = opts(&[spec]);
+            o.state_dir = here.join("tests");
+            match (ready(&o), says) {
+                (Ok(()), None) => {}
+                (Err(e), Some(says)) if e.contains(says) => {}
+                (got, _) => panic!("{spec}: {got:?}"),
+            }
+        }
+        // The keys must not be among the files, however deep, nor the files
+        // among the keys.
+        for (site, state) in [
+            (":80=.", ""),
+            (":80=.", "tests"),
+            (":80=.", "tests/common"),
+            (":80=./tests/common", "tests"),
+        ] {
+            let mut o = opts(&[site]);
+            o.state_dir = here.join(state);
+            let err = ready(&o).unwrap_err();
+            assert!(err.contains("the gateway's own keys"), "{err}");
+        }
+        let mut o = opts(&[":80=."]);
+        o.state_dir = "/var/lib/ployrix-gateway".into();
+        ready(&o).unwrap();
+        // Nor is the system a site, or everything of somebody.
+        for (folder, what) in [
+            ("/etc", "of the system"),
+            ("/etc/ssl", "of the system"),
+            ("/dev", "of the system"),
+            ("/var/run", "of the system"),
+            ("/var", "more than a site"),
+            ("/usr", "more than a site"),
+            ("/tmp", "more than a site"),
+        ] {
+            let mut o = opts(&[&format!(":80={folder}")]);
+            // (The usual one of the root user is below /var.)
+            o.state_dir = here.join("tests");
+            let err = ready(&o).unwrap_err();
+            assert!(err.contains(what), "{folder}: {err}");
+        }
+        for (folder, all) in [
+            ("/home/me", true),
+            ("/Users/me", true),
+            ("/home/me/site", false),
+            ("/home/me/.ssh", true),
+            ("/home/me/.config/shop/public", true),
+            ("/home/me/shop/.git", true),
+            ("/home/me/shop/.vitepress/dist", false),
+            ("/var/root", true),
+            ("/srv", false),
+            ("/var/www", false),
+            ("/var/www/shop", false),
+            ("/etcetera", false),
+            ("/var/lib/postgresql/17/main", true),
+            ("/var/backups/www", true),
+            ("/var/log/nginx", true),
+            ("/var/lib/docker", true),
+            ("/var/lib/docker/volumes/shop/_data", false),
+            ("/var/lib/shop/public", false),
+        ] {
+            assert_eq!(too_much(Path::new(folder)).is_some(), all, "{folder}");
+        }
+        // Under the names that links give them, too: macOS has its system
+        // folders in `/private`.
+        for place in ["/etc", "/var", "/tmp"] {
+            let real = std::fs::canonicalize(place).unwrap();
+            assert!(too_much(&real).is_some(), "{}", real.display());
+            let above = real.parent().unwrap();
+            assert!(too_much(above).is_some(), "{}", above.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_application_that_does_not_run_is_noticed() {
+        let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = app.local_addr().unwrap().to_string();
+        answers(&at).await.unwrap();
+        answers(&format!("https://{at}")).await.unwrap();
+        drop(app);
+        let why = answers(&at).await.unwrap_err();
+        assert!(why.contains("refused"), "{why}");
+        answers("unix:/no/such/app.sock").await.unwrap_err();
+        // The hint is for what is meant to be another machine.
+        for target in ["127.0.0.1:3000", "https://[::1]:3000"] {
+            let hint = absent_hint(target, true);
+            assert!(hint.contains("host.docker.internal:3000"), "{hint}");
+            assert_eq!(absent_hint(target, false), "");
+        }
+        for target in ["app:3000", "10.0.0.5:80", "unix:/run/app.sock"] {
+            assert_eq!(absent_hint(target, true), "", "{target}");
         }
     }
 

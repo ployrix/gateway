@@ -53,6 +53,7 @@ describe('validateSources', () => {
   it('checks catalog addresses', () => {
     for (const url of ['', 'consul:8500', 'http://h:1/path', 'http://u:p@h:1', 'ftp://h:1']) expect(validateSources(consul({ url })).url).toBeTruthy();
     expect(validateSources(consul({ catalogCa: '/etc/ca' })).catalogCa).toBeTruthy();
+    expect(validateSources(consul({ url: 'https://c:8501' })).catalogCa).toBeTruthy();
     expect(validateSources(consul({ tokenFile: 'tok' })).tokenFile).toBeTruthy();
   });
   it('warns about the local socket only', () => {

@@ -1,7 +1,8 @@
 // Static sites uploaded in the panel (`GET /sites`, crates/admin `sites`). A release is a folder
 // of files; a `static` route serves it by naming its `root`. Serving another release, or rolling
 // back, is an ordinary configuration change.
-import { isObject, list, str, type Doc, type Item } from './gwconfig';
+import { routeRedirect } from './forms';
+import { isObject, list, str, strs, type Doc, type Item } from './gwconfig';
 
 export interface SiteRelease {
   id: string;
@@ -51,21 +52,45 @@ export function siteFolder(release: SiteRelease): string {
   return release.root.replace(/\/releases\/[^/]+$/, '');
 }
 
-/** Static routes of `doc` serving a release of the site whose folder is `folder`. */
-export function routesOfSite(doc: Doc | null, folder: string): Item[] {
-  return list(doc ?? {}, 'routes').filter((r) => {
-    const a = isObject(r.action) ? r.action : {};
-    return str(a, 'type') === 'static' && str(a, 'root').startsWith(`${folder}/releases/`);
-  });
+const rootOf = (r: Item): string => (isObject(r.action) && str(r.action, 'type') === 'static' ? str(r.action, 'root') : '');
+const inSite = (r: Item, folder: string) => rootOf(r).startsWith(`${folder}/releases/`);
+
+/**
+ * Static routes of `doc` (any root) whose files visitors get. A domain's other name may have the
+ * files as well, but its redirect answers first.
+ */
+export const staticRoutes = (doc: Doc | null): Item[] =>
+  list(doc ?? {}, 'routes').filter((r) => isObject(r.action) && str(r.action, 'type') === 'static' && !routeRedirect(r));
+
+/**
+ * The routes that a release of the site whose folder is `folder` can be served on. A name that
+ * only redirects is among them while no other route serves the release that it still has: that one
+ * could not be deleted otherwise.
+ */
+export function routesFor(doc: Doc | null, folder: string): Item[] {
+  const all = staticRoutes(doc);
+  const left = list(doc ?? {}, 'routes').filter((r) => routeRedirect(r) && inSite(r, folder) && !all.some((s) => rootOf(s) === rootOf(r)));
+  return [...all, ...left];
 }
 
-/** Static routes of `doc` (any root): the ones a release can be served on. */
-export const staticRoutes = (doc: Doc | null): Item[] => list(doc ?? {}, 'routes').filter((r) => isObject(r.action) && str(r.action, 'type') === 'static');
+/** Those of them that serve a release of the site. */
+export const routesOfSite = (doc: Doc | null, folder: string): Item[] => routesFor(doc, folder).filter((r) => inSite(r, folder));
 
-/** `doc` with route `routeId` serving `root` (other action fields kept). */
+/**
+ * `doc` with route `routeId` serving `root` (other action fields kept). The other names that
+ * redirect to it, or that have its files, go along if they are of the same tenant: they would keep
+ * the old release from being deleted.
+ */
 export function serveRelease(doc: Doc, routeId: string, root: string): Doc {
-  const routes = list(doc, 'routes').map((r) => (str(r, 'id') === routeId ? { ...r, action: { ...(isObject(r.action) ? r.action : {}), type: 'static', root } } : r));
-  return { ...doc, routes };
+  const routes = list(doc, 'routes');
+  const main = routes.find((r) => str(r, 'id') === routeId) ?? {};
+  const goes = (r: Item) => {
+    // An address without a path: http(s)://host[:port].
+    const to = str(routeRedirect(r) ?? {}, 'to').replace(/^https?:\/\/|:\d+$/g, '');
+    const other = to !== '' && rootOf(r) !== '' && str(r, 'tenant') === str(main, 'tenant');
+    return str(r, 'id') === routeId || (other && (rootOf(r) === rootOf(main) || strs(main, 'hosts').includes(to)));
+  };
+  return { ...doc, routes: routes.map((r) => (goes(r) ? { ...r, action: { ...(isObject(r.action) ? r.action : {}), type: 'static', root } } : r)) };
 }
 
 export function bytes(n: number): string {

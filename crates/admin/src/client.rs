@@ -47,8 +47,9 @@ pub enum ClientError {
     /// The management API could not be reached or answered garbage.
     #[error("{0}")]
     Transport(String),
-    /// The API answered with an error status.
-    #[error("{message} (HTTP {status})")]
+    /// The API answered with an error status. Its message says what is
+    /// wrong; the number is for those whose cause is on the server.
+    #[error("{message}{}", if *status < 500 { String::new() } else { format!(" (HTTP {status})") })]
     Api { status: u16, message: String },
 }
 
@@ -83,9 +84,9 @@ impl Target {
     /// URL from `url` or the environment; token from `token_file`, then
     /// `PLOYRIX_GATEWAY_TOKEN_FILE`, then `PLOYRIX_GATEWAY_TOKEN`.
     ///
-    /// With none of these given, root's socket ([`ROOT_SOCKET`], a
-    /// terminal-mode installation) is used when it exists, with no token;
-    /// `unix:/path` names a socket explicitly.
+    /// With none of these given, root's socket on the gateway's own server
+    /// ([`ROOT_SOCKET`]) is used when it exists, with no token; `unix:/path`
+    /// names a socket explicitly.
     pub fn resolve(
         url: Option<&str>,
         token_file: Option<&Path>,
@@ -137,10 +138,12 @@ impl Target {
         {
             Some(p) => read_token_file(&p)?,
             None => Zeroizing::new(env(TOKEN_ENV).ok_or_else(|| {
-                ClientError::Setup(format!(
-                    "no API token: set {TOKEN_ENV} or {TOKEN_FILE_ENV}, or pass --token-file \
-                     (create one under Security → API tokens)"
-                ))
+                #[cfg(unix)]
+                let root = rustix::process::geteuid().is_root();
+                #[cfg(not(unix))]
+                let root = false;
+                let here = nothing_given.then_some(local);
+                ClientError::Setup(no_token(here, root))
             })?),
         };
         let token = Zeroizing::new(token.trim().to_owned());
@@ -158,6 +161,24 @@ impl Target {
 }
 
 /// Whether `p` is a Unix socket (not following a link).
+/// What to do about a missing token. `here`: where root's socket would be, of
+/// a command that names no other server.
+fn no_token(here: Option<&Path>, root: bool) -> String {
+    let token = format!(
+        "set {TOKEN_FILE_ENV} or pass --token-file (tokens are made in the panel, under Users and access → API tokens)"
+    );
+    match here {
+        // (Its folder can be seen by all, the socket in it only by root.)
+        Some(socket) if !root && socket.parent().is_some_and(Path::exists) => format!(
+            "no API token. On this server root needs none: run the command with sudo. Or {token}"
+        ),
+        Some(_) if root => format!(
+            "no API token, and no management service runs on this server that lets root in without one (systemctl status ployrix-gateway-admin; a headless installation has none and is managed by its gateway.json). For a gateway elsewhere give --url, and {token}"
+        ),
+        _ => format!("no API token: {token}"),
+    }
+}
+
 fn is_socket(p: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -212,7 +233,17 @@ fn token_file_problem(is_file: bool, len: u64, uid: u32, mode: u32, euid: u32) -
 /// so the file cannot be swapped between the checks and the read, and the
 /// read is capped at [`MAX_TOKEN_FILE`] + 1 bytes whatever the file claims.
 fn read_token_file(p: &Path) -> Result<Zeroizing<String>, ClientError> {
-    read_secret_file(p, "token file").map_err(ClientError::Setup)
+    read_secret_file(p, "token file").map_err(|e| {
+        // The two variables have nearly the same name, and what is said
+        // here goes to logs.
+        let is_token = !p.exists() && p.as_os_str().as_encoded_bytes().starts_with(b"pgw_");
+        ClientError::Setup(match is_token {
+            true => format!(
+                "--token-file and ${TOKEN_FILE_ENV} take the path of a file, not the token; a token itself goes into ${TOKEN_ENV}"
+            ),
+            false => e,
+        })
+    })
 }
 
 /// Reads a small secret file (API token, password) with the rules of
@@ -371,6 +402,8 @@ pub struct Client {
     port: u16,
     token: Arc<Zeroizing<String>>,
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// Why nothing can be asked ([`Client::unusable`]).
+    unusable: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -389,6 +422,19 @@ pub fn is_loopback(host: &str) -> bool {
 }
 
 impl Client {
+    /// Where the address or the token is missing: `why` is the answer to
+    /// every call. A command says first what is wrong with itself this way.
+    pub fn unusable(why: &ClientError) -> Self {
+        Self {
+            scheme: Scheme::Unix,
+            host: String::new(),
+            port: 0,
+            token: Arc::default(),
+            tls: None,
+            unusable: Some(why.to_string().into()),
+        }
+    }
+
     pub fn new(target: &Target) -> Result<Self, ClientError> {
         if let Some(path) = target.url.strip_prefix("unix:") {
             if !path.starts_with('/') {
@@ -403,19 +449,20 @@ impl Client {
                 port: 0,
                 token: Arc::new(target.token.clone()),
                 tls: None,
+                unusable: None,
             });
         }
+        let shown = ployrix_gateway_config::without_credentials(&target.url);
         let uri: Uri = target
             .url
             .parse()
-            .map_err(|e| ClientError::Setup(format!("management URL {}: {e}", target.url)))?;
+            .map_err(|e| ClientError::Setup(format!("management URL {shown}: {e}")))?;
         let scheme = match uri.scheme_str() {
             Some("http") => Scheme::Http,
             Some("https") => Scheme::Https,
             _ => {
                 return Err(ClientError::Setup(format!(
-                    "management URL {}: use http://127.0.0.1:<port> or https://<host>",
-                    target.url
+                    "management URL {shown}: use http://127.0.0.1:<port> or https://<host>"
                 )));
             }
         };
@@ -428,13 +475,12 @@ impl Client {
         }
         if uri.path() != "/" && !uri.path().is_empty() || uri.query().is_some() {
             return Err(ClientError::Setup(format!(
-                "management URL {}: give only scheme, host and port",
-                target.url
+                "management URL {shown}: give only scheme, host and port"
             )));
         }
         let host = uri
             .host()
-            .ok_or_else(|| ClientError::Setup(format!("management URL {}: no host", target.url)))?
+            .ok_or_else(|| ClientError::Setup(format!("management URL {shown}: no host")))?
             .to_owned();
         let port = uri.port_u16().unwrap_or(match scheme {
             Scheme::Http | Scheme::Unix => 80,
@@ -455,6 +501,7 @@ impl Client {
             port,
             token: Arc::new(target.token.clone()),
             tls,
+            unusable: None,
         })
     }
 
@@ -483,12 +530,7 @@ impl Client {
             .as_str()
             .or_else(|| j["message"].as_str())
             .map(str::to_owned)
-            .unwrap_or_else(|| {
-                a.status
-                    .canonical_reason()
-                    .unwrap_or("request failed")
-                    .to_owned()
-            });
+            .unwrap_or_else(|| format!("the panel answered {}", a.status));
         Err(ClientError::Api {
             status: a.status.as_u16(),
             message: sanitize(&message),
@@ -573,6 +615,9 @@ impl Client {
         content_type: &'static str,
         accept: &'static str,
     ) -> Result<(http::Response<hyper::body::Incoming>, Conn), ClientError> {
+        if let Some(why) = &self.unusable {
+            return Err(ClientError::Setup(why.to_string()));
+        }
         if self.scheme == Scheme::Unix {
             let (send, conn) = self.connect_unix().await?;
             return self
@@ -721,7 +766,7 @@ impl Client {
                 .as_str()
                 .or_else(|| j["message"].as_str())
                 .map(str::to_owned)
-                .unwrap_or_else(|| status.canonical_reason().unwrap_or("refused").to_owned());
+                .unwrap_or_else(|| format!("the panel answered {status}"));
             return Err(ClientError::Api {
                 status: status.as_u16(),
                 message: sanitize(&message),
@@ -824,6 +869,34 @@ fn tls_config(ca_file: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, Clien
     Ok(Arc::new(cfg))
 }
 
+/// What to say to an option that is not known. Of `--option=value` only the
+/// option is repeated: the value can be a password or a token.
+pub fn unknown_option(word: &str) -> String {
+    match word.split_once('=') {
+        Some((option, _)) => {
+            format!("unknown option {option}=…: write a value as a word of its own")
+        }
+        None => format!("unknown option {word}"),
+    }
+}
+
+/// [`unknown_option`] for `--option=value` where the option may be known:
+/// `parse` reads it alone, which ends with `needs a value` where it takes one.
+pub fn unknown_word<T>(word: &str, parse: impl FnOnce(&str) -> Result<T, String>) -> String {
+    let Some((option, _)) = word.split_once('=') else {
+        return unknown_option(word);
+    };
+    match parse(option) {
+        Ok(_) => format!("{option} takes no value"),
+        Err(e) if e.ends_with(" needs a value") => {
+            format!("{option}=…: the value is a word of its own, as in `{option} <value>`")
+        }
+        Err(e) if e == unknown_option(option) => unknown_option(word),
+        // It is not taken, with a value or without.
+        Err(e) => e,
+    }
+}
+
 /// Strips control characters from text an API (or a gateway behind it)
 /// returned, so it cannot drive the terminal.
 pub fn sanitize(s: &str) -> String {
@@ -837,6 +910,20 @@ pub fn sanitize(s: &str) -> String {
             if drives_or_hides(c) { ' ' } else { c }
         })
         .take(2000)
+        .collect()
+}
+
+/// [`sanitize`] for text of several lines that is printed to be pasted: its
+/// line breaks stay, and no line is cut.
+pub fn sanitize_lines(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c != '\n' && drives_or_hides(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -941,6 +1028,17 @@ mod tests {
             let t = Target::resolve(Some(u), None, None, &env_of(&[(TOKEN_ENV, "abc")])).unwrap();
             assert!(Client::new(&t).is_err(), "{u}");
         }
+        // A password is not shown again, whatever else is wrong.
+        for u in [
+            "https://me:s3cret@admin.example.com",
+            "ftp://me:s3cret@admin.example.com",
+            "https://me:s3cret @admin.example.com",
+            "me:s3cret@admin.example.com",
+        ] {
+            let t = Target::resolve(Some(u), None, None, &env_of(&[(TOKEN_ENV, "abc")])).unwrap();
+            let e = Client::new(&t).unwrap_err().to_string();
+            assert!(!e.contains("s3cret"), "{e}");
+        }
     }
 
     #[cfg(unix)]
@@ -968,9 +1066,15 @@ mod tests {
         let resolve = |url: Option<&str>, env: &dyn Fn(&str) -> Option<String>| {
             Target::resolve_with(url, None, None, env, &sock)
         };
-        // Missing: the usual message.
+        // Missing: what helps whom.
         let e = resolve(None, &env_of(&[])).unwrap_err().to_string();
         assert!(e.contains("no API token"), "{e}");
+        assert!(no_token(Some(&sock), false).contains("with sudo"));
+        assert!(no_token(Some(&sock), true).contains("no management service"));
+        for of_another in [None, Some(Path::new("/nowhere/root.sock"))] {
+            let e = no_token(of_another, false);
+            assert!(!e.contains("sudo") && e.contains("--token-file"), "{e}");
+        }
         // A plain file where the socket belongs is not a socket.
         std::fs::write(&sock, "x").unwrap();
         assert!(resolve(None, &env_of(&[])).is_err());
@@ -1189,6 +1293,15 @@ mod tests {
         assert!(!shown.chars().any(|c| c != '\n' && drives_or_hides(c)));
         let read: serde_json::Value = serde_json::from_str(&shown).expect("json");
         assert_eq!(read, v);
+    }
+
+    #[test]
+    fn text_to_paste_keeps_its_lines_whole() {
+        let long = "x".repeat(3_000);
+        assert_eq!(
+            sanitize_lines(&format!("a\u{1b}[31m\n  - {long}\r\u{202e}")),
+            format!("a [31m\n  - {long}  ")
+        );
     }
 
     #[test]

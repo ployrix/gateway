@@ -19,7 +19,7 @@ Yönetim CLI'si yapılandırmayı yönetim API'si üzerinden bir API belirteciyl
 
 ## Belirteç oluşturma
 
-**Security → API tokens** altında işin ihtiyaç duyduğu kapsamlarla bir belirteç oluşturun:
+**Users and access → API tokens** altında işin ihtiyaç duyduğu kapsamlarla bir belirteç oluşturun:
 
 | İş | Kapsamlar |
 |---|---|
@@ -35,11 +35,11 @@ Belirteci CLI'ye bir dosyada (`--token-file`, kip 600 veya 400) ya da `$PLOYRIX_
 | Komut | Ne yapar | Çıkış |
 |---|---|---|
 | `config validate <file>` | Sunucu doğrular; hiçbir şey değişmez. | 0 geçerli, 3 geçersiz |
-| `config diff <file>` | Çalışan yapılandırmayı dosyayla karşılaştırır. | 0 aynı, 5 farklı |
+| `config diff <file>` | Çalışan yapılandırmayı dosyayla karşılaştırır. | 0 aynı, 3 şemaya uymuyor, 5 farklı |
 | `config apply <file> [--base <v>] [--note <text>] [--dry-run]` | Doğrular, değişiklikleri gösterir, yeni bir sürüm olarak uygular. | 0 uygulandı, 3 geçersiz, 4 sürüm değişti |
 | `config export [--output <file>]` | Anahtarları sıralanmış çalışan belge. | 0 |
 | `config history` | Sürümler: numara, zaman, yazan, not. | 0 |
-| `config rollback <version> [--yes]` | Önceki bir sürümü yeni bir sürüm olarak yeniden uygular. | 0 |
+| `config rollback <version> [--yes]` | Önceki bir sürümü yeni bir sürüm olarak yeniden uygular. `--yes` olmadan yalnızca farkları gösterir. | 0 |
 
 ## İş akışı
 
@@ -49,12 +49,18 @@ Belirteci CLI'ye bir dosyada (`--token-file`, kip 600 veya 400) ya da `$PLOYRIX_
 ployrix-gateway config export --output gateway.json
 ```
 
+Dosya yapılandırmanın tamamı olur. Panele giden yolu (panelin kendi route'larını, onların upstream'ini, listener'ını ya da sertifikasını) içermeyen bir dosya `3` çıkış koduyla reddedilir, çünkü ondan sonra panele kimse ulaşamaz. İleti neyin eksik olduğunu söyler. `--without-panel` onu yine de uygular.
+
 Her pull request'te:
 
 ```bash
 ployrix-gateway config validate gateway.json
 ployrix-gateway config apply gateway.json --dry-run
 ```
+
+Bunun için yalnızca `read` taşıyan bir belirteç yeter. Deneme çalıştırması dosyayı doğrular, farkları gösterir ve `0` ile çıkar; gerçek uygulamanın izinlerinin denetlenmediğini de söyler (`--json` ile `"permissions_checked": false`). Uygulamayı yapan belirtecin yapamayacağı bir değişiklik, birleştirmeden sonra çıkış `6` ile reddedilir.
+
+Gateway'in dosyayı çalıştırıp çalıştıramayacağını, örneğin yeni bir listener'ın portunun boş olup olmadığını yalnızca gerçek uygulama ortaya çıkarır. Her deneme çalıştırması bunu söyler; `--json` ile liste `not_checked` alanındadır.
 
 Birleştirmeden sonra, değişikliğin planlandığı sürüm üzerine uygulayın:
 
@@ -107,13 +113,13 @@ jobs:
 
 ## Dışa aktarılan belgedeki sırlar
 
-`config_write` belirteciyle yapılan bir dışa aktarma, basic-auth özetlerini ve istek başlığı değerlerini içerir. O depoyu özel tutun. `read` belirteciyle yapılan bir dışa aktarma bunları `(redacted)` olarak gösterir: o dosyayı geri uygulamayın.
+`config_write` belirteciyle yapılan bir dışa aktarma, basic-auth özetlerini ve istek başlığı değerlerini içerir. O depoyu özel tutun. `read` belirteciyle yapılan bir dışa aktarma bunları `(redacted)` olarak gösterir. `config validate` ve `config apply`, bir özetin ya da başlık değerinin yerinde bu sözcüğün bulunduğu dosyayı çıkış `3` ile reddeder, çünkü değer artık bu sözcük olurdu. `read` belirteci bu değerleri göremez: `config diff` onları `not compared` olarak listeler. Değişen bir parolanın fark edilmesi gerekiyorsa `config_write` belirteci kullanın.
 
 ## Çalışmazsa
 
 | Belirti | Olası sebep |
 |---|---|
-| Çıkış `6` | Belirteçte `config_write` yok ya da süresi dolmuş. |
+| Çıkış `6` | Belirtecin süresi dolmuş, `config_write` kapsamı yok ya da bu değişikliği yapamaz: bazı değişiklikler sahiplere ayrılmıştır. |
 | Çıkış `3` | Dosya geçersiz. Çıktı alanın adını verir. |
 | Her çalıştırmada çıkış `4` | Biri yapılandırmayı panelde de değiştiriyor. Yeniden dışa aktarın ve birleştirin. |
 | Zamanlanmış çalıştırmada çıkış `5` | Git dışında bir değişiklik yapıldı. Hangisinin doğru olduğuna karar verin, sonra uygulayın ya da dosyayı güncelleyin. |

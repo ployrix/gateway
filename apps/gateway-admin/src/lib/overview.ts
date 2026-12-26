@@ -1,5 +1,6 @@
 // What the Overview says needs attention, and why a certificate count is what it is. Only
 // facts the gateway reports are used: nothing is inferred beyond the status and the document.
+import { panelRoutes } from './domains';
 import { daysUntil } from './format';
 import { countHealth, type HealthCounts, targetHealth } from './health';
 import type { GatewayDoc, GatewayStatus, TargetHealth } from './types';
@@ -59,4 +60,15 @@ export function certificateNote(s: GatewayStatus, doc: GatewayDoc | null): { ton
 export function certificateTotal(s: GatewayStatus): { total: number; files: number; managed: number } {
   const managed = (s.acme ?? []).filter((a) => a.state === 'valid').length;
   return { total: s.certificates + managed, files: s.certificates, managed };
+}
+
+/**
+ * What a gateway serves before its first site: `nothing`, or only its own `panel`. Null once it
+ * serves something else, which may be a TCP or UDP service. `doc` is null where the running
+ * document is not known: the status counts HTTP routes only.
+ */
+export function beforeFirstSite(s: GatewayStatus, doc: GatewayDoc | null): 'nothing' | 'panel' | null {
+  if (doc?.tcp_routes?.length || doc?.udp_routes?.length) return null;
+  if (s.routes === 0) return 'nothing';
+  return doc && s.routes === panelRoutes(doc) ? 'panel' : null;
 }

@@ -29,3 +29,6 @@ The static Linux (aarch64 musl) binary built by `GATEWAY_FEATURES=kubernetes scr
 - Hosts that do not run Kubernetes pay nothing; Kubernetes images are built with the feature (about 4 MB more).
 - kube and k8s-openapi move together with Ployrix's control plane; upgrades need `scripts/k8s-e2e.sh --in-cluster <image>`.
 - The real-cluster test runs against K3s v1.33.4 with the Gateway API v1.2.1 standard CRDs bundled in that image; TLSRoute and TCPRoute (experimental channel) are covered by translation tests only.
+
+## Revision (2026-12-24)
+Releases carry a second image, `ghcr.io/ployrix/gateway:<version>-kubernetes`: the released features and `kubernetes`. It is 4.6 MB larger than the other one, which most installations have no use for, so the two stay apart. `deploy/kubernetes/ployrix-gateway.yaml` names it.

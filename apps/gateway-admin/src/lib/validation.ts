@@ -93,9 +93,10 @@ export function socketProblem(a: string): string | null {
   return IPV4.test(host) || host.startsWith('[') ? null : 'Use an IP address such as 0.0.0.0:80 or [::]:443.';
 }
 
-export function pathPrefixProblem(p: string): string | null {
+/** `exact`: the path is the whole one, which may end with a slash. */
+export function pathPrefixProblem(p: string, exact = false): string | null {
   if (!p.startsWith('/')) return "Must start with '/'.";
-  if (p.length > 1 && p.endsWith('/')) return "Must not end with '/'.";
+  if (p.length > 1 && p.endsWith('/') && !(exact && !p.endsWith('//'))) return "Must not end with '/'.";
   if (/[^\x21-\x7e]|[?#%\\]/.test(p)) return "Printable ASCII without '?', '#', '%' or '\\'.";
   if (p.split('/').some((s) => s === '.' || s === '..')) return "No '.' or '..' segments.";
   return null;
@@ -178,12 +179,12 @@ export interface RouteForm {
 }
 export type RouteErrors = Errors<'id' | 'tenant' | 'hosts' | 'path_prefix' | 'listeners' | 'upstream' | 'status' | 'to' | 'keep_query' | 'root' | 'fpm'>;
 
-export function validateRoute(f: RouteForm, ctx: { otherIds: string[]; listeners: string[]; upstreams: string[] }): RouteErrors {
+export function validateRoute(f: RouteForm, ctx: { otherIds: string[]; listeners: string[]; upstreams: string[]; exact?: boolean }): RouteErrors {
   const e: RouteErrors = {};
   set(e, 'id', uniqueIdProblem(f.id, ctx.otherIds, 'route'));
   set(e, 'tenant', f.tenant.trim() ? null : 'Required.');
   set(e, 'hosts', hostsProblem(f.hosts, { allowCatchAll: true }));
-  set(e, 'path_prefix', pathPrefixProblem(f.path_prefix));
+  set(e, 'path_prefix', pathPrefixProblem(f.path_prefix, ctx.exact));
   if (f.listeners.length === 0) e.listeners = 'Pick at least one listener.';
   else {
     const missing = f.listeners.find((l) => !ctx.listeners.includes(l));
@@ -348,45 +349,16 @@ export interface ListenerForm {
 }
 export type ListenerErrors = Errors<'name' | 'address' | 'protocol'>;
 
+/** Whether two listeners need the same kind of port: UDP and TCP ports are apart, and HTTP/3 has the UDP one too. */
+export function samePorts(protocol: string, other: { protocol?: unknown; http3?: unknown }): boolean {
+  if (protocol === 'udp') return other.protocol === 'udp' || (typeof other.http3 === 'object' && other.http3 !== null);
+  return other.protocol !== 'udp';
+}
+
 export function validateListener(f: ListenerForm, ctx: { otherNames: string[]; otherAddresses: string[] }): ListenerErrors {
   const e: ListenerErrors = {};
   set(e, 'name', uniqueIdProblem(f.name, ctx.otherNames, 'listener'));
   set(e, 'address', socketProblem(f.address.trim()) ?? (ctx.otherAddresses.includes(f.address.trim()) ? 'Another listener already uses this address.' : null));
-  if (!['http', 'https', 'tcp'].includes(f.protocol)) e.protocol = 'Pick a protocol.';
-  return e;
-}
-
-export interface SiteForm {
-  domains: string[];
-  targets: string[];
-  listeners: string[];
-  tenant: string;
-}
-export type SiteErrors = Errors<'domains' | 'targets' | 'listeners' | 'tenant'>;
-
-export function validateSite(f: SiteForm, ctx: { listeners: string[]; usedHosts: string[] }): SiteErrors {
-  const e: SiteErrors = {};
-  const hp = hostsProblem(f.domains);
-  set(e, 'domains', hp);
-  if (!hp && f.domains.some((d) => d === '*')) e.domains = "'*' is not a domain.";
-  if (!e.domains) {
-    const taken = f.domains.find((d) => ctx.usedHosts.includes(d));
-    if (taken) e.domains = `'${taken}' already has a route. Edit that route instead.`;
-  }
-  if (f.targets.length === 0) e.targets = 'Add at least one target address.';
-  else {
-    for (const t of f.targets) {
-      const p = targetProblem(t);
-      if (p) {
-        e.targets = `${t}: ${p}`;
-        break;
-      }
-    }
-    const dup = f.targets.find((t, i) => f.targets.indexOf(t) !== i);
-    if (!e.targets && dup) e.targets = `'${dup}' is listed twice.`;
-  }
-  if (f.listeners.length === 0) e.listeners = 'Pick at least one listener.';
-  else if (f.listeners.some((l) => !ctx.listeners.includes(l))) e.listeners = 'Unknown listener.';
-  set(e, 'tenant', f.tenant.trim() ? null : 'Required.');
+  if (!['http', 'https', 'tcp', 'udp'].includes(f.protocol)) e.protocol = 'Pick a protocol.';
   return e;
 }

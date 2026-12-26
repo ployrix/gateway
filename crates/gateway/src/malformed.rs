@@ -14,11 +14,9 @@
 //! it is, never alter a real response. The wrapper is transparent for
 //! reads, so upgraded connections (WebSocket) are unaffected.
 
-use crate::metrics::Metrics;
 use crate::snapshot::Snapshot;
 use arc_swap::ArcSwap;
 use std::io::{self, IoSlice};
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,10 +33,8 @@ pub type Lookalikes = Arc<AtomicUsize>;
 /// What the wrapper needs to render and report a replacement.
 #[derive(Debug)]
 pub struct ReplyContext {
-    pub listener: Arc<str>,
-    pub peer: SocketAddr,
+    pub conn: Arc<crate::proxy::ConnInfo>,
     pub snapshot: Arc<ArcSwap<Snapshot>>,
-    pub metrics: Arc<Metrics>,
 }
 
 /// A write that looks like hyper's automatic answer.
@@ -117,12 +113,9 @@ fn classify(buf: &[u8]) -> Option<Candidate<'_>> {
     })
 }
 
-/// The replacement answer for a candidate: same status, the built-in
-/// page, then the connection closes. The request is unreadable, so no
-/// host is shown.
-fn replacement(c: &Candidate<'_>, id: &str, branding: bool) -> Vec<u8> {
-    let code = http::StatusCode::from_u16(c.code).unwrap_or(http::StatusCode::BAD_REQUEST);
-    let body = crate::error_page::builtin_html(code, false, None, id, branding);
+/// The replacement answer for a candidate: same status, `body` as its page,
+/// then the connection closes.
+fn replacement(c: &Candidate<'_>, body: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 512);
     out.extend_from_slice(c.status_line);
     out.extend_from_slice(b"\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: ");
@@ -226,19 +219,31 @@ impl<IO> Malformed<IO> {
 
     /// Queues the replacement for `c` and records it.
     fn replace(&mut self, c: &Candidate<'_>) {
+        let snapshot = self.ctx.snapshot.load();
+        let (on, peer) = (&self.ctx.conn.on, self.ctx.conn.peer);
         let id = crate::error_page::request_id();
-        let branding = self.ctx.snapshot.load().config.error_pages.branding;
-        self.pending = replacement(c, &id, branding);
+        let code = http::StatusCode::from_u16(c.code).unwrap_or(http::StatusCode::BAD_REQUEST);
+        let branding = snapshot.config.error_pages.branding;
+        // The request is unreadable, so no host is shown.
+        let body = crate::error_page::builtin_html(code, false, None, &id, branding);
+        self.pending = replacement(c, &body);
         self.refused = true;
         self.pos = 0;
-        self.ctx.metrics.malformed_request(match c.code {
+        on.metrics.malformed_request(match c.code {
             414 => "414",
             431 => "431",
             _ => "400",
         });
+        // Logged where the other requests are. Under the gateway's own name
+        // a client that sends many of them would hide what the gateway has to
+        // say, also where requests have a file of their own.
+        if let Some(log) = &snapshot.access_log {
+            log.unread(peer, on.listener.clone(), c.code, body.len() as u64, &id);
+        }
         tracing::info!(
-            listener = %self.ctx.listener,
-            peer = %self.ctx.peer,
+            target: "access",
+            listener = %on.listener,
+            peer = %peer,
             status = c.code,
             request_id = %id,
             "unparseable request answered with the error page"
@@ -479,10 +484,8 @@ mod tests {
         for (step, progress) in [(700, true), (0, false)] {
             let park = crate::park::ParkState::new(Arc::default());
             let ctx = ReplyContext {
-                listener: "web".into(),
-                peer: "127.0.0.1:1".parse().expect("address"),
+                conn: Arc::new(crate::proxy::ConnInfo::for_tests()),
                 snapshot: Arc::new(ArcSwap::from_pointee(Snapshot::empty())),
-                metrics: Arc::new(Metrics::new()),
             };
             let mut io = Malformed::new(Full { gone: 0, step }, Lookalikes::default(), ctx)
                 .parkable(park.clone());

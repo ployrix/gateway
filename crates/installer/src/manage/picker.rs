@@ -168,11 +168,19 @@ impl Picker {
         }
     }
 
+    /// Why there is nothing to choose from, when the panel said so.
+    pub fn problem(&self) -> Option<String> {
+        match &self.view {
+            View::Failed(e) => Some(sanitize(e)),
+            _ => None,
+        }
+    }
+
     /// Lines to draw: (text, selectable-and-selected, is a file).
     pub fn lines(&self) -> (String, Vec<(String, bool, bool)>) {
         match &self.view {
             View::Loading => ("loading…".into(), Vec::new()),
-            View::Failed(e) => (sanitize(e), Vec::new()),
+            View::Failed(_) => ("not listed".into(), Vec::new()),
             View::Roots(r) => (
                 "Allowed folders".into(),
                 r.iter()

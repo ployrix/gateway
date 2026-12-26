@@ -107,7 +107,7 @@ Bulgu kimliği (`CFG-003`) denetimi adlandırır. Kimlikler bir grupla başlar: 
 | `0` | Öneri düzeyinin üstünde hiçbir şey yok. |
 | `1` | En az bir uyarı, kritik bulgu yok. |
 | `2` | En az bir kritik bulgu. |
-| `3` | Doctor çalışamadı: hatalı argümanlar ya da okunamayan bir `--config` veya `--ca-bundle`. |
+| `3` | Doctor çalışamadı: hatalı argümanlar ya da okunamayan bir `--config` veya `--ca-bundle`. `--json` ile nedeni `error` alanındadır. |
 
 Doctor hiçbir zaman soru sormaz. Bir CI işi `ployrix-gateway-admin doctor --config gateway.json --no-host --json` çalıştırıp `2` durumunda, ya da `1` durumunda da, başarısız olabilir.
 

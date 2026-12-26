@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 pub const DIR: &str = "backups";
 const SUFFIX: &str = ".pgwb";
+/// Between the name of a database that a restore has replaced and the time.
+const KEPT: &str = ".before-restore-";
 const LABEL: &[u8] = b"ployrix-gateway-admin backup v1";
 /// Larger databases are refused rather than held in memory.
 const MAX_BYTES: u64 = 256 << 20;
@@ -460,6 +462,13 @@ fn empty_dir(dir: &std::fs::File) {
     }
 }
 
+/// When a file was last written (Unix seconds).
+fn changed_at(st: &rustix::fs::Stat) -> i64 {
+    // The field's width differs between platforms.
+    #[allow(clippy::useless_conversion)]
+    i64::from(st.st_mtime)
+}
+
 /// Removes scratch folders an earlier process left behind.
 fn sweep_scratch(data: &std::fs::File) {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
@@ -474,9 +483,7 @@ fn sweep_scratch(data: &std::fs::File) {
         let Ok(st) = rustix::fs::statat(data, name, AtFlags::SYMLINK_NOFOLLOW) else {
             continue;
         };
-        // The field's width differs between platforms.
-        #[allow(clippy::useless_conversion)]
-        let changed = i64::from(st.st_mtime);
+        let changed = changed_at(&st);
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory
             || now() - changed < SCRATCH_STALE_SECS
         {
@@ -509,6 +516,23 @@ async fn verify_sealed(dir: &Path, sealed: Vec<u8>) -> Result<Summary, StoreErro
     // Removing is file work too.
     let _ = tokio::task::spawn_blocking(move || drop(scratch)).await;
     checked
+}
+
+/// Ends every session in the database at `db`, which nothing else uses. No
+/// journal is written beside it: cut off, the file is thrown away.
+async fn end_sessions(db: &Path) -> Result<(), StoreError> {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
+    use sqlx::{ConnectOptions, Connection};
+    use std::str::FromStr;
+    let mut c = SqliteConnectOptions::from_str(&format!("sqlite://{}", db.display()))?
+        .journal_mode(SqliteJournalMode::Memory)
+        .synchronous(SqliteSynchronous::Full)
+        .foreign_keys(true)
+        .pragma("trusted_schema", "OFF")
+        .connect()
+        .await?;
+    sqlx::query("DELETE FROM sessions").execute(&mut c).await?;
+    Ok(c.close().await?)
 }
 
 /// Opens a database read-only and checks its integrity and schema.
@@ -564,9 +588,66 @@ async fn check_database(db: &Path) -> Result<Summary, StoreError> {
     Ok(s)
 }
 
+/// What restores have kept in the data folder: the time in each name,
+/// whether it is a log, and the name. (Digits only, so that a name somebody
+/// else made up is not printed.)
+fn kept_by_restores(data: &std::fs::File) -> Vec<(i64, bool, String)> {
+    let entries = rustix::fs::Dir::read_from(data).into_iter().flatten();
+    let names = entries.flatten().filter_map(|e| {
+        let name = e.file_name().to_str().ok()?.to_owned();
+        let time = name.strip_prefix(DB_FILE)?.strip_prefix(KEPT)?;
+        let database = time.strip_suffix("-wal");
+        let log = database.is_some();
+        let time = database.unwrap_or(time).parse().ok()?;
+        Some((time, log, name))
+    });
+    names.collect()
+}
+
+/// The names of the databases, and their logs, that restores have kept in
+/// `dir`.
+pub fn kept_names(dir: &Path) -> Vec<String> {
+    let kept = open_data(dir).map(|data| kept_by_restores(&data));
+    let mut kept = kept.unwrap_or_default();
+    kept.sort();
+    kept.into_iter().map(|(.., name)| name).collect()
+}
+
+/// The name for the database that a restore replaces. The time in it is not
+/// before `since`, and after that of everything restores have kept: also
+/// when two come within one second, or when the clock was set back, the
+/// last name is that of the last restore.
+fn name_to_keep(data: &std::fs::File, since: i64) -> Result<String, String> {
+    let mut time = now().max(since);
+    if let Some((last, _, name)) = kept_by_restores(data).into_iter().max() {
+        let next = last.checked_add(1);
+        time = time.max(next.ok_or_else(|| format!("move {name} out of this folder first"))?);
+    }
+    Ok(format!("{DB_FILE}{KEPT}{time}"))
+}
+
+/// The database that a restore had put aside when it was cut off. The
+/// incoming one still has its own name then, none is in place, and the time
+/// in the name is not before the incoming file's: one that an earlier
+/// restore kept is not taken for it.
+fn put_aside(data: &std::fs::File, incoming: &str) -> Option<String> {
+    use rustix::fs::{AtFlags, statat};
+    let at = |name: &str| statat(data, name, AtFlags::SYMLINK_NOFOLLOW);
+    if at(DB_FILE).err() != Some(rustix::io::Errno::NOENT) {
+        return None;
+    }
+    let since = changed_at(&at(incoming).ok()?);
+    let kept = kept_by_restores(data).into_iter();
+    kept.filter(|(time, log, _)| !log && *time >= since)
+        .max()
+        .map(|(.., name)| name)
+}
+
 /// Replaces the database in `dir` with the backup at `path` (the panel
 /// must be stopped). The current database is kept next to it as
-/// `admin.db.before-restore-<time>`. Sessions in the backup are ended.
+/// `admin.db.before-restore-<time>`, and its log, if there is one, as
+/// `admin.db.before-restore-<time>-wal`. Sessions in the backup are ended.
+/// Answers that name too; nothing is there when there was no database.
 ///
 /// This runs as root in a directory that belongs to the panel's account:
 /// the incoming database is made, checked, and moved into place through
@@ -582,6 +663,20 @@ pub async fn restore(dir: &Path, path: &Path) -> Result<(Summary, PathBuf), Stor
     let data = open_data(dir)?;
     let incoming = format!(".{DB_FILE}.restore");
     let incoming_path = dir.join(&incoming);
+    let rename = |from: &str, to: &str| match rustix::fs::renameat(&data, from, &data, to) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(io(&dir.join(to), e)),
+    };
+    let log = |db: &str| format!("{db}-wal");
+    // A restore that was cut off can have left the log of the database it
+    // put aside under the old name. It goes to its database before anything
+    // else gets that name.
+    let aside = put_aside(&data, &incoming);
+    if let Some(db) = &aside
+        && rustix::fs::statat(&data, log(db).as_str(), AtFlags::SYMLINK_NOFOLLOW).is_err()
+    {
+        rename(&log(DB_FILE), &log(db))?;
+    }
     let _ = rustix::fs::unlinkat(&data, incoming.as_str(), AtFlags::empty());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut f = rustix::fs::openat(&data, incoming.as_str(), flags, Mode::RUSR | Mode::WUSR)
@@ -595,7 +690,15 @@ pub async fn restore(dir: &Path, path: &Path) -> Result<(Summary, PathBuf), Stor
         return Err(io(&incoming_path, e));
     }
     drop(plain);
-    let summary = match check_database(&incoming_path).await {
+    // The sessions of the backup end before it is in place: cut off right
+    // after that, one that was ended since would be valid again.
+    let checked = async {
+        let summary = check_database(&incoming_path).await?;
+        end_sessions(&incoming_path).await?;
+        f.sync_all().map_err(|e| io(&incoming_path, e))?;
+        Ok(summary)
+    };
+    let summary = match checked.await {
         Ok(s) => s,
         Err(e) => {
             discard();
@@ -604,47 +707,63 @@ pub async fn restore(dir: &Path, path: &Path) -> Result<(Summary, PathBuf), Stor
     };
     // What goes into place is the file written above, not something put
     // under its name meanwhile.
-    let same = match (
+    let written = match (
         rustix::fs::fstat(&f),
         rustix::fs::statat(&data, incoming.as_str(), AtFlags::SYMLINK_NOFOLLOW),
     ) {
-        (Ok(a), Ok(b)) => a.st_dev == b.st_dev && a.st_ino == b.st_ino,
-        _ => false,
+        (Ok(a), Ok(b)) if a.st_dev == b.st_dev && a.st_ino == b.st_ino => Some(a),
+        _ => None,
     };
-    if !same {
+    let Some(written) = written else {
         discard();
         return Err(io(
             &incoming_path,
             "changed while it was checked; nothing was restored",
         ));
-    }
-    let kept_name = format!("{DB_FILE}.before-restore-{}", now());
-    let kept = dir.join(&kept_name);
-    match rustix::fs::renameat(&data, DB_FILE, &data, kept_name.as_str()) {
-        Ok(()) | Err(Errno::NOENT) => {}
-        Err(e) => {
+    };
+    let mut kept_name = match name_to_keep(&data, changed_at(&written)) {
+        Ok(name) => name,
+        Err(why) => {
             discard();
-            return Err(io(&kept, e));
+            return Err(io(dir, why));
         }
+    };
+    // The log goes with its database, under the name SQLite looks for
+    // beside it: nearly everything can still be in there. The database
+    // first: cut off in between, the panel says that it has none, and does
+    // not start with one that lost its log.
+    if let Err(e) = rename(DB_FILE, &kept_name).and_then(|()| {
+        rename(&log(DB_FILE), &log(&kept_name)).inspect_err(|_| {
+            let _ = rename(&kept_name, DB_FILE);
+        })
+    }) {
+        discard();
+        return Err(e);
     }
-    for ext in ["-wal", "-shm"] {
-        let _ = rustix::fs::unlinkat(&data, format!("{DB_FILE}{ext}").as_str(), AtFlags::empty());
+    let _ = rustix::fs::unlinkat(&data, format!("{DB_FILE}-shm").as_str(), AtFlags::empty());
+    if let Some(db) = aside.filter(|_| !dir.join(&kept_name).exists()) {
+        kept_name = db;
     }
+    let kept = dir.join(&kept_name);
+    let had_one = kept.exists();
     rustix::fs::renameat(&data, incoming.as_str(), &data, DB_FILE)
         .map_err(|e| io(&dir.join(DB_FILE), e))?;
     drop(f);
-    // Open once: migrations bring an older schema up to date; then end
-    // every session copied from the backup.
-    let store = Store::open(dir).await?;
-    sqlx::query("DELETE FROM sessions")
-        .execute(&store.pool)
-        .await?;
+    // Open once: migrations bring an older schema up to date.
+    let store = Store::open(dir).await.map_err(|e| {
+        let before = had_one.then(|| format!(" (the database before is {kept_name})"));
+        let before = before.unwrap_or_default();
+        io(dir, format!("the backup is in place{before}, but: {e}"))
+    })?;
     store
         .audit(
             "local-cli",
             "backup.restored",
-            &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            serde_json::json!({"previous_database": kept.file_name().map(|n| n.to_string_lossy().into_owned())}),
+            &path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            serde_json::json!({"previous_database": had_one.then_some(&kept_name)}),
             "local",
         )
         .await?;
@@ -947,6 +1066,167 @@ mod tests {
         assert!(scratch_entries(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// The files of a panel that was stopped without closing its database:
+    /// the second account is in the log only. With a backup that has the
+    /// first alone.
+    #[cfg(unix)]
+    async fn stopped_panel(name: &str) -> (PathBuf, PathBuf) {
+        let dir = tmp(name);
+        let store = Store::open(&dir).await.expect("store");
+        let owner = crate::rbac::Role::Owner;
+        store
+            .create_user("o@example.com", "blue cactus orbit 2041", owner)
+            .await
+            .expect("owner");
+        let made = store.backup_create(3).await.expect("backup");
+        store
+            .create_user("later@example.com", "blue cactus orbit 2041", owner)
+            .await
+            .expect("a later owner");
+        let log = dir.join(format!("{DB_FILE}-wal"));
+        let left = [&dir.join(DB_FILE), &log].map(|p| std::fs::read(p).expect("read"));
+        store.pool.close().await;
+        std::fs::write(dir.join(DB_FILE), &left[0]).expect("db");
+        std::fs::write(&log, &left[1]).expect("log");
+        let file = dir.join(DIR).join(&made.name);
+        (dir, file)
+    }
+
+    #[cfg(unix)]
+    async fn users(dir: &Path) -> i64 {
+        let s = Store::open(dir).await.expect("store");
+        let n = s.user_count().await.expect("read");
+        s.pool.close().await;
+        n
+    }
+
+    /// The accounts of the database `kept` of `dir`, given back its name
+    /// with its log, as the page says.
+    #[cfg(unix)]
+    async fn users_given_back(dir: &Path, kept: &Path) -> i64 {
+        let back = tmp("restore-back");
+        let key = crate::store::KEY_FILE;
+        std::fs::copy(dir.join(key), back.join(key)).expect("key");
+        std::fs::copy(kept, back.join(DB_FILE)).expect("db");
+        let log = PathBuf::from(format!("{}-wal", kept.display()));
+        std::fs::copy(&log, back.join(format!("{DB_FILE}-wal"))).expect("its log");
+        let n = users(&back).await;
+        let _ = std::fs::remove_dir_all(back);
+        n
+    }
+
+    /// The database a restore replaces is kept with its log: after a stop
+    /// nearly everything can be in there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_replaced_database_keeps_its_log() {
+        let (dir, file) = stopped_panel("restore-log").await;
+        let (_, kept) = restore(&dir, &file).await.expect("restore");
+        assert_eq!(users(&dir).await, 1, "as the backup has it");
+        assert_eq!(users_given_back(&dir, &kept).await, 2, "as it was before");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cut off after it has put the database aside, and repeated, as the
+    /// panel advises: the log goes to its database, and that is named.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restore_that_was_cut_off_keeps_the_database_with_its_log() {
+        let (dir, file) = stopped_panel("restore-cut").await;
+        // Of an earlier restore; its panel had closed the database.
+        let earlier = dir.join(format!("{DB_FILE}{KEPT}{}", now() - 60));
+        std::fs::write(&earlier, b"earlier").expect("file");
+        std::fs::write(dir.join(format!(".{DB_FILE}.restore")), b"half").expect("incoming");
+        let aside = dir.join(format!("{DB_FILE}{KEPT}{}", now() + 1));
+        std::fs::rename(dir.join(DB_FILE), &aside).expect("first rename");
+        let e = Store::open(&dir).await.expect_err("no empty panel");
+        assert!(e.to_string().contains("restore the backup again"), "{e}");
+
+        let (_, kept) = restore(&dir, &file).await.expect("restore");
+        assert_eq!(kept, aside);
+        assert_eq!(users(&dir).await, 1, "as the backup has it");
+        assert_eq!(users_given_back(&dir, &kept).await, 2, "as it was before");
+        let logs = std::fs::read_dir(&dir).expect("list").flatten();
+        let logs = logs.filter(|e| e.file_name().to_string_lossy().ends_with("-wal"));
+        assert_eq!(logs.count(), 1, "no log without its database");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A second restore right after the first keeps what that one put in
+    /// place under a name of its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_restores_in_one_second_keep_both_databases() {
+        let (dir, file) = stopped_panel("restore-twice").await;
+        let (_, first) = restore(&dir, &file).await.expect("restore");
+        let (_, second) = restore(&dir, &file).await.expect("again");
+        assert_ne!(first, second);
+        assert!(second.exists());
+        assert_eq!(users_given_back(&dir, &first).await, 2, "the original");
+
+        // Never before the incoming file, nor before anything that is kept.
+        let data = open_data(&dir).expect("folder");
+        let named = |time: i64| format!("{DB_FILE}{KEPT}{time}");
+        let later = now() + 1_000;
+        assert_eq!(name_to_keep(&data, later), Ok(named(later)));
+        std::fs::write(dir.join(named(later) + "-wal"), b"log").expect("log");
+        assert_eq!(name_to_keep(&data, later), Ok(named(later + 1)));
+        // Only names a restore makes are shown.
+        std::fs::write(dir.join(format!("{DB_FILE}{KEPT}\u{1b}[31m")), b"").expect("file");
+        let kept = kept_names(&dir);
+        assert!(kept.iter().all(|name| !name.contains('\u{1b}')), "{kept:?}");
+        assert_eq!(kept.last(), Some(&(named(later) + "-wal")));
+        // One that leaves no later time is named.
+        std::fs::write(dir.join(named(i64::MAX)), b"").expect("file");
+        let e = restore(&dir, &file).await.expect_err("no name").to_string();
+        assert!(e.contains(&named(i64::MAX)), "{e}");
+        assert_eq!(users(&dir).await, 1, "nothing was restored");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The clock was set back after an earlier restore: the log still goes
+    /// to the database that the last one put aside.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_clock_that_was_set_back_mixes_up_no_databases() {
+        let (dir, file) = stopped_panel("restore-clock").await;
+        let earlier = dir.join(format!("{DB_FILE}{KEPT}{}", now() + 500));
+        std::fs::write(&earlier, b"earlier").expect("file");
+        std::fs::write(dir.join(format!(".{DB_FILE}.restore")), b"half").expect("incoming");
+        let data = open_data(&dir).expect("folder");
+        let aside = dir.join(name_to_keep(&data, now()).expect("a name"));
+        std::fs::rename(dir.join(DB_FILE), &aside).expect("first rename");
+        let (_, kept) = restore(&dir, &file).await.expect("restore");
+        assert_eq!(kept, aside);
+        assert_eq!(users_given_back(&dir, &kept).await, 2, "as it was before");
+        assert!(!PathBuf::from(format!("{}-wal", earlier.display())).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A database that somebody took away is no restore that was cut off:
+    /// its log is not given to one that an earlier restore kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_log_goes_to_no_other_database() {
+        let (dir, file) = stopped_panel("restore-other").await;
+        let earlier = dir.join(format!("{DB_FILE}{KEPT}{}", now() - 60));
+        std::fs::write(&earlier, b"earlier").expect("file");
+        std::fs::remove_file(dir.join(DB_FILE)).expect("by hand");
+        // Whether or not a restore was killed while it wrote its file.
+        for killed in [false, true] {
+            if killed {
+                std::fs::write(dir.join(format!(".{DB_FILE}.restore")), b"half").expect("file");
+                std::fs::remove_file(dir.join(DB_FILE)).expect("by hand");
+                std::fs::write(dir.join(format!("{DB_FILE}-wal")), b"log").expect("log");
+            }
+            let (_, kept) = restore(&dir, &file).await.expect("restore");
+            assert!(!kept.exists(), "there was none to keep");
+            assert!(!PathBuf::from(format!("{}-wal", earlier.display())).exists());
+            assert_eq!(users(&dir).await, 1);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A link where the data directory belongs is not opened, and what it

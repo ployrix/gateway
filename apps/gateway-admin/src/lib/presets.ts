@@ -1,6 +1,8 @@
 // Application presets: the request for `POST /presets/plan`. The engine (actions, cache,
 // guards, checks) is the server's (`admin::presets`); this only shapes the form.
 
+import { list, str, type Doc } from './gwconfig';
+
 export const apps = ['wordpress', 'woocommerce', 'laravel', 'node', 'spa', 'static'] as const;
 export type AppKind = (typeof apps)[number];
 
@@ -15,6 +17,18 @@ export const appLabels: Record<AppKind, string> = {
 
 export const runsPhp = (a: AppKind) => a === 'wordpress' || a === 'woocommerce' || a === 'laravel';
 export const servesFiles = (a: AppKind) => a !== 'node';
+
+/** What is said at the document root (the server checks who may name which folder). */
+export function rootHint(app: AppKind, owner: boolean): string {
+  const what = app === 'laravel' ? 'Laravel serves its public/ folder, for example /var/www/app/public.' : 'Absolute path as the gateway sees it.';
+  return owner ? what : `${what} Only an owner can name a folder outside /srv and /var/www.`;
+}
+
+/** The upstreams the route can send to: those of its own tenant. */
+export function routeUpstreams(doc: Doc | null, route: string): string[] {
+  const tenant = str(list(doc ?? {}, 'routes').find((r) => str(r, 'id') === route) ?? {}, 'tenant');
+  return list(doc ?? {}, 'upstreams').filter((u) => str(u, 'tenant') === tenant).map((u) => str(u, 'id'));
+}
 
 export interface PresetForm {
   route: string;

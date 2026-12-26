@@ -1,13 +1,13 @@
 # Routing Docker containers by their labels
 
-For standalone use (no Ployrix): the gateway reads the running containers from the Docker Engine API and routes those that ask for it by label, like Traefik's Docker provider. It is a build feature (`docker`) and off unless `--docker` is given. Ployrix never turns it on: under Ployrix the routes come from the control plane, and Ployrix refuses `ployrix.gateway.*` labels in tenant Compose files.
+For standalone use (no Ployrix): the gateway reads the running containers from the Docker Engine API and routes those that ask for it by label, like Traefik's Docker provider. It is in the released programs and images (cargo feature `docker`) and off unless `--docker` is given. Ployrix never turns it on: under Ployrix the routes come from the control plane, and Ployrix refuses `ployrix.gateway.*` labels in tenant Compose files.
 
 ## Quick start (Compose)
 
 ```yaml
 services:
   gateway:
-    image: ployrix-gateway              # docker build -f Dockerfile.source -t ployrix-gateway . (STANDALONE.md)
+    image: ghcr.io/ployrix/gateway:0.1.0-beta.2
     command: ["--docker", "tcp://docker-proxy:2375", "--docker-network", "web",
               "--docker-allow-host", "*.example.com",
               "--email", "you@example.com", "--state-dir", "/var/lib/ployrix-gateway"]
@@ -196,7 +196,7 @@ listener it could reach (`--admin off` without a socket):
 ```yaml
 services:
   gateway:
-    image: ployrix-gateway
+    image: ghcr.io/ployrix/gateway:0.1.0-beta.2
     command: ["--config", "/etc/ployrix-gateway/gateway.json",
               "--state-dir", "/var/lib/ployrix-gateway",
               "--admin", "off", "--admin-socket", "/run/gateway/admin.sock"]

@@ -78,7 +78,15 @@ Builds compared in the same interleaved rounds (`scripts/bench.sh 64 30 5 ployri
 | acme, hosting, compression (gzip) | 5,342,688 | +66,128 |
 | acme, hosting, brotli (gzip + Brotli) | 6,350,368 | +1,007,680 |
 
-Brotli costs about 1 MB (its encoder tables), so it is a separate feature, off by default; gzip is on.
+Brotli costs about 1 MB (its encoder tables), so it is a separate feature of the source; the released programs have it (below).
+
+Released packages (2026-12-24, static Linux aarch64 musl, `scripts/build-release-binaries.sh`, the gateway program alone):
+
+| Package | Features beyond the default set | Bytes | Added |
+|---|---|---|---|
+| until 0.1.0-beta.1's package list | docker | 13,070,528 | |
+| released programs and image | docker, http3, brotli, zstd, otel, dns-check | 16,155,808 | +3,085,280 |
+| the `-kubernetes` image | the same and kubernetes | 20,745,312 | +4,589,504 |
 
 HTTP/3 (2026-12-10, same method): the default set (acme, hosting, compression, cache) is 5,806,416 bytes; with `http3` 6,569,264 bytes, +762,848 (ADR-G0005).
 
@@ -417,22 +425,23 @@ Check, 6 minutes (`bench/results/2026-12-16-gwisoak-1797433775.jsonl`), with the
 ## 0.1.0-beta.1 vs NGINX, Traefik and Caddy on a Linux VPS (2026-12-18)
 Host: a rented Linux VPS (x86-64, 4 vCPU), one Docker host. Each proxy is pinned to one core, the backend to another, the load generator to the remaining two (`scripts/bench-matrix.sh`). The host is shared hardware and runs a few small services: round-to-round spread is about ±6 % in requests per second, and differences inside it are reported as equal. This is a one-core comparison on one host, with the competitors at the pins and settings in the script; it is not a claim about other hardware or tuned setups. Five rounds per scenario, proxy order rotated, medians shown; failed requests are not counted as throughput. Raw lines: `bench/results/2026-12-18-vps-release/`.
 
-Successful requests per second / user CPU per request (µs) / peak memory (MiB) / p99 (ms):
+Successful requests per second / CPU per request (µs; in brackets the part in the program itself, the rest is the kernel's) / peak memory (MiB) / p99 (ms):
 
 | Scenario | Gateway | NGINX | Traefik | Caddy |
 |---|---|---|---|---|
-| minimal, 64 connections | 28,190 / 7.1 / 2.0 / 3.0 | 20,534 / 8.6 / 9.3 / 5.6 | 11,305 / 44.0 / 33.7 / 13.9 | 7,542 / 76.7 / 23.0 / 28.8 |
-| minimal, 512 | 21,808 / 12.2 / 7.1 / 30.4 | 22,036 / 9.3 / 12.6 / 30.6 | 8,450 / 60.2 / 115.3 / 90.4 | 4,736 / 117.0 / 80.6 / 210.7 |
-| minimal, 1024 | 18,172 / 12.4 / 13.1 / 69.0 | 16,755 / 11.3 / 16.1 / 73.9 | 8,478 / 67.7 / 238.3 / 199.9 | 4,299 / 130.3 / 144.8 / 852.0 |
-| minimal, 2048 | 21,208 / 13.3 / 24.6 / 125.3 | 21,491 / 11.2 / 22.4 / 112.9 | 5,204 / 110.8 / 517.0 / 620.0 | 3,476 / 140.7 / 269.9 / 930.3 (6,860 errors) |
-| minimal, 4096 | 20,327 / 14.2 / 46.3 / 248.2 | 20,887 / 11.3 / 38.2 / 300.3 | 3,411 / 154.7 / 1,062.7 / 2,144.3 (3,582 errors) | 3,227 / 158.2 / 520.8 / 2,009.1 (19,004 errors) |
-| prod (logging, headers, limits), 64 | 23,624 / 8.8 / 2.6 / 4.9 | 19,937 / 9.3 / 9.3 / 5.6 | 6,299 / 101.1 / 34.1 / 23.4 | 6,870 / 91.6 / 22.6 / 29.7 |
-| prod, 1024 | 16,334 / 14.3 / 13.7 / 79.6 | 15,955 / 12.7 / 15.5 / 77.0 | 5,648 / 119.7 / 203.9 / 249.0 | 4,069 / 146.5 / 145.2 / 448.8 |
-| slow backend, 1024 | 18,849 / 12.2 / 14.0 / 63.3 | 19,060 / 10.6 / 19.9 / 60.1 | 6,579 / 84.9 / 301.1 / 229.8 | 4,283 / 128.5 / 152.0 / 372.2 |
+| minimal, 64 connections | 28,190 / 35.5 (7.1) / 2.0 / 3.0 | 20,534 / 48.7 (8.6) / 9.3 / 5.6 | 11,305 / 88.8 (44.0) / 33.7 / 13.9 | 7,542 / 131.4 (76.7) / 23.0 / 28.8 |
+| minimal, 512 | 21,808 / 46.2 (12.2) / 7.1 / 30.4 | 22,036 / 44.6 (9.3) / 12.6 / 30.6 | 8,450 / 120.4 (60.2) / 115.3 / 90.4 | 4,736 / 213.5 (117.0) / 80.6 / 210.7 |
+| minimal, 1024 | 18,172 / 55.1 (12.4) / 13.1 / 69.0 | 16,755 / 59.7 (11.3) / 16.1 / 73.9 | 8,478 / 123.9 (67.7) / 238.3 / 199.9 | 4,299 / 262.2 (130.3) / 144.8 / 852.0 |
+| minimal, 2048 | 21,208 / 48.8 (13.3) / 24.6 / 125.3 | 21,491 / 48.4 (11.2) / 22.4 / 112.9 | 5,204 / 206.1 (110.8) / 517.0 / 620.0 | 3,476 / 407.8 (140.7) / 269.9 / 930.3 (6,860 errors) |
+| minimal, 4096 | 20,327 / 53.8 (14.2) / 46.3 / 248.2 | 20,887 / 51.0 (11.3) / 38.2 / 300.3 | 3,411 / 335.3 (154.7) / 1,062.7 / 2,144.3 (3,582 errors) | 3,227 / 444.2 (158.2) / 520.8 / 2,009.1 (19,004 errors) |
+| prod (logging, headers, limits), 64 | 23,624 / 41.3 (8.8) / 2.6 / 4.9 | 19,937 / 50.0 (9.3) / 9.3 / 5.6 | 6,299 / 158.5 (101.1) / 34.1 / 23.4 | 6,870 / 146.0 (91.6) / 22.6 / 29.7 |
+| prod, 1024 | 16,334 / 60.6 (14.3) / 13.7 / 79.6 | 15,955 / 62.3 (12.7) / 15.5 / 77.0 | 5,648 / 186.1 (119.7) / 203.9 / 249.0 | 4,069 / 252.2 (146.5) / 145.2 / 448.8 |
+| slow backend, 1024 | 18,849 / 50.1 (12.2) / 14.0 / 63.3 | 19,060 / 49.5 (10.6) / 19.9 / 60.1 | 6,579 / 160.5 (84.9) / 301.1 / 229.8 | 4,283 / 238.9 (128.5) / 152.0 / 372.2 |
 
 The gateway and NGINX had no failed request in any round. What the numbers say, and what they do not:
-- Against NGINX: ahead at 64 connections (about a third more requests, less CPU, a fifth of the memory); from 512 connections up, throughput is equal within the spread, the gateway spends 9–32 % more user CPU per request, and uses less memory up to 1024 connections and more at 2048 (+10 %) and 4096 (+21 %).
+- Against NGINX: ahead at 64 connections (about a third more requests, less CPU, a fifth of the memory); from 512 connections up, throughput is equal within the spread, and so is the CPU per request (between 8 % less and 6 % more; 9–32 % more of it in the program, less in the kernel), and the gateway uses less memory up to 1024 connections and more at 2048 (+10 %) and 4096 (+21 %).
 - Against Traefik and Caddy: two to six times the throughput at a fraction of the CPU and memory; neither stayed error-free at 4096 connections on this host.
+- What the settings of that day did, found later (2026-12-25; the script gives everybody the same now, and the rows are to be measured again): NGINX ran two workers on its one core, where its documentation advises one, which may explain part of the distance at 64 connections. Traefik and Caddy kept their default number of idle connections to the application (200 and 32), so with more connections than that they were measured opening new ones. In the `prod` rows the gateway's log did not fit its 64 MiB folder, NGINX's was not buffered.
 - `GATEWAY_HTTP1_FLAT=0` (the general chain for every request) costs 1–2 µs of user CPU per request and about a third more memory per busy connection; `GATEWAY_HTTP1_FAST=0` (hyper for HTTP/1) costs more (previous build: 18.6 vs 14.8 µs and 47.6 vs 17.9 MiB at 1024).
 
 Soak of the same build (2048 connections, 3,000 requests per second, configuration reload every 20 s, 120 minutes, development VM): no failed request, memory 9.0 → 10.2 MiB (highest 11.4), p99 median 2.0 ms (`bench/results/2026-12-18-gwsoak-1797576969.jsonl`).
@@ -486,6 +495,8 @@ Same host and limits as above (load average 4 to 9), 64 connections, five rounds
 - Raw: `bench/results/2026-12-22-gwasoak-1797955764.jsonl` (run 1), `bench/results/2026-12-22-gwasoak-1797966598.jsonl` (run 2).
 
 ## 0.1.0-beta.2 in work vs NGINX, Traefik and Caddy (2026-12-23)
+Replaced by the section of 2026-12-26 below: since then every server gets as many workers as CPUs and the same room for idle connections, and the gateway itself has changed.
+
 Host: an Apple Silicon Mac with a Docker VM (12 CPUs) that did other work as well (load average 4 to 11). `scripts/bench-matrix.sh`, three rounds of 5 s with the order of the proxies rotating, 64 connections unless the row says otherwise; each proxy has the script's CPU limit and settings. NGINX 1.30.8, Traefik v3.5, Caddy 2.11.9. Medians. No request failed.
 
 Requests per second / CPU per request (us):
@@ -519,6 +530,67 @@ What the numbers say, and what they do not:
 
 `security` and the cache were measured with a build of a few hours later; nothing on the path of these requests changed in between. Raw: `bench/results/2026-12-23-gwmat-*` with the numbers 1798013377 to 1798015259, `-security-64c-1798016616` and `-cache-hit-64c-1798016525`.
 
+## 0.1.0-beta.2 vs NGINX, Traefik and Caddy (2026-12-26)
+Host: an Apple Silicon Mac with a Docker VM (12 CPUs) that did other work as well (load average 4 to 10). `scripts/bench-pairs.py`: all servers run at once and idle; each round loads one after the other for 2 s, after 1 s of warm-up, in a new random order; five rounds. Each server has two CPUs, as many workers as CPUs, and room for 512 idle connections to the application. 64 connections, unless the row says otherwise. The load generator has seven CPUs. NGINX 1.30.8, Traefik 3.5.6, Caddy 2.11.9. Medians. No request failed.
+
+NGINX ran twice: once with what the work needs, once with what its manual has for such loads (`open_file_cache`, a listening socket per worker, larger buffers). Each row shows the one that served more. Its image is `nginx:stable-alpine`, whose program is compiled for size; the Debian build was not measured and may be faster.
+
+Requests per second / CPU per request (µs); `-` where the server cannot do it or was not measured:
+
+| Load | Gateway | NGINX | Traefik | Caddy |
+|---|---:|---:|---:|---:|
+| Small answer | 138,810 / 7.8 | 134,594 / 9.6 | 64,184 / 24.3 | 47,358 / 37.5 |
+| New connection per request | 62,154 / 17.3 | 63,814 / 19.8 | 33,747 / 46.4 | 28,349 / 57.3 |
+| 4 KiB answer | 107,721 / 10.2 | 115,593 / 11.5 | 58,364 / 29.5 | 39,875 / 42.4 |
+| 256 KiB answer | 19,911 / 65.2 | 20,439 / 83.4 | 18,391 / 94.0 | 17,392 / 97.3 |
+| Streamed answer, 8 chunks of 1 KiB | 92,005 / 13.2 | 93,596 / 14.6 | 40,441 / 41.6 | 31,670 / 53.0 |
+| WebSocket messages | 210,567 / 4.8 | 219,753 / 4.6 | 160,890 / 6.4 | 160,776 / 6.4 |
+| HTTPS, HTTP/1.1 | 120,128 / 9.5 | 107,897 / 13.5 | 59,968 / 26.2 | 46,669 / 38.8 |
+| HTTPS, HTTP/2 | 97,880 / 12.2 | 77,707 / 18.1 | 37,433 / 42.5 | 29,399 / 58.8 |
+| HTTPS, HTTP/2, 256 KiB answer | 10,447 / 154.5 | 9,746 / 203.3 | 8,040 / 245.1 | 7,481 / 257.8 |
+| HTTPS, new connection per request | 7,542 / 212.9 | 2,359 / 747.5 | 3,665 / 495.4 | 4,884 / 377.0 |
+| Small answer, 512 connections | 149,713 / 12.0 | 153,315 / 11.8 | 59,772 / 31.5 | 41,060 / 45.7 |
+| HTTPS, HTTP/2, 512 connections | 103,286 / 18.2 | 70,995 / 25.3 | 32,640 / 57.2 | 23,954 / 75.7 |
+| One CPU: small answer | 107,780 / 7.6 | 131,200 / 7.6 | 38,583 / 25.9 | 25,344 / 39.4 |
+| One CPU: new connection per request | 73,635 / 12.8 | 60,528 / 15.1 | 21,129 / 45.1 | 17,590 / 55.0 |
+| One CPU, 256 connections: small answer | 100,832 / 9.8 | 97,979 / 9.3 | 32,016 / 31.0 | 21,314 / 46.4 |
+| One CPU, 256 connections: new connection per request | 68,654 / 14.4 | 63,578 / 15.3 | 18,190 / 52.8 | 15,417 / 61.6 |
+| File of 1 KB | 221,567 / 6.0 | 223,331 / 5.8 | - | 69,993 / 23.0 |
+| File of 30 KB | 174,603 / 8.9 | 164,723 / 9.1 | - | 42,496 / 38.6 |
+| File of 300 KB | 20,986 / 25.5 | 21,229 / 26.5 | - | 13,683 / 135.9 |
+| File of 3 MB | 7,050 / 113.4 | 6,991 / 117.7 | - | 1,635 / 978.1 |
+| File of 1 KB, HTTPS, HTTP/2 | 151,786 / 8.8 | 86,252 / 20.3 | - | 30,033 / 56.4 |
+| File of 60 KB, compressed (gzip) | 170,280 / 9.5 | 10,959 / 173.5 | - | 6,775 / 270.8 |
+| Answer from the cache | 249,195 / 5.8 | 246,412 / 6.2 | - | - |
+| 5 KB of JSON, compressed for a browser | 88,468 / 19.3 | 51,903 / 33.4 | 40,757 / 46.4 | 35,990 / 52.7 |
+| Page of 60 KB, compressed for a browser | 28,806 / 64.4 | 15,870 / 123.6 | 11,607 / 155.3 | 12,847 / 146.8 |
+| 5 KB of JSON, client takes gzip alone | 53,646 / 32.1 | 52,340 / 33.1 | 41,110 / 45.6 | 33,200 / 58.0 |
+| Page of 60 KB, client takes gzip alone | 12,043 / 156.5 | 15,766 / 122.9 | 11,409 / 153.9 | 10,771 / 163.2 |
+| PHP page | 95,632 / 16.9 | 96,670 / 15.9 | - | - |
+| PHP page from the cache | 190,667 / 8.0 | 167,330 / 8.9 | - | - |
+| HTTP/2 to the application, small answer | 102,341 / 11.3 | 130,518 / 9.0 | 61,257 / 24.1 | 43,863 / 36.6 |
+| HTTP/2 to the application, 256 KiB answer | 14,751 / 114.0 | 18,498 / 89.2 | 6,882 / 183.7 | 8,178 / 156.9 |
+| Small answer, each request in a log file | 142,533 / 8.3 | 140,209 / 9.3 | 44,090 / 43.1 | 44,010 / 41.4 |
+| HTTPS, HTTP/2, each request in a log file | 106,432 / 11.9 | 77,394 / 18.5 | 25,719 / 67.3 | 22,734 / 74.4 |
+
+Highest memory over these rows: gateway 4 to 38 MiB, NGINX 6 to 12, Traefik 25 to 167, Caddy 19 to 98.
+
+What the numbers say, and what they do not:
+- **Plain HTTP, against NGINX:** level in requests per second (at most 7 % apart, and single rounds overlap), with 9 to 22 % less CPU per request. With 512 connections both are level. With one CPU and 64 connections NGINX served 22 % more small answers at the same CPU per request: the gateway left an eighth of its CPU unused there, though single rounds reached NGINX's number. With 256 connections they are level again. With a new connection for each request the gateway is ahead on one CPU, by 22 and 8 %.
+- **HTTPS, against NGINX:** ahead in every round: 11 % over HTTP/1.1, 26 % over HTTP/2, 45 % with 512 connections, 7 % with 256 KiB answers. New connections: three times as many. That last number depends on the OpenSSL in NGINX's image and on the client, which offered no post-quantum group and resumed no session.
+- **Files:** level with NGINX over HTTP at every size; 1.8 times as many small ones over HTTPS with HTTP/2. A compressed file is not equal work: the gateway keeps the compressed form of a file that is asked for often, NGINX compresses it each time unless someone puts a `.gz` beside it (`gzip_static`, not set here). The row says what a site gets without preparation.
+- **Compressed answers of an application:** browsers take Zstandard, which the gateway chooses and NGINX's image does not have: 1.7 to 1.8 times as many answers. For a client that takes gzip alone the two are level for 5 KB of JSON, and NGINX is ahead for a page of 60 KB: 31 % more answers for a fifth less CPU.
+- **PHP:** level with NGINX for a page that PHP makes (6 % more CPU), 14 % more pages from the cache. Every server had its own PHP-FPM with 128 processes, one for each connection that its two workers can want at once.
+- **WebSocket:** NGINX passes on 4 % more messages.
+- **Applications that speak HTTP/2:** NGINX is ahead, by 28 % for small answers and 25 % for large ones. Both give each request a connection of its own.
+- **Traefik and Caddy:** fewer requests per second in every row. For small answers they serve a fifth to a half of what the gateway does and need three to six times the CPU. They come close where the work is copying or compressing: 256 KiB answers (8 and 13 % fewer) and large pages with gzip alone (5 and 11 % fewer).
+- **A log line for each request:** every server wrote its usual format (NGINX `combined`, buffered; the others JSON). The lines were counted and none was missing. In another run of the same hour the gateway served 3 % fewer requests with lines in its process log than without any, for 4 to 8 % more CPU.
+- It is one shared machine and not the Linux host that "Publishing results" asks for. Take the direction from these numbers, not the exact size.
+
+What a connection for each request costs with applications that speak HTTP/2: the build before, with one shared connection as in beta.1, served 117,548 small answers a second for 7.9 µs, this one 98,499 for 11.5 µs in the same rounds; with 256 KiB answers 12,524 for 110.4 µs and 13,348 for 113.9 µs. With 1,000 requests at once (two rounds) the memory was 25 and 29 MiB with the shared connection and is 93 and 207 MiB now. On the shared connection one visitor who left an answer unread could hold up everybody else.
+
+Raw: `bench/results/2026-12-26-gwab-fin-*`, with the configuration of each server in the `.run` folder of the same name, and `2026-12-26-gwab-mem-h2app-*`. Two files there are not used: `fin-php-1798260491`, where NGINX's workers waited for PHP processes that the other worker kept idle, and `fin-logfile-1798261468`, which broke off. In `fin-logfile-1798261757` Caddy wrote no lines for HTTPS; `fin-logfile2` has that row.
+
 ## Noise and limits
 - The direct baseline moved between 216 k and 311 k req/s across rounds, and the gateway between 67 k and 99 k: the VM, the load generator and the proxies share one machine. Compare medians, not single rounds; differences under about 30 % are not meaningful on this setup.
 - The early runs above were HTTP only; TLS, HTTP/2, WebSocket, cache and reload are measured in the release-candidate section.
@@ -545,4 +617,10 @@ scripts/bench.sh 64 15 3                 # all targets
 scripts/bench.sh 64 15 3 ployrix-gateway traefik
 scripts/bench.sh 64 15 8 ployrix-gateway:old ployrix-gateway:dev   # A/B of two builds
 scripts/profile.sh 64 15 ployrix-gateway   # perf profile (Linux host with perf)
+scripts/bench-matrix.sh --profile prod ployrix-gateway nginx traefik caddy   # one kind of traffic; the list is in the script
+# Many kinds of traffic, one server after the other in a new order each round:
+scripts/bench-pairs.py --servers gw:dev,nginx,nginx-tuned,traefik,caddy \
+  --scenarios minimal,short,4k,tls2,static,zippage --rounds 5
 ```
+
+`nginx` is the image `nginx:stable-alpine`, whose program is compiled for size (`-Os`, musl). To compare with another build, such as the Debian one of `nginx:stable`, give its tag: `nginx:stable` and `nginx-tuned:stable` as servers of `bench-pairs.py`, `NGINX_IMAGE=nginx:stable` for `bench-matrix.sh`.

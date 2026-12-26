@@ -86,13 +86,15 @@ What this does: port 80 sends visitors to HTTPS, except for the authority's chal
 | `ca_bundle` | system roots | PEM file of roots to trust for the authority's own HTTPS (a private CA). | |
 | `certificates[].name` | none, required | A name for the certificate. | |
 | `certificates[].hosts` | none, required | The names to put in it. | A name that does not point at this server fails the challenge. |
-| `certificates[].challenge` | `http-01` | `http-01` or `dns-01`. | `http-01` for a wildcard name is refused. |
+| `certificates[].challenge` | `http-01` | `http-01`, `tls-alpn-01` or `dns-01`. | A wildcard name with anything but `dns-01` is refused. |
 
 A failed order leaves the current certificate serving, reports `failing` in `GET /certificates`, and retries after 5 minutes, then doubles the wait up to 24 hours. Retry at once with `POST /acme/renew/<name>` on the admin API, or `ployrix-gateway certificate renew <name>` with the panel or the terminal mode.
 
 ### Try without risk: the staging authority
 
-Let's Encrypt limits how many certificates it issues. While you are only testing, use its staging directory as `directory_url`: `https://acme-staging-v02.api.letsencrypt.org/directory`. The certificates are not trusted by browsers, but the whole path can be tried. With the quick mode flags, use `--acme-staging`. Switch back to the production URL when it works.
+Let's Encrypt limits how many certificates it issues. While you are only testing, use its staging directory as `directory_url`: `https://acme-staging-v02.api.letsencrypt.org/directory`. The certificates are not trusted by browsers, but the whole path can be tried. With the quick mode flags, use `--acme-staging`, and leave it out when it works.
+
+For real certificates afterwards set `directory_url` to `https://acme-v02.api.letsencrypt.org/directory` and apply the document. The gateway orders every certificate again at once and serves the old one until the new one is there. After `domain add` with `--staging` that is `ployrix-gateway config export --output gateway.json`, this one change, and `ployrix-gateway config apply gateway.json`; in the panel it is under **Certificates**, **Managed (ACME)**, **Edit settings**.
 
 ### See what is happening
 
@@ -110,6 +112,20 @@ The answer lists each certificate with its source (file or ACME), its state, the
 
 `acme.ca_bundle` is the absolute path of a PEM file of the roots to trust for the authority's own HTTPS endpoint. Quick mode: `--acme-ca <url>` and `--acme-ca-bundle <pem>`.
 
+## Without port 80: TLS-ALPN-01
+
+Some providers block port 80, and some servers should not open it. With `"challenge": "tls-alpn-01"` the authority checks the name in a TLS handshake on port 443 instead:
+
+```json
+"certificates": [{"name": "site", "hosts": ["example.com"], "challenge": "tls-alpn-01"}]
+```
+
+You need an `https` listener (or a `tcp` listener) that is reachable from the internet on port 443. No `http` listener is needed.
+
+- A CDN or load balancer in front of the gateway must pass TLS through. One that ends TLS itself answers the check in the gateway's place, and the order fails.
+- Wildcard names do not work with it: use `dns-01`.
+- When several gateways serve the same names, use `http-01` or `dns-01`. Nodes pass only HTTP-01 checks on to each other, so the gateway refuses `tls-alpn-01` together with `cluster.challenge_peers`.
+
 ## Wildcards and DNS-01
 
 Wildcard names need `"challenge": "dns-01"`. The gateway publishes the `_acme-challenge` TXT records itself, through a DNS provider's API:
@@ -126,7 +142,42 @@ Wildcard names need `"challenge": "dns-01"`. The gateway publishes the `_acme-ch
 
 What this does: to prove that you control `example.com`, the gateway adds a TXT record through Cloudflare's API, waits for the authority to read it, and removes it. The token file holds the credentials. It is read for every call and never logged. Use mode `0600`.
 
-Supported `provider` values: `cloudflare`, `digitalocean`, `hetzner`, `desec`, `gandi`, `vultr`, `linode`, `porkbun`, `hostinger` and `route53`. Credentials differ by provider (an API token, or `ID:SECRET` for `porkbun` and `route53`). The table with each provider's permissions is in [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#dnsprovider-acmedns_provider). Give the token only the right to edit DNS records of this zone.
+Supported `provider` values: `cloudflare`, `digitalocean`, `hetzner`, `desec`, `gandi`, `vultr`, `linode`, `porkbun`, `hostinger` and `route53`, and [`rfc2136` and `acme_dns`](#any-other-dns-provider) for all others. Credentials differ by provider (an API token, or `ID:SECRET` for `porkbun` and `route53`). The table with each provider's permissions is in [CONFIGURATION.md](https://github.com/ployrix/gateway/blob/main/docs/CONFIGURATION.md#dnsprovider-acmedns_provider). Give the token only the right to edit DNS records of this zone.
+
+### Any other DNS provider
+
+**You run the name server** (BIND, Knot, PowerDNS): the gateway sends it signed updates.
+
+```json
+"dns_provider": {"provider": "rfc2136", "server": "ns1.example.com", "api_token_file": "/etc/ployrix-gateway/acme.key"}
+```
+
+`tsig-keygen -a hmac-sha256 acme-key` writes the key file. In BIND, allow the key to change only the challenge records:
+
+```
+key "acme-key" { algorithm hmac-sha256; secret "…"; };
+zone "example.com" {
+  type primary;
+  file "example.com.zone";
+  update-policy { grant acme-key name _acme-challenge.example.com. TXT; };
+};
+```
+
+**Your provider has no API**: run an [acme-dns](https://github.com/joohoi/acme-dns) server, or use one you trust, and lead the challenge name there once.
+
+1. Register, and keep the answer: `curl -X POST https://auth.example.org/register > /etc/ployrix-gateway/acme-dns.json`
+2. At your DNS provider, make `_acme-challenge.example.com` a CNAME to the `fulldomain` in that file.
+3. Set the provider:
+
+```json
+"dns_provider": {"provider": "acme_dns", "api_url": "https://auth.example.org", "api_token_file": "/etc/ployrix-gateway/acme-dns.json"}
+```
+
+For several domains, register once for each and put the answers in one object: `{"example.com": {…}, "example.org": {…}}`.
+
+**One zone for all challenges**: when `_acme-challenge.example.com` is a CNAME, the gateway puts the record where it leads, with every provider. The token then needs rights on that one zone only. Use a zone without wildcard records: next to one, a new record could take a name of yours out of the wildcard, and the gateway refuses to write it there.
+
+### A hook
 
 Instead of a provider you can give `dns_hook`, an HTTP endpoint that publishes records (`POST <endpoint>/present` and `/cleanup`). Use one of `dns_hook` and `dns_provider`, not both.
 

@@ -7,6 +7,26 @@ Bu rehberde gateway, yalnızca bir dosya klasöründen oluşan bir web sitesi su
 
 Bir listener'ı (dinleyici) olan bir gateway ve dosyalarınızın bulunduğu bir klasör gerekir. Sonunda `docs.example.com` klasörün `index.html` dosyasını gösterir; diğer her path ya kendi dosyasını döndürür ya da uygulamanızın giriş sayfasına düşer. Tüm seçenekler [Statik siteler ve PHP](/tr/configure/static-php/) sayfasındadır.
 
+:::tip[Yalnızca bakmak için]
+Tek satır, yapılandırma dosyası olmadan bir klasörü sunar. Ardından `http://localhost:8080` adresini açın:
+
+```bash
+ployrix-gateway --proxy :8080=./public
+```
+
+Alan adıyla `--proxy docs.example.com=/srv/docs` sertifikayı da alır.
+:::
+
+:::tip[Tek form ya da tek komut]
+Panelde ya da terminal arayüzünde **Add a domain**, uygulamanın adresi yerine klasörü de alır; komut da öyle. Site HTTPS'i de alır:
+
+```bash
+sudo ployrix-gateway domain add docs.example.com --target /srv/docs --agree-tos
+```
+
+Aşağıdaki adımlar elle, HTTPS'siz bir site kurar: hiçbir dosyayla eşleşmeyen path'ler için bir sayfa ve tarayıcıların dosyaları saklama süresiyle.
+:::
+
 ## 1. Dosyaları yerleştirin
 
 ```bash
@@ -40,13 +60,13 @@ ployrix-gateway --check-config gateway.json
 sudo systemctl reload ployrix-gateway
 ```
 
-Bu, bir dosyayı okuyan gateway içindir (headless mod ya da `--config` ile kendiniz başlattığınız gateway). Panel ve terminal modunda böyle bir dosya yoktur ve `config apply` tüm yapılandırmayı, panelin kendi route'ları dahil, değiştirir. Mevcut yapılandırmadan başlayın, bu rehberdeki parçaları ona ekleyin, sonra denetleyip uygulayın. Terminal modunda `sudo` kullanın; panel modunda komut bir API belirteci ister ([CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/)):
+Bu, bir dosyayı okuyan gateway içindir (headless mod ya da `--config` ile kendiniz başlattığınız gateway). Panel ve terminal modunda böyle bir dosya yoktur ve `config apply` tüm yapılandırmayı, panelin kendi route'ları dahil, değiştirir. Mevcut yapılandırmadan başlayın, bu rehberdeki parçaları ona ekleyin, sonra denetleyip uygulayın. Sunucunun kendisinde `sudo` kullanın; başka bir bilgisayardan komut bir API belirteci ister ([CLI'yi API belirteciyle kullanma](/tr/guides/cli-token/)):
 
 ```bash
-ployrix-gateway config export --output gateway.json
-# gateway.json dosyasını düzenleyin ve yukarıda gösterilen parçaları ekleyin
-ployrix-gateway config validate gateway.json
-ployrix-gateway config apply gateway.json --note "ne değiştirdiğiniz"
+ployrix-gateway config export --output running.json
+# running.json dosyasını düzenleyin ve yukarıda gösterilen parçaları ekleyin
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "ne değiştirdiğiniz"
 ```
 
 Denetimin beklenen çıktısı:
@@ -86,7 +106,7 @@ Statik siteler de diğer siteler gibi sertifika alır. Bir `https` listener'ı v
 
 ## Siteyi güncelleme
 
-Bir klasör için yeni dosyaları içine kopyalayın: gateway dosyaları her istekte diskten okur. Sürüm tarzı dağıtımlar için bir arşiv yükleyin ve rotayı tek adımda ona yöneltin:
+Bir klasör için yeni dosyaları içine koyun: bir sonraki istek onları alır. Yeni dosyayı eskisinin yanına yazıp adını değiştirerek yerine koyun (`rsync` ve çoğu dağıtım aracı böyle yapar); böylece kimse yarısı yazılmış bir dosya indirmez. Sürüm tarzı dağıtımlar için bir arşiv yükleyin ve rotayı tek adımda ona yöneltin:
 
 ```bash
 ployrix-gateway site upload docs docs-2026-12-19.tar.gz

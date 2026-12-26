@@ -1,4 +1,4 @@
-//! Starts that are refused, and what they leave alone.
+//! Starts that end at once, and what they leave alone.
 
 use std::process::Command;
 
@@ -92,4 +92,19 @@ fn names(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
         .collect();
     all.sort();
     all
+}
+
+/// `… | head` closes the pipe when it has its lines. That is no failure to
+/// speak of.
+#[test]
+fn output_that_nobody_reads_any_more_ends_quietly() {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let done = Command::new(env!("CARGO_BIN_EXE_ployrix-gateway-admin"))
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .expect("start");
+    assert_eq!(done.status.code(), Some(141), "{done:?}");
+    assert!(done.stderr.is_empty(), "{done:?}");
 }

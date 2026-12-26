@@ -3,15 +3,11 @@ title: Kubernetes
 description: "Gateway'i bir Kubernetes Gateway API denetleyicisi olarak çalıştırın, Gateway ve HTTPRoute nesneleriyle yönlendirin ve neyi okumaya yetkili olduğunu öğrenin."
 ---
 
-Kubernetes kapsayıcılarınızı bir sunucu kümesinde çalıştırır. Gateway API, onun "bu host adı şu servise gider" demenin standart yoludur: `Gateway` ve `HTTPRoute` nesneleri yazarsınız, bir denetleyici (controller) de bunları gerçek yönlendirmeye çevirir. `kubernetes` derleme özelliğiyle Ployrix Gateway böyle bir denetleyicidir. Kümeyi izler, nesnelerden tek bir gateway belgesi oluşturur ve durumu geri yazar; böylece `kubectl` bir rotanın kabul edilip edilmediğini gösterir.
+Kubernetes kapsayıcılarınızı bir sunucu kümesinde çalıştırır. Gateway API, onun "bu host adı şu servise gider" demenin standart yoludur: `Gateway` ve `HTTPRoute` nesneleri yazarsınız, bir denetleyici (controller) de bunları gerçek yönlendirmeye çevirir. Ployrix Gateway böyle bir denetleyicidir; imajı `ghcr.io/ployrix/gateway:<sürüm>-kubernetes`. Kümeyi izler, nesnelerden tek bir gateway belgesi oluşturur ve durumu geri yazar; böylece `kubectl` bir rotanın kabul edilip edilmediğini gösterir.
 
-Uygulamalarınız Kubernetes'te çalışıyorsa ve giriş noktası olarak bu gateway'i istiyorsanız bu sayfayı kullanın. Sonunda denetleyici kurulmuş ve bir site yönlendirilmiş olur. Bir kümeye `kubectl` erişimine ve bu özelliği içeren derlenmiş bir imaja ihtiyacınız var. Burada geçen kelimeler: [route (rota)](/tr/start/concepts/#host-path-ve-route-rota), [upstream](/tr/start/concepts/#upstream-ve-target-hedef).
+Uygulamalarınızın `Ingress` nesneleri varsa gateway onları da sunar: bkz. [Kubernetes Ingress](/tr/install/kubernetes-ingress/).
 
-## İmajı derleme
-
-```bash
-GATEWAY_FEATURES=kubernetes scripts/build-image.sh <tag>
-```
+Uygulamalarınız Kubernetes'te çalışıyorsa ve giriş noktası olarak bu gateway'i istiyorsanız bu sayfayı kullanın. Sonunda denetleyici kurulmuş ve bir site yönlendirilmiş olur. Bir kümeye `kubectl` erişimine ihtiyacınız var. Burada geçen kelimeler: [route (rota)](/tr/start/concepts/#host-path-ve-route-rota), [upstream](/tr/start/concepts/#upstream-ve-target-hedef).
 
 ## Kurulum
 
@@ -23,13 +19,13 @@ kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/downloa
 
 Experimental kanalındaki `TLSRoute` ve `TCPRoute` (aynı sürümün `experimental-install.yaml` dosyası) varsa kullanılır; yoksa denetleyici bunların sunulmadığını günlüğe yazar ve devam eder.
 
-Küme imajınızı çekebilmelidir: imajı bir kayıt defterine (registry) gönderin ya da kümeye yükleyin (bir kind kümesi için `kind load docker-image <tag>`). Manifestteki imajı düzenleyin, sonra uygulayın:
+Manifest yayınlanan imajı kullanır: `ghcr.io/ployrix/gateway:<sürüm>-kubernetes`. Uygulayın:
 
 ```bash
 kubectl apply -f deploy/kubernetes/ployrix-gateway.yaml
 ```
 
-Manifest bir namespace, bir service account, RBAC, `ployrix` adlı bir `GatewayClass`, bir Deployment (2 kopya), bir PodDisruptionBudget ve bir LoadBalancer Service oluşturur. GatewayClass, `ployrix.dev/gateway` denetleyici adını kullanır. Pod'lar şunu çalıştırır:
+Manifest bir namespace, bir service account, RBAC, `ployrix` adlı bir `GatewayClass` ve bir `IngressClass`, [Ingress'ler](/tr/install/kubernetes-ingress/#kim-ne-yapabilir) için bir ConfigMap, bir Deployment (2 kopya), bir PodDisruptionBudget ve bir LoadBalancer Service oluşturur. GatewayClass, `ployrix.dev/gateway` denetleyici adını kullanır. Pod'lar şunu çalıştırır:
 
 ```text
 --kubernetes-controller ployrix.dev/gateway --state-dir /var/lib/ployrix-gateway --admin 127.0.0.1:9901 --log-format json
@@ -70,12 +66,12 @@ Her Gateway listener'ının portu pod'da açılır. Manifestteki Service, Gatewa
 
 ClusterRole şunları verir:
 
-- Gateway API nesneleri, Service'ler, Namespace'ler ve EndpointSlice'lar üzerinde `get`, `list` ve `watch`.
+- Gateway API nesneleri, Ingress'ler, IngressClass'lar, Service'ler, Namespace'ler ve EndpointSlice'lar üzerinde `get`, `list` ve `watch`.
 - ConfigMap'ler üzerinde `get`, `list` ve `watch`. Yalnızca adlarını izler ve bir BackendTLSPolicy'nin yetkili olarak gösterdiklerini okur.
-- Gateway API nesnelerinin durumu (status) üzerinde `patch`. Başka hiçbir şey yazılmaz.
+- Gateway API nesnelerinin ve Ingress'lerin durumu (status) üzerinde `patch`; bir Ingress'te neyin yanlış olduğunu söyleyen Event'ler üzerinde `create` ve `patch`. Kendi namespace'inde ayrıca `ployrix-gateway-ingress` ConfigMap'i üzerinde `patch`. Başka hiçbir şey yazılmaz.
 - **Tüm kümenin Secret'ları** üzerinde `list` ve `watch`.
 
-Son madde önemlidir. Herhangi bir namespace'teki bir Gateway bir TLS Secret'ı adlandırabilir ve RBAC, küme çapında bir izleme için "yalnızca TLS Secret'ları" izni veremez. Denetleyici API sunucusundan yalnızca `kubernetes.io/tls` Secret'larını ister ve yalnızca kendi Gateway'lerinin adlandırdıklarını tutar. Ama service account'un belirteci her Secret'ı listeleyebilir. Onu, Secret'lar için bir cluster-admin kimlik bilgisi gibi düşünün:
+Son madde önemlidir. Herhangi bir namespace'teki bir Gateway ya da Ingress bir TLS Secret'ı adlandırabilir ve RBAC, küme çapında bir izleme için "yalnızca TLS Secret'ları" izni veremez. Denetleyici API sunucusundan yalnızca `kubernetes.io/tls` Secret'larını ister ve yalnızca kendi Gateway'lerinin ve Ingress'lerinin adlandırdıklarını tutar. Ama service account'un belirteci her Secret'ı listeleyebilir. Onu, Secret'lar için bir cluster-admin kimlik bilgisi gibi düşünün:
 
 - Gateway'i başka hiçbir iş yükü olmayan kendi namespace'inde tutun.
 - Orada küme operatörleri dışında kimsenin pod oluşturmasına ya da `pods/exec` kullanmasına izin vermeyin.
@@ -135,7 +131,7 @@ Gateway'lerinizin ve rotalarınızın da gitmesini istiyorsanız önce onları, 
 kubectl delete -f deploy/kubernetes/ployrix-gateway.yaml
 ```
 
-Bu, namespace'i, Deployment'ı, Service'i, RBAC'ı ve GatewayClass'ı kaldırır. Oluşturduğunuz Gateway'ler ve rotalar, denetleyicinin yazdığı son durumla kümede kalır (durum temizlenmez). Gateway API CRD'leri de kalır; onları silmek (`kubectl delete -f <the standard-install.yaml you applied>`) her Gateway'i ve rotayı da birlikte siler.
+Bu, namespace'i, Deployment'ı, Service'i, RBAC'ı, GatewayClass'ı ve IngressClass'ı kaldırır. Oluşturduğunuz Gateway'ler, rotalar ve Ingress'ler, denetleyicinin yazdığı son durumla kümede kalır (durum temizlenmez). Gateway API CRD'leri de kalır; onları silmek (`kubectl delete -f <the standard-install.yaml you applied>`) her Gateway'i ve rotayı da birlikte siler.
 
 ## Bilinmesi gereken davranışlar
 

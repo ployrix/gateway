@@ -7,6 +7,26 @@ In this guide the gateway serves a website that is just a folder of files. There
 
 You need a gateway with a listener and a folder with your files. At the end `docs.example.com` shows the folder's `index.html`, and every other path either returns its file or falls back to your application's entry page. All options are in [Static sites and PHP](/configure/static-php/).
 
+:::tip[Only a look]
+One line serves a folder without a configuration file. Open `http://localhost:8080` after it:
+
+```bash
+ployrix-gateway --proxy :8080=./public
+```
+
+With a domain, `--proxy docs.example.com=/srv/docs` also gets the certificate.
+:::
+
+:::tip[One form or one command]
+With the panel or the terminal UI, **Add a domain** takes the folder instead of an application's address, and so does the command. The site gets HTTPS too:
+
+```bash
+sudo ployrix-gateway domain add docs.example.com --target /srv/docs --agree-tos
+```
+
+The steps below make a site without HTTPS by hand, with a page for paths that match no file and a time for browsers to keep the files.
+:::
+
 ## 1. Put the files in place
 
 ```bash
@@ -40,13 +60,13 @@ ployrix-gateway --check-config gateway.json
 sudo systemctl reload ployrix-gateway
 ```
 
-This is for a gateway that reads a file (headless mode, or one you started with `--config`). In panel and terminal mode there is no such file, and `config apply` replaces the whole configuration, the panel's own routes included. Start from the current configuration, add the parts of this guide to it, then check and apply. In terminal mode use `sudo`; in panel mode the command needs an API token ([Use the CLI with an API token](/guides/cli-token/)):
+This is for a gateway that reads a file (headless mode, or one you started with `--config`). In panel and terminal mode there is no such file, and `config apply` replaces the whole configuration, the panel's own routes included. Start from the current configuration, add the parts of this guide to it, then check and apply. On the server itself use `sudo`; from another computer the command needs an API token ([Use the CLI with an API token](/guides/cli-token/)):
 
 ```bash
-ployrix-gateway config export --output gateway.json
-# edit gateway.json and add the parts shown above
-ployrix-gateway config validate gateway.json
-ployrix-gateway config apply gateway.json --note "what you changed"
+ployrix-gateway config export --output running.json
+# edit running.json and add the parts shown above
+ployrix-gateway config validate running.json
+ployrix-gateway config apply running.json --note "what you changed"
 ```
 
 Expected output of the check:
@@ -86,7 +106,7 @@ Static sites get a certificate like any other site. Add an `https` listener and 
 
 ## Update the site
 
-For a folder, copy new files into it: the gateway reads files from disk on each request. For release-style deploys, upload an archive and point the route at it in one step:
+For a folder, put the new files in it: the next request gets them. Write a new file beside the old one and rename it into place (`rsync` and most deploy tools do), so that nobody downloads one that is half written. For release-style deploys, upload an archive and point the route at it in one step:
 
 ```bash
 ployrix-gateway site upload docs docs-2026-12-19.tar.gz

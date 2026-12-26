@@ -33,6 +33,9 @@ describe('header rows', () => {
     const both = [{ name: 'X', value: 'v' }, { name: 'User-Agent', regex: '(?i)bot' }];
     expect(listToMatchRows(both)[1]).toEqual({ name: 'User-Agent', value: '(?i)bot', regex: true });
     expect(matchRowsToList(listToMatchRows(both))).toEqual(both);
+    // What an import wrote there is not lost when somebody edits the route.
+    const joined = both.map((h) => ({ ...h, joined: true }));
+    expect(matchRowsToList(listToMatchRows(joined))).toEqual(joined);
   });
 });
 
@@ -386,6 +389,19 @@ describe('redirect host and path', () => {
       expect(formToMiddlewares(m, { ...f, redirect_path_kind: '' })).toEqual({ redirect: { to: 'https://{host}' } });
       for (const bad of ['', 'x', '/a?b', '/a#b']) expect(validateMiddleware({ ...f, redirect_path: bad }).redirect_path, bad).toBeTruthy();
     }
+  });
+});
+
+describe('redirect with an expression', () => {
+  it('keeps, checks and writes the expression', () => {
+    const m = { redirect: { to: 'https://{host}', path: { type: 'replace_regex', regex: '^/blog/([0-9]+)/', with: '/posts/$1/' } } };
+    const f = middlewareToForm(m);
+    expect(validateMiddleware(f)).toEqual({});
+    expect(formToMiddlewares(m, f)).toEqual(m);
+    // Nothing in its place is a new path too.
+    expect(validateMiddleware({ ...f, redirect_path: '' })).toEqual({});
+    expect(validateMiddleware({ ...f, redirect_regex: ' ' }).redirect_regex).toBeTruthy();
+    for (const bad of ['/a?b', '/a#b', '/a b', '/%2e', '/a;b', '\\a']) expect(validateMiddleware({ ...f, redirect_path: bad }).redirect_path, bad).toBeTruthy();
   });
 });
 
