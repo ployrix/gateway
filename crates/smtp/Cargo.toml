@@ -19,7 +19,7 @@ unimplemented = "deny"
 
 [dependencies]
 ployrix-security = { path = "../security" }
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 httpdate = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1"

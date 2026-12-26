@@ -62,7 +62,7 @@ bcrypt = { version = "0.19.3", default-features = false, features = ["std"] }
 instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 # DNS-01 hook calls: the HTTPS client and base64 instant-acme already links.
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "rustls-platform-verifier"] }
-base64 = { version = "0.22", default-features = false, features = ["std"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 # Reads the expiry of issued certificates (Ployrix uses the same crate).
 x509-parser = { version = "0.18", default-features = false }
 # SHA-256 for the cache of verified credentials (already linked by rustls).
