@@ -3360,7 +3360,7 @@ name = "ployrix-gateway"
 version = "0.1.0-beta.2"
 dependencies = [
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bcrypt",
  "brotli",
  "bytes",
@@ -3421,7 +3421,7 @@ name = "ployrix-gateway-admin"
 version = "0.1.0-beta.2"
 dependencies = [
  "actix-web",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bcrypt",
  "bytes",
  "flate2",
@@ -3470,7 +3470,7 @@ dependencies = [
 name = "ployrix-gateway-bench"
 version = "0.1.0-beta.2"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "hdrhistogram",
  "http 1.6.0",
@@ -3529,7 +3529,7 @@ dependencies = [
 name = "ployrix-gateway-installer"
 version = "0.1.0-beta.2"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "crossterm",
  "hex",
@@ -3606,7 +3606,7 @@ dependencies = [
 name = "ployrix-smtp"
 version = "0.1.0-beta.2"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "httpdate",
  "ployrix-security",
  "rustls",
