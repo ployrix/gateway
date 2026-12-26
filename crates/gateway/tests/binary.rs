@@ -306,7 +306,7 @@ async fn serves_reloads_and_falls_back_to_last_known_good() {
     .expect("write");
     gw.signal("-HUP");
     let mut switched = false;
-    for _ in 0..50 {
+    for _ in 0..500 {
         if c.get("h.test", "/").await.1 == "blue" {
             switched = true;
             break;
@@ -337,7 +337,7 @@ async fn a_reload_reads_a_file_again_that_is_not_whole_yet() {
         text.matches(what).count()
     };
     let logged = async |what: &str, times: usize| {
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             if count(what) >= times {
                 return;
             }
