@@ -46,3 +46,14 @@ targetRules = ["private-key"]
 condition = "AND"
 paths = ['''(^|/)crates/gateway/src/acme\.rs$''']
 regexes = ['''^-----BEGIN PRIVATE KEY-----", &provider''']
+
+# A unit test of the installer writes files that only begin like a key: a PEM
+# header with two letters after it. It checks that a file with a private key
+# in it is never copied as the panel's certificate. Only that shape, only in
+# that file.
+[[allowlists]]
+description = "a PEM header with two letters behind it, in a test of the installer"
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''(^|/)crates/installer/src/apply\.rs$''']
+regexes = ['''^-----BEGIN PRIVATE KEY-----\\nAA\\n"\);''']
