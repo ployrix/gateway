@@ -527,29 +527,33 @@ mod of_a_file {
         /// is there again.
         #[test]
         fn a_gap_ends_a_stretch() {
+            use rustix::fs::{Advice, fadvise};
             let len = 4 * CHUNK;
             let path = format!("/var/tmp/pgw-gap-{}", std::process::id());
             std::fs::write(&path, vec![b'x'; len]).expect("write");
             let file = File::open(&path).expect("open");
             std::fs::remove_file(&path).expect("remove");
             file.sync_all().expect("written");
-            let gone = |from: usize, count: usize| {
-                use rustix::fs::{Advice, fadvise};
-                let count = std::num::NonZeroU64::new(count as u64);
-                fadvise(&file, from as u64, count, Advice::DontNeed).expect("advice");
-            };
-            gone(CHUNK, 2 * CHUNK);
+            // The kernel lets go of all of it and gets both ends back,
+            // nothing around them. (Told to let go of the middle it may keep
+            // everything: it holds a file in pieces that can be larger than
+            // that, and drops whole ones only.)
+            fadvise(&file, 0, None, Advice::DontNeed).expect("advice");
+            fadvise(&file, 0, None, Advice::Random).expect("advice");
             let file = Arc::new(Opened::new(file, len as u64, None));
-            let mut body = FileBody::new(file, 0, len as u64);
-            let here = body.look();
-            if body.asks == Asks::Kernel {
-                assert_eq!(here, CHUNK);
-                assert_eq!(body.all_since, None);
-            } else {
-                // (A file system that does not say: a slow answer is one,
-                // and a disk may be fast.)
-                eprintln!("asked by the clock: {here}");
+            for at in [0, 3 * CHUNK] {
+                assert_eq!(read(&file, at as u64, CHUNK).expect("read").len(), CHUNK);
             }
+            let mut body = FileBody::new(file, 0, len as u64);
+            // (The first byte of the gap; `look` asks about its other end.)
+            if body.in_memory(CHUNK as u64) || body.asks != Asks::Kernel {
+                // A file system that does not say, or a disk that has the
+                // byte there before the question is answered.
+                eprintln!("no gap to be seen on this disk");
+                return;
+            }
+            assert_eq!(body.look(), CHUNK);
+            assert_eq!(body.all_since, None);
         }
     }
 }
