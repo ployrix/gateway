@@ -2061,12 +2061,9 @@ impl Gateway {
             }
             let now = SystemTime::now();
             // An operator's "renew now" overrides the schedule and a
-            // back-off wait once.
-            let forced = self
-                .acme_force
-                .lock()
-                .map(|mut f| f.remove(&c.name))
-                .unwrap_or(false);
+            // back-off wait once. It is struck off when its order starts, so
+            // a pass that starts over before that finds it again.
+            let forced = self.acme_force.lock().is_ok_and(|f| f.contains(&c.name));
             let due = forced || acme::renew_at(a, c).is_none_or(|t| t <= now);
             let waiting = !forced && backoff().next(key).is_some_and(|t| t > now);
             let mut held_until = None;
@@ -2074,6 +2071,9 @@ impl Gateway {
                 if !Arc::ptr_eq(&self.plane.snapshot.load().config, &cfg) {
                     // A new document: start over with it.
                     return Duration::ZERO;
+                }
+                if forced && let Ok(mut f) = self.acme_force.lock() {
+                    f.remove(&c.name);
                 }
                 let from_labels = self
                     .label_certificates

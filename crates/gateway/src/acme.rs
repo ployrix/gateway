@@ -1752,6 +1752,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// "Renew now" for one certificate while another's order runs, and a new
+    /// document before that is over: the pass starts over with the document
+    /// and still knows what was asked for.
+    #[tokio::test]
+    async fn renew_now_outlives_a_new_document() {
+        let dir = std::env::temp_dir().join(format!("ployrix-acme-now-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // It says nothing to who comes first, and hangs up on all others.
+        let ca = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let mut a = acme(&dir);
+        a.directory_url = format!("https://{}/dir", ca.local_addr().expect("address"));
+        a.certificates = ["new", "kept"]
+            .map(|name| AcmeCertificate {
+                name: name.into(),
+                hosts: vec![format!("{name}.test")],
+                challenge: AcmeChallenge::Http01,
+            })
+            .into();
+        let (pem, key) = self_signed(&["kept.test"], 2040);
+        store(&a, &a.certificates[1], key.as_bytes(), pem.as_bytes(), None).expect("store");
+        let document = |revision: &str| {
+            let mut cfg: ployrix_gateway_config::GatewayConfig =
+                serde_json::from_value(serde_json::json!({
+                    "version": 1,
+                    "revision": revision,
+                    "listeners": [{"name": "web", "address": "127.0.0.1:0", "protocol": "http"}],
+                }))
+                .expect("parses");
+            cfg.acme = Some(a.clone());
+            cfg
+        };
+        let gateway = crate::Gateway::new(None);
+        gateway.apply(document("one")).await.expect("applied");
+        let (first, _) = ca.accept().await.expect("the order of `new`");
+        gateway.acme_renew_now("kept").expect("known certificate");
+        gateway.apply(document("two")).await.expect("applied");
+        drop(first);
+        tokio::spawn(async move { while ca.accept().await.is_ok() {} });
+
+        // It was ordered: this CA refuses it, which its status tells.
+        let mut states = Vec::new();
+        for _ in 0..500 {
+            let acme = gateway.status().await.acme;
+            states = acme.into_iter().map(|c| (c.name, c.state)).collect();
+            if states.contains(&("kept".to_owned(), "failing")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let failing = ["new", "kept"].map(|name| (name.to_owned(), "failing"));
+        assert_eq!(states, failing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_trusted_certificate_stored_without_a_directory_gets_the_configured_one() {
         let dir = std::env::temp_dir().join(format!("ployrix-acme-old-{}", std::process::id()));

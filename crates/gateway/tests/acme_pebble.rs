@@ -1069,21 +1069,32 @@ async fn a_failed_order_keeps_the_previous_certificate_and_recovers() {
     });
     let routes = ["keep.test", "new.test", "*.wild.test"];
     let (gw, websecure) = gateway(&env, &app, &routes, acme).await;
-    let first = wait_status(&gw, "site", |a| a.state == "valid").await;
+    wait_status(&gw, "site", |a| a.state == "valid").await;
     let root = env.root().await;
-    let s1 = served(websecure, &root, "keep.test").await.expect("keep");
+    let mut s1 = served(websecure, &root, "keep.test").await.expect("keep");
     let failing_metric = "gateway_acme_certificate_failing{certificate=\"site\"}";
 
-    // 1. A renewal the CA rejects.
+    // 1. A renewal the CA rejects. (Pebble grants one order in a hundred
+    // without a look at the name, see the end of
+    // `concurrent_orders_and_renew_now_keep_storage_consistent`: then there
+    // is a new certificate, and it is asked again.)
     env.break_name("keep.test").await;
-    gw.acme_renew_now("site").expect("known certificate");
-    let failed = wait_status(&gw, "site", |a| a.state == "failing").await;
+    let limit = Duration::from_secs(240);
+    let failed = loop {
+        gw.acme_renew_now("site").expect("known certificate");
+        s1 = tokio::select! {
+            failed = wait_status(&gw, "site", |a| a.state == "failing") => break failed,
+            granted = wait_served(websecure, &root, "keep.test", limit, |s| s.serial != s1.serial) => granted,
+        };
+    };
     let error = failed.last_error.clone().expect("error reported");
     assert!(
         error.contains("Invalid") || error.contains("validation"),
         "{error}"
     );
-    assert_eq!(failed.not_after_unix, first.not_after_unix, "{failed:?}");
+    let kept = std::fs::read(storage.join("certs/site/cert.pem")).expect("kept");
+    let until = ployrix_gateway::acme::not_after(&kept).map(ployrix_gateway::acme::unix);
+    assert_eq!(failed.not_after_unix, until, "{failed:?}");
     let next = failed.next_attempt_unix.expect("retry time");
     assert!(
         next >= now_unix() + 250,
