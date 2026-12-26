@@ -62,7 +62,7 @@ scripts/test-fuzz-script.sh
 
 - Keep a change focused, with tests that fail without it. Security-relevant changes need a test for the hostile case.
 - `unsafe` is forbidden. No `unwrap` outside tests. No `todo!`.
-- Update the docs and `docs/CHANGELOG.md` (under "Unreleased") for changes users can see. Do not record numbers you did not measure.
+- Update the docs and `docs/CHANGELOG.md` (under "Unreleased" at the top; add that section when the top one is a version) for changes users can see. Do not record numbers you did not measure.
 - Every commit needs a sign-off (`git commit -s`). It certifies the [Developer Certificate of Origin](https://developercertificate.org/). There is no CLA.
 
 See [CONTRIBUTING.md](https://github.com/ployrix/gateway/blob/main/CONTRIBUTING.md).

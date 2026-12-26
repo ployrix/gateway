@@ -62,7 +62,7 @@ scripts/test-fuzz-script.sh
 
 - Bir değişikliği odaklı tutun; onsuz başarısız olan testlerle birlikte. Güvenlikle ilgili değişiklikler kötü niyetli durum için bir test ister.
 - `unsafe` yasaktır. Testler dışında `unwrap` yok. `todo!` yok.
-- Kullanıcıların görebileceği değişiklikler için belgeleri ve `docs/CHANGELOG.md` dosyasını ("Unreleased" altında) güncelleyin. Ölçmediğiniz sayıları yazmayın.
+- Kullanıcıların görebileceği değişiklikler için belgeleri ve `docs/CHANGELOG.md` dosyasını (en üstteki "Unreleased" altında; en üstte bir sürüm varsa bu bölümü siz ekleyin) güncelleyin. Ölçmediğiniz sayıları yazmayın.
 - Her commit bir sign-off ister (`git commit -s`). Bu, [Developer Certificate of Origin](https://developercertificate.org/) belgesini onaylar. CLA yoktur.
 
 Bkz. [CONTRIBUTING.md](https://github.com/ployrix/gateway/blob/main/CONTRIBUTING.md).

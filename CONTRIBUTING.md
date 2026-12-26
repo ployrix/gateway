@@ -63,7 +63,7 @@ there by file name, with the reason).
 - Dependencies are declared without default features in the workspace
   `Cargo.toml`: binary size is a goal, so say what a new dependency costs
   (release size before and after) and put heavy ones behind a cargo feature.
-- Update the docs and `docs/CHANGELOG.md` (the top section, marked "unreleased") for user-visible
+- Update the docs and `docs/CHANGELOG.md` (under "Unreleased" at the top; add that section when the top one is a version) for user-visible
   changes. Do not record numbers you did not measure.
 - Every commit needs a sign-off: `git commit -s` adds
   `Signed-off-by: Your Name <you@example.com>`, which certifies the

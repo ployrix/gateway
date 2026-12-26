@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-beta.2
 
 ### Coming from beta.1
-0.1.0-beta.1 is the only version published so far. What is called wrong here and under 0.1.0-beta.2 was wrong in it too, unless an entry says otherwise. (Kubernetes and HTTP/3 needed a build of your own there.) A configuration of beta.1 works as it is.
+0.1.0-beta.1 is the version published before this one. What is called wrong here was wrong in it too, unless an entry says otherwise. (Kubernetes and HTTP/3 needed a build of your own there.) A configuration of beta.1 works as it is.
 
 Before you update:
 - Use the new release's installer or the one-line command rather than the panel. An update started from beta.1's panel is carried out by beta.1's installer: it keeps no copy of the panel's database, so there is no way back without a backup, and when it has to undo the update, the panel does not open any more ("Updates" below). If you did update in the panel, run `sudo ployrix-gateway-installer repair` once afterwards.
@@ -14,6 +14,7 @@ Before you update:
 - With `--kubernetes-controller`, `PUT /config` answers 409.
 - An application that speaks HTTP/2 (`"protocol": "h2c"` or `"h2"`) gets a connection for each request that runs at the same time; they shared one. Where it takes only so many, set `limits.max_connections` on its upstream.
 - `config apply` refuses a file that leaves out the panel's own routes, their certificate or the address they answer at. A script that applies such a file on purpose needs `--without-panel`.
+- An import from Traefik, NGINX or Caddy is stricter: what may have been protected in the source and cannot be converted now answers 403 or 503. Read its report.
 
 An update does not put right what beta.1 has written. Look at these once:
 - **Sites it imported from NGINX, Traefik or Caddy.** It left out much of what it could not convert, address lists, client certificates and redirects to a sign-in page among them, and served some sites by plain HTTP that the source serves by HTTPS alone. Import the same configuration again and read the preview: it changes none of these routes, and names each host whose routes are not what the source says.
@@ -61,6 +62,8 @@ An update does not put right what beta.1 has written. Look at these once:
 - The overview no longer tells a gateway with TCP or UDP routes that it serves only the panel.
 - The topology shows which upstream stands in while all targets of another are down, which one is asked about each request first, and which one gets a copy. These were listed as unused.
 - Edit and Delete of the panel's own route and upstream are offered to owners only; the server refused them to others anyway. A new route or upstream no longer starts with the panel's own tenant.
+- Many sign-ins at once on a slow disk are no longer answered 500: their writes to the panel's database now take turns, in the order they came.
+- The panel test of queued sign-ins no longer depends on the speed of the disk.
 
 ### The terminal
 - What was typed is kept until it is applied: in a form that is refused after an export or an import, in a text from `$EDITOR` with a wrong comma or whose editor ended with an error, in a form that someone else's version came before, and in a changed middleware order. It goes on top of the version that runs, and the preview says when that version changed the same part. `Enter` on Cancel leads back to it, as `Esc` does; only `n` drops it.
@@ -74,6 +77,7 @@ An update does not put right what beta.1 has written. Look at these once:
 - The middleware order shows its warnings right below the list and scrolls with `PgUp`, `PgDn` and the wheel. A click takes the row under the pointer, not the one below. `Ctrl-O` opens the folder picker for the target of a domain.
 - A window below 40×10 takes only `q` and `Ctrl-C`, and both quit. `y` could apply a preview there that was not drawn.
 - The installer shows a failure to its last line, and no longer calls everything undone when something is left changed. A password of more than 1,000 characters is refused; it was cut, so nobody knew the one that was set. A wrong two-factor code shows its error in a window of any height, and the QR code stays black and white with `NO_COLOR` too.
+- `ployrix-gateway manage` and the setup wizard end when their terminal goes away (a closed window, a dropped SSH connection). They stayed behind with one processor core busy. An installation that is running is finished first.
 
 ### The command line
 - `config apply --dry-run` works with a token that may only read, as the pages about Git have always shown it: it validates the file, shows the differences, exits 0 and says that the permissions of the real apply were not checked. It ended with exit 6 before, so the job for pull requests could not pass.
@@ -138,6 +142,20 @@ An update does not put right what beta.1 has written. Look at these once:
 - A host name of a Gateway's listener is only for the namespaces its `allowedRoutes` lets in, also for routes that come in by another listener of the port, and also before the listener has its certificate.
 - The status of Gateways and Ingresses has the addresses of the LoadBalancer Service, or those `--kubernetes-address` names.
 - **Apply the current `deploy/kubernetes/ployrix-gateway.yaml` when you update.** The gateway needs to read Ingresses and to write Events and one ConfigMap. With the older permissions Gateways and routes go on as before, and the log says that Ingresses are not read.
+- HTTPS to applications with BackendTLSPolicy (`v1`, `v1alpha3`): the certificate is always checked, and a Service whose policy cannot be followed is not reached at all. The controller needs the new permissions of the manifest (`backendtlspolicies`, `configmaps`); without them it goes on as before, says so in the log and in a condition of each Gateway, and looks again every five minutes.
+- A Gateway that asks for client certificates (`spec.tls.frontend`, `tls.frontendValidation`) or names one for the gateway itself (`spec.tls.backend`) is refused. It was accepted before and the setting ignored.
+- One namespace can use an eighth of the memory for path expressions and a quarter of the gateway's routes and upstreams, so it cannot keep the others' routes out.
+- TLSRoutes of different namespaces that share a server name, and a certificate for too many names, no longer stop the whole configuration: only what does not fit is left out, with the reason in its status.
+- A listener whose certificate is not valid for its host name, or whose port something else has, is refused on its own. With many of them in one namespace, or a taken port, no change of any namespace was applied before.
+- One namespace may use 8 MiB for certificates, a quarter of what the gateway takes. Before, it could use all of it and the HTTPS listeners of others stopped being served.
+- What is served stays: an older Gateway or route changed later took ports, host names and certificates from newer ones that were served. What was served stays with its owner also while it is broken for a time. That holds for whole TCP and TLS ports and for matches without a host name too. Visitors of a route see the certificate of the listener they arrive at. A listener elsewhere, with a closer name, could show them its own.
+- Long names got an id that two different objects could be made to share. The whole configuration was refused then, and no change of any namespace was applied.
+- `RequestRedirect` without a scheme keeps that of the request, and the listener's port. It went to `https` before; beta.1 has this too. Redirects can change the path or only the port, and answer 307 or 308.
+- `add` of the header filters adds to the values there, it replaced them; `URLRewrite` can set the host name.
+- A listener with `tls.options` is refused. They were ignored, also where they ask for client certificates.
+- HTTPRoute: the filters `CORS` and `RequestMirror`, and `timeouts` and `retry` of a rule. A route that used `CORS`, `RequestMirror` or `timeouts` was refused before; `retry` was ignored.
+- A cluster that cannot be read no longer leaves the gateway waiting without a word. The first listing has 2 minutes; then the log says why (no answer, or a kind the service account may not list) and the start is tried again every 10 s. A last known good document stays live meanwhile. An API that is unreachable or without the CRDs at start used to end the process, and is now retried the same way.
+- `--healthcheck --ready` asks `/readyz`. `deploy/kubernetes/ployrix-gateway.yaml` has the liveness and readiness probes that DOCKER.md described; a pod without a configuration gets no traffic.
 
 ### Alerts
 - The panel tells when something is wrong: the gateway or an application does not answer, a certificate runs out or cannot be issued, a node is away, backups fail, the disk fills up. By mail to every owner as soon as mail is set up, and to Slack, Mattermost, Discord, Telegram or a program of your own (Settings, Alerts). A restart wakes nobody; what lasts is repeated once a day.
@@ -157,6 +175,7 @@ An update does not put right what beta.1 has written. Look at these once:
 - A path could send control characters above ASCII to a terminal that shows the log. They are escaped now, in both logs.
 - Observability can be switched off on a gateway that writes an access log file. Such a document was refused, and the gateway did not start with it.
 - The panel refuses a site whose folder is that of the log. Doctor looks at the log's disk too.
+- Security: the file written with `--access-log-file` kept query strings, although the guide said it did not. Password reset and sign-in links carry their secret there. They are left out now; `--access-log-query` keeps them for tools that need them.
 
 ### Live requests
 - The panel's new page "Live requests" and `traffic requests` in a terminal show requests as they are answered: who asked, which route and target, how long it took, and for a refused one the rule that refused it. Filters by host, path, route, status, client, method and time.
@@ -235,6 +254,16 @@ An update does not put right what beta.1 has written. Look at these once:
 - A request that an HTTP/2 application takes as the last one of its connection is waited for. An HTTP/3 client, and any client with `GATEWAY_CONNECTION_WORKERS=0`, could get 502 when the end of the connection was read in the same moment.
 - The connection to an HTTP/2 application ends as soon as its client has gone or has the whole answer, also when the application does not read what it is sent. Such a request could stay open there for good, in beta.1 too.
 - An HTTP/2 application may answer before it has read what it was sent. What it still holds takes room from the next upload on the same connection, which could then wait for its answer in vain. Such a connection is used for requests without a body until the application has caught up.
+- `round_robin`, the default, no longer sends a full share to a target that is clearly slower than the others, answers with errors or lets requests wait. It is asked now and then and gets its share back when it is well. Different weights are kept to exactly. `"balancing": "strict_round_robin"` is what `round_robin` was.
+- A target that is added or comes back starts with a tenth of its share and has all of it after 30 seconds. This holds for a canary too.
+- An upstream with several targets skips one that fails five times in a row, without `passive_health`. The built-in form never takes the last target away.
+- A request goes on to the next target when no connection could be made, also one with a body (a form, an upload): nothing of it was sent. It got a 502 before. Three targets are tried, up to eight while they refuse at once; it was two.
+- `consistent_hash`: one very busy client no longer drowns its target. `upstreams[].hash_by` puts the path, a header, a cookie or a query parameter in the client address's place.
+- `health_check.expect_status` and `expect_body` say what a healthy answer is, for applications that send their error page with 200.
+- An import takes over health checks (Traefik, Caddy) and hash keys (NGINX, Caddy, Traefik's `hrw`), and no longer writes a `passive_health` that would leave out an only target.
+- Neither do Docker labels, the panel's domain form and the Kubernetes controller: an only target that failed five times answered 503 for a while, also when it was back.
+- The status of a target, and the panel, say how long it recently took to answer (`answers_in_ms`) and whether it is still starting (`starting`).
+- Doctor: `CFG-009` no longer recommends `passive_health`, which is built in now.
 
 ### Blocking networks and bad addresses
 - `asn` on a route allows or blocks whole network operators (a provider, a hosting company) by AS number.
@@ -318,37 +347,6 @@ An update does not put right what beta.1 has written. Look at these once:
 - `scripts/release.sh` signs only with the public key said (`--expect-public-key`).
 - New fuzz targets: HTTP/3, path expressions, block lists and what an LDAP directory answers.
 
-### Kubernetes
-- HTTPS to applications with BackendTLSPolicy (`v1`, `v1alpha3`): the certificate is always checked, and a Service whose policy cannot be followed is not reached at all. The controller needs the new permissions of the manifest (`backendtlspolicies`, `configmaps`); without them it goes on as before, says so in the log and in a condition of each Gateway, and looks again every five minutes.
-- A Gateway that asks for client certificates (`spec.tls.frontend`, `tls.frontendValidation`) or names one for the gateway itself (`spec.tls.backend`) is refused. It was accepted before and the setting ignored.
-- One namespace can use an eighth of the memory for path expressions and a quarter of the gateway's routes and upstreams, so it cannot keep the others' routes out.
-- TLSRoutes of different namespaces that share a server name, and a certificate for too many names, no longer stop the whole configuration: only what does not fit is left out, with the reason in its status.
-- A listener whose certificate is not valid for its host name, or whose port something else has, is refused on its own. With many of them in one namespace, or a taken port, no change of any namespace was applied before.
-- One namespace may use 8 MiB for certificates, a quarter of what the gateway takes. Before, it could use all of it and the HTTPS listeners of others stopped being served.
-- What is served stays: an older Gateway or route changed later took ports, host names and certificates from newer ones that were served. What was served stays with its owner also while it is broken for a time. That holds for whole TCP and TLS ports and for matches without a host name too. Visitors of a route see the certificate of the listener they arrive at. A listener elsewhere, with a closer name, could show them its own.
-- Long names got an id that two different objects could be made to share. The whole configuration was refused then, and no change of any namespace was applied.
-- `RequestRedirect` without a scheme keeps that of the request, and the listener's port. It went to `https` before; beta.1 has this too. Redirects can change the path or only the port, and answer 307 or 308.
-- `add` of the header filters adds to the values there, it replaced them; `URLRewrite` can set the host name.
-- A listener with `tls.options` is refused. They were ignored, also where they ask for client certificates.
-- HTTPRoute: the filters `CORS` and `RequestMirror`, and `timeouts` and `retry` of a rule. A route that used `CORS`, `RequestMirror` or `timeouts` was refused before; `retry` was ignored.
-
-## 0.1.0-beta.2
-Access control and routing: forward auth, client certificates, CORS, IP deny lists, sticky sessions and routing by query parameter. Not published by itself: "Coming from beta.1" above says what to do before an update.
-
-- An import from Traefik, NGINX or Caddy is stricter: what may have been protected in the source and cannot be converted now answers 403 or 503. Read its report.
-
-### Load balancing
-- `round_robin`, the default, no longer sends a full share to a target that is clearly slower than the others, answers with errors or lets requests wait. It is asked now and then and gets its share back when it is well. Different weights are kept to exactly. `"balancing": "strict_round_robin"` is what `round_robin` was.
-- A target that is added or comes back starts with a tenth of its share and has all of it after 30 seconds. This holds for a canary too.
-- An upstream with several targets skips one that fails five times in a row, without `passive_health`. The built-in form never takes the last target away.
-- A request goes on to the next target when no connection could be made, also one with a body (a form, an upload): nothing of it was sent. It got a 502 before. Three targets are tried, up to eight while they refuse at once; it was two.
-- `consistent_hash`: one very busy client no longer drowns its target. `upstreams[].hash_by` puts the path, a header, a cookie or a query parameter in the client address's place.
-- `health_check.expect_status` and `expect_body` say what a healthy answer is, for applications that send their error page with 200.
-- An import takes over health checks (Traefik, Caddy) and hash keys (NGINX, Caddy, Traefik's `hrw`), and no longer writes a `passive_health` that would leave out an only target.
-- Neither do Docker labels, the panel's domain form and the Kubernetes controller: an only target that failed five times answered 503 for a while, also when it was back.
-- The status of a target, and the panel, say how long it recently took to answer (`answers_in_ms`) and whether it is still starting (`starting`).
-- Doctor: `CFG-009` no longer recommends `passive_health`, which is built in now.
-
 ### Cache
 - A crawler or a scan no longer pushes the popular pages out of memory: what was asked for only once goes first.
 - Visitors who wait for a page another one is fetching no longer wait for that one's connection. When it reads slowly, one of them fetches the page anew; they waited up to ten seconds.
@@ -422,14 +420,8 @@ Access control and routing: forward auth, client certificates, CORS, IP deny lis
 - HTTP/2, HTTP/3 and chunked answers are no longer broken off when the application closes the connection right after a complete answer to an unfinished upload.
 - HTTP/3: a client is told to stop such an upload with the code for "no error". It could get another one and give up the answer.
 
-### Terminal screens
-- `ployrix-gateway manage` and the setup wizard end when their terminal goes away (a closed window, a dropped SSH connection). They stayed behind with one processor core busy. An installation that is running is finished first.
-
 ### TLS
 - A client that offers no post-quantum key exchange now gets P-384 before X25519 and P-256, as rustls 0.23.49 decides: the stronger group. Such a client's new connections cost about twice the CPU (docs/BENCHMARKS.md); kept connections and current browsers (X25519MLKEM768) are not affected.
-
-### Access log
-- Security: the file written with `--access-log-file` kept query strings, although the guide said it did not. Password reset and sign-in links carry their secret there. They are left out now; `--access-log-query` keeps them for tools that need them.
 
 ### Routing by query parameter
 - New route setting `query`: parameters that must be present with exactly these values. After methods and headers in the routing order, as in Gateway API. In the panel's route dialog, the request inspector and `route explain`.
@@ -465,17 +457,9 @@ Access control and routing: forward auth, client certificates, CORS, IP deny lis
 - With `--kubernetes-controller`, `PUT /config` is refused (409), as the guide already said. It was applied, and stayed live until the cluster led to another configuration.
 - With `--docker`, the refusal holds from the admin API's first request on: one that came in while the gateway was starting could still be applied. Both needed the admin token.
 
-### Kubernetes start and probes
-- A cluster that cannot be read no longer leaves the gateway waiting without a word. The first listing has 2 minutes; then the log says why (no answer, or a kind the service account may not list) and the start is tried again every 10 s. A last known good document stays live meanwhile. An API that is unreachable or without the CRDs at start used to end the process, and is now retried the same way.
-- `--healthcheck --ready` asks `/readyz`. `deploy/kubernetes/ployrix-gateway.yaml` has the liveness and readiness probes that DOCKER.md described; a pod without a configuration gets no traffic.
-
 ### Container image
 - The release image could not start (`exec: "/ployrix-gateway": permission denied`): the release workflow brings the binary through an artifact download, which drops the execute bit, and the Dockerfile kept the mode it was given. The Dockerfile now sets the binary's mode itself (not the CA bundle's: `--chmod` would also give `/etc` that mode, and the gateway could no longer read its configuration). Local `scripts/build-image.sh` builds were not affected.
 - The release builds the amd64 image first and runs it before anything is pushed: it must report the tag's version, then, unprivileged with `deploy/examples/minimal.json` mounted, pass its own health check.
-
-### Admin panel
-- Many sign-ins at once on a slow disk are no longer answered 500: their writes to the panel's database now take turns, in the order they came.
-- The panel test of queued sign-ins no longer depends on the speed of the disk.
 
 ### Dependencies and project checks
 - rustls 0.23.49, tokio 1.55, actix-web 4.23, hyper-util 0.1.22, h3 0.0.9 with h3-quinn 0.0.12 (HTTP/3), and the panel's build tools and icons.

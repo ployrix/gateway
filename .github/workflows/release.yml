@@ -311,7 +311,10 @@ jobs:
           esac
           # Every file of the signed folder, install.sh among them
           # (https://github.com/<repository>/releases/latest/download/install.sh).
+          # The notes begin with the changelog of this very tag: it says what
+          # to do before an update.
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes "What is new, what behaves differently and what to look at before you update: https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/CHANGELOG.md" \
             --title "$TAG" "${flags[@]}" release/*
 
   # After `publish`, which comes after `sign`: no image of a release that
