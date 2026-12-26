@@ -8,7 +8,7 @@ The long-term roadmap below is built in this order. A release does not wait for 
 
 | # | Step | Status |
 |---|---|---|
-| 1 | Performance of the plain proxy path (rounds 1–3: own HTTP/1.1 upstream pool, cheaper hot path, profiling mode; about 43k req/s and 42 µs CPU per request on the reference VPS) | done |
+| 1 | Performance of the plain proxy path: own HTTP/1.1 on both sides, own connection pools, a short way for plain requests, profiling mode; compared with NGINX, Traefik and Caddy in BENCHMARKS.md | done |
 | 2 | P0 module system: typed registry, enable/disable through the versioned configuration, refusal to disable a module the configuration or the process still uses, capability discovery, health, runtime footprint, admin API for the panel | done, with the panel screen (Settings, Modules) |
 | 3 | API Gateway: JWT/JWKS, API keys, OAuth 2.0/OIDC, consumers, quotas, per-consumer rate limits, API analytics | done: consumers, API keys, JWT with JWKS, panel API; then OIDC discovery, RFC 7662 introspection, browser OIDC login with PKCE, quotas per consumer/key/route with persistence, rate limits by consumer/key/subject, analytics, panel API (ADR G0011); panel screens (providers, consumers, analytics); next: OpenAPI import, request schema validation, developer portal |
 | 4 | Thin AI Gateway: OpenAI, Anthropic, Gemini, Ollama, OpenAI-compatible; one endpoint, model routing, fallback, token accounting, budgets, cost analysis. No semantic cache. | first version done (ADR G0012) as a preview: not in the beta binaries and images, built in with the cargo feature `ai-gateway`, panel screens included; notifications and more providers open |
@@ -16,7 +16,7 @@ The long-term roadmap below is built in this order. A release does not wait for 
 | 6 | Cluster: reuse Ployrix's agent, mTLS and control plane; no second distributed system; standalone nodes keep serving their last known good document (ADR G0010) | first part built: remote nodes fed every applied version over mutual TLS (ADR G0013); shared certificate state and rolling software updates not built |
 | 7 | MCP Gateway | later |
 
-Performance gate for every step: `scripts/bench.sh` against the round-3 baseline (BENCHMARKS.md). A disabled module must cost nothing measurable on the plain proxy path.
+Performance gate for every step: `scripts/bench-gate.sh`, the build before against the build after in turns. A disabled module must cost nothing measurable on the plain proxy path.
 
 ## Done
 
@@ -127,7 +127,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 **14. AI security and governance** — missing: redaction, personal-data detection, key-leak prevention, input and output restrictions, prompt size limits, model allow lists, provider restrictions, content policies, prompt-injection risk signals (risk reduction, not protection), tool-call restrictions, audit trail. Full prompts and responses not stored by default; privacy-first logs with retention.
 
-**15. AI admin panel** — partial: panel API for providers (owner-only, key files), models, pricing, budgets, usage, budgets state, provider state and a free connection test (model listing); screens missing. Planned: overview (requests, tokens, estimated spend, latency, time to first token, errors, providers, models, cache savings), providers (sealed credentials, connection test, health, model discovery), models (registry, aliases, capabilities, pricing, routing rules, fallback chains), consumers (applications, users, tenants, keys, budgets, quotas), analytics, a playground marked as billable; integrated with the gateway's observability and audit.
+**15. AI admin panel** — partial: panel API for providers (owner-only, key files), models, pricing, budgets, usage, budgets state, provider state and a free connection test (model listing); screens for the summary, providers, models, pricing, budgets, and usage and cost. Missing: sealed credentials, a playground marked as billable; integrated with the gateway's observability and audit.
 
 ### Part V — Ployrix MCP gateway (step 7)
 
@@ -165,7 +165,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 **28. Module management screen** — backend in P0 (name, description, status, health, resources, dependencies, version, configuration users, docs link, navigation; toggling through a versioned apply; a dry run that previews the impact). The screen is in the panel (Settings, Modules).
 
-**29. Design** — partial: compact sidebar, command palette, dark and light themes, data tables, configuration diff, empty states exist. Missing: live charts beyond the overview, interactive topology, detail drawers for every resource, a keyboard navigation audit. Never fake data.
+**29. Design** — partial: compact sidebar, command palette, dark and light themes, data tables, configuration diff, empty states, a map of listeners, routes and applications (Traffic) exist. Missing: live charts beyond the overview, detail drawers for every resource, a keyboard navigation audit. Never fake data.
 
 ### Part X — Hardened distribution and performance
 
@@ -173,7 +173,7 @@ Cargo features vs runtime modules vs isolated workers — evaluated: Cargo featu
 
 **31. Cryptographic compliance** — partial: rustls with aws-lc-rs (ring in a build without `post-quantum`), TLS 1.2 and 1.3, AEAD suites, documented in SECURITY.md. Missing: a FIPS 140-3 evaluation and a crypto provider abstraction for a validated module. No FIPS claim.
 
-**32. Performance protection** — partial. The preliminary benchmark (38 199 RPS, P99 2.9 ms, 19 MiB; NGINX 48 687 RPS) was improved by rounds 1–3 to about 43k req/s at about 42 µs CPU per request on the reference VPS. Hot-path rules hold: no avoidable allocations, no control-plane calls, pooling, streaming, bounded queues, low-contention metrics, snapshots; disabled modules cost nothing (P0). Missing: a benchmark per capability (core, panel, cache, WAF, observability, AI, MCP, standalone and distributed), RSS/PSS per scenario, automated regression thresholds. Security is never traded for scores.
+**32. Performance protection** — partial. The first benchmark (December 2026) had NGINX ahead by a quarter; where the gateway stands today is in BENCHMARKS.md. Hot-path rules hold: no avoidable allocations, no control-plane calls, pooling, streaming, bounded queues, low-contention metrics, snapshots; disabled modules cost nothing (P0). Missing: a benchmark per capability (core, panel, cache, WAF, observability, AI, MCP, standalone and distributed), RSS/PSS per scenario, automated regression thresholds. Security is never traded for scores.
 
 ### Part XI — Stages
 

@@ -25,10 +25,10 @@ Temel crate'ler (`ployrix-security`, `ployrix-gateway-waf`, `ployrix-smtp`) orta
 
 ## Kodu biçimlendiren fikirler
 
-- **İstek başına tek snapshot.** Bir istek geçerli yapılandırma snapshot'ını bir kez yükler ve yalnızca onunla çalışır. İstek yolunda veritabanı çağrısı ve kilit yoktur.
+- **İstek başına tek snapshot.** Bir istek geçerli yapılandırma snapshot'ını bir kez yükler ve yalnızca onunla çalışır. İstek yolunda veritabanı çağrısı yoktur; snapshot'ı okumak ve route'u seçmek kilit almaz.
 - **Atomik uygulama.** Kontrol yolu doğrular, sertifikaları yükler, yeni listener'ları bağlar ve sonra snapshot'ı tek adımda değiştirir.
 - **Kontrol düzleminin kapanması trafiği durdurmaz.** Gateway'in hizmet vermek için panele asla ihtiyacı yoktur.
-- **Tahmin etme, reddet.** Belirsiz host'lar, tehlikeli path'ler ve belirsiz çerçeveleme `400` alır.
+- **Tahmin etme, reddet.** Belirsiz host'lar, tehlikeli path'ler ve çelişen uzunluklar `400` alır. Hem uzunluk hem chunk bildiren istek chunk olarak okunur ve bağlantısı kapatılır (RFC 9112).
 - **`unsafe` yok.** `unsafe_code` her crate'te yasaktır.
 
 Düzlemler ve veri akışı için [ARCHITECTURE.md](https://github.com/ployrix/gateway/blob/main/docs/ARCHITECTURE.md) dosyasını okuyun. Tasarım kararları `docs/adr/` içinde kayıtlıdır.

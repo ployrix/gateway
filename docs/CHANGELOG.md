@@ -3,7 +3,7 @@
 ## 0.1.0-beta.2
 
 ### Coming from beta.1
-0.1.0-beta.1 is the version published before this one. What is called wrong here was wrong in it too, unless an entry says otherwise. (Kubernetes and HTTP/3 needed a build of your own there.) A configuration of beta.1 works as it is.
+0.1.0-beta.1 is the version published before this one. What is called wrong here was wrong in it too, unless an entry says otherwise. (Kubernetes and HTTP/3 needed a build of your own there.) A configuration of beta.1 is accepted as it is, as long as it is not beyond the new upper bounds ("Checking a configuration" under Security); what behaves differently is in the list below.
 
 Before you update:
 - Use the new release's installer or the one-line command rather than the panel. An update started from beta.1's panel is carried out by beta.1's installer: it keeps no copy of the panel's database, so there is no way back without a backup, and when it has to undo the update, the panel does not open any more ("Updates" below). If you did update in the panel, run `sudo ployrix-gateway-installer repair` once afterwards.

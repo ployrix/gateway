@@ -20,7 +20,8 @@ Each Doctor finding names the setting of this reference it concerns.
   control characters). The gateway echoes it in its status so the producer can
   tell which document is live.
 - Validation checks the whole document and reports every problem (at most 1,000) with a path
-  such as `routes[2].action.upstream`. A document that fails validation is
+  such as `routes[2].action.upstream`. A field that is unknown, missing or of the wrong type
+  is reported first, and alone. A document that fails validation is
   never applied; traffic keeps flowing on the last valid configuration.
 - Host names (route `hosts`, certificate `hosts`, ACME certificate `hosts`,
   upstream target names) are lower-cased and a trailing dot is removed before
@@ -3092,10 +3093,9 @@ Runtime: a module creates its tasks, clients and storage only when the document
 uses it, and switching it off stops what is left. The request path does not
 check modules: disabled modules are absent from the compiled configuration
 (the snapshot also carries the set as a 2-byte bit set for later per-request
-use). `scripts/bench.sh` is the regression gate for the request path; the
-baseline is the VPS run in BENCHMARKS.md ("Plain proxy path", about 43 000
-requests per second and 42 µs of proxy CPU per request); a change to modules
-must not move either beyond the run-to-run spread.
+use). `scripts/bench-gate.sh` is the regression gate for the request path: it
+runs the build before and the build after in turns; a change to modules must
+not move requests per second or the p99 latency beyond the run-to-run spread.
 
 `GET /modules` (admin API) reports each module: `id`, `title`, `description`,
 `availability`, `depends_on`, `cargo_feature`, `resources`, `docs`,

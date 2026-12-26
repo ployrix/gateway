@@ -154,7 +154,7 @@ Listing exposes nothing. Two ways to route a container, both explicit:
 
 ## Docker access
 
-The gateway sends only `GET /containers/json` and `GET /events`. Docker's socket, however, grants root on the host to whoever can write to it, so prefer not to give the gateway the socket itself:
+The gateway only reads: `GET /containers/json` and `GET /events`, and with `--docker-swarm` `GET /services` and `GET /networks`. Docker's socket, however, grants root on the host to whoever can write to it, so prefer not to give the gateway the socket itself:
 
 - **Recommended:** a socket proxy that allows only these reads (`tecnativa/docker-socket-proxy` with `CONTAINERS=1 NETWORKS=1 EVENTS=1 POST=0`, as above) on an internal network, and `--docker tcp://docker-proxy:2375`.
 - **Pinning the socket proxy.** The proxy stands between the gateway and a root-equivalent socket, so run an image you chose, not whatever `:latest` points to today. The example names the digest the registry gave for release v0.5.0 on 2026-12-22 (amd64 and arm64); it was looked up, not reviewed by us. To use another release: take the digest of the release you reviewed from the registry (the index digest covers amd64 and arm64):

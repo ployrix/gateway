@@ -1,10 +1,10 @@
-# Migration from Traefik
+# Migration from Traefik (hosts of the Ployrix platform)
 
-> This page is for hosts run by the Ployrix platform, a separate product. The scripts, settings and tests it names (`scripts/switch-proxy.sh`, `install.sh`, `crates/server`, `ployrix-deploy`) belong to the platform and are not part of this repository. To move a standalone NGINX, Traefik or Caddy setup to the gateway, see [admin/MANAGE → Import](admin/MANAGE.md#import-from-another-proxy).
+> To move a standalone NGINX, Traefik or Caddy setup to the gateway, see [admin/MANAGE → Import](admin/MANAGE.md#import-from-another-proxy). This page is about something else: hosts run by the Ployrix platform, a separate product. The scripts, settings and tests it names (`scripts/switch-proxy.sh`, `install.sh`, `crates/server`, `ployrix-deploy`) belong to the platform and are not part of this repository.
 
-Traefik remains Ployrix's default ingress. This page describes how a host moves to Ployrix Gateway and how to move back.
+**Kept as a record.** Since 2026-12-23 Ployrix Gateway is the platform's only proxy: the platform no longer runs Traefik, has no shadow mode and no switch between the two, and its own documentation (`docs/ingress.md`, `docs/upgrade.md` there) says how a host with Traefik is updated. What follows describes the versions before that, which could run either one.
 
-## Today
+## While both proxies were supported
 - `PLOYRIX_INGRESS_PROVIDER` accepts `traefik` (the default) and `ployrix-gateway`. With `ployrix-gateway`, Ployrix builds `LocalIngress::Gateway` at startup and pushes the whole routing document to the gateway's admin API; Traefik settings are ignored and Traefik is not touched.
 - Settings (`crates/server/src/config.rs`, `gateway_config`):
 

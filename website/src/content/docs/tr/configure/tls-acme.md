@@ -82,7 +82,7 @@ Bu ne yapar: 80. port ziyaretçileri HTTPS'e gönderir; otoritenin doğrulama is
 | `agree_to_terms` | yok, zorunlu | `true` olmalı: otoritenin hizmet koşullarını kabul edersiniz. | `false` reddedilir. |
 | `contact` | yok | Otoritenin yazabileceği `mailto:` adresleri (süre dolma uyarıları). | Olmazsa uyarı almazsınız. |
 | `storage_dir` | yok, zorunlu | Hesap anahtarı ve sertifikalar için mutlak klasör. Yalnızca sahibinin erişebileceği izinlerle oluşturulur. | Gateway'in yazamadığı bir klasör her siparişi başarısız kılar. |
-| `renew_before_days` | `30` | Sertifikanın süresi bu kadar gün içinde doluyorsa yeniler. | Çok küçük bir sayı bir hataya tepki vermek için zaman bırakmaz. |
+| `renew_before_days` | `30` | Sertifikanın süresi bu kadar gün içinde doluyorsa yeniler. Ömrü bunun iki katından kısa olan sertifika, ömrünün yarısında yenilenir. | Çok küçük bir sayı bir hataya tepki vermek için zaman bırakmaz. |
 | `ca_bundle` | sistem kökleri | Otoritenin kendi HTTPS'i için güvenilecek köklerin PEM dosyası (özel bir otorite). | |
 | `certificates[].name` | yok, zorunlu | Sertifika için bir ad. | |
 | `certificates[].hosts` | yok, zorunlu | İçine konacak adlar. | Bu sunucuyu göstermeyen bir ad doğrulamada başarısız olur. |

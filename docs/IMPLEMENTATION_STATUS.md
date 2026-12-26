@@ -2,6 +2,8 @@
 
 Status words: **implemented + tested** (code and automated tests with real sockets), **implemented** (code, no dedicated test yet), **experimental**, **planned**.
 
+Rows of the areas "Ployrix" and "Ployrix provider" describe the Ployrix platform, a separate product; their paths are in its repository. They were written while it could run Traefik or the gateway. Since 2026-12-23 it runs the gateway only.
+
 | Area | Feature | Status | Evidence |
 |---|---|---|---|
 | Config | JSON schema v1, field-path errors, bounds | implemented + tested | `crates/config/src/tests.rs` (incl. property tests) |
@@ -17,7 +19,7 @@ Status words: **implemented + tested** (code and automated tests with real socke
 | Config | LDAP sign-in (`ldap`, `ldap_directories`, ADR G0022): search, DN and login names, LDAPS and StartTLS, up to 4 servers, groups, headers, always guarded; panel tab and route fields | implemented + tested | `crates/gateway/tests/ldap.rs` (7), lib `api_gateway::ldap` (8), config `ldap` (6); by hand against OpenLDAP; not verified against Active Directory |
 | Observability | Live requests (`POST /requests`, ADR G0023): kept only while asked for, filters, the reason of every refusal; panel page, `traffic requests`, permission `requests` | implemented + tested | `crates/gateway/tests/recent.rs` (5), lib `recent` (10), admin lib `watching` (4), `tests/api/traffic.rs`; Vitest `requests` |
 | Config | AI Gateway, first version (`ai_gateway` module, feature `ai-gateway`, ADR G0012). Preview: not in the default features, so not in the beta binaries and images; such a build reports the module as not in this build and refuses a document that uses it. Build it in with `cargo build --release --features ployrix-gateway/ai-gateway,ployrix-gateway-admin/ai-gateway`. With the feature: route action `ai` serving OpenAI's chat completions (streamed or not), embeddings and models; providers OpenAI, Anthropic (Messages translation), Gemini (generateContent translation), Ollama, OpenAI-compatible; key files, SSRF rules, timeouts, concurrency, passive health; model aliases with weights, capabilities and fallbacks (only before anything billable); token accounting from provider usage (estimates marked); budgets per consumer/key/tenant with reservations and persistence; versioned price tables; usage/budget/provider admin endpoints and connection test; panel API with owner-only providers | implemented + tested | `tests/ai_gateway.rs` (9), lib `ai_gateway::{budget,sse,translate,usage}`, config `mod ai_gateway`, admin `tests/api.rs::ai_gateway_settings_are_owner_guarded_validated_and_audited`, guard `only_owners_change_ai_providers`; fake providers only, not verified against the real services; no panel screens yet |
-| Config | panel API for modules: `GET /api/v1/modules`, `PUT /api/v1/modules/{id}` (Settings permission, CSRF, new version, guard, one change at a time, dry run, audited) | implemented + tested | admin `tests/api.rs::modules_are_listed_for_readers_and_switched_only_through_audited_versions`; panel screen not built yet |
+| Config | panel API for modules: `GET /api/v1/modules`, `PUT /api/v1/modules/{id}` (Settings permission, CSRF, new version, guard, one change at a time, dry run, audited) | implemented + tested | admin `tests/api.rs::modules_are_listed_for_readers_and_switched_only_through_audited_versions`; the panel's screen: Settings, Modules |
 | Routing | exact/wildcard host, priority, longest prefix, deterministic order | implemented + tested | `router.rs` tests, `routes_by_host_path_and_wildcard` |
 | Routing | HTTPS redirect | implemented + tested | `redirects_to_https` |
 | Routing | header conditions (exact value, all must match; more conditions win at equal priority and prefix) | implemented + tested | `router.rs` tests, `a_header_gated_verify_route_reaches_the_new_target_before_the_switch` |
@@ -87,6 +89,11 @@ Status words: **implemented + tested** (code and automated tests with real socke
 | Ployrix | shadow mode on a server (`PLOYRIX_AGENT_GATEWAY_SHADOW=on`): the agent pushes Traefik's routes to the gateway beside it, with the controller's rules (own loopback ports, not Traefik's, ACME off, own container); `proxy-shadow --server` / `GET /proxy/shadow-check?server=` has the agent compare on the server (`proxy_shadow_check`) | implemented + tested on real Docker through the agent's handler (both proxies serve the domain from the same container; a stopped shadow leaves Traefik's write and the deployment unaffected) | `a_servers_agent_runs_a_shadow_gateway_beside_its_traefik`, `a_shadow_gateway_runs_beside_traefik_on_loopback_ports_of_its_own`, `gateway_local.rs` |
 | Ployrix | pre-switch report, `install.sh --gateway`, requests view, live route test, served-certificate check and read-only `gateway.json` on gateway hosts | implemented + tested | `scripts/test-install-gateway.sh`, `gateway_local.rs`, `a_remote_servers_agent_drives_its_own_gateway` |
 | Ployrix | path rewrites in the gateway (strip prefix, internal path, fixed path) | implemented + tested | `rewrites_keep_segments_and_queries`, `path_rewrites_strip_replace_and_keep_the_query` |
+
+## Check results (2026-12-26, 0.1.0-beta.2)
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`: pass.
+- `cargo test --workspace` on Linux (arm64): 3,178 passed, 5 ignored; with `--all-features` 3,304 passed, 8 ignored.
+- Installer, updates, Kubernetes and soaks: [PRODUCTION.md](PRODUCTION.md).
 
 ## Check results (2026-12-09)
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (gateway workspace): pass.

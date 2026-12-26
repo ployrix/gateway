@@ -59,7 +59,7 @@ A JSON Schema is in the repository: `schemas/gateway-config.schema.json`. Point 
 
 - `version` must be `1`. Any other value is refused.
 - Unknown fields are rejected. A misspelled field is an error, never a silent default.
-- Validation checks the whole document and reports every problem with a path such as `routes[2].action.upstream`.
+- Validation checks the whole document and reports every problem with a path such as `routes[2].action.upstream`. A field that is unknown, missing or of the wrong type is reported first, and alone.
 - A document that fails validation is never applied. Traffic keeps flowing on the last valid configuration.
 - Host names are lower-cased and a trailing dot is removed.
 - Names (`name`, `id`, `tenant`) use 1 to 128 characters of `a-z`, `0-9`, `.`, `_` and `-`, and start with a letter or digit.

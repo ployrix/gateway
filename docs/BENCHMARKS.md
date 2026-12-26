@@ -434,7 +434,7 @@ Successful requests per second / CPU per request (µs; in brackets the part in t
 | minimal, 1024 | 18,172 / 55.1 (12.4) / 13.1 / 69.0 | 16,755 / 59.7 (11.3) / 16.1 / 73.9 | 8,478 / 123.9 (67.7) / 238.3 / 199.9 | 4,299 / 262.2 (130.3) / 144.8 / 852.0 |
 | minimal, 2048 | 21,208 / 48.8 (13.3) / 24.6 / 125.3 | 21,491 / 48.4 (11.2) / 22.4 / 112.9 | 5,204 / 206.1 (110.8) / 517.0 / 620.0 | 3,476 / 407.8 (140.7) / 269.9 / 930.3 (6,860 errors) |
 | minimal, 4096 | 20,327 / 53.8 (14.2) / 46.3 / 248.2 | 20,887 / 51.0 (11.3) / 38.2 / 300.3 | 3,411 / 335.3 (154.7) / 1,062.7 / 2,144.3 (3,582 errors) | 3,227 / 444.2 (158.2) / 520.8 / 2,009.1 (19,004 errors) |
-| prod (logging, headers, limits), 64 | 23,624 / 41.3 (8.8) / 2.6 / 4.9 | 19,937 / 50.0 (9.3) / 9.3 / 5.6 | 6,299 / 158.5 (101.1) / 34.1 / 23.4 | 6,870 / 146.0 (91.6) / 22.6 / 29.7 |
+| prod (log, headers, timeouts, two backends), 64 | 23,624 / 41.3 (8.8) / 2.6 / 4.9 | 19,937 / 50.0 (9.3) / 9.3 / 5.6 | 6,299 / 158.5 (101.1) / 34.1 / 23.4 | 6,870 / 146.0 (91.6) / 22.6 / 29.7 |
 | prod, 1024 | 16,334 / 60.6 (14.3) / 13.7 / 79.6 | 15,955 / 62.3 (12.7) / 15.5 / 77.0 | 5,648 / 186.1 (119.7) / 203.9 / 249.0 | 4,069 / 252.2 (146.5) / 145.2 / 448.8 |
 | slow backend, 1024 | 18,849 / 50.1 (12.2) / 14.0 / 63.3 | 19,060 / 49.5 (10.6) / 19.9 / 60.1 | 6,579 / 160.5 (84.9) / 301.1 / 229.8 | 4,283 / 238.9 (128.5) / 152.0 / 372.2 |
 
@@ -573,17 +573,17 @@ Requests per second / CPU per request (µs); `-` where the server cannot do it o
 | Small answer, each request in a log file | 142,533 / 8.3 | 140,209 / 9.3 | 44,090 / 43.1 | 44,010 / 41.4 |
 | HTTPS, HTTP/2, each request in a log file | 106,432 / 11.9 | 77,394 / 18.5 | 25,719 / 67.3 | 22,734 / 74.4 |
 
-Highest memory over these rows: gateway 4 to 38 MiB, NGINX 6 to 12, Traefik 25 to 167, Caddy 19 to 98.
+Highest memory over these rows, read right after each load and not while it ran: gateway 4 to 38 MiB, NGINX 6 to 12, Traefik 25 to 167, Caddy 19 to 98.
 
 What the numbers say, and what they do not:
-- **Plain HTTP, against NGINX:** level in requests per second (at most 7 % apart, and single rounds overlap), with 9 to 22 % less CPU per request. With 512 connections both are level. With one CPU and 64 connections NGINX served 22 % more small answers at the same CPU per request: the gateway left an eighth of its CPU unused there, though single rounds reached NGINX's number. With 256 connections they are level again. With a new connection for each request the gateway is ahead on one CPU, by 22 and 8 %.
+- **Plain HTTP, against NGINX:** level in requests per second (at most 7 % apart, and single rounds overlap), with 9 to 22 % less CPU per request. With 512 connections NGINX served 2 % more, in every round. With one CPU and 64 connections NGINX served 22 % more small answers at the same CPU per request: the gateway left an eighth of its CPU unused there, though single rounds reached NGINX's number. With 256 connections they are level again. With a new connection for each request the gateway is ahead on one CPU, by 22 and 8 %.
 - **HTTPS, against NGINX:** ahead in every round: 11 % over HTTP/1.1, 26 % over HTTP/2, 45 % with 512 connections, 7 % with 256 KiB answers. New connections: three times as many. With all four servers each of them used the hybrid post-quantum key exchange that current browsers offer (X25519MLKEM768) and resumed no session. How large the distance is depends on the OpenSSL in NGINX's image.
 - **Files:** level with NGINX over HTTP at every size; 1.8 times as many small ones over HTTPS with HTTP/2. A compressed file is not equal work: the gateway keeps the compressed form of a file that is asked for often, NGINX compresses it each time unless someone puts a `.gz` beside it (`gzip_static`, not set here). The row says what a site gets without preparation.
-- **Compressed answers of an application:** browsers take Zstandard, which the gateway chooses and NGINX's image does not have: 1.7 to 1.8 times as many answers. For a client that takes gzip alone the two are level for 5 KB of JSON, and NGINX is ahead for a page of 60 KB: 31 % more answers for a fifth less CPU.
+- **Compressed answers of an application:** browsers take Zstandard, which the gateway chooses and NGINX's image does not have: 1.7 to 1.8 times as many answers. They were asked with the header a browser sends over HTTPS, but over plain HTTP, where browsers ask for gzip alone. For a client that takes gzip alone the gateway is 2 % ahead with 5 KB of JSON, and NGINX with a page of 60 KB: 31 % more answers for a fifth less CPU.
 - **PHP:** level with NGINX for a page that PHP makes (6 % more CPU), 14 % more pages from the cache. Every server had its own PHP-FPM with 128 processes, one for each connection that its two workers can want at once.
 - **WebSocket:** NGINX passes on 4 % more messages.
 - **Applications that speak HTTP/2:** NGINX is ahead, by 28 % for small answers and 25 % for large ones. Both give each request a connection of its own.
-- **Traefik and Caddy:** fewer requests per second in every row. For small answers they serve a fifth to a half of what the gateway does and need three to six times the CPU. They come close where the work is copying or compressing: 256 KiB answers (8 and 13 % fewer) and large pages with gzip alone (5 and 11 % fewer).
+- **Traefik and Caddy:** fewer requests per second in every row. For small answers they serve a fifth to three fifths of what the gateway does and need two to six times the CPU. They come close for 256 KiB answers over plain HTTP (8 and 13 % fewer; 23 and 28 % over HTTPS) and for large pages with gzip alone (5 and 11 % fewer).
 - **A log line for each request:** every server wrote its usual format (NGINX `combined`, buffered; the others JSON). The lines were counted and none was missing. In another run of the same hour the gateway served 3 % fewer requests with lines in its process log than without any, for 4 to 8 % more CPU.
 - It is one shared machine and not the Linux host that "Publishing results" asks for. Take the direction from these numbers, not the exact size.
 

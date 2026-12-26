@@ -51,7 +51,7 @@ Let's Encrypt sunucunuzu 80. portta bir HTTP isteğiyle denetler (HTTP-01 sınam
 
 ### Sertifikalar ne sıklıkla yenilenir?
 
-Gateway, 30 gün ya da daha az kaldığında sertifikayı yeniler (`renew_before_days`). Başarısız bir sipariş kendiliğinden yeniden denenir.
+Gateway, bitmesine yaklaşık 30 gün kala sertifikayı yeniler (`renew_before_days`); ömrü bunun iki katından kısa olanı ömrünün yarısında. Başarısız bir sipariş kendiliğinden yeniden denenir.
 
 ### Kendi sertifikamı kullanabilir miyim?
 

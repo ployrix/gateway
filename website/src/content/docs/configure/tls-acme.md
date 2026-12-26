@@ -82,7 +82,7 @@ What this does: port 80 sends visitors to HTTPS, except for the authority's chal
 | `agree_to_terms` | none, required | Must be `true`: you agree to the authority's terms of service. | `false` is refused. |
 | `contact` | none | `mailto:` addresses the authority may write to (expiry warnings). | Without one you get no warnings. |
 | `storage_dir` | none, required | Absolute folder for the account key and the certificates. It is created with owner-only permissions. | A folder the gateway cannot write fails every order. |
-| `renew_before_days` | `30` | Renew when the certificate expires within this many days. | A very small number leaves no time to react to a failure. |
+| `renew_before_days` | `30` | Renew when the certificate expires within this many days. One that lives less than twice that long is renewed at half its lifetime. | A very small number leaves no time to react to a failure. |
 | `ca_bundle` | system roots | PEM file of roots to trust for the authority's own HTTPS (a private CA). | |
 | `certificates[].name` | none, required | A name for the certificate. | |
 | `certificates[].hosts` | none, required | The names to put in it. | A name that does not point at this server fails the challenge. |

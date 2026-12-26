@@ -25,10 +25,10 @@ Foundation crates (`ployrix-security`, `ployrix-gateway-waf`, `ployrix-smtp`) ar
 
 ## Ideas that shape the code
 
-- **One snapshot per request.** A request loads the current configuration snapshot once and works only with it. There is no database call and no lock on the request path.
+- **One snapshot per request.** A request loads the current configuration snapshot once and works only with it. There is no database call on the request path, and reading the snapshot and choosing the route take no lock.
 - **Atomic apply.** The control path validates, loads certificates, binds new listeners and then swaps the snapshot in one step.
 - **Control plane down does not stop traffic.** The gateway never needs the panel to serve.
-- **Refuse, do not guess.** Ambiguous hosts, dangerous paths and unclear framing get `400`.
+- **Refuse, do not guess.** Ambiguous hosts, dangerous paths and contradictory lengths get `400`. A request that gives both a length and chunks is read as chunked, and its connection is closed (RFC 9112).
 - **No `unsafe`.** `unsafe_code` is forbidden in every crate.
 
 Read [ARCHITECTURE.md](https://github.com/ployrix/gateway/blob/main/docs/ARCHITECTURE.md) for the planes and the data flow. Design decisions are recorded in `docs/adr/`.

@@ -51,7 +51,7 @@ Let's Encrypt checks your server with an HTTP request on port 80 (the HTTP-01 ch
 
 ### How often are certificates renewed?
 
-The gateway renews a certificate when 30 days or fewer are left (`renew_before_days`). A failed order is retried by itself.
+The gateway renews a certificate when about 30 days are left (`renew_before_days`), and one that lives less than twice that long at half its lifetime. A failed order is retried by itself.
 
 ### Can I use my own certificate?
 

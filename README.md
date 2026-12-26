@@ -164,4 +164,4 @@ The admin panel is a Svelte 5 app in `apps/gateway-admin` (`pnpm install --froze
 Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The gateway is free software and stays free: there is no paid tier.
 
 ## Part of the Ployrix project
-Ployrix Gateway is the ingress of Ployrix, a self-hosted platform for deploying applications, and it is developed as a standalone product: it needs nothing from Ployrix to build or run. Some documents (`docs/MIGRATION.md`, parts of `docs/ARCHITECTURE.md` and `docs/IMPLEMENTATION_STATUS.md`) describe the Ployrix side of the integration; their file paths refer to the Ployrix repository.
+Ployrix Gateway is the ingress of Ployrix, a self-hosted platform for deploying applications, and it is developed as a standalone product: it needs nothing from Ployrix to build or run. Some documents (`docs/MIGRATION.md`, parts of `docs/IMPLEMENTATION_STATUS.md`) describe the Ployrix side of the integration; their file paths refer to the Ployrix repository.

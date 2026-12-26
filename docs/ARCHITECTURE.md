@@ -1,6 +1,6 @@
 # Ployrix Gateway: architecture
 
-Ployrix Gateway is a reverse proxy for Ployrix (and later a standalone product). It will replace Traefik for Ployrix's Docker hosts once it reaches parity (MIGRATION.md); until then Traefik stays the default and nothing in Ployrix depends on the gateway.
+Ployrix Gateway is a reverse proxy that runs on its own: from a configuration file, from its admin panel, or from the labels and objects of containers, service catalogs and clusters. The Ployrix platform, a separate product, uses it as the proxy of its Docker hosts through the same admin API as everybody else.
 
 ## Layout
 
@@ -14,6 +14,8 @@ gateway/                      standalone Cargo workspace (ADR-G0001)
                               run by `ployrix-gateway-admin doctor`, never by the data plane
   crates/installer/           ployrix-gateway-installer: standalone interactive and unattended installer
   apps/gateway-admin/         Svelte 5 + TypeScript admin panel SPA
+  website/                    the documentation website (English and Turkish)
+  fuzz/                       cargo-fuzz targets
   schemas/                    published JSON Schema (`gateway-config.schema.json`)
   deploy/                     examples, Docker Compose, systemd units, Kubernetes manifests, WAF build
   bench/ & tools/bench/       reproducible load generator and benchmark results
@@ -21,12 +23,12 @@ gateway/                      standalone Cargo workspace (ADR-G0001)
 ```
 Foundation libraries (`crates/security`, `crates/waf`, `crates/smtp`, and test-only `crates/mmdb-test`) live alongside the gateway crates under `crates/`.
 
-Crates are split only when a module gains a reason to be separate (its own consumers or heavy, feature-gated dependencies): the config crate exists because Ployrix builds documents with it. Cache, hosting (FastCGI, static files) and ACME will become crates when they land, behind cargo features, so a gateway without them carries none of their code.
+Crates are split only when a module gains a reason to be separate (its own consumers or heavy, feature-gated dependencies): the config crate exists because the panel, the installer and Ployrix build documents with it. Cache, hosting (FastCGI, static files), ACME, HTTP/3 and the other optional parts are modules of `crates/gateway` behind cargo features (`scripts/features.sh`), so a build without them carries none of their code.
 
 ## Planes
 
 ```
-             Ployrix control plane (or an operator's file)
+             a control plane (the admin panel, Ployrix, your own) or a file
                     |  PUT /config (JSON document, bearer token)
                     |  or SIGHUP re-reading --config
                     v
@@ -36,7 +38,7 @@ Crates are split only when a module gains a reason to be separate (its own consu
   |   -> persist last-known-good -> health: probe new targets                     |
   |   -> compile Snapshot -> ArcSwap::store -> start/stop accept loops            |
   |                                                                                |
-  | data plane (reads one Arc<Snapshot> per request; no locks, no I/O but sockets) |
+  | data plane (one Arc<Snapshot> per request, read and routed without a lock)     |
   |   accept (semaphore = connection limit) -> TLS (SNI resolver reads snapshot)  |
   |   -> hyper h1/h2 -> host/path checks -> Router -> action                      |
   |   -> Balancer (atomic cursor, skips unhealthy) -> pooled upstream client      |
@@ -46,17 +48,18 @@ Crates are split only when a module gains a reason to be separate (its own consu
 ```
 
 - **No database or control-plane call on the request path.** A request loads the current `Arc<Snapshot>` once (`arc_swap`), then works only with that snapshot. Routes, upstreams and certificates swap together because they live in the same snapshot.
-- **Control plane down = no effect on traffic.** The gateway never calls Ployrix. If Ployrix is down, the last applied snapshot keeps serving; after a gateway restart the last-known-good document is applied from the state directory.
-- **No Docker socket.** The gateway gets IP:port targets. Discovery (containers, Kubernetes endpoints) belongs to the control plane (host-name targets are resolved by the control path, never per request).
+- **No lock on the way to a route.** Loading the snapshot, routing and choosing a target take no lock and read no disk. Rate limits, the login guard and the cache take short locks; static files and the disk cache are read from disk.
+- **Control plane down = no effect on traffic.** The gateway does not fetch its configuration, it is given one. If the control plane is down, the last applied snapshot keeps serving. After a restart the gateway applies its `--config` file, or the last-known-good document from the state directory when there is no such file or it cannot be used.
+- **Discovery is an option, and never on the request path.** A document names its targets as `IP:port`, `host:port` or a socket; the control path resolves names. With `--docker`, `--consul`, `--nomad` or the Kubernetes controller the gateway reads containers, catalogs or the cluster itself and builds its document from them, which goes through the same validation. Without these options it needs no access to Docker or a cluster ([DOCKER.md](DOCKER.md), "Docker access").
 
 ## Configuration model
 
-One JSON document (`ployrix-gateway-config`, schema version 1): listeners, certificates (PEM files plus the hosts each serves), upstreams (tenant, targets, balancing, health check, timeouts), routes (tenant, listeners, hosts, path prefix, priority, action) and limits.
+One JSON document (`ployrix-gateway-config`, schema version 1): listeners, certificates (PEM files plus the hosts each serves), upstreams (tenant, targets, balancing, health check, timeouts), routes (tenant, listeners, hosts, path, conditions, priority, middlewares, action), TCP and UDP routes, limits, and the settings of the optional parts (ACME, cache, cluster, API gateway, WAF and others: [CONFIGURATION.md](CONFIGURATION.md)).
 
-Validation collects every error with a field path. Rules that protect tenants:
+Validation collects every error with a field path; a field that is unknown, missing or of the wrong type is reported first, and alone. Rules that protect tenants:
 - a route may only forward to an upstream of its own tenant;
 - a host pattern belongs to one tenant; a wildcard may not cover an exact host of another tenant;
-- two routes may not share (listener, host, path prefix, priority), so ordering never depends on ids alone;
+- two routes may not share listener, host, path, priority and the same method, header and query conditions, so ordering never depends on ids alone;
 - a certificate is loaded only if it is valid for every host it claims and its key matches (rustls + webpki);
 - every list is bounded (`bounds` module).
 
@@ -97,7 +100,7 @@ On a TCP route with `tls`, the ClientHello goes to rustls instead, with the cert
 
 ## Upstreams
 
-- Smooth weighted round robin unrolled into a schedule at compile time; picking is one atomic increment.
+- Smooth weighted round robin unrolled into a schedule at compile time; picking is one atomic increment. With equal weights the target whose turn it is is compared with one other and passed over when it is clearly worse (`strict_round_robin` does without). Least connections and consistent hash are the alternatives; a target that is new or comes back starts with a tenth of its share (ADR-G0019).
 - Active health checks per (upstream id, target address): state survives reloads; a new target with a check starts unhealthy and is probed during apply, so a blue-green switch is ready the moment it is live.
 - When no connection can be made the request goes to other targets, three or more, with its untouched body (nothing was sent, so every method is safe). ADR-G0019.
 - Connect timeout per upstream (clients are shared per timeout value), response-header timeout per upstream.
@@ -109,12 +112,12 @@ On a TCP route with `tls`, the ClientHello goes to rustls instead, with the cert
 - Access log file (`--access-log-file`, `access_log.rs`): the requests as JSON in a file of their own, each when the body of its answer has ended. The process log then has no line per request (`RUST_LOG=info` turns them back on). `--access-log-max-mib` begins a new file when one is full. An installed gateway runs this way.
 - Each log has a bounded queue and one thread that formats and writes, in batches (`log_queue.rs`). The threads that serve requests hand their lines over and never wait for a disk or a reader; what finds the queue full is counted (`gateway_log_lines_lost_total`) and told once a minute, as are lines that a full disk keeps waiting. The gateway's own messages have places of their own in the queue, so requests do not push them out.
 - At the end the threads that serve connections end first, and with them the requests that the grace period has cut off: each has its line. Then the writers write what waits, and the process log says how many lines are missing.
-- Prometheus: requests by listener/route/status class, latency histogram, upstream errors by kind, target health, open connections, TLS handshake failures, config reloads and generation. Label values come only from configuration.
+- Prometheus: requests by listener/route/status class, latency histogram, upstream errors by kind, target health, open connections, TLS handshake failures, config reloads and generation. Label values come from configuration, the country database or a fixed list, never from what a request says.
 
 ## Doctor
 
-Diagnostics (DOCTOR.md) live outside the data plane: the library `crates/doctor` is used by the admin binary (`ployrix-gateway-admin doctor`, later the panel). It reads the document, the host and the admin API's read-only endpoints (`/status`, `/providers`, `/config`) and probes public names with bounded, SSRF-guarded requests; it never applies anything and adds no code to `ployrix-gateway`.
+Diagnostics (DOCTOR.md) live outside the data plane: the library `crates/doctor` is used by the admin binary (`ployrix-gateway-admin doctor`) and the panel's Doctor page. It reads the document, the host and the admin API's read-only endpoints (`/status`, `/providers`, `/config`) and probes public names with bounded, SSRF-guarded requests; it never applies anything and adds no code to `ployrix-gateway`.
 
 ## Security boundaries
 
-See SECURITY.md and THREAT_MODEL.md. In short: admin API on loopback with a bearer token for anything that reads or changes configuration; no request data in metric labels; no secrets in configuration (certificate keys stay in files the gateway reads); `unsafe_code = "forbid"` in every crate.
+See SECURITY.md and THREAT_MODEL.md. In short: admin API on loopback with a bearer token for anything that reads or changes configuration; no request data in metric labels; certificate keys and tokens stay in files the gateway reads, and what a document may hold, password hashes and header values, is hidden where a document is shown; `unsafe_code = "forbid"` in every crate.

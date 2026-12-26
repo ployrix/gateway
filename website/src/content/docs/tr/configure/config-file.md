@@ -59,7 +59,7 @@ Depoda bir JSON Schema vardır: `schemas/gateway-config.schema.json`. Tamamlama 
 
 - `version` `1` olmalı. Başka her değer reddedilir.
 - Bilinmeyen alanlar reddedilir. Yanlış yazılmış bir alan bir hatadır, asla sessizce varsayılana dönmez.
-- Doğrulama belgenin tamamını denetler ve her sorunu `routes[2].action.upstream` gibi bir yolla bildirir.
+- Doğrulama belgenin tamamını denetler ve her sorunu `routes[2].action.upstream` gibi bir yolla bildirir. Bilinmeyen, eksik ya da yanlış türde bir alan önce ve tek başına bildirilir.
 - Doğrulamadan geçmeyen bir belge asla uygulanmaz. Trafik son geçerli yapılandırmayla akmaya devam eder.
 - Host adları küçük harfe çevrilir ve sondaki nokta kaldırılır.
 - Adlar (`name`, `id`, `tenant`) `a-z`, `0-9`, `.`, `_` ve `-` karakterlerinden 1 ile 128 arası karakter kullanır ve bir harf ya da rakamla başlar.

@@ -1,8 +1,10 @@
-# Compatibility with what Ployrix uses from Traefik
+# Compatibility with Traefik and Kubernetes
+
+The first table goes through what Traefik offers and says what the gateway has for it; it began as the list of what the Ployrix platform used from Traefik before it moved to the gateway. Kubernetes follows below. To move a standalone set-up, see [admin/MANAGE.md](admin/MANAGE.md#import-from-another-proxy).
 
 Status: **implemented** (code and tests), **planned**.
 
-| Feature Ployrix uses | Traefik | Ployrix Gateway |
+| Feature | Traefik | Ployrix Gateway |
 |---|---|---|
 | Host routing, exact | `Host()` | implemented |
 | Wildcard hosts | `HostRegexp` / `*.` certificates | implemented (single label) |
@@ -21,7 +23,7 @@ Status: **implemented** (code and tests), **planned**.
 | ACME TLS-ALPN-01 | lego | implemented (`challenge: tls-alpn-01`), on `https` and `tcp` listeners |
 | ACME DNS-01 / wildcards through Ployrix's DNS | lego `httpreq` | implemented (`acme.dns_hook`) |
 | Middlewares: stripPrefix, replacePath(Regex), redirectRegex, headers, basicAuth, ipAllowList, rateLimit | yes | implemented as typed middlewares and path rewrites, with regular expressions (`replace_regex`) |
-| External `name@file` middlewares, admin dynamic files | yes | not planned: Traefik-specific; domains using them stay on Traefik |
+| External `name@file` middlewares, admin dynamic files | yes | not planned: they are Traefik's own format; an import takes over what it can and names the rest |
 | WAF hop with failover | `failover` + `healthCheck` services | implemented (upstream `fallback`) |
 | Access log read by Ployrix (requests, traffic) | Traefik JSON | implemented (`--access-log-file`, Traefik's field names) |
 | Health checks | service `healthCheck` | implemented (active and passive) |
@@ -36,8 +38,6 @@ Status: **implemented** (code and tests), **planned**.
 | Several nodes with ACME | Traefik's ACME store is single-node (Enterprise adds a distributed store) | challenge forwarding between nodes (`cluster.challenge_peers`) and certificate export (`GET /acme/certificates/{name}`); one node orders, the control plane copies |
 | Tracing (OpenTelemetry) | OTLP gRPC/HTTP exporters, many span attributes | OTLP/HTTP protobuf traces with W3C trace context (`--otlp-endpoint`); no gRPC exporter, no metrics or logs over OTLP |
 | Prometheus metrics | yes | implemented (own metric names, see ARCHITECTURE.md) |
-
-Ployrix refuses, rather than drops, any rule the gateway lacks (`IngressCapabilities::PLOYRIX_GATEWAY` in `crates/network/src/ingress.rs`).
 
 ## Kubernetes Gateway API
 
