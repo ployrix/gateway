@@ -21,7 +21,7 @@
     "eslint": "^10.17.0",
     "eslint-plugin-svelte": "^3.24.1",
     "globals": "^17.15.0",
-    "lucide": "1.91.0",
+    "lucide": "1.94.0",
     "svelte": "^5.61.0",
     "svelte-check": "^4.8.0",
     "tailwindcss": "^4.3.5",
