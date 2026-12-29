@@ -1,5 +1,7 @@
 # Ployrix Gateway
 
+[![Release](https://img.shields.io/github/v/release/ployrix/gateway?include_prereleases&label=release)](https://github.com/ployrix/gateway/releases) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/ployrix/gateway/blob/main/LICENSE) [![CI](https://img.shields.io/github/actions/workflow/status/ployrix/gateway/ci.yml?branch=main&label=CI)](https://github.com/ployrix/gateway/actions/workflows/ci.yml)
+
 Ployrix Gateway is a reverse proxy, TLS terminator, ACME client and PHP/static web host in one small static Rust binary, with an optional web admin panel and installer. It exists because routing, certificates and caching in front of a handful of servers should not need a 50 MiB runtime and a page of configuration: one line starts a site with automatic HTTPS, and every configuration change is validated and applied whole or not at all, so a bad edit never interrupts traffic.
 
 ## Features
